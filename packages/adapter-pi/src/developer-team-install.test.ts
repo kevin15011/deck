@@ -5,12 +5,14 @@ import { tmpdir } from "node:os";
 
 import {
   buildDeveloperTeamInstallPlan,
+  readDeveloperTeamModelAssignments,
   applyDeveloperTeamInstall,
   backupDeveloperTeamFiles,
   rollbackDeveloperTeamFiles,
   verifyDeveloperTeamInstall,
 } from "./developer-team-install";
 import { getAgentContent } from "@deck/core/teams/developer/content-registry";
+import type { DeveloperTeamModelAssignments } from "./model-config";
 
 function createTempProject(): string {
   return mkdtempSync(join(tmpdir(), "deck-test-"));
@@ -80,6 +82,75 @@ describe("buildDeveloperTeamInstallPlan", () => {
       expect(headingMatch).toBeTruthy();
       expect(planned.content).toContain(headingMatch![0]);
     }
+  });
+
+  test("includes model frontmatter when modelAssignments are provided", () => {
+    const assignments: DeveloperTeamModelAssignments = {
+      "deck-developer-orchestrator": "anthropic/claude-opus-4",
+      "deck-developer-explorer": "openai/gpt-4o",
+    };
+    const plan = buildDeveloperTeamInstallPlan("/tmp/project", { modelAssignments: assignments });
+
+    const orchestrator = plan.agents.find((a) => a.agent.id === "deck-developer-orchestrator")!;
+    expect(orchestrator.content).toContain("model: anthropic/claude-opus-4");
+
+    const explorer = plan.agents.find((a) => a.agent.id === "deck-developer-explorer")!;
+    expect(explorer.content).toContain("model: openai/gpt-4o");
+  });
+
+  test("omits model frontmatter when no model assignment exists for an agent", () => {
+    const assignments: DeveloperTeamModelAssignments = {
+      "deck-developer-orchestrator": "anthropic/claude-opus-4",
+    };
+    const plan = buildDeveloperTeamInstallPlan("/tmp/project", { modelAssignments: assignments });
+
+    const orchestrator = plan.agents.find((a) => a.agent.id === "deck-developer-orchestrator")!;
+    expect(orchestrator.content).toContain("model: anthropic/claude-opus-4");
+
+    const explorer = plan.agents.find((a) => a.agent.id === "deck-developer-explorer")!;
+    expect(explorer.content).not.toContain("model:");
+  });
+
+  test("omits model frontmatter when modelAssignments is empty", () => {
+    const plan = buildDeveloperTeamInstallPlan("/tmp/project", { modelAssignments: {} });
+
+    for (const planned of plan.agents) {
+      expect(planned.content).not.toContain("model:");
+    }
+  });
+});
+
+describe("readDeveloperTeamModelAssignments", () => {
+  test("reads existing model frontmatter from installed agent files", () => {
+    const files = new Map<string, string>();
+    files.set(
+      "/tmp/project/.pi/agents/deck-developer-orchestrator.md",
+      ["---", "name: deck-developer-orchestrator", "model: openai-codex/gpt-5.5", "---", "", "# Agent"].join("\n"),
+    );
+    files.set(
+      "/tmp/project/.pi/agents/deck-developer-explorer.md",
+      ["---", "name: deck-developer-explorer", "model: opencode-go/kimi-k2.6", "---", "", "# Agent"].join("\n"),
+    );
+
+    const assignments = readDeveloperTeamModelAssignments("/tmp/project", {
+      exists: (path) => files.has(String(path)),
+      readFile: (path) => files.get(String(path)) ?? "",
+    });
+
+    expect(assignments["deck-developer-orchestrator"]).toBe("openai-codex/gpt-5.5");
+    expect(assignments["deck-developer-explorer"]).toBe("opencode-go/kimi-k2.6");
+    expect(assignments["deck-developer-proposal"]).toBeUndefined();
+  });
+
+  test("returns empty assignments when no installed agent files exist", () => {
+    const assignments = readDeveloperTeamModelAssignments("/tmp/project", {
+      exists: () => false,
+      readFile: () => {
+        throw new Error("should not read missing files");
+      },
+    });
+
+    expect(assignments).toEqual({});
   });
 });
 

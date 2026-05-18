@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { getAgentContent } from "@deck/core/teams/developer/content-registry";
 import type { DeveloperTeamAgent } from "./developer-team-catalog";
 import { DEVELOPER_TEAM_AGENTS } from "./developer-team-catalog";
+import type { DeveloperTeamModelAssignments } from "./model-config";
 
 // --- Types ---
 
@@ -56,16 +57,25 @@ export type DeveloperTeamVerifyResult = {
   skillResults: BundleVerifyResult[];
 };
 
+export type ReadDeveloperTeamModelAssignmentsOptions = {
+  exists?: typeof existsSync;
+  readFile?: (path: string, encoding: "utf-8") => string;
+};
+
 // --- Plan ---
 
-export function buildDeveloperTeamInstallPlan(projectRoot: string): DeveloperTeamInstallPlan {
+export function buildDeveloperTeamInstallPlan(
+  projectRoot: string,
+  options?: { modelAssignments?: DeveloperTeamModelAssignments },
+): DeveloperTeamInstallPlan {
   const agentsDir = join(projectRoot, ".pi", "agents");
   const skillsDir = join(projectRoot, ".pi", "skills");
+  const modelAssignments = options?.modelAssignments;
 
   const agents: PlannedAgentFile[] = DEVELOPER_TEAM_AGENTS.map((agent) => {
     const relativePath = `.pi/agents/${agent.id}.md`;
     const absolutePath = join(projectRoot, relativePath);
-    const content = buildAgentFileContent(agent);
+    const content = buildAgentFileContent(agent, modelAssignments?.[agent.id]);
 
     return { agent, relativePath, absolutePath, content };
   });
@@ -79,6 +89,39 @@ export function buildDeveloperTeamInstallPlan(projectRoot: string): DeveloperTea
   });
 
   return { projectRoot, agentsDir, skillsDir, agents, skills };
+}
+
+export function readDeveloperTeamModelAssignments(
+  projectRoot: string,
+  options?: ReadDeveloperTeamModelAssignmentsOptions,
+): DeveloperTeamModelAssignments {
+  const exists = options?.exists ?? existsSync;
+  const readFile = options?.readFile ?? readFileSync;
+  const assignments: DeveloperTeamModelAssignments = {};
+
+  for (const agent of DEVELOPER_TEAM_AGENTS) {
+    const absolutePath = join(projectRoot, ".pi", "agents", `${agent.id}.md`);
+    if (!exists(absolutePath)) continue;
+
+    const content = readFile(absolutePath, "utf-8");
+    const model = readFrontmatterModel(content);
+    if (model) assignments[agent.id] = model;
+  }
+
+  return assignments;
+}
+
+function readFrontmatterModel(content: string): string | undefined {
+  const match = content.match(/^---\n([\s\S]*?)\n---/);
+  if (!match) return undefined;
+
+  const modelLine = match[1]
+    .split("\n")
+    .map((line) => line.trim())
+    .find((line) => line.startsWith("model:"));
+
+  const model = modelLine?.slice("model:".length).trim();
+  return model && model.length > 0 ? model : undefined;
 }
 
 // --- Apply ---
@@ -299,25 +342,25 @@ function buildSkillFileContent(agent: DeveloperTeamAgent): string {
  * The adapter only adds Pi frontmatter (name, description, skill, tools, etc.)
  * and wraps the registry's runner-agnostic agent body.
  */
-function buildAgentFileContent(agent: DeveloperTeamAgent): string {
+function buildAgentFileContent(agent: DeveloperTeamAgent, model?: string): string {
   const content = getAgentContent(agent.id);
   if (!content) {
     throw new Error(`No content found for agent ${agent.id} in core registry.`);
   }
 
-  return [
+  const frontmatterLines = [
     "---",
     `name: ${agent.name}`,
     `description: ${agent.description}`,
     `skill: ${agent.skillId}`,
+    ...(model ? [`model: ${model}`] : []),
     "tools: read,write,bash",
     "thinking: low",
     "systemPromptMode: replace",
     "inheritProjectContext: true",
     "inheritSkills: false",
     "---",
-    "",
-    content.agentBody,
-    "",
-  ].join("\n");
+  ];
+
+  return [...frontmatterLines, "", content.agentBody, ""].join("\n");
 }
