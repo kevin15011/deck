@@ -1,5 +1,5 @@
 use axum::{Router, extract::State, routing::get};
-use deck2::updater::{BUILD, ReleaseManifest};
+use deck2::updater::{BUILD, ReleaseManifest, ReleasePolicy, verify_release};
 use openssl::{pkey::PKey, sign::Signer};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -16,6 +16,93 @@ struct Artifacts {
     manifest: Vec<u8>,
     signature: Vec<u8>,
     binary: Vec<u8>,
+}
+
+#[test]
+fn release_packaging_matches_the_updater_contract() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path();
+    let tag = format!("v{}", BUILD.version);
+    let asset_name = format!("deck_{tag}_linux-x64");
+    let asset = path.join(&asset_name);
+    fs::write(&asset, b"release binary").unwrap();
+    let info = Command::new(env!("CARGO_BIN_EXE_deck"))
+        .arg("build-info")
+        .output()
+        .unwrap();
+    assert!(info.status.success());
+    let info_path = path.join("build-info.json");
+    fs::write(&info_path, &info.stdout).unwrap();
+    let commit = serde_json::from_slice::<Value>(&info.stdout).unwrap();
+    let commit = commit["git_sha"].as_str().unwrap();
+    let key = PKey::generate_ed25519().unwrap();
+    let public: [u8; 32] = key.raw_public_key().unwrap().try_into().unwrap();
+    let public_hex = public
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let package = |publisher: &str| {
+        Command::new("python3")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../scripts/release-manifest.py"
+            ))
+            .args(["package", &tag, commit])
+            .arg(&info_path)
+            .arg(path)
+            .env(
+                "DECK_RELEASE_SIGNING_KEY",
+                String::from_utf8(key.private_key_to_pem_pkcs8().unwrap()).unwrap(),
+            )
+            .env("DECK_UPDATE_PUBLIC_KEY", publisher)
+            .output()
+            .unwrap()
+    };
+    let manifest_path = path.join(format!("deck-update-{}.json", BUILD.target));
+    assert!(!package(&"00".repeat(32)).status.success());
+    assert!(!manifest_path.exists());
+    let result = package(&public_hex);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+
+    let manifest = fs::read(&manifest_path).unwrap();
+    let signature: [u8; 64] = fs::read(manifest_path.with_extension("json.sig"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let release = verify_release(
+        &manifest,
+        &signature,
+        &public,
+        &ReleasePolicy {
+            running_version: &semver::Version::parse("2.0.0-rc.1").unwrap(),
+            channel: "stable",
+            target: BUILD.target,
+            state_schema: deck2::STATE_SCHEMA,
+            earliest_publication: 1,
+            latest_publication: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        },
+    )
+    .unwrap();
+    let release_manifest = release.manifest();
+    assert_eq!(release_manifest.build_id, BUILD.build_id);
+    assert_eq!(
+        release_manifest.url,
+        format!("https://github.com/kevin15011/deck/releases/download/{tag}/{asset_name}")
+    );
+    assert_eq!(
+        fs::read_to_string(path.join("checksums.txt")).unwrap(),
+        format!("{}  {asset_name}\n", release_manifest.sha256)
+    );
+    release
+        .verify_binary(&mut fs::File::open(&asset).unwrap())
+        .unwrap();
 }
 
 struct Fixture {

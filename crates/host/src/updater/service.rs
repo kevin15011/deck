@@ -24,6 +24,11 @@ use std::{
 const MANIFEST_LIMIT: usize = 16 * 1024;
 const BINARY_LIMIT: u64 = 512 * 1024 * 1024;
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+const OFFICIAL_FEED: &str = concat!(
+    "https://github.com/kevin15011/deck/releases/latest/download/deck-update-",
+    env!("DECK_BUILD_TARGET"),
+    ".json"
+);
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Release {
@@ -58,16 +63,15 @@ struct Feed {
 
 impl Feed {
     fn configured() -> Result<Option<Self>, String> {
-        let url = std::env::var("DECK_UPDATE_FEED_URL")
-            .ok()
-            .or_else(|| option_env!("DECK_UPDATE_FEED_URL").map(str::to_owned));
-        let Some(url) = url else {
+        let key = std::env::var("DECK_UPDATE_PUBLIC_KEY").ok();
+        let Some(key) = key.as_deref().or(option_env!("DECK_UPDATE_PUBLIC_KEY")) else {
             return Ok(None);
         };
-        let key = std::env::var("DECK_UPDATE_PUBLIC_KEY")
-            .ok()
-            .or_else(|| option_env!("DECK_UPDATE_PUBLIC_KEY").map(str::to_owned))
-            .ok_or("The update feed has no configured publisher key.")?;
+        let url = std::env::var("DECK_UPDATE_FEED_URL").ok();
+        let url = url
+            .as_deref()
+            .or(option_env!("DECK_UPDATE_FEED_URL"))
+            .unwrap_or(OFFICIAL_FEED);
         let bytes = key.as_bytes();
         if bytes.len() != 64 || !bytes.iter().all(u8::is_ascii_hexdigit) {
             return Err(
@@ -78,7 +82,7 @@ impl Feed {
         for (byte, pair) in decoded.iter_mut().zip(bytes.chunks_exact(2)) {
             *byte = u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap();
         }
-        Self::new(&url, decoded).map(Some)
+        Self::new(url, decoded).map(Some)
     }
 
     fn new(url: &str, key: [u8; 32]) -> Result<Self, String> {

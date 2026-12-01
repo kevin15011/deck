@@ -1,0 +1,96 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deck-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    if: github.repository == 'kevin15011/deck' && startsWith(github.ref, 'refs/tags/v2.')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate stable tag and main ancestry
+        run: |
+          expected_tag="v$(python3 -c 'import tomllib; print(tomllib.load(open("crates/host/Cargo.toml", "rb"))["package"]["version"])')"
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v2\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ || "$GITHUB_REF_NAME" != "$expected_tag" ]]; then
+            printf 'Tag %s must match the stable Deck 2 package version (%s).\n' "$GITHUB_REF_NAME" "$expected_tag" >&2
+            exit 1
+          fi
+          git merge-base --is-ancestor HEAD origin/main
+
+  verify:
+    needs: validate
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: verify
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.0'
+      - run: bun install --frozen-lockfile --omit optional
+      - run: bun run build
+      - name: Build and probe the Linux x86-64 binary
+        env:
+          DECK_UPDATE_PUBLIC_KEY: ${{ vars.DECK_UPDATE_PUBLIC_KEY }}
+        run: |
+          if [[ ! "$DECK_UPDATE_PUBLIC_KEY" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            printf 'Set the DECK_UPDATE_PUBLIC_KEY repository variable to the 64-character Ed25519 public key.\n' >&2
+            exit 1
+          fi
+          cargo build --locked -p deck2 --release --bin deck --target x86_64-unknown-linux-gnu
+          mkdir -p release-assets
+          binary="release-assets/deck_${GITHUB_REF_NAME}_linux-x64"
+          cp target/x86_64-unknown-linux-gnu/release/deck "$binary"
+          "$binary" build-info > release-assets/build-info.json
+          printf '%s\n' "$DECK_UPDATE_PUBLIC_KEY" > release-assets/build-public-key.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deck-linux-x64
+          path: release-assets/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: deck-linux-x64
+          path: release-assets/
+      - name: Sign release metadata and write checksums
+        env:
+          DECK_RELEASE_SIGNING_KEY: ${{ secrets.DECK_RELEASE_SIGNING_KEY }}
+        run: |
+          export DECK_UPDATE_PUBLIC_KEY="$(cat release-assets/build-public-key.txt)"
+          python3 scripts/release-manifest.py package "$GITHUB_REF_NAME" "$(git rev-parse HEAD)" \
+            release-assets/build-info.json release-assets
+      - name: Publish Deck
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            "release-assets/deck_${GITHUB_REF_NAME}_linux-x64" \
+            release-assets/deck-update-x86_64-unknown-linux-gnu.json{,.sig} \
+            release-assets/checksums.txt \
+            --verify-tag --title "Deck $GITHUB_REF_NAME" --generate-notes --latest

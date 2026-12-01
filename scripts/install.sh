@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+release_root=https://github.com/kevin15011/deck/releases
+tag_pattern='^v2\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+
+fail() {
+    printf 'deck install: %s\n' "$*" >&2
+    exit 1
+}
+
+usage() {
+    printf 'Usage: %s [v2.MINOR.PATCH]\n' "${0##*/}"
+    printf 'Installs the latest stable Deck 2 release by default. Set DECK_INSTALL_DIR to change the destination.\n'
+}
+
+if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
+    usage
+    exit 0
+fi
+(( $# <= 1 )) || fail 'Expected at most one version argument.'
+[[ "$(uname -s)" == Linux && "$(uname -m)" == x86_64 ]] ||
+    fail 'Deck 2 is available for GNU/Linux x86-64.'
+
+fetch() {
+    curl --disable --fail --silent --show-error --location --proto '=https' --proto-redir '=https' "$@"
+}
+
+if (( $# == 1 )); then
+    tag="v${1#v}"
+else
+    latest=$(fetch --output /dev/null --write-out '%{url_effective}' "$release_root/latest")
+    [[ "$latest" == "$release_root/tag/"* ]] || fail 'Could not resolve the latest release tag.'
+    tag=${latest#"$release_root/tag/"}
+fi
+[[ "$tag" =~ $tag_pattern ]] || fail 'Expected a stable Deck 2 release tag such as v2.0.0.'
+
+asset="deck_${tag}_linux-x64"
+url="$release_root/download/$tag"
+install_dir=${DECK_INSTALL_DIR:-"$HOME/.local/bin"}
+mkdir -p -- "$install_dir"
+destination="$install_dir/deck"
+[[ ! -L "$destination" && ( ! -e "$destination" || -f "$destination" ) ]] ||
+    fail "Refusing to replace $destination because it is not a regular file."
+
+staging=$(mktemp -d -- "$install_dir/.deck-install.XXXXXX")
+trap 'rm -rf -- "$staging"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+fetch --output "$staging/checksums.txt" "$url/checksums.txt"
+expected=$(awk -v name="$asset" '$2 == name { digest = $1; matches++ }
+    END { if (matches == 1) print digest; else exit 1 }' "$staging/checksums.txt") ||
+    fail "Expected exactly one SHA-256 checksum for $asset."
+[[ "$expected" =~ ^[a-f0-9]{64}$ ]] || fail "Invalid SHA-256 checksum for $asset."
+
+fetch --output "$staging/deck" "$url/$asset"
+actual=$(sha256sum < "$staging/deck")
+[[ "${actual%% *}" == "$expected" ]] || fail 'SHA-256 checksum mismatch.'
+chmod 0755 -- "$staging/deck"
+mv -fT -- "$staging/deck" "$destination"
+printf 'Installed Deck %s at %s\n' "${tag#v}" "$destination"
