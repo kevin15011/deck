@@ -2524,6 +2524,7 @@ pub fn router(app: App) -> Router {
         .merge(crate::web_push::routes())
         .merge(crate::remote_access::http::routes())
         .merge(crate::migration::http::routes())
+        .merge(crate::standalone_skills::routes())
         .merge(crate::storage::routes())
         .route("/_deck2/remote-probe/{id}", get(crate::remote_access::http::probe))
         .merge(crate::session_contract::routes())
@@ -2683,6 +2684,39 @@ mod tests {
         );
         *app.scope_root.lock().unwrap() = Some(d.path().join("scopes"));
         (d, app)
+    }
+
+    #[tokio::test]
+    async fn standalone_skills_routes_enforce_browser_authentication_and_origin() {
+        let (_dir, app) = scope_fixture();
+        let routes = router(app.clone());
+        let request = |method, path, cookie, origin| {
+            let mut builder = axum::http::Request::builder()
+                .method(method)
+                .uri(path)
+                .header("host", &app.host)
+                .header("content-type", "application/json");
+            if cookie {
+                builder = builder.header("cookie", format!("{}={}", app.cookie_name, app.cookie));
+            }
+            if origin {
+                builder = builder.header("origin", format!("http://{}", app.host));
+            }
+            builder.body(Body::from("{}")).unwrap()
+        };
+        for path in ["/api/skills", "/api/skills/operations/missing"] {
+            let response = routes.clone().oneshot(request("GET", path, false, false)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+        let path = "/api/skills/operations";
+        for (cookie, origin) in [(false, true), (true, false)] {
+            let response = routes.clone().oneshot(request("POST", path, cookie, origin)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+        let response = routes.clone().oneshot(request("POST", path, true, true)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let response = routes.oneshot(request("GET", "/api/skills/operations/missing", true, false)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

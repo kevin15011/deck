@@ -808,3 +808,119 @@ pub enum PermissionProvenance {
     ReusedGrant { source_decision: String },
     Intrinsic,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillDestinationId {
+    Shared,
+    Claude,
+    Agy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillInstallationState {
+    Available,
+    InstalledByDeck,
+    InstalledByDeck1,
+    External,
+    Modified,
+    Conflict,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillDestination {
+    pub id: SkillDestinationId,
+    pub label: String,
+    pub path: std::path::PathBuf,
+    pub affected_runners: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillObservation {
+    pub destination_id: SkillDestinationId,
+    pub path: std::path::PathBuf,
+    pub state: SkillInstallationState,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StandaloneSkill {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub category: String,
+    pub destinations: Vec<SkillDestinationId>,
+    pub observations: Vec<SkillObservation>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillCatalog {
+    pub catalog_revision: String,
+    pub skills: Vec<StandaloneSkill>,
+    pub destinations: Vec<SkillDestination>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillOperationAction {
+    Install,
+    Uninstall,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SkillSelection {
+    List(Vec<String>),
+    Keyword(SkillSelectionKeyword),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillSelectionKeyword {
+    All,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SkillOperationRequest {
+    pub action: SkillOperationAction,
+    pub skill_ids: SkillSelection,
+    pub destination_ids: Option<Vec<SkillDestinationId>>,
+    pub expected_catalog_revision: String,
+    pub idempotency_key: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillOperationOutcome {
+    Installed,
+    Removed,
+    Skipped,
+    Preserved,
+    Error,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillOperationItem {
+    pub skill_id: String,
+    pub destination_id: SkillDestinationId,
+    pub path: std::path::PathBuf,
+    pub outcome: SkillOperationOutcome,
+    pub state: SkillInstallationState,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillOperation {
+    pub id: String,
+    pub action: SkillOperationAction,
+    pub catalog_revision: String,
+    pub completed: bool,
+    pub results: Vec<SkillOperationItem>,
+}

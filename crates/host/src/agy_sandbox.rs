@@ -30,6 +30,7 @@ pub(super) struct Sandbox {
     _lock: File,
     _profile: Directory,
     _auth: Option<File>,
+    _skills: Option<tempfile::TempDir>,
     launch: Launch,
 }
 
@@ -99,6 +100,12 @@ impl Sandbox {
             .prefix("deck2-agy-tmp-")
             .tempdir_in("/tmp")
             .map_err(|_| "Cannot prepare Antigravity member scratch")?;
+        let skills = tempfile::Builder::new()
+            .prefix("deck2-agy-skills-")
+            .tempdir_in("/tmp")
+            .map_err(layout_error)?;
+        let skills = crate::standalone_skills::snapshot_for_agy(shared_profile, skills.path())?
+            .then_some(skills);
         let mut mounts = Layout {
             root: root.path(),
             mounts: Vec::new(),
@@ -186,6 +193,7 @@ impl Sandbox {
                 Path::new(SCRATCH),
             ]
             .into_iter()
+            .chain(skills.iter().map(|dir| dir.path()))
             .any(|path| overlaps(project, path))
             {
                 return Err("Antigravity member scope overlaps private runtime state".into());
@@ -195,6 +203,24 @@ impl Sandbox {
         mounts.add(&state_path, Path::new(PROFILE), false, false)?;
         mounts.mounts.last_mut().unwrap().pin(&profile.0)?;
         mounts.add(scratch.path(), Path::new(SCRATCH), false, false)?;
+        if let Some(skills) = &skills {
+            profile.directory("skills", true)?;
+            let source = File::open(skills.path()).map_err(layout_error)?;
+            let mut mount = Mount {
+                source: path_arg(skills.path())?,
+                target: path_arg(
+                    &root
+                        .path()
+                        .join(relative(Path::new(PROFILE))?)
+                        .join("skills"),
+                )?,
+                readonly: true,
+                device: false,
+                identity: None,
+            };
+            mount.pin(&source)?;
+            mounts.mounts.push(mount);
+        }
         if let Some(auth) = &auth {
             // The checked destination becomes visible after the profile mount.
             let mut mount = Mount {
@@ -234,6 +260,7 @@ impl Sandbox {
             _scratch: scratch,
             _profile: profile,
             _auth: auth,
+            _skills: skills,
             _lock: lock,
             launch,
         })

@@ -5,7 +5,9 @@ const edit = {
  id: 'a'.repeat(64), runner: 'codex', path: '/home/deck/.codex/config.toml',
  selector: 'hooks', target: 'Codex hooks', action: 'replace', summary: 'Point hooks at Deck 2',
 };
+const designSkillPath = '/home/deck/.agents/skills/frontend-design';
 const preview = {
+ frontendDesignSkillsToRemove: [designSkillPath],
  revision: 'b'.repeat(64), detected: true, reclaimableBytes: 1_850_000_000,
  summary: {
   projects: 2, sessions: {native: 3, history_recap: 4, read_only_missing_project: 1},
@@ -21,6 +23,7 @@ const plannedPaths = [
 ];
 const retainedPath = {path: '/home/deck/keep.db', reason: 'Unrecognized entry'};
 const report = {
+ frontendDesignSkillsRemoved: [designSkillPath],
  imported: {session: 7}, runnerEditsApplied: [edit], runnerEditIdsSkipped: [],
  reclaimedBytes: 420_000_000, retained: [{path: '/home/deck/keep.db', reason: 'Changed after verification'}],
 };
@@ -99,6 +102,8 @@ test('mounts preview details on demand and shows one page of paths at a time', a
  const retained = page.getByText(retainedPath.path, {exact: true});
  const show = page.getByRole('button', {name: 'Show details'});
  await migrate().waitFor();
+ await page.getByText(/frontend design skills to remove/i).click();
+ await page.getByText(designSkillPath, {exact: true}).waitFor();
  expect(await runner.count()).toBe(0);
  expect(await pending.count()).toBe(0);
  expect(await retained.count()).toBe(0);
@@ -132,6 +137,8 @@ test('requires confirmation and submits exactly the reviewed revision and runner
  await confirm().check();
  await migrate().click();
  await page.getByText('420 MB', {exact: true}).waitFor();
+ await page.getByText(/frontend design skills removed/i).click();
+ await page.getByText(designSkillPath, {exact: true}).waitFor();
  expect(payload).toEqual({
   expectedRevision: preview.revision, confirmDelete: true, overrideDefaults: false,
   skipRunnerEditIds: [edit.id],

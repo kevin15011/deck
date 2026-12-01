@@ -37,6 +37,7 @@ const index = [
   ['codebase-memory', 'Codebase Memory', 'Indexes trusted projects so agents can search functions and their relationships.', 'cbm code map graph symbols mcp capabilities install update'],
   ['rtk', 'RTK', 'Compresses command output agents read, so they use fewer tokens.', 'output compression shell install update'],
   ['context7', 'Context7', 'Gives agents current library documentation and code examples.', 'context 7 docs mcp install update'],
+  ['standalone-skills', 'Standalone skills', 'Install and uninstall skills across host destinations.', 'catalog shared codex opencode claude antigravity deck 1'],
   ['context-mode', 'Context Mode', 'Keeps large tool output out of the conversation.', 'context window mcp plugin install update'],
   ...runners.flatMap(([id, name]) => [
    [`runner-${id}`, name, 'Check runner readiness.', 'agents runners status authentication subscription quota'],

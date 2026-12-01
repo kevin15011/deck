@@ -69,6 +69,7 @@ pub mod session_mcp;
 mod session_epoch;
 pub mod session_roles;
 mod session_skills;
+mod standalone_skills;
 mod execution_view;
 mod session_transition;
 mod session_source;

@@ -2280,3 +2280,39 @@ select:focus-visible, .question-panel textarea:focus-visible {
     from { outline-color: var(--accent); background-color: color-mix(in srgb, var(--accent) 12%, transparent); }
     to { outline-color: transparent; }
 }
+
+.settings-panel .standalone-skill-destinations {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr));
+    gap: 12px;
+    margin: 12px 0;
+    padding: 12px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--tint);
+}
+.standalone-skill-destinations dt { font-size: 12.5px; font-weight: 600; }
+.standalone-skill-destinations dd { margin: 0; color: var(--muted); }
+.settings-panel .standalone-skill-toolbar { flex-wrap: wrap; gap: 8px; }
+.standalone-skill-toolbar input[type="search"] {
+    flex: 1 1 140px;
+    min-width: 0;
+    padding: 7px 10px;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    background: var(--surface);
+    color: var(--ink);
+    font: inherit;
+}
+.settings-panel .standalone-skill-row { flex-wrap: wrap; gap: 8px; }
+.settings-panel .standalone-skill-row h4 { margin: 0; color: var(--ink); }
+.standalone-skill-statuses {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 12px;
+    list-style: none;
+    padding: 0;
+    margin: 8px 0 0;
+    color: var(--muted);
+    font-size: 11px;
+}
