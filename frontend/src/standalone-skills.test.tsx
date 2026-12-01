@@ -40,11 +40,13 @@ test('filters host skills, sends bulk and individual operations, and recovers th
  const destinations = ['shared', 'claude', 'agy'].map(id => ({
   id, label: id, path: '/skills/' + id, affectedRunners: [],
  }));
+ const legacyRoots = ['/home/deck/.agents/skills', '/home/deck/.config/opencode/skills', '/home/deck/.pi/agent/skills'];
  const renderer = {
   id: 'renderer', name: 'Renderer', description: 'Renders charts', category: 'Data',
   destinations: ['shared', 'claude'],
   observations: [
-   {destinationId: 'shared', path: '/skills/shared/renderer', state: 'installed_by_deck1'},
+   ...legacyRoots.map(root => ({destinationId: 'shared', path: root + '/renderer', state: 'installed_by_deck1'})),
+   {destinationId: 'shared', path: '/skills/shared/renderer', state: 'installed_by_deck'},
    {destinationId: 'claude', path: '/skills/claude/renderer', state: 'available'},
   ],
  };
@@ -69,7 +71,17 @@ test('filters host skills, sends bulk and individual operations, and recovers th
  });
  try {
   await page.goto(server.url.href);
-  await page.getByText('Deck 1', {exact: true}).waitFor();
+  const chips = page.getByRole('list', {name: 'Renderer destinations'}).getByRole('listitem');
+  await chips.first().waitFor();
+  const labels = await chips.allTextContents();
+  expect(new Set(labels.slice(0, legacyRoots.length)).size).toBe(legacyRoots.length);
+  for (const [index, root] of legacyRoots.entries()) {
+   expect(labels[index]).toContain(root);
+   expect(labels[index]).toContain('Deck 1');
+   expect(await chips.nth(index).getAttribute('title')).toBe(root + '/renderer');
+  }
+  expect(labels[legacyRoots.length]).toContain('/skills/shared Installed');
+  expect(labels.at(-1)).toBe('Claude Code Available');
   await page.getByText('/skills/agy', {exact: true}).waitFor();
   const search = page.getByRole('searchbox');
   await search.fill('guides');

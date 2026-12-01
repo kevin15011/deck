@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.0'
+      - run: bun install --frozen-lockfile --omit optional
+      - run: bun run typecheck
+      - run: bunx --no-install playwright install --with-deps chromium
+      - run: bun test frontend/src
+      - run: bun run build
+      - run: cargo check --locked -p deck2
+      - run: cargo test --locked -p deck2

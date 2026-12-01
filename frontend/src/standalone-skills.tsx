@@ -149,9 +149,16 @@ export function StandaloneSkills({hostId, connected}: {hostId: string; connected
      <div className="settings-tool-heading"><h4>{skill.name}</h4><span className="settings-badge">{skill.category}</span></div>
      <p>{skill.description}</p>
      <ul className="standalone-skill-statuses" aria-label={skill.name + ' destinations'}>
-      {skill.observations.map(item => <li key={item.destinationId + ':' + item.path} title={item.path}>
-       {destinationNames[item.destinationId]} <span className="settings-badge" data-ready={installed(item.state)}>{stateLabels[item.state]}</span>
-      </li>)}
+      {skill.observations.map(item => {
+       const showRoot = item.state === 'installed_by_deck1' || skill.observations.some(other =>
+        other !== item && other.destinationId === item.destinationId);
+       const separator = item.path.lastIndexOf('/');
+       const root = separator > 0 ? item.path.slice(0, separator) : item.path;
+       return <li key={item.destinationId + ':' + item.path} title={item.path}>
+        {destinationNames[item.destinationId]}{showRoot && ' · ' + root}{' '}
+        <span className="settings-badge" data-ready={installed(item.state)}>{stateLabels[item.state]}</span>
+       </li>;
+      })}
      </ul>
     </div>
     <div className="settings-row-actions">
