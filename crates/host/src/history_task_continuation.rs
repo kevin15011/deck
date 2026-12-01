@@ -13,20 +13,20 @@ impl Reader {
             .as_ref()
             .ok_or_else(|| error("adoption incomplete"))?;
         db.verify_snapshot(&s.id, &original.fingerprint)?;
-        let mut q = db
-            .conn
-            .prepare("SELECT body FROM original_task_views WHERE session=?1 ORDER BY id")
-            .map_err(|_| error("task history unavailable"))?;
-        q.query_map([&s.id],|r|r.get::<_,String>(0)).map_err(|_|error("task history unavailable"))?.map(|row| {
-            let t:Value=serde_json::from_str(&row.map_err(|_|error("task history unavailable"))?).map_err(|_|error("corrupt task history"))?;
-            let mut value=task_history::materialize(t,|seq| {
-                let raw:Vec<u8>=db.conn.query_row("SELECT raw FROM original_events WHERE session=?1 AND seq=?2",params![s.id,seq as i64],|r|r.get(0)).map_err(|_|error("task evidence unavailable"))?;
-                serde_json::from_slice(&raw).map_err(|_|error("corrupt task evidence"))
-            })?;
-            value["evidenceSource"]=json!({"store":self.root.as_ref().map(|p|crate::tasks::digest(p.as_os_str().as_bytes())),"session":s.id,"fingerprint":original.fingerprint});
-            Ok(value)
-        }).collect()
+        let source=self.root.as_ref().map(|p|crate::tasks::digest(p.as_os_str().as_bytes()));
+        db.task_records(s,&original.fingerprint,source.as_deref())
     }
+
+    pub(crate) fn task_records_for(&self, store: &crate::Store, session: &Session) -> Result<Vec<Value>> {
+        if session.imported_history.is_none() { return self.task_records(session); }
+        let (source,fingerprint):(String,String)=store.conn.query_row(
+            "SELECT m.job, s.fingerprint FROM migration_items m JOIN original_sessions s ON s.id=m.destination
+             WHERE m.kind='session' AND m.destination=?1 AND s.ready=1",
+            [&session.id], |r|Ok((r.get(0)?,r.get(1)?)),
+        ).map_err(|_|error("missing imported task history"))?;
+        imported_db(&store.conn).task_records(session,&fingerprint,Some(&source))
+    }
+
     pub(crate) fn task_binding(
         &self,
         s: &Session,
@@ -537,5 +537,22 @@ fn retain_findings(claims: &mut Value, state: &Value) {
                 claims["historicalFindingDefinitions"][id] = finding.clone();
             }
         }
+    }
+}
+
+impl<C: std::ops::Deref<Target=rusqlite::Connection>> adoption::Database<C> {
+    fn task_records(&self,s:&Session,fingerprint:&str,source:Option<&str>)->Result<Vec<Value>> {
+        let mut q = self.conn
+            .prepare("SELECT body FROM original_task_views WHERE session=?1 ORDER BY id")
+            .map_err(|_| error("task history unavailable"))?;
+        q.query_map([&s.id],|r|r.get::<_,String>(0)).map_err(|_|error("task history unavailable"))?.map(|row| {
+            let t:Value=serde_json::from_str(&row.map_err(|_|error("task history unavailable"))?).map_err(|_|error("corrupt task history"))?;
+            let mut value=task_history::materialize(t,|seq| {
+                let raw:Vec<u8>=self.conn.query_row("SELECT raw FROM original_events WHERE session=?1 AND seq=?2",params![s.id,seq as i64],|r|r.get(0)).map_err(|_|error("task evidence unavailable"))?;
+                serde_json::from_slice(&raw).map_err(|_|error("corrupt task evidence"))
+            })?;
+            value["evidenceSource"]=json!({"store":source,"session":s.id,"fingerprint":fingerprint});
+            Ok(value)
+        }).collect()
     }
 }

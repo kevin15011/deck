@@ -39,7 +39,7 @@ export function AutoCompactToggle({runner,name,state,connected}:{runner:AutoComp
  const hint=useId();
  const {data,busy,error,change}=state;
  const window=data?tokens(data.window):'500K';
- return <div className="runner-auto-compact">
+ return <div className="runner-auto-compact" data-setting-id={`auto-compact-${runner}`}>
   <label className="project-trust-control"><input type="checkbox" checked={data?.[runner]??true} disabled={!connected||!data||!!busy} aria-describedby={hint} onChange={e=>void change(runner,e.target.checked)}/>Auto-compact at {window} tokens</label>
   <p id={hint}>{name} summarizes the conversation when its context reaches {window} tokens, so later turns send fewer tokens. Applies to new {name} processes. When off, {name} uses its own default.</p>
   {busy===runner&&<p role="status">Saving…</p>}

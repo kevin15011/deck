@@ -187,6 +187,19 @@ impl Recovery {
         }
         Ok(())
     }
+    // Import is archival. An unknown or active source attempt cannot acquire
+    // Deck 2 execution authority, regardless of its original lease state.
+    pub(super) fn imported(mut self) -> Value {
+        for task in self.tasks.values_mut() {
+            let state = task["sourceState"].as_str().unwrap_or("");
+            task["state"] = if terminal(state) { json!(state) } else { json!("interrupted") };
+            task.as_object_mut().unwrap().remove("prompt");
+            task.as_object_mut().unwrap().remove("dispatched");
+        }
+        json!({"version":1,"guarded":self.guarded,"reason":"explicit-migration",
+            "tasks":self.tasks,"prompts":self.prompts,"replay":"disabled"})
+    }
+
     pub(super) fn finish(mut self, dir: &File) -> Result<Value> {
         owner::settled(dir)?;
         for (id, t) in &mut self.tasks {

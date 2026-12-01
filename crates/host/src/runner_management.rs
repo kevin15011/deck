@@ -1183,13 +1183,7 @@ pub(crate) fn installed_path(app: &App, target: &str) -> Result<PathBuf, String>
 }
 
 pub(crate) fn path_tool(target: &str) -> Result<PathBuf, String> {
-    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .filter(|p| p.is_absolute())
-        .map(|p| p.join(target))
-        .find(|p| {
-            p.metadata()
-                .is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
-        })
+    crate::external_tools::runner_on_path(target.as_ref())
         .ok_or("Tool is not installed on the host PATH".into())
 }
 fn quote(v: &str) -> String {

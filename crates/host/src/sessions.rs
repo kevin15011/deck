@@ -105,6 +105,7 @@ impl Store {
         if c.project_id.is_some() {crate::projects::validate(&project)?;}
         let s = Session {
             original_generation: None,
+            imported_history: None,
             project,
             original: None,
             contract,
@@ -183,7 +184,7 @@ impl Store {
         self.accept_in(&submit, &c.session, c.queue, c.fresh)
     }
     pub fn claim_next(&mut self) -> Result<Option<Receipt>, String> {
-        self.claim_next_with_limit(&std::collections::HashSet::new(), self.configuration()?.execution_budget.lead, &mut None)
+        self.claim_next_with_limit(&std::collections::HashSet::new(), self.lead_limit()?, &mut None)
     }
     pub(crate) fn claim_next_with_limit(&mut self, live: &std::collections::HashSet<String>, cap: usize, retry_at: &mut Option<u64>) -> Result<Option<Receipt>, String> {
         let now = crate::now();
@@ -298,7 +299,8 @@ impl Store {
         Ok(s)
     }
     pub(crate) fn removal_preview(&self, id: &str) -> Result<RemovalPreview, String> {
-        if self.session_by_id(id)?.original.is_some() {
+        let session=self.session_by_id(id)?;
+        if session.original.is_some() || session.imported_history.is_some() {
             return Err("Original history is retained. Removing adopted sessions is not available in this migration increment.".into());
         }
         let next = self

@@ -4,13 +4,15 @@
 mod task_continuation;
 use crate::server::App;
 #[path = "history_adoption.rs"]
-mod adoption;
+pub(crate) mod adoption;
 #[path = "history_tasks.rs"]
 mod task_history;
 #[path = "history_chat.rs"]
 mod chat;
 #[path = "history_guard.rs"]
 mod guard;
+#[path = "history_migration_input.rs"]
+pub(crate) mod migration_input;
 #[path = "history_owner.rs"]
 mod owner;
 #[path = "history_recovery.rs"]
@@ -52,9 +54,12 @@ fn safe(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
 }
 fn private(f: &File, directory: bool) -> Result<()> {
+    check_access(f, directory, 0o077)
+}
+fn check_access(f: &File, directory: bool, forbidden_mode: u32) -> Result<()> {
     let m = f.metadata().map_err(|_| error("cannot inspect source"))?;
     if m.uid() != unsafe { libc::geteuid() }
-        || m.mode() & 0o077 != 0
+        || m.mode() & forbidden_mode != 0
         || if directory { !m.is_dir() } else { !m.is_file() }
     {
         return Err(error(
@@ -86,7 +91,7 @@ fn at(dir: &File, name: &str, directory: bool) -> Result<File> {
     private(&f, directory)?;
     Ok(f)
 }
-fn root(path: &FsPath) -> Result<File> {
+fn open_root(path: &FsPath) -> Result<File> {
     if !path.is_absolute() {
         return Err(error("source root must be absolute"));
     }
@@ -111,6 +116,10 @@ fn root(path: &FsPath) -> Result<File> {
             _ => return Err(error("invalid source root")),
         }
     }
+    Ok(dir)
+}
+pub(crate) fn root(path: &FsPath) -> Result<File> {
+    let dir = open_root(path)?;
     private(&dir, true)?;
     Ok(dir)
 }
@@ -173,22 +182,11 @@ fn project_id(path: &str) -> String {
 fn available(path: &str) -> bool {
     std::fs::canonicalize(path).is_ok_and(|p| p == FsPath::new(path) && p.is_dir())
 }
-pub fn default_root() -> Option<PathBuf> {
-    let xdg = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute());
-    xdg.or_else(|| {
-        std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .map(|p| p.join(".local/state"))
-    })
-    .map(|p| p.join("deck"))
-}
 #[derive(Default)]
 pub struct Reader {
     pub root: Option<PathBuf>,
     database: Option<adoption::Database>,
+    migration_source: bool,
     #[cfg(test)]
     interrupt_adoption: bool,
     owner: Option<owner::Owner>,
@@ -206,7 +204,7 @@ struct Location {
     length: usize,
     digest: String,
 }
-struct Snapshot {
+pub(crate) struct Snapshot {
     id: String,
     session: String,
     dir: File,
@@ -270,11 +268,15 @@ impl Snapshot {
 }
 impl Reader {
     fn source(&self) -> Result<File> {
-        root(
-            self.root
-                .as_deref()
-                .ok_or_else(|| error("source not configured"))?,
-        )
+        let path = self
+            .root
+            .as_deref()
+            .ok_or_else(|| error("source not configured"))?;
+        if self.migration_source {
+            migration_input::source_root(path)
+        } else {
+            root(path)
+        }
     }
     pub(crate) fn navigation_key(&self, project: &str, id: &str) -> Result<String> {
         let source = crate::tasks::digest(
@@ -830,30 +832,38 @@ impl Reader {
                     .find(|s| s.id == token && s.session == id)
             })
             .ok_or_else(|| error("snapshot expired; reopen history"))?;
-        let expected = s
-            .attachments
-            .get(image)
-            .ok_or_else(|| error("image is not referenced by this session"))?;
-        let dir = at(&s.dir, "attachments", true)?;
-        let stored = value(&dir, &format!("{image}.json"), 4096)?;
-        if &stored["attachment"] != expected {
-            return Err(error("attachment metadata changed"));
-        }
-        let b = bytes(
-            &mut at(&dir, &format!("{image}.image"), false)?,
-            crate::images::MAX_IMAGE,
-        )?;
-        let parsed = crate::images::validate(&b)?;
-        if stored["digest"] != parsed.digest
-            || expected["sizeBytes"] != parsed.size
-            || expected["mimeType"] != parsed.mime
-            || expected["width"] != parsed.width
-            || expected["height"] != parsed.height
-        {
-            return Err(error("attachment integrity failed"));
-        }
-        Ok((parsed.mime, b))
+        snapshot_image(s, image)
     }
+}
+
+fn snapshot_image(s: &Snapshot, image: &str) -> Result<(String, Vec<u8>)> {
+    let expected = s
+        .attachments
+        .get(image)
+        .ok_or_else(|| error("image is not referenced by this session"))?;
+    let dir = at(&s.dir, "attachments", true)?;
+    read_image(&dir, image, expected)
+}
+
+fn read_image(dir: &File, image: &str, expected: &Value) -> Result<(String, Vec<u8>)> {
+    let stored = value(dir, &format!("{image}.json"), 4096)?;
+    if &stored["attachment"] != expected {
+        return Err(error("attachment metadata changed"));
+    }
+    let b = bytes(
+        &mut at(dir, &format!("{image}.image"), false)?,
+        crate::images::MAX_IMAGE,
+    )?;
+    let parsed = crate::images::validate(&b)?;
+    if stored["digest"] != parsed.digest
+        || expected["sizeBytes"] != parsed.size
+        || expected["mimeType"] != parsed.mime
+        || expected["width"] != parsed.width
+        || expected["height"] != parsed.height
+    {
+        return Err(error("attachment integrity failed"));
+    }
+    Ok((parsed.mime, b))
 }
 #[derive(Deserialize, Default)]
 struct ListQuery {
@@ -925,23 +935,180 @@ async fn sessions(
 ) -> Response {
     response(blocking(app, move |r| r.sessions(&id, &q)).await)
 }
+fn imported_db(conn: &rusqlite::Connection) -> adoption::Database<&rusqlite::Connection> {
+    adoption::Database {
+        conn,
+        _snapshot_dir: None,
+    }
+}
+
+fn imported_page(store: &crate::Store, id: &str, query: &PageQuery) -> Result<Option<Value>> {
+    if !store
+        .session_by_id(id)
+        .is_ok_and(|s| s.imported_history.is_some())
+    {
+        return Ok(None);
+    }
+    imported_db(&store.conn).page(id, query).map(Some)
+}
+
+pub(crate) fn verify_imported_projection(
+    conn: &rusqlite::Connection,
+    session: &deck2_shared::Session,
+) -> Result<()> {
+    let db = imported_db(conn);
+    let page = db.page(
+        &session.id,
+        &PageQuery {
+            limit: Some(1),
+            include_tasks: true,
+            ..Default::default()
+        },
+    )?;
+    if page["recovery"]["replay"] != "disabled" {
+        return Err(error("invalid imported recovery state"));
+    }
+    let mut statement = conn
+        .prepare("SELECT seq,CAST(raw AS TEXT) FROM original_events WHERE session=?1 ORDER BY seq")
+        .map_err(|_| error("imported events unavailable"))?;
+    let mut rows = statement
+        .query([&session.id])
+        .map_err(|_| error("imported events unavailable"))?;
+    let mut expected = 1u64;
+    while let Some(row) = rows
+        .next()
+        .map_err(|_| error("imported event unavailable"))?
+    {
+        let seq: u64 = row
+            .get(0)
+            .map_err(|_| error("imported event unavailable"))?;
+        let body: String = row
+            .get(1)
+            .map_err(|_| error("imported event unavailable"))?;
+        let event: Value =
+            serde_json::from_str(&body).map_err(|_| error("invalid imported event"))?;
+        if seq != expected || event["seq"] != seq {
+            return Err(error("invalid imported event ordering"));
+        }
+        expected += 1;
+    }
+    let mut statement = conn
+        .prepare("SELECT id,body FROM original_messages WHERE session=?1 ORDER BY id")
+        .map_err(|_| error("imported transcript unavailable"))?;
+    let mut rows = statement
+        .query([&session.id])
+        .map_err(|_| error("imported transcript unavailable"))?;
+    while let Some(row) = rows
+        .next()
+        .map_err(|_| error("imported message unavailable"))?
+    {
+        let seq: u64 = row
+            .get(0)
+            .map_err(|_| error("imported message unavailable"))?;
+        let body: String = row
+            .get(1)
+            .map_err(|_| error("imported message unavailable"))?;
+        let message: Value =
+            serde_json::from_str(&body).map_err(|_| error("invalid imported message"))?;
+        if seq >= expected || message["historyId"] != seq {
+            return Err(error("invalid imported message identity"));
+        }
+    }
+    Ok(())
+}
+
 async fn page(
     State(app): State<App>,
     Path(id): Path<String>,
     Query(q): Query<PageQuery>,
 ) -> Response {
-    response(blocking(app, move |r| r.page(&id, &q)).await)
+    let local = app
+        .store
+        .lock()
+        .map_err(|_| error("store unavailable"))
+        .and_then(|store| imported_page(&store, &id, &q));
+    match local {
+        Ok(Some(page)) => response(Ok(page)),
+        Ok(None) => response(blocking(app, move |r| r.page(&id, &q)).await),
+        Err(e) => response::<Value>(Err(e)),
+    }
 }
 async fn image(
     State(app): State<App>,
     Path((id, img)): Path<(String, String)>,
     Query(q): Query<ImageQuery>,
 ) -> Response {
-    match blocking(app, move |r| r.image(&id, &img, &q.snapshot)).await {
+    let local = app
+        .store
+        .lock()
+        .map_err(|_| error("store unavailable"))
+        .and_then(|store| {
+            if !store
+                .session_by_id(&id)
+                .is_ok_and(|s| s.imported_history.is_some())
+            {
+                return Ok(None);
+            }
+            imported_db(&store.conn).verify_snapshot(&id, &q.snapshot)?;
+            store
+                .image(&id, &img)
+                .map(|(meta, bytes)| Some((meta.mime, bytes)))
+        });
+    let result = match local {
+        Ok(Some(image)) => Ok(image),
+        Ok(None) => blocking(app, move |r| r.image(&id, &img, &q.snapshot)).await,
+        Err(error) => Err(error),
+    };
+    match result {
         Ok((mime, b)) => ([(header::CONTENT_TYPE, mime)], b).into_response(),
         Err(e) => response::<Value>(Err(e)),
     }
 }
+async fn imported_link(
+    State(app): State<App>,
+    Path((job, id)): Path<(String, String)>,
+) -> Response {
+    let result = app
+        .store
+        .lock()
+        .map_err(|_| error("store unavailable"))
+        .and_then(|store| {
+            store
+                .imported_session_id(&job, &id)?
+                .ok_or_else(|| error("unknown imported conversation"))
+        });
+    match result {
+        Ok(id) if safe(&id) => {
+            axum::response::Redirect::to(&format!("/?session={id}")).into_response()
+        }
+        Ok(_) => response::<Value>(Err(error("invalid imported destination"))),
+        Err(e) => response::<Value>(Err(e)),
+    }
+}
+
+async fn imported_report(
+    State(app): State<App>,
+    Path((id, report)): Path<(String, String)>,
+) -> Response {
+    let result = app
+        .store
+        .lock()
+        .map_err(|_| error("store unavailable"))
+        .and_then(|store| store.imported_report(&id, &report));
+    match result {
+        Ok((_, bytes)) => (
+            [
+                (header::CONTENT_TYPE, "application/octet-stream"),
+                (header::CONTENT_DISPOSITION, "attachment"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(e) => response::<Value>(Err(e)),
+    }
+}
+
 async fn activate(State(app): State<App>, Path(id): Path<String>) -> Response {
     let result = tokio::task::spawn_blocking(crate::web_identity::inherit_blocking(move || {
         let binary = app.selected_binary()?;
@@ -965,10 +1132,18 @@ async fn activate(State(app): State<App>, Path(id): Path<String>) -> Response {
 pub fn routes() -> Router<App> {
     Router::new()
         .route("/api/history/projects", get(projects))
+        .route(
+            "/api/history/imports/{job}/sessions/{id}",
+            get(imported_link),
+        )
         .route("/api/history/sessions/{id}/activate", post(activate))
         .route("/api/history/projects/{id}/sessions", get(sessions))
         .route("/api/history/sessions/{id}", get(page))
         .route("/api/history/sessions/{id}/images/{image}", get(image))
+        .route(
+            "/api/history/sessions/{id}/reports/{report}",
+            get(imported_report),
+        )
 }
 
 #[cfg(test)]

@@ -1,0 +1,75 @@
+export const settingsSections = ['Appearance', 'Chat', 'Dictation', 'Agents & tools', 'Notifications', 'Application'] as const;
+export type SettingsSection = (typeof settingsSections)[number];
+
+type Setting = {
+ id: string;
+ section: SettingsSection;
+ title: string;
+ description: string;
+ keywords: string;
+};
+
+const runners = [
+ ['claude', 'Claude Code'],
+ ['agy', 'Antigravity'],
+ ['codex', 'Codex'],
+] as const;
+
+function settings(section: SettingsSection, rows: readonly (readonly [string, string, string, string])[]): Setting[] {
+ return rows.map(([id, title, description, keywords]) => ({id, section, title, description, keywords}));
+}
+
+const index = [
+ ...settings('Appearance', [
+  ['theme', 'Theme', 'Colors for this browser.', 'color scheme dark light palette'],
+  ['interface-font', 'Interface font', 'Choose the typeface for the interface.', 'typography text lettering system'],
+ ]),
+ ...settings('Chat', [
+  ['conversation-width', 'Conversation width', 'Choose how much space your conversation and message box use.', 'layout full width compact composer'],
+ ]),
+ ...settings('Dictation', [
+  ['dictation-engine', 'Local engine', 'Record in this browser. Transcribe on the computer running Deck.', 'whisper whisper.cpp whisper-cli speech-to-text voice audio microphone'],
+  ['dictation-models', 'Models on this host', 'Downloads are explicit and shared by paired devices.', 'whisper turbo q5 download delete'],
+  ['dictation-model-large-v3-turbo-q5_0', 'Large v3 Turbo · Q5_0', 'Turbo Q5 is the supported multilingual model.', 'whisper speech model download use delete'],
+  ['dictation-language', 'Recognition language', 'Spanish, English, or detect automatically.', 'español transcription locale auto multilingual'],
+ ]),
+ ...settings('Agents & tools', [
+  ['codebase-memory', 'Codebase Memory', 'Indexes trusted projects so agents can search functions and their relationships.', 'cbm code map graph symbols mcp capabilities install update'],
+  ['rtk', 'RTK', 'Compresses command output agents read, so they use fewer tokens.', 'output compression shell install update'],
+  ['context7', 'Context7', 'Gives agents current library documentation and code examples.', 'context 7 docs mcp install update'],
+  ['context-mode', 'Context Mode', 'Keeps large tool output out of the conversation.', 'context window mcp plugin install update'],
+  ...runners.flatMap(([id, name]) => [
+   [`runner-${id}`, name, 'Check runner readiness.', 'agents runners status authentication subscription quota'],
+   [`auto-compact-${id}`, 'Auto-compact', `${name} summarizes the conversation when its context reaches the token limit.`, 'tokens context window summarization compaction'],
+   [`rtk-runner-${id}`, name, 'RTK changes the selected runner’s configuration. Restart it after a change.', 'rtk runners integration install update remove'],
+   [`context-mode-runner-${id}`, name, `Install or update Context Mode for ${name}.`, 'mcp plugin runners setup migration refresh'],
+  ] as const),
+  ['restart-codex-server', 'Restart Codex server', 'Restarting disconnects all sessions using this Codex server and can interrupt active turns.', 'daemon reload process'],
+ ]),
+ ...settings('Notifications', [
+  ['browser-notifications', 'Browser notifications', 'Get a private alert when the Lead is ready or work needs your attention.', 'push alerts enable disable permissions'],
+  ['answer-approvals', 'Answer approvals', 'Allow once or deny normal-risk requests from supported browsers.', 'push notifications approval permissions allow deny'],
+ ]),
+ ...settings('Application', [
+  ['install-deck', 'Install Deck', 'Open Deck as an app on this device.', 'pwa desktop standalone shortcut'],
+  ['browser-access', 'Browser access', 'Keep access in this browser profile for up to 180 days, including after Deck restarts.', 'remember forget authorization sign in device'],
+  ['connect-phone', 'Connect phone', 'Open this Deck workspace on your phone with Tailscale.', 'remote access mobile qr pairing paired devices workspace address'],
+  ['storage', 'Storage', 'See how much disk space Deck 2 uses.', 'disk logs sqlite database archive cleanup files attachments'],
+  ['migrate-deck-1', 'Migrate from Deck 1', 'Import and verify Deck 1 data.', 'migration legacy history sessions import cleanup runner integrations'],
+  ['restart-deck', 'Restart Deck', 'Restart the daemon to load the installed version of Deck.', 'system application daemon update reload'],
+ ]),
+];
+
+export const normalizeSearch = (value: string) => value.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().trim();
+
+const searchIndex = index.map(setting => ({
+ setting,
+ text: normalizeSearch([setting.section, setting.title, setting.description, setting.keywords].join(' ')),
+}));
+
+export function searchSettings(query: string): Setting[] {
+ const normalized = normalizeSearch(query);
+ if (!normalized) return [];
+ const tokens = normalized.split(/\s+/);
+ return searchIndex.filter(({text}) => tokens.every(token => text.includes(token))).map(({setting}) => setting);
+}

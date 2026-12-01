@@ -1,6 +1,5 @@
-//! Original browser identity. No imported credential cache: the private source
-//! is authoritative on every admission and throughout long-lived requests.
-use crate::server::{App, problem};
+//! Deck 2 browser credentials, checked on admission and throughout long-lived requests.
+use crate::{remote_access, server::{App, problem}};
 use axum::http::{StatusCode, header};
 use axum::{
     Json,
@@ -23,12 +22,24 @@ pub(crate) struct RequestAuthority {
     identity: Identity,
     headers: HeaderMap,
     peer: Option<SocketAddr>,
+    access: Access,
     accepted: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 tokio::task_local! { static REQUEST_AUTHORITY: Option<RequestAuthority>; }
 impl RequestAuthority {
-    pub(crate) fn new(identity: Identity, headers: HeaderMap, peer: Option<SocketAddr>) -> Self {
-        Self { identity, headers, peer, accepted: Default::default() }
+    pub(crate) fn new(identity: Identity, headers: HeaderMap, peer: Option<SocketAddr>, access: Access) -> Self {
+        Self { identity, headers, peer, access, accepted: Default::default() }
+    }
+    pub(crate) fn current(&self) -> bool {
+        if let CredentialSource::ManagedRemote { gate, .. } = self.access.source {
+            self.identity.remote.access(
+                self.identity.local_state.as_deref(), &self.headers, self.peer.map(|p| p.ip()), Some(gate),
+            ).is_ok_and(|(d, _, _)| d.id == self.access.id)
+        } else {
+            self.identity.access(&self.headers, self.peer).is_ok_and(|d| {
+                d.id == self.access.id && d.source == self.access.source
+            })
+        }
     }
     pub(crate) fn accepted(&self) -> bool { self.accepted.load(std::sync::atomic::Ordering::SeqCst) }
 }
@@ -45,7 +56,7 @@ pub(crate) fn inherit_blocking<F: FnOnce() -> R, R>(f: F) -> impl FnOnce() -> R 
 }
 pub(crate) fn authorize() -> Result<()> {
     REQUEST_AUTHORITY.try_with(|a| match a {
-        Some(a) if !a.identity.authorized(&a.headers, a.peer) => Err("device-required"),
+        Some(a) if !a.current() => Err("device-required"),
         _ => Ok(()),
     }).unwrap_or(Ok(()))
 }
@@ -60,7 +71,7 @@ pub(crate) fn effect_denied() -> Option<Response> {
     admit().err().map(|_| problem(StatusCode::FORBIDDEN,"device-required","Device access ended"))
 }
 type Result<T> = std::result::Result<T, &'static str>;
-#[derive(Default, Clone, Deserialize)]
+#[derive(Default, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Policy {
     #[serde(default)]
@@ -76,11 +87,24 @@ pub struct Policy {
 }
 #[derive(Clone, Default)]
 pub struct Identity {
-    pub assignment_config: Option<PathBuf>,
-    pub root: Option<PathBuf>,
     pub policy: Policy,
     pub local_state: Option<PathBuf>,
+    pub remote: remote_access::RemoteAccess,
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CredentialSource {
+    Paired,
+    RememberedLoopback,
+    ManagedRemote { origin: String, gate: u64 },
+}
+
+#[derive(Clone)]
+pub(crate) struct Access {
+    pub source: CredentialSource,
+    pub id: String,
+    expires_at: Option<String>,
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Device {
@@ -141,6 +165,9 @@ pub(crate) fn root(path: &Path) -> Result<File> {
     Ok(f)
 }
 pub(crate) fn value(dir: &File, name: &str) -> Result<Value> {
+    private_json(dir, name)
+}
+pub(crate) fn private_json<T: serde::de::DeserializeOwned>(dir: &File, name: &str) -> Result<T> {
     let mut f = open_at(dir, name, false)?;
     if f.metadata().map_err(|_| fail())?.len() > 1024 * 1024 {
         return Err(fail());
@@ -155,20 +182,20 @@ pub(crate) fn value(dir: &File, name: &str) -> Result<Value> {
     }
     serde_json::from_slice(&b).map_err(|_| fail())
 }
-fn hex(s: &str) -> bool {
+pub(crate) fn hex(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
-fn equal(a: &str, b: &str) -> bool {
+pub(crate) fn equal(a: &str, b: &str) -> bool {
     if a.len() != b.len() {
         return false;
     }
     a.bytes().zip(b.bytes()).fold(0u8, |v, (a, b)| v | (a ^ b)) == 0
 }
-// ISO timestamps accepted by the original writer, including timezone offsets.
+// Device timestamps accept ISO offsets as well as UTC.
 // SQLite's date parser is already a production dependency; invalid dates fail closed.
-fn timestamp(s: &str) -> Result<i64> {
+pub(crate) fn timestamp(s: &str) -> Result<i64> {
     if s.len() < 10 || !s.as_bytes()[0..4].iter().all(u8::is_ascii_digit) || s.as_bytes()[4] != b'-'
     {
         return Err(fail());
@@ -182,17 +209,17 @@ fn timestamp(s: &str) -> Result<i64> {
     .map_err(|_| fail())?
     .ok_or_else(fail)
 }
-fn now_iso() -> String {
+pub(crate) fn now_iso() -> String {
     let c = rusqlite::Connection::open_in_memory().unwrap();
     c.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |r| {
         r.get(0)
     })
     .unwrap()
 }
-const REMEMBER_SECONDS: u64 = 180 * 24 * 60 * 60;
+pub(crate) const REMEMBER_SECONDS: u64 = 180 * 24 * 60 * 60;
 const LOCAL_DEVICE_PREFIX: &str = "local-";
 
-fn expiry() -> Result<String> {
+pub(crate) fn expiry() -> Result<String> {
     let c = rusqlite::Connection::open_in_memory().map_err(|_| fail())?;
     c.query_row(
         "SELECT strftime('%Y-%m-%dT%H:%M:%fZ',?1/1000.0,'unixepoch')",
@@ -201,7 +228,7 @@ fn expiry() -> Result<String> {
     )
     .map_err(|_| fail())
 }
-fn host_of(origin: &str) -> Option<String> {
+pub(crate) fn host_of(origin: &str) -> Option<String> {
     let u = reqwest::Url::parse(origin).ok()?;
     if !["http", "https"].contains(&u.scheme())
         || !u.username().is_empty()
@@ -229,8 +256,10 @@ fn local_cookie_name(headers: &HeaderMap) -> Option<String> {
     (matches!(host, "127.0.0.1" | "localhost") && port.parse::<u16>().is_ok())
         .then(|| format!("deck_device_{port}"))
 }
+pub(crate) const PAIRED_COOKIE: &str = "deck2_paired_device";
+
 fn credential(headers: &HeaderMap) -> Option<(bool, &str)> {
-    if let Some(token) = cookie_value(headers, "deck_device") {
+    if let Some(token) = cookie_value(headers, PAIRED_COOKIE) {
         return Some((false, token));
     }
     Some((true, cookie_value(headers, &local_cookie_name(headers)?)?))
@@ -248,7 +277,7 @@ fn direct_host(headers: &HeaderMap, peer: Option<SocketAddr>) -> Option<&str> {
     .then_some(host)
 }
 // Cookies are host-only in browsers, but HTTP cookies do not isolate ports.
-fn local_digest(token: &str, host: &str) -> String {
+pub(crate) fn local_digest(token: &str, host: &str) -> String {
     crate::tasks::digest(format!("{host}/{token}").as_bytes())
 }
 fn local_device_id(id: &str) -> bool {
@@ -277,35 +306,28 @@ pub(crate) fn clear_stale_device(
     }
     match credential(headers) {
         Some((true, _)) => expire_cookie(response.headers_mut(), &local_cookie_name(headers).unwrap()),
-        Some((false, _)) => expire_cookie(response.headers_mut(), "deck_device"),
+        Some((false, _)) => expire_cookie(response.headers_mut(), PAIRED_COOKIE),
         None => {}
     }
 }
 fn loopback(s: &str) -> bool {
     ["127.0.0.1", "::1", "::ffff:127.0.0.1"].contains(&s)
 }
+pub(crate) fn migration_repair_devices(web: &File) -> Result<Value> {
+    let devices = Identity::read_devices(web, "devices.json")?;
+    Ok(json!(devices.iter().map(|device| json!({"id":device.id,"requiresRepair":true}))
+        .collect::<Vec<_>>()))
+}
+
 impl Identity {
-    pub fn discover(root: Option<PathBuf>, isolated: bool) -> Result<Self> {
-        // Explicit helper stores and --no-history never discover a real user's config.
-        let policy = if isolated {
-            Policy::default()
-        } else {
-            let home = std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .ok_or("web-config-unavailable")?;
-            let base = std::env::var_os("XDG_CONFIG_HOME")
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .unwrap_or_else(|| home.join(".config"));
-            let path = base.join("deck/config.json");
-            if fs::symlink_metadata(&path).is_ok() {
-                let dir = root_config(&base)?;
-                let v = value(&dir, "config.json")?;
-                let w = v.pointer("/crossRunner/web").cloned().unwrap_or(json!({}));
-                serde_json::from_value(w).map_err(|_| "web-config-invalid")?
-            } else {
-                Policy::default()
-            }
+    pub fn discover(state: &Path) -> Result<Self> {
+        let dir = root(state)?;
+        let config = state.join("web-config.json");
+        let policy: Policy = match config.symlink_metadata() {
+            Ok(_) => serde_json::from_value(value(&dir, "web-config.json")?)
+                .map_err(|_| "web-config-invalid")?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Policy::default(),
+            Err(_) => return Err("web-config-unavailable"),
         };
         for o in &policy.allowed_origins {
             if host_of(o).is_none() {
@@ -327,35 +349,13 @@ impl Identity {
         {
             return Err("web-config-invalid");
         }
-        let assignment_config=if isolated {None}else{
-            let home=std::env::var_os("HOME").map(PathBuf::from).ok_or("web-config-unavailable")?;
-            Some(std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p|p.is_absolute()).unwrap_or_else(||home.join(".config")).join("deck/config.json"))
-        };
-        Ok(Self { root, policy, assignment_config, local_state: None })
+        Ok(Self { policy, ..Self::default() }.with_local_state(state.to_path_buf()))
     }
-    pub(crate) fn scheduler_config(&self) -> std::result::Result<Value,String> {
-        let Some(path)=&self.assignment_config else {return Ok(json!({}));};
-        if !path.try_exists().map_err(|_|"Deck execution configuration unavailable")? {return Ok(json!({}));}
-        let dir=root_config(path.parent().and_then(Path::parent).ok_or("Deck configuration root invalid")?).map_err(str::to_owned)?;
-        let config=value(&dir,"config.json").map_err(str::to_owned)?;
-        let cross=config.get("crossRunner").cloned().unwrap_or(json!({}));
-        if !cross.is_object() {return Err("Deck execution configuration invalid".into());}
-        Ok(cross)
-    }
-    pub(crate) fn assignment_members(&self) -> std::result::Result<Value,String> {
-        let Some(path)=&self.assignment_config else {return Ok(json!({}));};
-        if !path.try_exists().map_err(|_|"Deck member configuration unavailable")? {return Ok(json!({}));}
-        let dir=root_config(path.parent().and_then(Path::parent).ok_or("Deck configuration root invalid")?).map_err(str::to_owned)?;
-        let config=value(&dir,"config.json").map_err(str::to_owned)?;
-        let members=config.pointer("/crossRunner/members").cloned().unwrap_or(json!({}));
-        if !members.is_object() {return Err("Deck member configuration invalid".into());}
-        Ok(members)
-    }
-    fn web(&self) -> Result<File> {
-        open_at(&root(self.root.as_deref().ok_or_else(fail)?)?, "web", true)
-    }
-    fn devices(&self) -> Result<Vec<Device>> {
-        Self::read_devices(&self.web()?, "devices.json")
+    pub fn with_local_state(mut self, path: PathBuf) -> Self {
+        self.local_state = Some(path);
+        // Load the reserved public origin while keeping the live gate closed.
+        let _ = self.remote.desired(self.local_state.as_deref());
+        self
     }
     fn read_devices(dir: &File, filename: &str) -> Result<Vec<Device>> {
         let v = value(dir, filename)?;
@@ -372,6 +372,7 @@ impl Identity {
         let mut ids = std::collections::HashSet::new();
         if !devices.iter().all(|d| {
             !d.id.is_empty()
+                && !remote_access::device_id(&d.id)
                 && ids.insert(&d.id)
                 && hex(&d.hash)
                 && d.expires_at.as_deref().is_none_or(|s| timestamp(s).is_ok())
@@ -483,68 +484,108 @@ impl Identity {
             })
     }
 
-    fn access(&self, headers: &HeaderMap, peer: Option<SocketAddr>) -> Result<(bool, Device)> {
+    pub(crate) fn managed(&self, headers: &HeaderMap) -> bool {
+        let authorities = ["host", "x-forwarded-host"]
+            .into_iter()
+            .flat_map(|name| headers.get_all(name).iter())
+            .filter_map(|value| value.to_str().ok());
+        let origins = headers.get_all("origin").iter().filter_map(|value| {
+            let (scheme, authority) = value.to_str().ok()?.split_once("://")?;
+            (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+                .then_some(authority)
+        });
+        authorities
+            .chain(origins)
+            .any(|host| self.remote.claims(host))
+    }
+
+    pub(crate) fn remote_access(&self, headers: &HeaderMap, peer: Option<SocketAddr>) -> Result<Access> {
+        let (device, origin, gate) = self.remote.access(
+            self.local_state.as_deref(), headers, peer.map(|p| p.ip()), None,
+        )?;
+        Ok(Access {
+            source: CredentialSource::ManagedRemote { origin, gate },
+            id: device.id,
+            expires_at: Some(device.expires_at),
+        })
+    }
+
+    pub(crate) fn access(&self, headers: &HeaderMap, peer: Option<SocketAddr>) -> Result<Access> {
+        if self.managed(headers) {
+            return self.remote_access(headers, peer);
+        }
         let (local, token) = credential(headers).ok_or("device-required")?;
-        if token.len() != 43
-            || !token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        {
+        if !valid_token(token) {
             return Err("device-required");
         }
-        let (devices, hash) = if local {
-            let host = direct_host(headers, peer).ok_or("device-required")?;
-            (self.local_devices()?, local_digest(token, host))
+        let host = if local {
+            direct_host(headers, peer)
         } else {
-            (self.devices()?, crate::tasks::digest(token.as_bytes()))
-        };
-        let device = devices.into_iter().find(|d| {
-            equal(&d.hash, &hash)
+            h(headers, "host")
+        }.ok_or("device-required")?;
+        let hash = local_digest(token, host);
+        let device = self.local_devices()?.into_iter().find(|d| {
+            local_device_id(&d.id) == local
+                && equal(&d.hash, &hash)
                 && Self::active(d)
                 && (!local || d.expires_at.is_some())
                 && d.tailscale_identity.as_ref().is_none_or(|id| {
                     self.serve_identity(headers, peer).as_ref() == Some(id)
                 })
         }).ok_or("device-required")?;
-        Ok((local, device))
+        Ok(Access {
+            source: if local { CredentialSource::RememberedLoopback } else { CredentialSource::Paired },
+            id: device.id,
+            expires_at: device.expires_at,
+        })
+    }
+    pub(crate) fn remembered_paired(&self, headers: &HeaderMap, peer: Option<SocketAddr>) -> bool {
+        self.access(headers, peer).is_ok_and(|d| d.source == CredentialSource::Paired && d.expires_at.is_some())
+    }
+    pub(crate) fn remembered_loopback(&self, headers: &HeaderMap, peer: Option<SocketAddr>) -> bool {
+        self.access(headers, peer).is_ok_and(|d| d.source == CredentialSource::RememberedLoopback)
     }
     pub(crate) fn remembered(&self, headers: &HeaderMap, peer: Option<SocketAddr>) -> bool {
-        self.access(headers, peer).is_ok_and(|(_, d)| d.expires_at.is_some())
+        self.access(headers, peer).is_ok_and(|d| d.expires_at.is_some())
     }
     pub fn authorized(&self, headers: &HeaderMap, peer: Option<SocketAddr>) -> bool {
         self.access(headers, peer).is_ok()
     }
-    pub(crate) fn device_id(&self, headers: &HeaderMap, peer: Option<SocketAddr>) -> Result<String> {
-        self.access(headers, peer).map(|(_, d)| d.id).map_err(|_| "device-required")
-    }
     pub(crate) fn active_device_ids<'a>(&self, ids: impl Iterator<Item = &'a str>) -> Result<std::collections::HashSet<String>> {
-        let (mut local, mut original) = (false, false);
-        for id in ids {
-            if local_device_id(id) { local = true; } else { original = true; }
-        }
+        let (remote, local): (Vec<_>, Vec<_>) = ids.partition(|id| remote_access::device_id(id));
         let mut active = std::collections::HashSet::new();
-        if original {
-            active.extend(self.devices()?.into_iter().filter(Self::active).map(|d| d.id));
-        }
-        if local {
+        if !local.is_empty() {
             active.extend(self.local_devices()?.into_iter().filter(Self::active).map(|d| d.id));
+        }
+        if !remote.is_empty() {
+            active.extend(self.remote.active_device_ids(self.local_state.as_deref())?);
         }
         Ok(active)
     }
     pub(crate) fn active_device(&self,id:&str)->bool {
+        if remote_access::device_id(id) {
+            return self.remote.delivery_allowed(self.local_state.as_deref(), id);
+        }
         self.active_device_ids(std::iter::once(id)).is_ok_and(|ids| ids.contains(id))
     }
     pub(crate) fn renew_notification_device(&self, headers: &HeaderMap, peer: Option<SocketAddr>) -> Result<String> {
-        let (local, device) = self.access(headers, peer).map_err(|_| "device-required")?;
+        let device = self.access(headers, peer).map_err(|_| "device-required")?;
+        if matches!(device.source, CredentialSource::ManagedRemote { .. }) {
+            let token = remote_access::unique_cookie(headers, remote_access::COOKIE).ok_or("device-required")?;
+            let end = timestamp(device.expires_at.as_deref().ok_or("device-required")?)?;
+            return Ok(remote_access::remote_cookie(token, (end - crate::now() as i64).max(0) as u64 / 1000));
+        }
         let token = cookie(headers).ok_or("device-required")?;
-        if local {
+        if device.source == CredentialSource::RememberedLoopback {
             let name = local_cookie_name(headers).ok_or("device-required")?;
             let end = timestamp(device.expires_at.as_deref().ok_or("device-required")?)?;
             let remaining = (end - crate::now() as i64).max(0) / 1000;
             return Ok(format!("{name}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={remaining}"));
         }
-        let mut devices = self.devices()?;
+        let mut devices = self.local_devices()?;
         devices.iter_mut().find(|d| d.id == device.id).ok_or("device-required")?.expires_at = Some(expiry()?);
-        self.save(&devices)?;
-        Ok(format!("deck_device={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={REMEMBER_SECONDS}{}",if h(headers,"origin").is_some_and(|o|o.starts_with("https://")){"; Secure"}else{""}))
+        self.save_local(&devices)?;
+        Ok(format!("{PAIRED_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={REMEMBER_SECONDS}{}",if h(headers,"origin").is_some_and(|o|o.starts_with("https://")){"; Secure"}else{""}))
     }
     fn local_devices(&self) -> Result<Vec<Device>> {
         let Some(path) = &self.local_state else { return Ok(vec![]); };
@@ -576,28 +617,25 @@ impl Identity {
         self.save_local(&devices)?;
         Ok(token)
     }
-    fn revoke(&self, id: &str, local: bool) -> Result<()> {
-        let mut devices = if local { self.local_devices()? } else { self.devices()? };
+    fn revoke(&self, id: &str) -> Result<()> {
+        if remote_access::device_id(id) {
+            return self.remote.revoke(self.local_state.as_deref(), id);
+        }
+        let mut devices = self.local_devices()?;
         let device = devices.iter_mut().find(|d| d.id == id).ok_or("device-unknown")?;
         device.revoked_at.get_or_insert_with(now_iso);
-        if local { self.save_local(&devices) } else { self.save(&devices) }
-    }
-    fn save(&self, devices: &[Device]) -> Result<()> {
-        atomic(
-            &self.web()?,
-            "devices.json",
-            &serde_json::to_vec(devices).map_err(|_| fail())?,
-        )
+        self.save_local(&devices)
     }
     fn issue(&self, headers: &HeaderMap, name: &str, peer: Option<SocketAddr>) -> Result<Response> {
-        let mut ds = self.devices_or_new()?;
+        let host = h(headers, "host").ok_or("device-required")?;
+        let mut ds = self.local_devices()?;
         let token = token();
         let id = uuid::Uuid::new_v4().to_string();
         let d = Device {
             id: id.clone(),
             name: name.chars().take(80).collect(),
             created_at: now_iso(),
-            hash: crate::tasks::digest(token.as_bytes()),
+            hash: local_digest(&token, host),
             revoked_at: None,
             expires_at: None,
             tailscale_identity: self.serve_identity(headers, peer),
@@ -605,12 +643,12 @@ impl Identity {
         };
         let public = json!({"id":d.id,"name":d.name,"createdAt":d.created_at});
         ds.push(d);
-        self.save(&ds)?;
+        self.save_local(&ds)?;
         let mut r = Json(json!({"ok":true,"device":public})).into_response();
         r.headers_mut().insert(
             header::SET_COOKIE,
             format!(
-                "deck_device={token}; Path=/; HttpOnly; SameSite=Strict{}",
+                "{PAIRED_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict{}",
                 if h(headers, "origin").is_some_and(|o| o.starts_with("https://")) {
                     "; Secure"
                 } else {
@@ -622,19 +660,6 @@ impl Identity {
         );
         Ok(r)
     }
-    fn devices_or_new(&self) -> Result<Vec<Device>> {
-        let source = root(self.root.as_deref().ok_or_else(fail)?)?;
-        use std::os::fd::AsRawFd;
-        let p = PathBuf::from(format!("/proc/self/fd/{}/web", source.as_raw_fd()));
-        if fs::symlink_metadata(&p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
-            use std::os::unix::fs::DirBuilderExt;
-            fs::DirBuilder::new()
-                .mode(0o700)
-                .create(p)
-                .map_err(|_| fail())?;
-        }
-        self.devices_or_new_in(&self.web()?, "devices.json")
-    }
     fn devices_or_new_in(&self, dir: &File, filename: &str) -> Result<Vec<Device>> {
         use std::os::fd::AsRawFd;
         let p = PathBuf::from(format!("/proc/self/fd/{}/{filename}", dir.as_raw_fd()));
@@ -644,14 +669,6 @@ impl Identity {
             Self::read_devices(dir, filename)
         }
     }
-}
-fn root_config(base: &Path) -> Result<File> {
-    let f = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
-        .open(base)
-        .map_err(|_| "web-config-unavailable")?;
-    open_at(&f, "deck", true)
 }
 pub(crate) fn atomic(dir: &File, name: &str, b: &[u8]) -> Result<()> {
     use std::os::fd::AsRawFd;
@@ -674,7 +691,11 @@ pub(crate) fn atomic(dir: &File, name: &str, b: &[u8]) -> Result<()> {
     let _ = fs::remove_file(tmp);
     result
 }
-fn token() -> String {
+pub(crate) fn valid_token(token: &str) -> bool {
+    token.len() == 43
+        && token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+pub(crate) fn token() -> String {
     // 32 random bytes encoded as the original unpadded base64url token.
     let mut b = [0u8; 32];
     File::open("/dev/urandom")
@@ -713,18 +734,17 @@ pub async fn browser_device_status(
     headers: HeaderMap,
     peer: Option<axum::Extension<axum::extract::ConnectInfo<SocketAddr>>>,
 ) -> Response {
-    let owner = app.history.lock().unwrap();
     let runtime = app.web_identity.lock().unwrap();
     let identity = &runtime.identity;
     let peer = peer.map(|p| p.0.0);
     let device = identity.access(&headers, peer).ok();
-    let available = direct_host(&headers, peer).is_some()
-        && match &device {
-            Some((false, _)) => owner.web_writable().is_ok(),
-            _ => identity.local_state.is_some(),
-        };
-    let expires_at = device.and_then(|(_, d)| d.expires_at);
-    Json(json!({"available": available, "remembered": expires_at.is_some(), "expiresAt": expires_at})).into_response()
+    let can_manage = remote_access::http::can_manage(&app, identity, &headers, &Method::GET, peer)
+        || remote_access::direct_local(&headers, &Method::GET, &app.host, peer.map(|p| p.ip()))
+            .is_some_and(|host| identity.remote.management_hint(host, &headers)
+                && identity.remembered_paired(&headers, peer));
+    let available = direct_host(&headers, peer).is_some() && identity.local_state.is_some();
+    let expires_at = device.and_then(|d| d.expires_at);
+    Json(json!({"available": available, "remembered": expires_at.is_some(), "expiresAt": expires_at, "canManageRemoteAccess": can_manage})).into_response()
 }
 
 #[derive(Deserialize)]
@@ -743,35 +763,37 @@ pub async fn change_browser_device(
     let Some(host) = direct_host(&headers, peer) else {
         return problem(StatusCode::FORBIDDEN, "request-forbidden", "Browser access can only be changed at this host’s loopback address");
     };
-    let owner = app.history.lock().unwrap();
     let runtime = app.web_identity.lock().unwrap();
     let identity = &runtime.identity;
     let result = (|| -> Result<Response> {
         // Revalidate after body extraction and while identity writers are serialized.
         let device = credential(&headers).map(|_| identity.access(&headers, peer)).transpose()
             .map_err(|_| "device-required")?;
-        if device.as_ref().is_some_and(|(local, _)| !local) {
-            owner.web_writable().map_err(|_| "ownership")?;
-        }
         admit()?;
         let mut response = Json(json!({"ok":true})).into_response();
         let response_headers = response.headers_mut();
         if choice.remember {
             match device {
-                Some((true, _)) => {}
-                Some((false, _)) => {
+                Some(d) if d.source == CredentialSource::RememberedLoopback => {}
+                Some(d) if d.source == CredentialSource::Paired => {
                     let value = identity.renew_notification_device(&headers, peer)?;
                     response_headers.append(header::SET_COOKIE, value.parse().map_err(|_| fail())?);
                 }
+                Some(_) => return Err("device-required"),
                 None => {
                     let token = identity.remember_local(host)?;
                     set_cookie(response_headers, &local_cookie_name(&headers).unwrap(), &token, REMEMBER_SECONDS);
                 }
             }
-        } else if let Some((local, device)) = device {
-            identity.revoke(&device.id, local)?;
+        } else if let Some(device) = device {
+            let local = match device.source {
+                CredentialSource::Paired => false,
+                CredentialSource::RememberedLoopback => true,
+                CredentialSource::ManagedRemote { .. } => return Err("device-required"),
+            };
+            identity.revoke(&device.id)?;
             let local_name = local_cookie_name(&headers).unwrap();
-            expire_cookie(response_headers, if local { &local_name } else { "deck_device" });
+            expire_cookie(response_headers, if local { &local_name } else { PAIRED_COOKIE });
         }
         // Never leave a session grant that could mask expiry or revocation.
         app.expire_browser_session(response_headers);
@@ -779,22 +801,35 @@ pub async fn change_browser_device(
     })();
     result.unwrap_or_else(|code| match code {
         "device-required" => problem(StatusCode::FORBIDDEN, code, "Device access ended"),
-        "ownership" => problem(StatusCode::CONFLICT, code, "The existing device store is read-only"),
         _ => problem(StatusCode::SERVICE_UNAVAILABLE, code, "Browser access could not be updated"),
     })
 }
 
 pub async fn local_access(
     axum::extract::State(app): axum::extract::State<App>,
-    headers: HeaderMap,
     peer: Option<axum::extract::Extension<axum::extract::ConnectInfo<SocketAddr>>>,
-    Json(body): Json<Value>,
+    request: axum::extract::Request,
 ) -> Response {
-    // Shared ordering with assignment snapshots and commit: history before identity.
-    let owner = app.history.lock().unwrap();
+    use axum::extract::FromRequest;
+    let identity = app.web_identity.lock().unwrap().identity.clone();
+    let headers = request.headers().clone();
+    let peer = peer.map(|p| p.0.0);
+    if identity.managed(&headers) {
+        return match identity.remote_access(&headers, peer) {
+            Ok(_) => remote_access::http::no_store(Json(json!({"ok":true})).into_response()),
+            Err("device-required") => remote_access::http::error("pairing-required"),
+            Err(code) => remote_access::http::error(code),
+        };
+    }
+    let Json(body) = match Json::<Value>::from_request(request, &app).await {
+        Ok(body) => body,
+        Err(error) => return error.into_response(),
+    };
     let runtime = app.web_identity.lock().unwrap();
     let identity = &runtime.identity;
-    let peer = peer.map(|p| p.0.0);
+    if identity.managed(&headers) {
+        return remote_access::http::error("pairing-required");
+    }
     if identity.authorized(&headers, peer) {
         return Json(json!({"ok":true})).into_response();
     }
@@ -812,13 +847,6 @@ pub async fn local_access(
             "Device access is unavailable",
         );
     }
-    if owner.web_writable().is_err() {
-        return problem(
-            StatusCode::CONFLICT,
-            "ownership",
-            "Original identity is read-only while its owner is active or unknown",
-        );
-    }
     match identity.issue(&headers, body["name"].as_str().unwrap_or("Browser"), peer) {
         Ok(r) => r,
         Err(e) => problem(
@@ -830,12 +858,26 @@ pub async fn local_access(
 }
 pub async fn pair(
     axum::extract::State(app): axum::extract::State<App>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
+    peer: Option<axum::Extension<axum::extract::ConnectInfo<SocketAddr>>>,
+    request: axum::extract::Request,
 ) -> Response {
-    // Shared ordering with assignment snapshots and commit: history before identity.
-    let owner = app.history.lock().unwrap();
+    use axum::extract::FromRequest;
+    let identity = app.web_identity.lock().unwrap().identity.clone();
+    let headers = request.headers().clone();
+    if identity.managed(&headers) {
+        return remote_access::http::redeem(
+            &identity, &headers, peer.map(|p| p.0.0), request, &app,
+        ).await;
+    }
+    let Json(body) = match Json::<Value>::from_request(request, &app).await {
+        Ok(body) => body,
+        Err(error) => return error.into_response(),
+    };
+    let peer = peer.map(|p| p.0.0);
     let mut r = app.web_identity.lock().unwrap();
+    if r.identity.managed(&headers) {
+        return remote_access::http::error("pairing-invalid");
+    }
     let valid = if let Some(c) = r.challenge.as_mut() {
         let v = body["code"]
             .as_str()
@@ -855,16 +897,9 @@ pub async fn pair(
         );
     }
     r.challenge = None;
-    if owner.web_writable().is_err() {
-        return problem(
-            StatusCode::CONFLICT,
-            "ownership",
-            "Original identity is read-only",
-        );
-    }
     match r
         .identity
-        .issue(&headers, body["name"].as_str().unwrap_or("Browser"), None)
+        .issue(&headers, body["name"].as_str().unwrap_or("Browser"), peer)
     {
         Ok(r) => r,
         Err(e) => problem(
@@ -890,33 +925,23 @@ pub async fn control(
         app.stop_request.notify_one();
         return Json(json!({"stopping":true})).into_response();
     }
-    // Never hold identity while waiting for history: assignment/create snapshots
-    // read selected identity while holding history/Store. Keep ownership locked
-    // through the device effect, in the same direction as those readers.
     #[cfg(test)]
     { let probe=app.device_history_probe.lock().unwrap().take(); if let Some(probe)=probe { probe(); } }
-    let owner = app.history.lock().unwrap();
     let mut runtime = app.web_identity.lock().unwrap();
     let result = (|| -> Result<Value> {
         match body["command"].as_str() {
             Some("devices") => {
-                let mut devices = runtime.identity.local_devices()?;
-                if runtime.identity.root.is_some() {
-                    match runtime.identity.devices() {
-                        Ok(original) => devices.extend(original),
-                        Err(e) if devices.is_empty() => return Err(e),
-                        Err(_) => {}
-                    }
+                let identity = &runtime.identity;
+                let mut devices: Vec<Value> = identity.local_devices()?.into_iter().map(|device| {
+                    json!({"id":device.id,"name":device.name,"createdAt":device.created_at,
+                           "revokedAt":device.revoked_at,"expiresAt":device.expires_at})
+                }).collect();
+                for device in identity.remote.devices(identity.local_state.as_deref())? {
+                    devices.push(serde_json::to_value(device).map_err(|_| fail())?);
                 }
-                let mut v = serde_json::to_value(devices).map_err(|_| fail())?;
-                for d in v.as_array_mut().unwrap() {
-                    d.as_object_mut().unwrap().remove("hash");
-                    d.as_object_mut().unwrap().remove("tailscaleIdentity");
-                }
-                Ok(json!({"devices":v}))
+                Ok(json!({"devices":devices}))
             }
             Some("pair") => {
-                owner.web_writable().map_err(|_| "ownership")?;
                 let code = format!(
                     "{:08}",
                     u32::from_le_bytes(
@@ -934,11 +959,7 @@ pub async fn control(
             }
             Some("revoke") => {
                 let id = body["deviceId"].as_str().ok_or("device-unknown")?;
-                let local = runtime.identity.local_devices()?.iter().any(|d| d.id == id);
-                if !local {
-                    owner.web_writable().map_err(|_| "ownership")?;
-                }
-                runtime.identity.revoke(id, local)?;
+                runtime.identity.revoke(id)?;
                 Ok(json!({"ok":true}))
             }
             _ => Err("query-unknown"),
@@ -973,11 +994,9 @@ mod tests {
         fn new() -> Self { Self::with_native(None) }
         fn with_native(script: Option<&str>) -> Self {
             let dir = tempfile::tempdir().unwrap();
-            let source = dir.path().join("original");
+            let source = dir.path().join("state");
             fs::create_dir(&source).unwrap();
             fs::set_permissions(&source, fs::Permissions::from_mode(0o700)).unwrap();
-            fs::create_dir(source.join("web")).unwrap();
-            fs::set_permissions(source.join("web"), fs::Permissions::from_mode(0o700)).unwrap();
             let binary = if let Some(script) = script {
                 let path = dir.path().join("fake-native");
                 let script = script.replace("FIXTURE_SOURCE", &source.to_string_lossy());
@@ -995,39 +1014,32 @@ mod tests {
             );
             *app.native_role_root.lock().unwrap() = dir.path().join("native");
             app.browser_identity(Identity {
-                assignment_config: None,
-                root: Some(source.clone()),
                 policy: Policy::default(),
-                local_state: None,
+                local_state: Some(source.clone()),
+                remote: Default::default(),
             });
             let f = Self {
                 _dir: dir,
                 source,
                 app,
             };
-            f.write(json!([{"id":"original-device","name":"Original browser","createdAt":"2026-01-01T00:00:00Z","hash":crate::tasks::digest(TOKEN.as_bytes()),"future":{"retained":true}}]));
+            f.write(json!([{"id":"paired-device","name":"Paired browser","createdAt":"2026-01-01T00:00:00Z","hash":local_digest(TOKEN, "127.0.0.1:3333"),"future":{"retained":true}}]));
             f
         }
         fn write(&self, v: Value) {
-            let p = self.source.join("web/devices.json");
+            let p = self.source.join("local-devices.json");
             fs::write(&p, serde_json::to_vec(&v).unwrap()).unwrap();
             fs::set_permissions(p, fs::Permissions::from_mode(0o600)).unwrap();
         }
-        fn own_source(&self) {
-            fs::create_dir(self.source.join("sessions")).unwrap();
-            fs::set_permissions(self.source.join("sessions"),fs::Permissions::from_mode(0o700)).unwrap();
-            self.app.history_root(Some(self.source.clone()));
-            self.app.history.lock().unwrap().adopt(&self._dir.path().join("history.db")).unwrap();
-        }
         fn records(&self) -> Value {
-            serde_json::from_slice(&fs::read(self.source.join("web/devices.json")).unwrap())
+            serde_json::from_slice(&fs::read(self.source.join("local-devices.json")).unwrap())
                 .unwrap()
         }
         fn headers(&self) -> HeaderMap {
             let mut h = HeaderMap::new();
             h.insert("host", "127.0.0.1:3333".parse().unwrap());
             h.insert("origin", "http://127.0.0.1:3333".parse().unwrap());
-            h.insert("cookie", format!("deck_device={TOKEN}").parse().unwrap());
+            h.insert("cookie", format!("{PAIRED_COOKIE}={TOKEN}").parse().unwrap());
             h
         }
         fn req(&self, path: &str) -> Request<Body> {
@@ -1040,10 +1052,206 @@ mod tests {
         fn identity(&self) -> Identity {
             self.app.web_identity.lock().unwrap().identity.clone()
         }
+        fn remote_identity(&self) -> Identity {
+            let identity = self.identity().with_local_state(self.source.clone());
+            self.app.browser_identity(identity.clone());
+            identity
+        }
     }
-    // Protects original identity continuity and the authoritative source, never an imported cache.
     #[tokio::test]
-    async fn original_access_reloads_revocation_and_never_falls_back() {
+    async fn paired_browser_requires_fresh_local_launch_to_manage_remote_access() {
+        let f = Fixture::new();
+        f.remote_identity();
+        let mut records = f.records();
+        records[0]["expiresAt"] = json!(expiry().unwrap());
+        f.write(records);
+        let router = crate::server::router(f.app.clone());
+        let response = router.clone().oneshot(f.req("/api/remote-access")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+
+        let mut auth = f.req("/auth");
+        *auth.method_mut() = Method::POST;
+        *auth.body_mut() = Body::from(f.app.issue_launch());
+        let response = router.clone().oneshot(auth).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let grant = response.headers().get_all("set-cookie").iter()
+            .filter_map(|v| v.to_str().ok())
+            .find(|v| v.starts_with("deck2_remote_management=")).unwrap();
+        assert!(grant.contains("Path=/api/remote-access;"));
+        assert!(grant.contains("Max-Age=300"));
+        let cookie = format!("{PAIRED_COOKIE}={TOKEN}; {}", grant.split(';').next().unwrap());
+        let mut request = f.req("/api/remote-access");
+        request.headers_mut().insert("cookie", cookie.parse().unwrap());
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let status = router.clone().oneshot(f.req("/api/browser-device")).await.unwrap();
+        let value: Value = serde_json::from_slice(&to_bytes(status.into_body(), 1024).await.unwrap()).unwrap();
+        assert_eq!(value["canManageRemoteAccess"], true);
+
+        f.write(json!([]));
+        let mut request = f.req("/api/remote-access");
+        request.headers_mut().insert("cookie", cookie.parse().unwrap());
+        assert_eq!(router.oneshot(request).await.unwrap().status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn review_regression_managed_hostname_rejects_paired_cookie_on_other_ports() {
+        use crate::remote_access::{TransportStatus, VerifiedProxy};
+
+        let f = Fixture::new();
+        let mut identity = f.remote_identity();
+        let legacy_origin = "https://desktop.tailnet.ts.net";
+        let managed_origin = "https://desktop.tailnet.ts.net:8443";
+        identity.policy.allowed_origins = vec![legacy_origin.into(), "https://other.ts.net".into()];
+        identity.policy.trusted_proxy = Some("127.0.0.1".into());
+        let peer = "127.0.0.1".parse().unwrap();
+        let legacy_request = || {
+            let mut request = f.req("/api/health");
+            let headers = request.headers_mut();
+            headers.insert("host", "desktop.tailnet.ts.net".parse().unwrap());
+            headers.insert(
+                "x-forwarded-host",
+                "desktop.tailnet.ts.net".parse().unwrap(),
+            );
+            headers.insert("x-forwarded-proto", "https".parse().unwrap());
+            headers.insert("origin", legacy_origin.parse().unwrap());
+            request
+        };
+        let mut records = f.records();
+        for host in ["desktop.tailnet.ts.net", "other.ts.net"] {
+            let mut device = records[0].clone();
+            device["id"] = json!(host);
+            device["hash"] = json!(local_digest(TOKEN, host));
+            records.as_array_mut().unwrap().push(device);
+        }
+        f.write(records);
+        f.app.browser_identity(identity.clone());
+        let router = crate::server::router(f.app.clone());
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(legacy_request())
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        let path = identity.local_state.as_deref();
+        identity
+            .remote
+            .update(path, 0, true, None, Some(8443))
+            .unwrap();
+        identity
+            .remote
+            .publish(
+                path,
+                1,
+                TransportStatus {
+                    phase: "ready".into(),
+                    issue: None,
+                    step: None,
+                    verified: Some(VerifiedProxy {
+                        backend: "tailscale".into(),
+                        peer,
+                        origin: managed_origin.into(),
+                        node_id: "stable-node".into(),
+                        verified_at: crate::now(),
+                    }),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(legacy_request())
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let other_request = || {
+            let mut request = f.req("/api/health");
+            let headers = request.headers_mut();
+            headers.insert("host", "other.ts.net".parse().unwrap());
+            headers.insert("origin", "https://other.ts.net".parse().unwrap());
+            headers.insert("x-forwarded-proto", "https".parse().unwrap());
+            request
+        };
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(other_request())
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let mut other = other_request();
+        other.headers_mut().insert(
+            "x-forwarded-host",
+            "desktop.tailnet.ts.net:9443".parse().unwrap(),
+        );
+        assert_eq!(
+            router.oneshot(other).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        for (name, value) in [
+            ("host", "desktop.tailnet.ts.net:9443"),
+            ("x-forwarded-host", "DESKTOP.TAILNET.TS.NET:9443"),
+            ("origin", "https://desktop.tailnet.ts.net:9443"),
+            ("origin", "http://desktop.tailnet.ts.net"),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(name, value.parse().unwrap());
+            assert!(identity.managed(&headers), "{name}: {value}");
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_pairing_preserves_active_original_identity_files() {
+        use crate::remote_access::{PairSecret, TransportStatus, VerifiedProxy};
+        let f = Fixture::new();
+        let legacy = f._dir.path().join("deck");
+        fs::create_dir(&legacy).unwrap();
+        let holder = legacy.join("daemon.lock");
+        fs::write(&holder, b"malformed Deck 1 lock").unwrap();
+        let legacy_devices = legacy.join("devices.json");
+        fs::write(&legacy_devices, b"malformed Deck 1 devices").unwrap();
+        let before = [fs::read(&legacy_devices).unwrap(), fs::read(&holder).unwrap()];
+        let identity = f.remote_identity();
+        let path = identity.local_state.as_deref();
+        identity.remote.update(path, 0, true, None, None).unwrap();
+        let peer: SocketAddr = "127.0.0.1:1234".parse().unwrap();
+        let origin = "https://desktop.tailnet.ts.net";
+        let mut headers = f.headers();
+        headers.insert("host", "desktop.tailnet.ts.net".parse().unwrap());
+        headers.insert("x-forwarded-host", "desktop.tailnet.ts.net".parse().unwrap());
+        headers.insert("x-forwarded-proto", "https".parse().unwrap());
+        headers.insert("origin", origin.parse().unwrap());
+        identity.remote.publish(path, 1, TransportStatus {
+            phase: "ready".into(), issue: None, step: None,
+            verified: Some(VerifiedProxy {
+                backend: "tailscale".into(), peer: peer.ip(), origin: origin.into(),
+                node_id: "stable-node".into(), verified_at: crate::now(),
+            }),
+        }).unwrap();
+        let pairing = identity.remote.create_pairing(path).unwrap();
+        assert!(!identity.authorized(&headers, Some(peer)));
+        let (device, cookie) = identity.remote.redeem(path, &headers, Some(peer.ip()), PairSecret::Code(&pairing.code), "Phone").unwrap();
+        headers.insert("cookie", format!("{PAIRED_COOKIE}={TOKEN}; {}", cookie.split(';').next().unwrap()).parse().unwrap());
+        assert!(identity.authorized(&headers, Some(peer)));
+        let local = f.req("/api/health");
+        assert_eq!(crate::server::router(f.app.clone()).oneshot(local).await.unwrap().status(), StatusCode::OK);
+        identity.remote.revoke(path, &device.id).unwrap();
+        assert!(!identity.authorized(&headers, Some(peer)));
+        assert_eq!([fs::read(legacy_devices).unwrap(), fs::read(holder).unwrap()], before);
+    }
+    // Device requests consult the current local registry on each admission.
+    #[tokio::test]
+    async fn paired_access_reloads_revocation_and_never_falls_back() {
         let f = Fixture::new();
         let router = crate::server::router(f.app.clone());
         assert_eq!(
@@ -1081,7 +1289,7 @@ mod tests {
         let mut request = f.req("/api/workspace");
         request.headers_mut().insert(
             "cookie",
-            format!("deck_device={TOKEN}; {experimental}")
+            format!("{PAIRED_COOKIE}={TOKEN}; {experimental}")
                 .parse()
                 .unwrap(),
         );
@@ -1123,7 +1331,7 @@ mod tests {
             assert!(!identity.authorized(&h, None));
         }
         f.write(original);
-        let p = f.source.join("web/devices.json");
+        let p = f.source.join("local-devices.json");
         fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(!identity.authorized(&h, None));
         fs::remove_file(&p).unwrap();
@@ -1158,6 +1366,7 @@ mod tests {
         let binding = i.serve_identity(&h, peer).unwrap();
         let mut ds = f.records();
         ds[0]["tailscaleIdentity"] = json!(binding);
+        ds[0]["hash"] = json!(local_digest(TOKEN, "deck.tail123.ts.net"));
         f.write(ds);
         assert!(i.authorized(&h, peer));
         assert!(!i.authorized(&h, Some("192.0.2.1:1234".parse().unwrap())));
@@ -1184,40 +1393,40 @@ mod tests {
         assert!(i.boundary(&h, &Method::GET, "127.0.0.1:3333", peer));
     }
     #[tokio::test]
-    async fn active_or_unknown_original_owner_blocks_identity_mutations() {
+    async fn native_pairing_lists_and_revokes_without_history() {
         let f = Fixture::new();
-        let before = fs::read(f.source.join("web/devices.json")).unwrap();
         let router = crate::server::router(f.app.clone());
-        let mut req = f.req("/api/local-access");
-        *req.method_mut() = Method::POST;
-        req.headers_mut().remove("cookie");
-        req.headers_mut()
-            .insert("content-type", "application/json".parse().unwrap());
-        *req.body_mut() = Body::from("{}");
-        assert_eq!(router.clone().oneshot(req).await.unwrap().status(), 403);
-        for cmd in ["pair", "revoke"] {
+        let command = |name, id: Option<&str>| {
             let mut req = f.req("/web-control");
             *req.method_mut() = Method::POST;
-            req.headers_mut()
-                .insert("content-type", "application/json".parse().unwrap());
-            *req.body_mut() = Body::from(
-                json!({"admin":"native-admin","command":cmd,"deviceId":"original-device"})
-                    .to_string(),
-            );
-            assert_eq!(router.clone().oneshot(req).await.unwrap().status(), 409);
-        }
-        assert_eq!(fs::read(f.source.join("web/devices.json")).unwrap(), before);
-        assert_eq!(
-            router
-                .oneshot(f.req("/api/workspace"))
-                .await
-                .unwrap()
-                .status(),
-            200
-        );
-        let isolated = Identity::discover(None, true).unwrap();
-        assert!(isolated.policy.allowed_origins.is_empty());
-        assert!(!isolated.authorized(&f.headers(), None));
+            req.headers_mut().insert("content-type", "application/json".parse().unwrap());
+            *req.body_mut() = Body::from(json!({"admin":"native-admin","command":name,"deviceId":id}).to_string());
+            req
+        };
+        let decode = |response: Response| async move {
+            assert_eq!(response.status(), StatusCode::OK);
+            serde_json::from_slice::<Value>(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap()
+        };
+        let challenge = decode(router.clone().oneshot(command("pair", None)).await.unwrap()).await;
+        let mut req = f.req("/pair");
+        *req.method_mut() = Method::POST;
+        req.headers_mut().remove("cookie");
+        req.headers_mut().insert("content-type", "application/json".parse().unwrap());
+        *req.body_mut() = Body::from(json!({"code":challenge["code"]}).to_string());
+        let paired = router.clone().oneshot(req).await.unwrap();
+        let cookie = paired.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_owned();
+        let device = decode(paired).await;
+        let id = device["device"]["id"].as_str().unwrap();
+        let listed = decode(router.clone().oneshot(command("devices", None)).await.unwrap()).await;
+        assert!(listed["devices"].as_array().unwrap().iter().any(|d| d["id"] == id && d.get("hash").is_none()));
+        let access = || {
+            let mut req = f.req("/api/workspace");
+            req.headers_mut().insert("cookie", cookie.parse().unwrap());
+            req
+        };
+        assert_eq!(router.clone().oneshot(access()).await.unwrap().status(), StatusCode::OK);
+        assert_eq!(router.clone().oneshot(command("revoke", Some(id))).await.unwrap().status(), StatusCode::OK);
+        assert_eq!(router.oneshot(access()).await.unwrap().status(), StatusCode::FORBIDDEN);
     }
     // Real incomplete HTTP body exercises the production router's extraction path.
     #[tokio::test]
@@ -1250,7 +1459,7 @@ mod tests {
     #[tokio::test]
     async fn released_body_revalidates_before_session_commit() {
         let f = Fixture::new();
-        let path = f.source.join("web/devices.json");
+        let path = f.source.join("local-devices.json");
         let before = f.app.store.lock().unwrap().sessions().unwrap().len();
         let body = futures_util::stream::once(async move {
             fs::write(path, "[]").unwrap();
@@ -1271,12 +1480,11 @@ mod tests {
             let probe = if held {
                 "pathlib.Path('FIXTURE_SOURCE/entered').write_text(str(os.getpid()));\n  while not pathlib.Path('FIXTURE_SOURCE/release').exists(): time.sleep(.005)\n  result"
             } else {
-                "pathlib.Path('FIXTURE_SOURCE/entered').write_text(str(os.getpid()));pathlib.Path('FIXTURE_SOURCE/web/devices.json').write_text('[]');result"
+                "pathlib.Path('FIXTURE_SOURCE/entered').write_text(str(os.getpid()));pathlib.Path('FIXTURE_SOURCE/local-devices.json').write_text('[]');result"
             };
             let script = include_str!("../tests/fake_session_native.py").replace("elif m=='model/list':result", &format!("elif m=='model/list':\n  {probe}"));
             let f = Fixture::with_native(Some(&script));
-            f.own_source();
-            if assignment {
+                if assignment {
                 let command=serde_json::from_value(json!({"api":deck2_shared::API,"id":"prepared-existing","title":"Existing","members":{"lead":{"runnerId":"codex","modelId":"gpt-6.1-sol"}}})).unwrap();
                 f.app.store.lock().unwrap().create_session(&command).unwrap();
             }
@@ -1291,7 +1499,7 @@ mod tests {
                 while !entered.exists() { tokio::time::sleep(std::time::Duration::from_millis(5)).await; }
             }).await.expect("real model preparation must be reached");
             if held {
-                let revoked=super::control(State(f.app.clone()),Json(json!({"admin":"native-admin","command":"revoke","deviceId":"original-device"}))).await;
+                let revoked=super::control(State(f.app.clone()),Json(json!({"admin":"native-admin","command":"revoke","deviceId":"paired-device"}))).await;
                 assert_eq!(revoked.status(),StatusCode::OK,"native revocation during held discovery must complete");
             }
             let response = tokio::time::timeout(std::time::Duration::from_secs(5),call).await.unwrap().unwrap().unwrap();
@@ -1334,7 +1542,6 @@ mod tests {
         let operation=std::env::var(CHILD).unwrap();
         let script=include_str!("../tests/fake_session_native.py").replace("elif m=='model/list':result", "elif m=='model/list':\n  deadline=time.monotonic()+5\n  while not (root/'release-lock-discovery').exists():\n   if time.monotonic()>deadline: raise RuntimeError('discovery deadline')\n   time.sleep(.005)\n  result");
         let f=Fixture::with_native(Some(&script));
-        f.own_source();
         let command=serde_json::from_value(json!({"api":deck2_shared::API,"id":"lock-session","title":"Lock boundary","members":{"lead":{"runnerId":"codex","modelId":"gpt-6.1-sol"}}})).unwrap();
         f.app.store.lock().unwrap().create_session(&command).unwrap();
         let before=serde_json::to_value(f.app.store.lock().unwrap().session_by_id("lock-session").unwrap()).unwrap();
@@ -1368,7 +1575,7 @@ mod tests {
                 .unwrap()
                 .block_on(super::control(
                     State(app),
-                    Json(json!({"admin":"native-admin","command":op,"deviceId":"original-device"})),
+                    Json(json!({"admin":"native-admin","command":op,"deviceId":"paired-device"})),
                 ))
                 .status()
         });
@@ -1399,7 +1606,7 @@ mod tests {
             async move {
                 if let Some(r) = effect_denied() { return r; }
                 fs::write(source.join("accepted"), "accepted").unwrap();
-                fs::write(source.join("web/devices.json"), "[]").unwrap();
+                fs::write(source.join("local-devices.json"), "[]").unwrap();
                 Json(json!({"accepted":true})).into_response()
             }
         })).layer(middleware::from_fn_with_state(f.app.clone(),crate::server::boundary)).with_state(f.app.clone());
@@ -1409,22 +1616,18 @@ mod tests {
         assert!(f.source.join("accepted").exists());
         assert!(!f.identity().authorized(&f.headers(),None));
     }
-    #[tokio::test]
-    async fn revocation_ends_an_actual_response_stream() {
-        let f = Fixture::new();
-        let ready = Arc::new(tokio::sync::Notify::new());
-        let r = ready.clone();
-        let route = Router::new()
+    fn idle_stream_router(app: App, ready: Arc<tokio::sync::Notify>) -> Router {
+        Router::new()
             .route(
-                "/api/stream",
+                "/api/workspace/events",
                 get(move |State(_): State<App>| {
-                    let r = r.clone();
+                    let ready = ready.clone();
                     async move {
                         let stream = futures_util::stream::once(async {
                             Ok::<_, std::io::Error>("first")
                         })
                         .chain(futures_util::stream::once(async move {
-                            r.notify_one();
+                            ready.notify_one();
                             std::future::pending::<std::result::Result<&str, std::io::Error>>()
                                 .await
                         }));
@@ -1432,22 +1635,79 @@ mod tests {
                     }
                 }),
             )
-            .layer(middleware::from_fn_with_state(
-                f.app.clone(),
-                crate::server::boundary,
-            ))
-            .with_state(f.app.clone());
-        let response = route.oneshot(f.req("/api/stream")).await.unwrap();
+            .layer(middleware::from_fn_with_state(app.clone(), crate::server::boundary))
+            .with_state(app)
+    }
+
+    #[tokio::test]
+    async fn revocation_ends_an_actual_response_stream() {
+        let f = Fixture::new();
+        let ready = Arc::new(tokio::sync::Notify::new());
+        let route = idle_stream_router(f.app.clone(), ready.clone());
+        // Local SSE retains the periodic registry recheck. Change the store
+        // before that recheck while the original connection is idle.
+        let response = route.oneshot(f.req("/api/workspace/events")).await.unwrap();
         let read = tokio::spawn(to_bytes(response.into_body(), 100));
         ready.notified().await;
+        tokio::time::pause();
         f.write(json!([]));
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_secs(2), read)
-                .await
-                .unwrap()
-                .unwrap()
-                .is_err()
-        );
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(6), read).await.unwrap().unwrap().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn remote_revocation_wakes_idle_streams_and_disable_closes_remaining_device() {
+        use crate::remote_access::{PairSecret, TransportStatus, VerifiedProxy};
+        let f = Fixture::new();
+        let identity = f.remote_identity();
+        let path = identity.local_state.as_deref();
+        let peer: SocketAddr = "127.0.0.1:1234".parse().unwrap();
+        identity.remote.update(path, 0, true, None, None).unwrap();
+        let status = TransportStatus {
+            phase: "ready".into(), issue: None, step: None,
+            verified: Some(VerifiedProxy {
+                backend: "tailscale".into(), peer: peer.ip(),
+                origin: "https://desk.tailnet.ts.net".into(),
+                node_id: "node".into(), verified_at: crate::now(),
+            }),
+        };
+        identity.remote.publish(path, 1, status.clone()).unwrap();
+        let ready = Arc::new(tokio::sync::Notify::new());
+        let route = idle_stream_router(f.app.clone(), ready.clone());
+        let mut streams = Vec::new();
+        for name in ["Phone", "Tablet"] {
+            let mut request = f.req("/api/workspace/events");
+            let headers = request.headers_mut();
+            headers.insert("host", "desk.tailnet.ts.net".parse().unwrap());
+            headers.insert("x-forwarded-host", "desk.tailnet.ts.net".parse().unwrap());
+            headers.insert("x-forwarded-proto", "https".parse().unwrap());
+            headers.insert("origin", "https://desk.tailnet.ts.net".parse().unwrap());
+            let pairing = identity.remote.create_pairing(path).unwrap();
+            let (device, cookie) = identity.remote.redeem(path, headers, Some(peer.ip()), PairSecret::Code(&pairing.code), name).unwrap();
+            headers.insert("cookie", cookie.split(';').next().unwrap().parse().unwrap());
+            let authority = RequestAuthority::new(identity.clone(), headers.clone(), Some(peer), identity.access(headers, Some(peer)).unwrap());
+            let response = route.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let read = tokio::spawn(to_bytes(response.into_body(), 100));
+            ready.notified().await;
+            streams.push((device.id, read, authority));
+        }
+        let (tablet, tablet_read, tablet_authority) = streams.pop().unwrap();
+        let (phone, phone_read, phone_authority) = streams.pop().unwrap();
+        let prompt = std::time::Duration::from_millis(200);
+        identity.remote.revoke(path, &phone).unwrap();
+        assert!(tokio::time::timeout(prompt, phone_read).await.unwrap().unwrap().is_err());
+        assert!(request_scope(Some(phone_authority), async { admit() }).await.is_err());
+        assert!(!tablet_read.is_finished());
+        assert!(identity.active_device(&tablet));
+        let pending = identity.remote.create_pairing(path).unwrap();
+        identity.remote.update(path, 1, false, None, None).unwrap();
+        assert!(tokio::time::timeout(prompt, tablet_read).await.unwrap().unwrap().is_err());
+        assert!(!identity.active_device(&tablet));
+        assert!(identity.active_device_ids([tablet.as_str()].into_iter()).unwrap().contains(&tablet));
+        identity.remote.update(path, 2, true, None, None).unwrap();
+        identity.remote.publish(path, 3, status).unwrap();
+        assert!(request_scope(Some(tablet_authority.clone()), async { admit() }).await.is_err());
+        assert!(matches!(identity.remote.redeem(path, &tablet_authority.headers, Some(peer.ip()), PairSecret::Code(&pending.code), "Unused"), Err("pairing-invalid")));
     }
     use futures_util::StreamExt;
 }

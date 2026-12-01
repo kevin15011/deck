@@ -24,19 +24,22 @@ pub fn validate(c: &SessionContract) -> Result<(), String> {
         || c.lead_task.is_empty()
         || !matches!(c.approvals.as_str(), "relay" | "yolo")
         || !c.members.contains_key("lead")
-        || c.members.iter().any(|(id, a)| {
-            !MEMBERS.contains(&id.as_str())
-                || a.runner_id.is_empty() || a.runner_id.len()>64
-                || a.model_id.trim().is_empty()
-                || a.model_id.len() > 160
-                || a.thinking
-                    .as_ref()
-                    .is_some_and(|v| v.is_empty() || v.len() > 64)
-        })
+        || !valid_members(&c.members)
     {
         return Err("Invalid connected session assignment or unsupported approval contract".into());
     }
     Ok(())
+}
+
+pub(crate) fn valid_members(members: &std::collections::BTreeMap<String, MemberAssignment>) -> bool {
+    members.iter().all(|(id, assignment)| {
+        MEMBERS.contains(&id.as_str())
+            && !assignment.runner_id.is_empty()
+            && assignment.runner_id.len() <= 64
+            && !assignment.model_id.trim().is_empty()
+            && assignment.model_id.len() <= 160
+            && assignment.thinking.as_ref().is_none_or(|value| !value.is_empty() && value.len() <= 64)
+    })
 }
 
 use crate::Store;
@@ -211,7 +214,7 @@ pub(crate) fn selection_snapshot(app: &App, store: &Store, runners: &[&str]) -> 
     let mut evidence=vec![serde_json::to_string(&config).map_err(|_|"Invalid selected configuration")?];
     let native_root=app.native_role_root.lock().unwrap().clone();
     evidence.push(crate::tasks::digest(include_bytes!("../assets/session-roles.json")));
-    let mut files=vec![std::path::PathBuf::from(&app.project).join(".deck/config.json")];
+    let mut files=vec![std::path::PathBuf::from(&app.project).join(crate::session_codebase::PROJECT_INTENT)];
     if runners.contains(&"codex") {
         let binary=config.runner.as_ref().map(|b|std::path::PathBuf::from(&b.path)).unwrap_or_else(||app.binary.clone());
         evidence.push(binary.to_string_lossy().into_owned());
@@ -234,7 +237,7 @@ pub(crate) fn selection_snapshot(app: &App, store: &Store, runners: &[&str]) -> 
         evidence.push(crate::claude::selection_key()?);
     }
     if runners.contains(&crate::agy::RUNNER) { evidence.push(crate::agy::selection_key()?); }
-    evidence.push(app.web_identity.lock().unwrap().identity.assignment_members()?.to_string());
+    evidence.push(serde_json::to_string(&store.host_team_defaults()?.members).map_err(|_| "Invalid host member defaults")?);
     Ok(crate::tasks::digest(serde_json::to_string(&evidence).unwrap().as_bytes()))
 }
 fn assignment_snapshot(app: &App, session: &str, command: &Assign) -> Result<String,String> {
@@ -501,8 +504,7 @@ pub async fn creation_members(
     app: &App,
     members: &std::collections::BTreeMap<String, MemberAssignment>,
 ) -> Result<std::collections::BTreeMap<String, MemberAssignment>, String> {
-    let configured=app.web_identity.lock().unwrap().identity.assignment_members()?;
-    let mut next: std::collections::BTreeMap<String,MemberAssignment> = serde_json::from_value(configured).map_err(|_|"Invalid configured member assignments")?;
+    let mut next = app.store.lock().unwrap().host_team_defaults()?.members;
     next.extend(members.clone());
     let lead=next.get("lead").cloned().ok_or("Choose a Lead assignment for the canonical team")?;
     // Only missing roles inherit the explicitly selected/recorded Lead model.
@@ -587,10 +589,9 @@ mod assignment_tests {
         use std::os::unix::fs::PermissionsExt;
         let f=tempfile::tempdir().unwrap();let path=f.path().join("codex");
         std::fs::write(&path,include_str!("../tests/fake_session_native.py")).unwrap();std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o700)).unwrap();
-        let config=f.path().join("config/deck/config.json");std::fs::create_dir_all(config.parent().unwrap()).unwrap();std::fs::set_permissions(config.parent().unwrap(),std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::fs::write(&config,json!({"crossRunner":{"members":{"lead":{"runnerId":"codex","modelId":"configured-unavailable"},"investigate":{"runnerId":"codex","modelId":"openai-codex/recorded-worker","thinking":"high"},"quality":{"runnerId":"codex","modelId":"unavailable-quality","thinking":"ultra"}}}}).to_string()).unwrap();std::fs::set_permissions(&config,std::fs::Permissions::from_mode(0o600)).unwrap();
         let app=App::new(Store::open_memory(f.path().to_str().unwrap()).unwrap(),"127.0.0.1:32123".into(),path,None,"admin".into(),"recover".into());
-        app.web_identity.lock().unwrap().identity.assignment_config=Some(config);
+        let defaults = serde_json::from_value(json!({"members":{"lead":{"runnerId":"codex","modelId":"configured-unavailable"},"investigate":{"runnerId":"codex","modelId":"openai-codex/recorded-worker","thinking":"high"},"quality":{"runnerId":"codex","modelId":"unavailable-quality","thinking":"ultra"}}})).unwrap();
+        app.store.lock().unwrap().set_host_team_defaults(&defaults).unwrap();
         *app.native_role_root.lock().unwrap()=f.path().join("native");
         let explicit=serde_json::from_value(json!({"lead":{"runnerId":"codex","modelId":"gpt-6.1-sol","thinking":"high"}})).unwrap();
         let members=creation_members(&app,&explicit).await.unwrap();assert_eq!(members.len(),7,"New canonical sessions provision every role");assert_eq!(members["lead"].model_id,"gpt-6.1-sol");assert_eq!(members["investigate"].model_id,"openai-codex/recorded-worker");assert_eq!(members["quality"].model_id,"unavailable-quality");assert_eq!(members["quality"].thinking.as_deref(),Some("ultra"));

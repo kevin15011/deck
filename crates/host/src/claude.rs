@@ -912,7 +912,8 @@ pub(crate) async fn lead(
                 return Ok(None);
             }
             let mut prompt = store.outcome_prompt(&r)?.unwrap_or_else(|| r.prompt.clone());
-            if let Some(reason) = reset {
+            let imported = resume.is_none() && store.session_by_id(&r.session)?.imported_history.is_some();
+            if let Some(reason) = reset.or(imported.then_some("opening imported history")) {
                 prompt = crate::native_recap::prompt(&store, &r, "Claude Code", reason, prompt)?;
                 r.native_reset = Some(crate::native_recap::notice("Claude Code", reason));
             }

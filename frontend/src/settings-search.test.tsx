@@ -1,0 +1,116 @@
+import {afterAll, beforeAll, expect, test} from 'bun:test';
+import {chromium, type Browser, type Page} from 'playwright';
+
+let browser: Browser;
+let server: ReturnType<typeof Bun.serve>;
+
+beforeAll(async () => {
+ const fixture = await Bun.build({
+  entrypoints: ['./settings-search-fixture.tsx'],
+  files: {'./settings-search-fixture.tsx': `
+   import React, {useState} from 'react';
+   import {createRoot} from 'react-dom/client';
+   import {Appearance, AgentSettings} from './frontend/src/appearance';
+   import {useAutoCompact} from './frontend/src/auto-compact';
+   import {useInstallDeck} from './frontend/src/install-settings';
+   function Fixture() {
+    const [open, setOpen] = useState(true);
+    return <Appearance open={open} narrow={innerWidth < 1000} installDeck={useInstallDeck()}
+     resources={<AgentSettings autoCompact={useAutoCompact(false,'test')} w={{host_id:'test'}} connected={false}/>}
+     notifications={{statusLabel:'Off'}} dictation={false} onDictation={()=>{}}
+     theme="dark" font="system" chatWidth="full" onChatWidth={()=>{}} onTheme={()=>{}}
+     onFont={()=>{}} onBack={()=>setOpen(false)}/>;
+   }
+   createRoot(document.getElementById('root')).render(<Fixture/>);
+  `},
+  target: 'browser',
+ });
+ const script = await fixture.outputs[0].text();
+ const css = Bun.file('frontend/src/style.css');
+ server = Bun.serve({hostname:'127.0.0.1', port:0, fetch(request) {
+  switch (new URL(request.url).pathname) {
+   case '/fixture.js': return new Response(script, {headers:{'Content-Type':'text/javascript'}});
+   case '/style.css': return new Response(css);
+   case '/api/browser-device': return Response.json({available:true, remembered:false, canManageRemoteAccess:true});
+   case '/': return new Response('<link rel="stylesheet" href="/style.css"><div id="root"></div><script type="module" src="/fixture.js"></script>', {headers:{'Content-Type':'text/html'}});
+   default: return new Response(null, {status:404});
+  }
+ }});
+ browser = await chromium.launch({executablePath:process.env.DECK2_CHROMIUM});
+});
+
+afterAll(async () => {
+ await browser?.close();
+ await server?.stop(true);
+});
+
+async function mount(width = 1280) {
+ const page = await browser.newPage({viewport:{width, height:800}, reducedMotion:'reduce'});
+ page.setDefaultTimeout(1500);
+ await page.goto(server.url.toString());
+ return page;
+}
+
+const searchBox = (page: Page) => page.getByRole('searchbox', {name:'Search settings'});
+const result = (page: Page, title: string) => page.getByRole('button', {name:new RegExp('^' + title)});
+
+test('searches settings across sections and filters the sidebar by matching settings', async () => {
+ const page = await mount();
+ try {
+  const nav = page.getByRole('navigation', {name:'Settings sections'});
+  for (const [query, title, section] of [
+   ['  PhÓne  TAILSCALE ', 'Connect phone', 'Application'],
+   ['whisper', 'Local engine', 'Dictation'],
+   ['tokens', 'RTK', 'Agents & tools'],
+   ['logs', 'Storage', 'Application'],
+   ['approvals', 'Answer approvals', 'Notifications'],
+   ['font', 'Interface font', 'Appearance'],
+   ['message box', 'Conversation width', 'Chat'],
+  ]) {
+   await searchBox(page).fill(query!);
+   await result(page, title!).waitFor();
+   expect(await nav.getByRole('button').allTextContents()).toEqual([section!]);
+  }
+ } finally { await page.close(); }
+});
+
+test('opens an asynchronous setting from the sidebar and highlights the real target', async () => {
+ const page = await mount();
+ try {
+  await searchBox(page).fill('tailscale');
+  await page.getByRole('button', {name:'Application', exact:true}).click();
+  await page.locator('[data-setting-id="connect-phone"].settings-search-highlight').waitFor();
+  expect(await searchBox(page).inputValue()).toBe('');
+  await page.getByRole('heading', {name:'Application', exact:true}).waitFor();
+ } finally { await page.close(); }
+});
+
+test('jumps to an interactive setting from mobile search with Enter', async () => {
+ const page = await mount(390);
+ try {
+  await searchBox(page).fill('message box');
+  await result(page, 'Conversation width').press('Enter');
+  await page.getByRole('heading', {name:'Chat', exact:true}).waitFor();
+  await page.locator('[data-setting-id="conversation-width"].settings-search-highlight').getByRole('radio', {name:'Full width'}).waitFor();
+  await page.getByRole('button', {name:'Back to settings'}).click();
+  expect(await searchBox(page).inputValue()).toBe('');
+ } finally { await page.close(); }
+});
+
+test('shows both empty states and clears search before Escape closes the dialog', async () => {
+ const page = await mount();
+ try {
+  const dialog = page.getByRole('dialog', {name:'Settings', exact:true});
+  await searchBox(page).fill('nonexistenttoolqzx');
+  await page.getByText('No sections match').waitFor();
+  await page.getByText(/No settings match.*nonexistenttoolqzx/).waitFor();
+  await page.getByRole('button', {name:'Clear search'}).click();
+  expect(await searchBox(page).inputValue()).toBe('');
+  await searchBox(page).fill('nonexistenttoolqzx');
+  await searchBox(page).press('Escape');
+  expect(await searchBox(page).inputValue()).toBe('');
+  expect(await dialog.isVisible()).toBe(true);
+  await searchBox(page).press('Escape');
+  await dialog.waitFor({state:'hidden'});
+ } finally { await page.close(); }
+});

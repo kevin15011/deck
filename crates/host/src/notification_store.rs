@@ -1,5 +1,4 @@
-//! Private adopted copies of Deck1 indexes. Their identities and exact receipts
-//! remain authoritative. No source index is repaired, reset or opened writable.
+//! Private Deck 2 notification indexes and explicit read-only Deck 1 import.
 use crate::web_identity::{atomic, open_at, root, value};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -88,7 +87,7 @@ const OUTCOMES:&str="PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;
 CREATE TABLE index_identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1),id TEXT NOT NULL);
 CREATE TABLE outcomes(auth TEXT NOT NULL,id TEXT NOT NULL,revision INTEGER NOT NULL,seq INTEGER NOT NULL,outcome TEXT NOT NULL,at INTEGER NOT NULL,expires INTEGER NOT NULL,PRIMARY KEY(auth,id));
 CREATE INDEX outcomes_expiry ON outcomes(expires);";
-pub(crate) struct Storage {
+pub struct Storage {
     pub dir: File,
     pub push: Value,
     pub attention: Value,
@@ -96,8 +95,72 @@ pub(crate) struct Storage {
     pub outcomes: Connection,
 }
 impl Storage {
-    pub fn open(source: &Path, destination: &Path, now: u64) -> Result<Self> {
+    pub fn open_local(destination: &Path) -> Result<Self> {
+        Self::open_at_destination(None, destination, crate::now())
+    }
+
+    pub fn import_deck1(source: &Path, destination: &Path, now: u64) -> Result<Self> {
         let source = root(source).map_err(err)?;
+        Self::open_at_destination(Some(&source), destination, now)
+    }
+
+    pub(crate) fn import_deck1_for_migration(
+        source: &Path, destination: &Path, job: &str, now: u64,
+    ) -> Result<Value> {
+        let parent = root(destination.parent().ok_or_else(|| err("parent"))?).map_err(err)?;
+        let name = destination.file_name().and_then(|name| name.to_str()).ok_or_else(|| err("name"))?;
+        let src = root(source).map_err(err)?;
+        let web = open_at(&src, "web", true).map_err(err)?;
+        if !["push.json", "push-attention.json", "push-attention.sqlite", "lead-replies.json",
+              "lead-replies.sqlite"].iter().any(|name| exists(&web, name)) {
+            return Ok(Value::Null);
+        }
+        for filename in ["push-attention.sqlite", "lead-replies.sqlite"] {
+            if exists(&web,filename) {
+                let file = open_at(&web,filename,false).map_err(err)?;
+                if file.metadata().map_err(err)?.len() > 4 * 1024 * 1024 * 1024 {
+                    return Err(err("legacy notification database exceeds bound"));
+                }
+            }
+        }
+        let prior = if exists(&parent,name) { Some(Self::open_local(destination)?) } else { None };
+        let (imported, archived) = match prior {
+            None => (Self::import_deck1(source,destination,now)?, false),
+            Some(local) if exists(&local.dir,"source.json")
+                && value(&local.dir,"source.json").map_err(err)? ==
+                    json!({"v":1,"path":source_path(&src)?}) => (local, false),
+            Some(_) => {
+                // Push subscriptions and receipt cursors are tied to the old
+                // signing key and origin. Retain the legacy index as a second
+                // private namespace; never enroll it in the current origin.
+                (Self::import_deck1(source,&destination.join(format!("legacy-{job}")),now)?, true)
+            }
+        };
+        imported.migration_detail(archived)
+    }
+
+    fn migration_detail(&self, archived: bool) -> Result<Value> {
+        let outcomes: u64 = self.outcomes.query_row("SELECT count(*) FROM outcomes",[],|row|row.get(0)).map_err(err)?;
+        let replies: u64 = self.replies.query_row("SELECT count(*) FROM replies",[],|row|row.get(0)).map_err(err)?;
+        Ok(json!({"archived":archived, "key":self.push["keys"]["publicKey"],
+            "subscriptions":self.push["subscriptions"].as_array().unwrap().len(),
+            "attentionDevices":self.attention["devices"].as_array().unwrap().len(),
+            "replies":replies,"outcomes":outcomes}))
+    }
+
+    pub(crate) fn verify_migration(destination: &Path, job: &str, expected: &Value) -> Result<()> {
+        let local=Self::open_local(destination)?;
+        let archived = expected["archived"] == true;
+        let imported = if archived {
+            Self::open_local(&destination.join(format!("legacy-{job}")))?
+        } else { local };
+        if imported.migration_detail(archived)? != *expected {
+            return Err(err("imported notification indexes changed before verification"));
+        }
+        Ok(())
+    }
+
+    fn open_at_destination(source: Option<&File>, destination: &Path, now: u64) -> Result<Self> {
         let parent = root(destination.parent().ok_or_else(|| err("parent"))?).map_err(err)?;
         let name = destination
             .file_name()
@@ -112,11 +175,8 @@ impl Storage {
                 .map_err(err)?;
             let result = (|| {
                 let dest = root(&stage).map_err(err)?;
-                let web = if exists(&source, "web") {
-                    Some(open_at(&source, "web", true).map_err(err)?)
-                } else {
-                    None
-                };
+                let web = source.filter(|dir| exists(dir, "web"))
+                    .map(|dir| open_at(dir, "web", true).map_err(err)).transpose()?;
                 if let Some(web) = &web {
                     for (meta, db) in [
                         ("push-attention.json", "push-attention.sqlite"),
@@ -127,11 +187,14 @@ impl Storage {
                         }
                         if exists(web, meta) {
                             let v = value(web, meta).map_err(err)?;
-                            let c = connect(web, db, true)?;
+                            let (c, snapshot) = crate::history::migration_input::sqlite_snapshot(web, db)
+                                .map_err(err)?;
                             let copied = create_db(&dest, db, "")?;
                             drop(copied);
                             c.backup(rusqlite::MAIN_DB, path(&dest).join(db), None)
                                 .map_err(err)?;
+                            drop(c);
+                            drop(snapshot);
                             json_file(&dest, meta, &v)?;
                         }
                     }
@@ -167,12 +230,9 @@ impl Storage {
                         &json!({"v":1,"keys":{"privateKey":B64.encode(key.to_bytes()),"publicKey":B64.encode(key.public_key().to_encoded_point(false).as_bytes())},"subscriptions":[]}),
                     )?;
                 }
-                json_file(
-                    &dest,
-                    "source.json",
-                    &json!({"v":1,"path":source_path(&source)?}),
-                )?;
-                // Validate before publishing the complete adoption directory.
+                if let Some(source) = source {
+                    json_file(&dest, "source.json", &json!({"v":1,"path":source_path(source)?}))?;
+                }
                 Self::load(dest)?;
                 fs::rename(&stage, path(&parent).join(name)).map_err(err)?;
                 parent.sync_all().map_err(err)
@@ -183,7 +243,9 @@ impl Storage {
             result?;
         }
         let dir = open_at(&parent, name, true).map_err(err)?;
-        if value(&dir, "source.json").map_err(err)? != json!({"v":1,"path":source_path(&source)?}) {
+        if let Some(source) = source
+            && value(&dir, "source.json").map_err(err)? != json!({"v":1,"path":source_path(source)?})
+        {
             return Err(err("source changed"));
         }
         Self::load(dir)
@@ -420,7 +482,7 @@ mod tests {
         let (t, original, state) = fixture();
         let seed = t.path().join("seed");
         private_dir(&seed);
-        let mut old = Storage::open(&seed, &original.join("web"), 10).unwrap();
+        let mut old = Storage::import_deck1(&seed, &original.join("web"), 10).unwrap();
         let key = json!(["browser", "https://deck.example"]).to_string();
         let epoch = old.add_device(&key, 10).unwrap();
         old.outcome(&key, &item("reply-2-1", 1, 2), "sent", 110)
@@ -444,7 +506,7 @@ mod tests {
             "lead-replies.sqlite",
         ];
         let before = files.map(|n| fs::read(original.join("web").join(n)).unwrap());
-        let adopted = Storage::open(&original, &state.join("notifications"), 120).unwrap();
+        let adopted = Storage::import_deck1(&original, &state.join("notifications"), 120).unwrap();
         assert_eq!(adopted.push["keys"], oldkeys);
         assert_eq!(adopted.epoch(&key), Some(epoch.as_str()));
         assert!(
@@ -465,11 +527,15 @@ mod tests {
         assert!(adopted.displayed("browser", "s", "reply-2-1").unwrap());
         assert_eq!(adopted.list("browser", None, 0).unwrap()["total"], 0);
         drop(adopted);
-        let again = Storage::open(&original, &state.join("notifications"), 1000).unwrap();
-        assert_eq!(again.epoch(&key), Some(epoch.as_str()));
         for (i, n) in files.iter().enumerate() {
             assert_eq!(fs::read(original.join("web").join(n)).unwrap(), before[i]);
         }
+        fs::rename(&original, t.path().join("offline")).unwrap();
+        let again = Storage::open_local(&state.join("notifications")).unwrap();
+        assert_eq!(again.push["keys"], oldkeys);
+        assert_eq!(again.epoch(&key), Some(epoch.as_str()));
+        assert!(again.displayed("browser", "s", "reply-2-1").unwrap());
+
     }
     // Oracle: absent/mismatched/corrupt existing indexes are unavailable, never an
     // empty successful inbox or a newly enrolled historical replay source.
@@ -479,7 +545,7 @@ mod tests {
             let (t, original, state) = fixture();
             let seed = t.path().join("seed");
             private_dir(&seed);
-            drop(Storage::open(&seed, &original.join("web"), 10).unwrap());
+            drop(Storage::import_deck1(&seed, &original.join("web"), 10).unwrap());
             let p = original.join("web/lead-replies.sqlite");
             match fault {
                 "missing" => fs::remove_file(&p).unwrap(),
@@ -490,7 +556,7 @@ mod tests {
                 }
             }
             assert!(
-                Storage::open(&original, &state.join("notifications"), 20).is_err(),
+                Storage::import_deck1(&original, &state.join("notifications"), 20).is_err(),
                 "{fault}"
             );
             assert!(!state.join("notifications").exists());
@@ -499,18 +565,18 @@ mod tests {
     #[test]
     fn source_binding_and_private_file_boundary_are_required() {
         let (t, original, state) = fixture();
-        drop(Storage::open(&original, &state.join("notifications"), 10).unwrap());
+        drop(Storage::import_deck1(&original, &state.join("notifications"), 10).unwrap());
         let other = t.path().join("other");
         private_dir(&other);
-        assert!(Storage::open(&other, &state.join("notifications"), 20).is_err());
+        assert!(Storage::import_deck1(&other, &state.join("notifications"), 20).is_err());
         let json = state.join("notifications/push.json");
         fs::set_permissions(&json, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(Storage::open(&original, &state.join("notifications"), 20).is_err());
+        assert!(Storage::import_deck1(&original, &state.join("notifications"), 20).is_err());
     }
     #[test]
     fn enrollment_floor_exact_display_and_retirement_do_not_confuse_unseen_replies() {
         let (_t, original, state) = fixture();
-        let s = Storage::open(&original, &state.join("notifications"), 10).unwrap();
+        let s = Storage::import_deck1(&original, &state.join("notifications"), 10).unwrap();
         s.enroll("browser", 10).unwrap();
         for id in 1..=82 {
             s.replies.execute("INSERT INTO replies VALUES (?1,?2,'s','lead',1,?1,?1,100,'Lead reply available.')",params![id,format!("reply-{id}-{id}")]).unwrap();

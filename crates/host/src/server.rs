@@ -72,6 +72,9 @@ pub struct Inner {
     initial_project: String,
     pub(crate) web_push: Mutex<crate::web_push::Runtime>,
     pub(crate) web_identity: Mutex<crate::web_identity::Runtime>,
+    pub(crate) migration: crate::migration::http::Runtime,
+    pub(crate) storage: crate::storage::Runtime,
+    pub(crate) remote_engine: std::sync::OnceLock<Arc<crate::remote_access::engine::Engine>>,
     pub(crate) history: Mutex<crate::history::Reader>,
     #[cfg(test)]
     pub(crate) assignment_probe: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -186,10 +189,13 @@ impl App {
         workspace_updates.observe(&store.conn);
         let app=Self { project: project.clone(), inner: Arc::new(Inner {
             initial_project: project,
+            storage: crate::storage::Runtime::new(&store),
             store: Mutex::new(store),
             workspace_updates,
             web_push: Mutex::new(Default::default()),
             web_identity: Mutex::new(Default::default()),
+            migration: Default::default(),
+            remote_engine: std::sync::OnceLock::new(),
             history: Mutex::new(Default::default()),
             #[cfg(test)]
             assignment_probe: Mutex::new(None),
@@ -261,7 +267,12 @@ impl App {
     pub(crate) fn expire_browser_session(&self, headers: &mut axum::http::HeaderMap) {
         crate::web_identity::expire_cookie(headers, &self.cookie_name);
     }
-    pub fn history_source(&self) -> Option<PathBuf> { self.history.lock().unwrap().root.clone() }
+    pub(crate) fn browser_session(&self, headers: &axum::http::HeaderMap) -> bool {
+        crate::remote_access::unique_cookie(headers, &self.cookie_name) == Some(self.cookie.as_str())
+    }
+    pub fn remote_engine(&self, engine: Arc<crate::remote_access::engine::Engine>) {
+        assert!(self.remote_engine.set(engine).is_ok());
+    }
     pub fn browser_identity(&self, identity: crate::web_identity::Identity) { self.web_identity.lock().unwrap().identity = identity; }
     pub(crate) fn check_original_context(&self, id: &str) -> Result<(), String> {
         // Shared with workspace/notification projections: history before Store.
@@ -519,11 +530,10 @@ impl App {
         if self.broken.load(Ordering::SeqCst) {
             return;
         }
-        let configured = self.web_identity.lock().unwrap().identity.scheduler_config();
         let mut active = self.active.lock().unwrap();
         if self.shutdown_requested.load(Ordering::SeqCst) { return; }
         let mut s = self.store.lock().unwrap();
-        let cap = match configured.and_then(|raw| crate::session_scheduler::lead_limit(&s.configuration()?, &raw)) { Ok(cap) => cap, Err(_) => return };
+        let cap = match s.lead_limit() { Ok(cap) => cap, Err(_) => return };
         let live = match self.live_roots(&active, &s, "") { Ok(live) => live, Err(_) => return };
         #[cfg(test)]
         if let Some(transport) = self.claude_transport.lock().unwrap().as_ref()
@@ -696,18 +706,31 @@ fn record_problem(app: &App, response: &Response) {
 pub(crate) async fn boundary(State(app): State<App>, req: Request, next: Next) -> Response {
     let h = req.headers();
     let path = req.uri().path();
-    let cookie = h
-        .get(header::COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| {
-            v.split(';')
-                .any(|v| v.trim() == format!("{}={}", app.cookie_name, app.cookie))
-        });
+    use crate::remote_access::{engine::PROBE_PREFIX, http as remote_http};
+    if path.starts_with(PROBE_PREFIX) {
+        // Only the exact probe route skips browser admission. Keep sibling
+        // paths out of the static asset fallback.
+        let probe_id = path.strip_prefix(PROBE_PREFIX).unwrap();
+        if req.method() != axum::http::Method::GET || !crate::web_identity::valid_token(probe_id) {
+            return remote_http::no_store(StatusCode::NOT_FOUND.into_response());
+        }
+        return next.run(req).await;
+    }
+    let storage_request = path == "/api/storage" || path.starts_with("/api/storage/");
+    let cookie = app.browser_session(h);
     let public = !path.starts_with("/api/");
     let path_is_immutable_asset = path.starts_with("/chunks/");
     let origin = h.get(header::ORIGIN).and_then(|v| v.to_str().ok());
     let host = h.get(header::HOST).and_then(|v| v.to_str().ok());
     let launch = path == "/launch";
+    let cross_site_document_navigation = public
+        && req.method() == axum::http::Method::GET
+        && path != "/auth"
+        && path != "/launch"
+        && path != "/pair"
+        && path != "/web-control"
+        && h.get("sec-fetch-mode").is_some_and(|v| v == "navigate")
+        && h.get("sec-fetch-dest").is_some_and(|v| v == "document");
     let workspace_stream = path == "/api/workspace/events";
     // Keep each admission requirement independent; diagnostics contain only the
     // failed boundary, never headers, cookies, capabilities or request bodies.
@@ -717,12 +740,43 @@ pub(crate) async fn boundary(State(app): State<App>, req: Request, next: Next) -
     );
     let identity = app.web_identity.lock().unwrap().identity.clone();
     let peer = req.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|p|p.0);
-    let original_cookie = crate::web_identity::cookie(h).is_some();
-    let original_auth = original_cookie && identity.authorized(h, peer);
+    let managed = identity.managed(h);
+    let migration_control = crate::migration::http::control_path(path);
+    let remote_control = remote_http::control_path(path) || migration_control;
     let local_access = path == "/api/local-access";
+    let remote_contract = remote_control || managed && (path == "/pair" || local_access);
     let native_control = path == "/web-control";
-    let identity_boundary = identity.boundary(h, req.method(), &app.host, peer);
-    let denied = if launch || native_control {
+    let mut changes = identity.remote.subscribe();
+    let mut device = None;
+    let denied = if managed {
+        let scope = identity.remote.boundary(h, req.method(), peer.map(|p| p.ip()));
+        if launch || native_control || path == "/auth" || remote_control || scope.is_err() {
+            Some(("request-forbidden", "Unexpected host, origin or proxy"))
+        } else if h.get("sec-fetch-site").is_some_and(|v| v == "cross-site")
+            && !cross_site_document_navigation
+        {
+            Some(("fetch_site_denied", "Cross-site access denied"))
+        } else if !public && !local_access {
+            match identity.remote_access(h, peer) {
+                Ok(access) => { device = Some(access); None }
+                Err("device-required") => Some(("pairing-required", "Pair this device from Deck on your computer")),
+                Err("request-forbidden") => Some(("request-forbidden", "Unexpected host, origin or proxy")),
+                Err(code) => {
+                    let response = remote_http::error(code);
+                    if !storage_request { record_problem(&app, &response); }
+                    return response;
+                }
+            }
+        } else { None }
+    } else if remote_control {
+        if !remote_http::can_manage(&app, &identity, h, req.method(), peer) {
+            Some(("remote-control-required", if migration_control { "Open Deck on this computer to manage migration" } else { "Open Deck on this computer to manage remote access" }))
+        } else if h.get("sec-fetch-site").is_some_and(|v| v == "cross-site")
+            && !cross_site_document_navigation
+        {
+            Some(("fetch_site_denied", "Cross-site access denied"))
+        } else { None }
+    } else if launch || native_control {
         if host != Some(app.host.as_str()) || origin.is_some_and(|o|o!=format!("http://{}",app.host)) || h.keys().any(|k|k=="forwarded"||k.as_str().starts_with("x-forwarded-")||k.as_str().contains("funnel")) {
             Some(("host_denied", "Native launcher requires the local host"))
         } else { None }
@@ -730,63 +784,96 @@ pub(crate) async fn boundary(State(app): State<App>, req: Request, next: Next) -
         Some(("host_denied", "Unexpected host address"))
     } else if (req.method()!=axum::http::Method::GET&&origin.is_none())||origin.is_some_and(|o|reqwest::Url::parse(o).ok().map(|u|u.origin().ascii_serialization())!=Some(o.to_string())||o.split_once("://").map(|(_,h)|h)!=host) {
         Some(("origin_denied", "Unexpected browser origin"))
-    } else if !identity_boundary {
+    } else if !identity.boundary(h, req.method(), &app.host, peer) {
         Some(("request-forbidden", "Unexpected host, origin or proxy"))
-    } else if h.get("sec-fetch-site").is_some_and(|v|v=="cross-site") {
+    } else if h.get("sec-fetch-site").is_some_and(|v|v=="cross-site") && !cross_site_document_navigation {
         Some(("fetch_site_denied", "Cross-site access denied"))
-    } else if !public && !local_access && !(if original_cookie {original_auth} else {cookie}) {
-        Some(("session_required", recovery.as_str()))
+    } else if !public && !local_access {
+        if crate::web_identity::cookie(h).is_some() {
+            device = identity.access(h, peer).ok();
+            device.is_none().then_some(("session_required", recovery.as_str()))
+        } else {
+            (!cookie).then_some(("session_required", recovery.as_str()))
+        }
     } else { None };
     if let Some((code, message)) = denied {
-        let response = problem(StatusCode::FORBIDDEN, code, message);
-        record_problem(&app, &response);
+        let response = remote_http::no_store(problem(StatusCode::FORBIDDEN, code, message));
+        if !storage_request { record_problem(&app, &response); }
         return response;
     }
     let _restart_admission = if !public && req.method() != axum::http::Method::GET && path != "/api/application/restart" {
         let guard = app.restart.admission.read().await;
         if app.restart.pending() {
-            return problem(StatusCode::CONFLICT, "shutting_down", "Deck is restarting.");
+            return remote_http::no_store(problem(StatusCode::CONFLICT, "shutting_down", "Deck is restarting."));
         }
         Some(guard)
     } else { None };
     // Dropping an in-flight handler cancels its owned work through existing drop
-    // guards. Never keep a cached original grant after source replacement/revoke.
-    let headers = req.headers().clone();
-    let authority = original_auth.then(||crate::web_identity::RequestAuthority::new(identity.clone(),headers.clone(),peer));
-    let mut response = if original_auth && !public && !local_access {
-        let run = crate::web_identity::request_scope(authority.clone(), next.run(req));
+    // guards. Watch notifications wake idle phone streams, while polling keeps
+    // expiry and changes to the Deck 2 device store authoritative.
+    let authority = device.map(|d| crate::web_identity::RequestAuthority::new(identity, req.headers().clone(), peer, d));
+    let mut response = if let Some(authority) = &authority {
+        let run = crate::web_identity::request_scope(Some(authority.clone()), next.run(req));
         tokio::pin!(run);
         let mut timer = tokio::time::interval(std::time::Duration::from_millis(100));
-        loop { tokio::select! {
-            result = &mut run => {
-                if !authority.as_ref().is_some_and(|a|a.accepted()) && !identity.authorized(&headers, peer) {return problem(StatusCode::FORBIDDEN,"device-required","Device access ended");}
-                break result;
-            },
-            _ = timer.tick() => {if !authority.as_ref().is_some_and(|a|a.accepted()) && !identity.authorized(&headers, peer) {return problem(StatusCode::FORBIDDEN,"device-required","Device access ended");}}
-        }}
-    } else {next.run(req).await};
-    if original_auth && !public && !local_access && !authority.as_ref().is_some_and(|a|a.accepted()) {
+        loop {
+            let result = tokio::select! {
+                result = &mut run => Some(result),
+                _ = timer.tick() => None,
+                _ = changes.changed() => None,
+            };
+            if !authority.accepted() && !authority.current() {
+                return remote_http::no_store(problem(StatusCode::FORBIDDEN, "device-required", "Device access ended"));
+            }
+            if let Some(response) = result {
+                break response;
+            }
+        }
+    } else {
+        next.run(req).await
+    };
+    if let Some(authority) = authority.filter(|a| !a.accepted()) {
         use futures_util::StreamExt;
         let (parts, body) = response.into_parts();
-        let stream = futures_util::stream::try_unfold((body.into_data_stream(), identity, headers, peer), move |(mut body, identity, headers, peer)| async move {
-            let mut timer = tokio::time::interval(std::time::Duration::from_millis(if workspace_stream { 5000 } else { 100 }));
-            loop {
-                if !identity.authorized(&headers,peer) {return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied,"Device access ended"));}
-                tokio::select! {
-                    chunk = body.next() => return match chunk {
-                        Some(Ok(bytes)) => if identity.authorized(&headers,peer) {Ok(Some((bytes,(body,identity,headers,peer))))} else {Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied,"Device access ended"))},
-                        Some(Err(_)) => Err(std::io::Error::other("Response stream ended")),
-                        None => Ok(None),
-                    },
-                    _ = timer.tick() => {}
+        let stream = futures_util::stream::try_unfold(
+            (body.into_data_stream(), authority, changes),
+            move |(mut body, authority, mut changes)| async move {
+                let mut timer = tokio::time::interval(std::time::Duration::from_millis(if workspace_stream { 5000 } else { 100 }));
+                let ended = || std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Device access ended");
+                loop {
+                    if !authority.current() {
+                        return Err(ended());
+                    }
+                    tokio::select! {
+                        chunk = body.next() => return match chunk {
+                            Some(Ok(bytes)) if authority.current() => Ok(Some((bytes, (body, authority, changes)))),
+                            Some(Ok(_)) => Err(ended()),
+                            Some(Err(_)) => Err(std::io::Error::other("Response stream ended")),
+                            None => Ok(None),
+                        },
+                        _ = timer.tick() => {},
+                        _ = changes.changed() => {},
+                    }
                 }
-            }
-        });
-        response = Response::from_parts(parts,Body::from_stream(stream));
+            },
+        );
+        response = Response::from_parts(parts, Body::from_stream(stream));
     }
-    record_problem(&app, &response);
+    if remote_contract && response.status().is_client_error() && response.extensions().get::<Diagnostic>().is_none() {
+        let status = response.status();
+        let allow = response.headers().get(header::ALLOW).cloned();
+        response = if migration_control {
+            problem(status, "migration-invalid", "Unsupported migration request")
+        } else {
+            problem(status, "remote-invalid", "Unsupported remote access request")
+        };
+        if let Some(allow) = allow {
+            response.headers_mut().insert(header::ALLOW, allow);
+        }
+    }
+    if !storage_request { record_problem(&app, &response); }
     let h = response.headers_mut();
-    if !public || !path_is_immutable_asset {
+    if managed || !public || !path_is_immutable_asset {
         h.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
     } else {
         h.entry(header::CACHE_CONTROL).or_insert("no-store".parse().unwrap());
@@ -831,6 +918,15 @@ async fn auth(
     let peer = peer.map(|p| p.0.0);
     if identity.remembered(&headers, peer) {
         app.expire_browser_session(response.headers_mut());
+        if identity.remembered_paired(&headers, peer)
+            && let Some(host) = crate::remote_access::direct_local(
+                &headers, &axum::http::Method::POST, &app.host, peer.map(|p| p.ip()),
+            )
+            && let Some(token) = crate::remote_access::unique_cookie(&headers, crate::web_identity::PAIRED_COOKIE)
+        {
+            let grant = identity.remote.issue_management(host, token);
+            response.headers_mut().append(header::SET_COOKIE, grant.parse().unwrap());
+        }
     } else {
         // Keep the legacy session cookie for a valid, single-use launcher.
         response.headers_mut().insert(
@@ -950,6 +1046,11 @@ pub(crate) fn project_workspace(app: &App) -> Result<serde_json::Value, Response
         .iter()
         .filter_map(|session| {
             let runner = &session.contract.as_ref()?.members.get("lead")?.runner_id;
+            if session.imported_history.is_some()
+                && let Err(error)=crate::projects::validate(&session.project)
+            {
+                return Some((session.id.clone(),Some(error)));
+            }
             let root = &session.project.root;
             let reason = availability_by_runner
                 .entry((runner, root))
@@ -1276,7 +1377,6 @@ async fn submit(
     let mut trace = crate::latency::Trace::new("submit");
     let owner=trace.transient(&app.store).session_project(&command.session);
     let app=match owner {Ok(p)=>App{inner:app.inner.clone(),project:p.root},Err(e)=>return problem(StatusCode::CONFLICT,"session",e)};
-    let scheduler_config = trace.transient(&app.web_identity).identity.scheduler_config();
     let mut active = trace.lock(&app.active, crate::latency::Lock::Active);
     let history = trace.lock(&app.history, crate::latency::Lock::History);
     let mut store = trace.lock(&app.store, crate::latency::Lock::Store);
@@ -1287,8 +1387,7 @@ async fn submit(
     };
     if !existing && app.shutdown_requested.load(Ordering::SeqCst) {return problem(StatusCode::CONFLICT,"shutting_down","Host is shutting down; new input was not accepted");}
     let capacity = app.live_roots(&active, &store, &command.session).and_then(|live| {
-        let raw=scheduler_config?;
-        let cap=crate::session_scheduler::lead_limit(&store.configuration()?, &raw)?;
+        let cap = store.lead_limit()?;
         store.root_available(&command.mode, &command.session, &live, cap)
     });
     // A normal canonical send is a durable next turn, never live steering.
@@ -2417,11 +2516,16 @@ async fn asset(req: Request) -> Response {
 }
 pub fn router(app: App) -> Router {
     crate::cbm_automatic::resume(&app);
+    crate::migration::http::resume(&app);
     Router::new()
         .merge(crate::runner_management::routes())
         .merge(crate::ordinary::routes())
         .merge(crate::history::routes())
         .merge(crate::web_push::routes())
+        .merge(crate::remote_access::http::routes())
+        .merge(crate::migration::http::routes())
+        .merge(crate::storage::routes())
+        .route("/_deck2/remote-probe/{id}", get(crate::remote_access::http::probe))
         .merge(crate::session_contract::routes())
         .route("/api/local-access", post(crate::web_identity::local_access))
         .route("/api/browser-device", get(crate::web_identity::browser_device_status).post(crate::web_identity::change_browser_device).layer(DefaultBodyLimit::max(1024)))

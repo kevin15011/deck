@@ -150,6 +150,16 @@ impl Store {
             .map_err(|_| "Cannot preserve previous project binding")?;
         tx.execute("INSERT OR IGNORE INTO previous_project_bindings VALUES(?1,?2)", params![current.id, serde_json::to_string(&old).unwrap()])
             .map_err(|_| "Cannot preserve previous project binding")?;
+        if old.identity.is_none() {
+            // Explicit folder selection reconnects imported chats recorded while
+            // the path was missing. Sessions from actual replaced folders stay fenced.
+            tx.execute("UPDATE sessions SET body=json_set(body,'$.project',json(?2))
+                WHERE json_extract(body,'$.project.id')=?1
+                  AND json_type(body,'$.project.identity')='null'
+                  AND json_type(body,'$.imported_history')='object'",
+                params![current.id,serde_json::to_string(&current).unwrap()])
+                .map_err(|_|"Cannot reconnect imported conversations")?;
+        }
         tx.execute("UPDATE projects SET body=?2,trusted=?3 WHERE id=?1", params![current.id, serde_json::to_string(&current).unwrap(), grant_trust])
             .map_err(|_| "Cannot register replacement folder")?;
         tx.execute("INSERT INTO configurations VALUES(?1,?2)", params![config.revision, serde_json::to_string(&config).unwrap()])
@@ -177,26 +187,9 @@ impl Store {
             }
             return Ok(old);
         }
-        let mut c = self.configuration()?;
-        c.project = root.into();
-        c.cbm = None;
-        c.team_enabled = true;
-        c.investigator = None;
-        c.revision = self.next_configuration_revision()?;
-        let tx = self
-            .conn
-            .transaction()
-            .map_err(|_| "Cannot register project")?;
-        tx.execute(
-            "INSERT INTO projects VALUES(?1,?2,?3)",
-            params![p.id, serde_json::to_string(&p).unwrap(), grant_trust],
-        )
-        .map_err(|_| "Cannot register project")?;
-        tx.execute(
-            "INSERT INTO configurations VALUES(?1,?2)",
-            params![c.revision, serde_json::to_string(&c).unwrap()],
-        )
-        .map_err(|_| "Cannot register project configuration")?;
+        let configuration = self.configuration()?;
+        let tx = self.conn.transaction().map_err(|_| "Cannot register project")?;
+        insert_project(&tx,&p,grant_trust,configuration)?;
         tx.commit()
             .map_err(|_| "Cannot commit project registration")?;
         Ok(p)
@@ -220,6 +213,28 @@ impl Store {
             .map_err(|_| "Project trust unavailable".into())
     }
 }
+pub(crate) fn insert_project(
+    db: &Connection,
+    project: &ProjectBinding,
+    trusted: bool,
+    mut configuration: crate::configuration::Configuration,
+) -> Result<(),String> {
+    configuration.project=project.root.clone();
+    configuration.cbm=None;
+    configuration.team_enabled=true;
+    configuration.investigator=None;
+    configuration.revision=db.query_row(
+        "SELECT COALESCE(MAX(revision),0)+1 FROM configurations",[],|row|row.get(0),
+    ).map_err(|_|"Configuration revision unavailable")?;
+    db.execute("INSERT INTO projects VALUES(?1,?2,?3)",
+        params![project.id,serde_json::to_string(project).unwrap(),trusted],
+    ).map_err(|_|"Cannot register project")?;
+    db.execute("INSERT INTO configurations VALUES(?1,?2)",
+        params![configuration.revision,serde_json::to_string(&configuration).unwrap()],
+    ).map_err(|_|"Cannot register project configuration")?;
+    Ok(())
+}
+
 pub(crate) fn inspect(conn: &Connection) -> Result<(), String> {
     let read = |id: &str| -> Result<ProjectBinding, String> {
         let b: String = conn

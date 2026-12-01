@@ -80,7 +80,7 @@ export function useInstallDeck(){
 
 export function InstallSettings({install}:{install:ReturnType<typeof useInstallDeck>}){
  const {installed,pending,status,showHelp,activate}=install;
- return <div className="settings-card"><div className="settings-row"><div>
+ return <div className="settings-card" data-setting-id="install-deck"><div className="settings-row"><div>
   <h3>Install Deck</h3>
   <p>Open Deck as an app on this device.</p>
   <div role="status">
@@ -89,5 +89,5 @@ export function InstallSettings({install}:{install:ReturnType<typeof useInstallD
     {showHelp&&<p>{installationHelp()}</p>}
    </>}
   </div>
- </div><button type="button" className="quiet" disabled={installed||pending} onClick={activate}>{installed?'Installed':'Install'}</button></div></div>;
+ </div><button type="button" className="quiet settings-primary" disabled={installed||pending} onClick={activate}>{installed?'Installed':'Install'}</button></div></div>;
 }

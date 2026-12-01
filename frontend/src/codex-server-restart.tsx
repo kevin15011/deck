@@ -47,6 +47,6 @@ export function CodexServerRestart({connected,onRestart,projectId}:{connected:bo
   }catch(error){setMessage(error instanceof Error?error.message:String(error));}
   finally{setPending(false);}
  }
- return <div><button type="button" className="quiet" disabled={!connected||pending} onClick={()=>void restart()}>{pending?'Restarting Codex server…':'Restart Codex server'}</button>
+ return <div data-setting-id="restart-codex-server"><button type="button" className="quiet" disabled={!connected||pending} onClick={()=>void restart()}>{pending?'Restarting Codex server…':'Restart Codex server'}</button>
  {message&&<p role="status">{message}</p>}</div>;
 }

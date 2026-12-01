@@ -107,7 +107,7 @@ pub(super) fn key(
     ];
     for parent in Path::new(&app.project).ancestors() {
         paths.push(parent.join(".codex/config.toml"));
-        paths.push(parent.join(".deck/config.json"));
+        paths.push(parent.join(crate::session_codebase::PROJECT_INTENT));
     }
     let mut inputs = format!(
         "{:?}|{}|{}|{:?}|{:?}",
@@ -170,13 +170,13 @@ pub(super) fn process_key(app: &App, common: &str) -> Result<String, String> {
         inputs.push_str(&crate::tasks::digest(crate::session_roles::read(&config, 1024 * 1024)?.as_bytes()));
     }
     for parent in Path::new(&app.project).ancestors() {
-        for path in [parent.join(".codex/config.toml"), parent.join(".deck/config.json")] {
+        for path in [parent.join(".codex/config.toml"), parent.join(crate::session_codebase::PROJECT_INTENT)] {
             if path == home.join("config.toml") { continue; }
             if !path.try_exists().map_err(|_| "Cannot verify project override")? { continue; }
             let bytes = std::fs::read(&path).map_err(|_| "Cannot read project override")?;
             // This exact Deck-owned switch is thread-local and qualified. All
             // other project/native overrides conservatively isolate a group.
-            let qualified = if path.ends_with(".deck/config.json") {
+            let qualified = if path.ends_with(crate::session_codebase::PROJECT_INTENT) {
                 serde_json::from_slice::<Value>(&bytes).ok().is_some_and(|v| {
                     let Some(root) = v.as_object() else { return false; };
                     if root.is_empty() { return true; }
@@ -1400,8 +1400,8 @@ mod tests {
         let (dir, app) = fixture();
         let first = turn(&app, "reuse-first").await;
         assert_eq!(first.phase, Phase::Completed, "{}", first.detail);
-        std::fs::create_dir(dir.path().join(".deck")).unwrap();
-        std::fs::write(dir.path().join(".deck/config.json"), "{}").unwrap();
+        std::fs::create_dir(dir.path().join(".deck2")).unwrap();
+        std::fs::write(dir.path().join(crate::session_codebase::PROJECT_INTENT), "{}").unwrap();
         let second = turn(&app, "reuse-config-changed").await;
         assert_eq!(second.phase, Phase::Completed, "{}", second.detail);
         assert_ne!(first.native_pid, second.native_pid);

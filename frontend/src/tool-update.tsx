@@ -1,7 +1,7 @@
 import React from 'react';
 export type ToolUpdate={state:'not_installed'|'check_failed'}|{state:'up_to_date'|'available';latest:string};
 export function ToolUpdateButton({update,blocked,onClick}:{update:ToolUpdate;blocked:boolean;onClick:()=>void}){
- return <button type="button" className="quiet" disabled={blocked||update.state!=='available'} onClick={onClick}>{update.state==='available'?`Update to ${update.latest}`:update.state==='up_to_date'?'Up to date':"Couldn't check for updates"}</button>;
+ return <button type="button" className={update.state==='available'?'quiet settings-primary':'quiet settings-update-status'} disabled={blocked||update.state!=='available'} onClick={onClick}>{update.state==='available'?`Update to ${update.latest}`:update.state==='up_to_date'?'Up to date':"Couldn't check for updates"}</button>;
 }
 export function validToolUpdate(v:unknown):v is ToolUpdate{
  if(typeof v!=='object'||v===null)return false;

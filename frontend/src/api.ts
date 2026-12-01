@@ -33,7 +33,7 @@ export interface Receipt {
 export interface MemberAssignment {runnerId:string;modelId:string;thinking?:string}
 export interface SessionContract {version:number;revision:number;members:Record<string,MemberAssignment>;approvals:string;generation:number;leadTask:string}
 export interface ProjectBinding {id:string;root:string;identity:string|null}
-export interface Session {project?:ProjectBinding;original?:{fingerprint:string;task:string;attempt:number;thread:string;model:string};contract?:SessionContract;id:string;title:string;native:{thread:string;mode:Mode}|null}
+export interface Session {imported_history?:{hidden:boolean;lifecycle:string;order:number|null};project?:ProjectBinding;original?:{fingerprint:string;task:string;attempt:number;thread:string;model:string};contract?:SessionContract;id:string;title:string;native:{thread:string;mode:Mode}|null}
 export interface Workspace {decision_revisions?:Record<string,number>;steerable_queued?:string[];process_active?:boolean;session_availability?:Record<string,string|null>;project_availability?:Record<string,string|null>;project_team_availability?:Record<string,string|null>;initial_project?:string;projects?:ProjectBinding[];project_trust?:Record<string,boolean>;host_id:string;sessions:Session[];queue_paused:boolean;steering_unavailable:string;trusted:boolean; api:number; session:string; project:string; runner:string; availability:string|null; receipts:Receipt[];tasks:Task[];team_availability:string|null}
 export function sessionStorageScope(workspace:Workspace,session:Session){
  return `host.${workspace.host_id}.project.${encodeURIComponent(session.project?.root??workspace.project)}.session.${session.id}`;

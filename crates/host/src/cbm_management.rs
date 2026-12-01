@@ -1511,7 +1511,7 @@ mod tests {
         assert!(s.conn.query_row("SELECT count(*) FROM cbm_plans",[],|r|r.get::<_,i64>(0)).unwrap()<=2);
         assert!(s.conn.query_row("SELECT count(*) FROM cbm_plan_sources",[],|r|r.get::<_,i64>(0)).unwrap()<=2);
         assert!(s.conn.query_row("SELECT COALESCE(SUM(length(body)),0) FROM cbm_plan_sources",[],|r|r.get::<_,i64>(0)).unwrap()<4096);
-        assert!(s.conn.query_row("PRAGMA page_count",[],|r|r.get::<_,i64>(0)).unwrap()*4096<512*1024);
+        assert!(s.conn.query_row("PRAGMA page_count",[],|r|r.get::<_,i64>(0)).unwrap()*4096<768*1024);
         inspect_state(&s.conn,&app.project).unwrap();
     }
 

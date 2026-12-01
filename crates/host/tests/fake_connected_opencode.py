@@ -8,6 +8,15 @@ def stage(name):
  with (root/'fixture-stages').open('a') as f:f.write(json.dumps({'time':time.monotonic(),'pid':os.getpid(),'stage':name})+'\n')
 stage('start '+repr(sys.argv[1:]))
 if '--version' in sys.argv: print('1.19.1');sys.exit()
+if original := os.environ.get('DECK2_TEST_EXPECT_ISOLATED_PROFILE'):
+ config_home=pathlib.Path(os.environ['XDG_CONFIG_HOME'])
+ assert config_home != pathlib.Path(original)
+ assert 'OPENCODE_CONFIG' not in os.environ
+ profile=json.loads((config_home/'opencode/opencode.json').read_text())
+ assert profile['mcp']['personal']['command']==['/usr/bin/true']
+ assert 'deck' not in profile['mcp']
+ assert not profile['plugin']
+ assert 'deck-lead' not in profile['agent']
 if sys.argv[1:]==['models','--verbose']:
  for provider,variants in [('a',['deep','fast/native']),('b',['slow'])]:
   print(provider+'/model/revision'); print(json.dumps({'providerID':provider,'variants':{v:{} for v in variants}}))

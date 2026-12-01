@@ -1443,19 +1443,13 @@ pub async fn version(binary: &Path) -> Result<(), String> {
     qualify_version(binary).await.map(|_| ())
 }
 pub(crate) async fn command_probe(binary: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    command_probe_at(binary,args,None).await
-}
-pub(crate) async fn command_probe_at(binary: &Path, args: &[&str], context: Option<(&str,bool)>) -> Result<Vec<u8>, String> {
     let mut cmd = Command::new(binary);
     cmd.args(args).env_remove("CODEX_REMOTE");
-    if let Some((project, trusted)) = context {
-        cmd.current_dir(project);
-        if !trusted {
-            cmd.env("OPENCODE_DISABLE_PROJECT_CONFIG", "true")
-                .env("OPENCODE_DISABLE_EXTERNAL_SKILLS", "true");
-        }
-    }
-    probe(cmd, context.is_some(), ProbeExit::Success, args == ["--version"], PROBE_TIMEOUT)
+    read_command_probe(cmd, false, args == ["--version"]).await
+}
+
+pub(crate) async fn read_command_probe(cmd: Command, owns_descendants: bool, version: bool) -> Result<Vec<u8>, String> {
+    probe(cmd, owns_descendants, ProbeExit::Success, version, PROBE_TIMEOUT)
         .await
         .map(|(_, output)| output)
 }
@@ -2280,12 +2274,16 @@ async fn run_once(
                 .and_then(|r| r.configuration)
                 .and_then(|s| s.runner)
                 .and_then(|b| b.model);
-            let admitted_policy = receipt
-                .configuration
-                .as_ref()
-                .and_then(|s| s.runner.as_ref())
-                .and_then(|b| b.model.clone());
-            if previous_model != admitted_policy {
+            let imported_model = if previous_model.is_none() && session.imported_history.is_some() {
+                s.imported_native_model(&receipt.session,&context.thread)?
+            } else { None };
+            let admitted_policy = receipt.configuration.as_ref()
+                .and_then(|s|s.runner.as_ref()).and_then(|b|b.model.as_ref());
+            let model_matches = match imported_model {
+                Some(model) => receipt.requested_model.as_ref()==Some(&model),
+                None => previous_model.as_ref()==admitted_policy,
+            };
+            if !model_matches {
                 return Err("Context model policy differs; choose Start new execution".into());
             }
             Some(context.thread)
@@ -2523,7 +2521,11 @@ async fn run_once(
         .unwrap()
         .outcome_prompt(&current)?
         .unwrap_or(current.prompt);
-    if connected && resume.is_none() {
+    let imported = app.store.lock().unwrap().session_by_id(&receipt.session)?.imported_history.is_some();
+    if connected && resume.is_none() && imported {
+        let store=app.store.lock().map_err(|_|"State lock failed")?;
+        prompt=crate::native_recap::prompt(&store,&receipt,"Codex","opening imported history",prompt)?;
+    } else if connected && resume.is_none() {
         let original_history = {
             let history=app.history.lock().map_err(|_|"Original history unavailable")?;
             let store=app.store.lock().map_err(|_|"State lock failed")?;
@@ -5261,6 +5263,11 @@ mod capability_tests {
         // a trusted project's launch must survive native read-only attestation.
         let tool_home=dir.path().join("tools-home");let helper=crate::external_tools::Tool::CodebaseMemory.executable(&tool_home);
         std::fs::create_dir_all(helper.parent().unwrap()).unwrap();std::fs::write(&helper,"fixture external executable").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         n.external_tools=Some((crate::external_tools::Settings{codebase_memory:true,rtk:false,context7:false},true,tool_home));
         n.prepare_member(dir.path().to_str().unwrap(),None).await.unwrap();
         assert!(n.readonly_mcp_permitted(&json!({"serverName":"deck-codebase-memory","toolName":"search_graph"})));

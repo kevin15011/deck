@@ -41,16 +41,39 @@ async fn ordinary_catalog_execution_and_restart_with_codex_absent() {
         )
         .unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let shims = d.path().join("shims");
+        let native = d.path().join("config/opencode");
+        std::fs::create_dir(&shims).unwrap();
+        std::fs::create_dir_all(native.join("deck")).unwrap();
+        std::fs::write(native.join("deck/manifest.json"), b"malformed legacy metadata").unwrap();
+        let legacy_config = d.path().join("config/deck");
+        std::fs::create_dir(&legacy_config).unwrap();
+        std::fs::write(legacy_config.join("opencode.json"), "malformed legacy override").unwrap();
+        let legacy = native.join("opencode.json");
+        let profile = json!({"mcp":{
+            "deck":{"type":"local","command":["deck","broken"]},
+            "personal":{"type":"local","command":["/usr/bin/true"]}
+        },"plugin":["file:///missing/deck/plugins/deck-model-variants.js"],
+            "agent":{"deck-lead":{"prompt":"{file:prompts/deck-team/deck-lead.md}"}}
+        });
+        std::fs::write(&legacy, profile.to_string()).unwrap();
+        let shim = shims.join("opencode");
+        std::fs::write(&shim, "#!/bin/sh\nexec deck runner-launch opencode \"$@\"\n").unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let search = std::env::join_paths([shims, d.path().into()].into_iter()
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()))).unwrap();
         let result = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", name, "--nocapture", "--test-threads=1"])
             .env("DECK2_OPENCODE_COMPOSED_CHILD", d.path())
-            .env("DECK2_OPENCODE", &binary)
+            .env_remove("DECK2_OPENCODE")
+            .env("PATH", search)
+            .env("DECK2_TEST_EXPECT_ISOLATED_PROFILE", d.path().join("config"))
             .env("HOME", d.path())
             .env("CODEX_HOME", d.path().join("codex-home"))
             .env("XDG_CONFIG_HOME", d.path().join("config"))
             .env("XDG_DATA_HOME", d.path().join("data"))
-            .env_remove("OPENCODE_CONFIG_DIR")
-            .env_remove("OPENCODE_CONFIG")
+            .env("OPENCODE_CONFIG_DIR", &legacy_config)
+            .env("OPENCODE_CONFIG", legacy_config.join("opencode.json"))
             .env_remove("OPENCODE_CONFIG_CONTENT")
             .env_remove("OPENCODE_DB")
             .output()
@@ -61,6 +84,7 @@ async fn ordinary_catalog_execution_and_restart_with_codex_absent() {
             String::from_utf8_lossy(&result.stdout),
             String::from_utf8_lossy(&result.stderr)
         );
+        assert_eq!(std::fs::read_to_string(legacy).unwrap(), profile.to_string());
         preserve_witness(d.path(), "mixed-and-restart");
         return;
     }

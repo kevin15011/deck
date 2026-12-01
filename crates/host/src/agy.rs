@@ -675,7 +675,10 @@ pub(crate) async fn lead(
             tools,
         };
         let session = thread.as_deref().ok_or(Error::Protocol)?;
-        let Some(prompt) = turn.confirm_context(session, provenance, trusted, reset)? else {
+        let imported = resume.is_none() && app.store.lock().map_err(|_|"State lock failed")?
+            .session_by_id(&root.session)?.imported_history.is_some();
+        let recap_reason = reset.or(imported.then_some("opening imported history"));
+        let Some(prompt) = turn.confirm_context(session, provenance, trusted, recap_reason)? else {
             return Ok(None);
         };
         if reset.is_none()

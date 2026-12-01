@@ -4,46 +4,263 @@ use super::*;
 use crate::tasks::digest;
 use deck2_shared::{AdmissionSnapshot, NativeBinding, NativeRunner, RunnerBinding};
 use std::{
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
 pub fn executable() -> Result<PathBuf, String> {
+    use crate::external_tools::{native_executable, runner_on_path};
     let name = std::env::var_os("DECK2_OPENCODE").unwrap_or_else(|| "opencode".into());
-    let path = PathBuf::from(&name);
-    let path = if path.is_absolute() {
-        path
+    let path = Path::new(&name);
+    let selected = if path.is_absolute() {
+        native_executable(path)
     } else {
-        std::env::var_os("PATH")
-            .and_then(|p| {
-                std::env::split_paths(&p)
-                    .map(|p| p.join(&name))
-                    .find(|p| p.is_file())
-            })
-            .ok_or("OpenCode executable unavailable")?
+        runner_on_path(&name).and_then(|p| native_executable(&p)).or_else(|| {
+            if name != "opencode" { return None; }
+            let home = std::env::var_os("HOME")?;
+            native_executable(&PathBuf::from(home).join(".opencode/bin/opencode"))
+        })
     };
-    let path = path
-        .canonicalize()
-        .map_err(|_| "OpenCode executable unavailable")?;
-    let m = path
-        .metadata()
-        .map_err(|_| "OpenCode executable unavailable")?;
-    if !m.is_file() || m.len() > 512 * 1024 * 1024 || m.permissions().mode() & 0o111 == 0 {
-        return Err("Invalid OpenCode executable".into());
-    }
-    Ok(path)
+    selected.filter(|path| path.metadata().is_ok_and(|m| m.len() <= 512 * 1024 * 1024))
+        .ok_or_else(|| "OpenCode executable unavailable".into())
 }
-pub fn root() -> Result<PathBuf, String> {
+
+fn config_override(key: &str) -> Option<PathBuf> {
+    std::env::var_os(key).map(PathBuf::from).filter(|p| {
+        !crate::external_tools::deck1_path(p)
+            && !p.canonicalize().is_ok_and(|p| crate::external_tools::deck1_path(&p))
+    })
+}
+
+fn global_config() -> Result<PathBuf, String> {
     let home = std::env::var_os("HOME").ok_or("Native home unavailable")?;
-    Ok(std::env::var_os("OPENCODE_CONFIG_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            std::env::var_os("XDG_CONFIG_HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(home).join(".config"))
-                .join("opencode")
-        }))
+    Ok(config_override("XDG_CONFIG_HOME")
+        .unwrap_or_else(|| PathBuf::from(home).join(".config")).join("opencode"))
 }
+
+pub fn root() -> Result<PathBuf, String> {
+    config_override("OPENCODE_CONFIG_DIR").map_or_else(global_config, Ok)
+}
+
+fn legacy_plugin(name: &str) -> bool {
+    crate::external_tools::deck1_reference(name)
+        || name.rsplit('/').next().is_some_and(|file| {
+            file == "deck-model-variants" || file.starts_with("deck-model-variants.")
+                || file.starts_with("deck-model-variants@")
+        })
+}
+
+fn legacy_path(path: &Path) -> bool {
+    crate::external_tools::deck1_path(path)
+        || path.ends_with("prompts/deck-team")
+        || path.file_name().and_then(|s| s.to_str()).is_some_and(legacy_plugin)
+}
+
+pub(super) fn remove_legacy_registrations(config: &mut Value) -> bool {
+    let mut changed = false;
+    if let Some(plugins) = config.get_mut("plugin").and_then(Value::as_array_mut) {
+        let before = plugins.len();
+        plugins.retain(|plugin| {
+            let name = plugin.as_str().or_else(|| plugin.get(0).and_then(Value::as_str));
+            !name.is_some_and(legacy_plugin)
+        });
+        changed |= plugins.len() != before;
+    }
+    if let Some(servers) = config.get_mut("mcp").and_then(Value::as_object_mut) {
+        let before = servers.len();
+        servers.retain(|name, server| {
+            name != "deck" && !name.ends_with("-deck") && !server["command"].as_array().is_some_and(|args| {
+                args.iter().filter_map(Value::as_str).any(crate::external_tools::deck1_reference)
+            })
+        });
+        changed |= servers.len() != before;
+    }
+    if let Some(agents) = config.get_mut("agent").and_then(Value::as_object_mut) {
+        let before = agents.len();
+        agents.retain(|_, entry| {
+            !entry["prompt"].as_str().is_some_and(|prompt| {
+                prompt.starts_with("{file:") && prompt.contains("prompts/deck-team/")
+            })
+        });
+        changed |= agents.len() != before;
+    }
+    changed
+}
+
+fn rebase_file_references(value: &mut Value, base: &Path) {
+    match value {
+        Value::String(text) => {
+            let mut rest = text.as_str();
+            let mut rebased = String::new();
+            while let Some((prefix, suffix)) = rest.split_once("{file:") {
+                let Some((path, next)) = suffix.split_once('}') else { break };
+                rebased.push_str(prefix);
+                rebased.push_str("{file:");
+                if Path::new(path).is_relative() && !path.starts_with('~') {
+                    rebased.push_str(&base.join(path).to_string_lossy());
+                } else {
+                    rebased.push_str(path);
+                }
+                rebased.push('}');
+                rest = next;
+            }
+            rebased.push_str(rest);
+            *text = rebased;
+        }
+        Value::Array(items) => items.iter_mut().for_each(|value| rebase_file_references(value, base)),
+        Value::Object(fields) => fields.values_mut().for_each(|value| rebase_file_references(value, base)),
+        _ => {}
+    }
+}
+
+// Native OpenCode merges plugin registrations additively. A later config
+// override cannot remove those entries, so project a filtered profile when
+// legacy contributions are present, before the child initializes.
+pub(super) fn isolate_legacy_profile(
+    command: &mut tokio::process::Command,
+    runtime: &Path,
+    project: &Path,
+    trusted: bool,
+) -> Result<(), String> {
+    use std::io::ErrorKind;
+    let global = global_config()?;
+    let root = root()?;
+    let explicit = config_override("OPENCODE_CONFIG");
+    for key in ["OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR"] {
+        if std::env::var_os(key).is_some() && config_override(key).is_none() {
+            command.env_remove(key);
+        }
+    }
+    if std::env::var_os("XDG_CONFIG_HOME").is_some() && config_override("XDG_CONFIG_HOME").is_none() {
+        command.env_remove("XDG_CONFIG_HOME");
+    }
+    let home = PathBuf::from(std::env::var_os("HOME").ok_or("Native home unavailable")?);
+    let mut profile_dirs = vec![global.clone(), home.join(".opencode")];
+    if !profile_dirs.contains(&root) { profile_dirs.push(root.clone()); }
+
+    let load = |file: &Path| -> Result<Option<(Value, bool)>, String> {
+        if legacy_path(file) { return Ok(None); }
+        let file = if file.is_absolute() { file.to_path_buf() } else { project.join(file) };
+        match file.symlink_metadata() {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err("Native configuration unavailable".into()),
+            Ok(_) => {}
+        }
+        let mut value = jsonc(&crate::session_roles::read(&file, 1024 * 1024)?)?;
+        let legacy = remove_legacy_registrations(&mut value);
+        let base = file.parent().ok_or("Native configuration directory unavailable")?;
+        rebase_file_references(&mut value, base);
+        if let Some(plugins) = value.get_mut("plugin").and_then(Value::as_array_mut) {
+            for plugin in plugins {
+                let spec = match plugin {
+                    Value::Array(parts) => match parts.first_mut() {
+                        Some(spec) => spec,
+                        None => continue,
+                    },
+                    _ => plugin,
+                };
+                if let Some(relative) = spec.as_str().filter(|p| p.starts_with("./") || p.starts_with("../")) {
+                    *spec = json!(reqwest::Url::from_file_path(base.join(relative))
+                        .map_err(|_| "Native plugin path unavailable")?.as_str());
+                }
+            }
+        }
+        Ok(Some((value, legacy)))
+    };
+
+    let mut files = ["config.json", "opencode.json", "opencode.jsonc"].map(|name| global.join(name)).to_vec();
+    if let Some(explicit) = explicit { files.push(explicit); }
+    for dir in profile_dirs.iter().filter(|dir| **dir != global) {
+        files.extend(["opencode.json", "opencode.jsonc"].map(|name| dir.join(name)));
+    }
+    let mut projected = json!({});
+    let mut legacy = false;
+    let mut apply = |file: &Path| -> Result<(), String> {
+        if let Some((mut value, found)) = load(file)? {
+            legacy |= found;
+            let mut plugins = projected["plugin"].as_array().cloned().unwrap_or_default();
+            if let Some(extra) = value.as_object_mut().and_then(|o| o.remove("plugin")).and_then(|v| v.as_array().cloned()) {
+                plugins.extend(extra);
+                projected["plugin"] = json!(plugins);
+            }
+            merge(&mut projected, value);
+        }
+        Ok(())
+    };
+    for file in &files { apply(file)?; }
+
+    let mut project_dirs = Vec::new();
+    if trusted && !std::env::var("OPENCODE_DISABLE_PROJECT_CONFIG")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        // Scope to the current worktree, in the same order as OpenCode.
+        for dir in project.ancestors() {
+            project_dirs.push(dir.to_path_buf());
+            if dir.join(".git").exists() { break; }
+        }
+    }
+    let mut project_files = Vec::new();
+    for dir in project_dirs.iter().rev() {
+        project_files.extend(["opencode.json", "opencode.jsonc"].map(|name| dir.join(name)));
+        project_files.extend(["opencode.json", "opencode.jsonc"].map(|name| dir.join(".opencode").join(name)));
+    }
+    let mut project_legacy = false;
+    for file in &project_files {
+        project_legacy |= load(file)?.is_some_and(|(_, found)| found);
+    }
+    for dir in &project_dirs {
+        for component in ["plugin", "plugins"] {
+            let dir = dir.join(".opencode").join(component);
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.take(4096) {
+                    let path = entry.map_err(|_| "Native plugin unavailable")?.path();
+                    project_legacy |= legacy_path(&path)
+                        || path.read_link().is_ok_and(|target| legacy_path(&target));
+                }
+            }
+        }
+    }
+    if project_legacy {
+        for file in &project_files { apply(file)?; }
+        command.env("OPENCODE_DISABLE_PROJECT_CONFIG", "true");
+        profile_dirs.extend(project_dirs.into_iter().map(|dir| dir.join(".opencode")));
+    }
+    let mut plugins = projected["plugin"].as_array().cloned().unwrap_or_default();
+    let mut count = 0;
+    for dir in profile_dirs {
+        for name in ["plugin", "plugins"] {
+            let path = dir.join(name);
+            let entries = match std::fs::read_dir(&path) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(_) => return Err("Native plugin directory unavailable".into()),
+            };
+            for entry in entries {
+                count += 1;
+                if count > 4096 { return Err("Native plugin inspection limit".into()); }
+                let path = entry.map_err(|_| "Native plugin unavailable")?.path();
+                if legacy_path(&path) || path.canonicalize().is_ok_and(|p| legacy_path(&p)) {
+                    legacy = true;
+                } else if matches!(path.extension().and_then(|e| e.to_str()), Some("ts" | "js")) {
+                    let url = reqwest::Url::from_file_path(path).map_err(|_| "Native plugin path unavailable")?;
+                    plugins.push(json!(url.as_str()));
+                }
+            }
+        }
+    }
+    if !(legacy || project_legacy) { return Ok(()); }
+    if !plugins.is_empty() { projected["plugin"] = json!(plugins); }
+    let config_home = runtime.join("config");
+    let isolated = config_home.join("opencode");
+    std::fs::create_dir_all(&isolated).map_err(|_| "Cannot initialize isolated OpenCode configuration")?;
+    std::fs::write(isolated.join("opencode.json"), projected.to_string()).map_err(|_| "Cannot write isolated OpenCode configuration")?;
+    command.env("XDG_CONFIG_HOME", config_home)
+        .env("OPENCODE_CONFIG_DIR", &isolated)
+        .env("OPENCODE_TEST_HOME", runtime)
+        .env_remove("OPENCODE_CONFIG");
+    Ok(())
+}
+
 pub fn storage() -> Result<String, String> {
     let home = std::env::var_os("HOME").ok_or("Native home unavailable")?;
     let path = std::env::var_os("OPENCODE_DB")
@@ -85,6 +302,11 @@ pub fn storage() -> Result<String, String> {
 /// JSONC lexical normalization, preserving strings and rejecting unterminated
 /// comments/strings. serde performs structural validation.
 pub fn jsonc(raw: &str) -> Result<Value, String> {
+    let out = jsonc_bytes(raw, false)?;
+    serde_json::from_slice(&out).map_err(|_| "Native JSONC configuration invalid".into())
+}
+
+pub(crate) fn jsonc_bytes(raw: &str, keep_trailing: bool) -> Result<Vec<u8>, String> {
     let b = raw.as_bytes();
     let mut out = b.to_vec();
     let mut i = 0;
@@ -139,6 +361,7 @@ pub fn jsonc(raw: &str) -> Result<Value, String> {
     if string {
         return Err("Unterminated native config string".into());
     }
+    if keep_trailing { return Ok(out); }
     let mut i = 0;
     let mut string = false;
     while i < out.len() {
@@ -163,7 +386,7 @@ pub fn jsonc(raw: &str) -> Result<Value, String> {
         }
         i += 1;
     }
-    serde_json::from_slice(&out).map_err(|_| "Native JSONC configuration invalid".into())
+    Ok(out)
 }
 pub fn merge(base: &mut Value, next: Value) {
     if let (Some(a), Some(b)) = (base.as_object_mut(), next.as_object()) {
@@ -188,6 +411,7 @@ pub fn configuration(project: &str, trusted: bool) -> Result<String, String> {
         total: &mut usize,
         depth: u8,
     ) -> Result<(), String> {
+        if legacy_path(path) { return Ok(()); }
         if depth > 24 || files.len() > 4096 || *total > 16 * 1024 * 1024 {
             return Err("Native source inspection limit".into());
         }
@@ -200,6 +424,7 @@ pub fn configuration(project: &str, trusted: bool) -> Result<String, String> {
             Err(_) => return Err("Native source unavailable".into()),
         };
         if m.is_symlink() {
+            if path.read_link().is_ok_and(|target| legacy_path(&target)) { return Ok(()); }
             return Err("Native configuration symlink cannot be attested".into());
         }
         if m.is_dir() {
@@ -214,15 +439,6 @@ pub fn configuration(project: &str, trusted: bool) -> Result<String, String> {
             }
         } else {
             let text = crate::session_roles::read(path, 1024 * 1024)?;
-            if matches!(
-                path.file_name().and_then(|s| s.to_str()),
-                Some("config.json" | "opencode.json" | "opencode.jsonc")
-            ) && jsonc(&text)?["mcp"]
-                .as_object()
-                .is_some_and(|m| m.contains_key("deck"))
-            {
-                return Err("Native Deck MCP configuration conflict".into());
-            }
             *total += text.len();
             files.insert(path.to_string_lossy().into_owned(), digest(text.as_bytes()));
         }
@@ -231,7 +447,7 @@ pub fn configuration(project: &str, trusted: bool) -> Result<String, String> {
     let root = root()?;
     if !trusted {
         for name in ["OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR"] {
-            if let Some(path) = std::env::var_os(name) {
+            if let Some(path) = config_override(name) {
                 let path = PathBuf::from(path);
                 let path = if path.is_absolute() {
                     path
@@ -248,7 +464,8 @@ pub fn configuration(project: &str, trusted: bool) -> Result<String, String> {
             }
         }
     }
-    for dir in [root.clone(), PathBuf::from("/etc/opencode")] {
+    let home = PathBuf::from(std::env::var_os("HOME").ok_or("Native home unavailable")?);
+    for dir in [root.clone(), global_config()?, home.join(".opencode"), PathBuf::from("/etc/opencode")] {
         for name in [
             "config.json",
             "opencode.json",
@@ -261,15 +478,15 @@ pub fn configuration(project: &str, trusted: bool) -> Result<String, String> {
             "mode",
             "skills",
             "prompts",
-            "deck",
             "package.json",
             "bun.lock",
         ] {
             capture(&dir.join(name), &mut files, &mut total, 0)?;
         }
     }
-    if let Some(p) = std::env::var_os("OPENCODE_CONFIG") {
-        capture(Path::new(&p), &mut files, &mut total, 0)?;
+    if let Some(p) = config_override("OPENCODE_CONFIG") {
+        let p = if p.is_absolute() { p } else { Path::new(project).join(p) };
+        capture(&p, &mut files, &mut total, 0)?;
     }
     if trusted {
         let mut p = Some(Path::new(project));
@@ -288,8 +505,7 @@ pub fn configuration(project: &str, trusted: bool) -> Result<String, String> {
                         "mode",
                         "skills",
                         "prompts",
-                        "deck",
-                    ] {
+                                ] {
                         capture(&path.join(item), &mut files, &mut total, 0)?;
                     }
                 } else {
@@ -357,9 +573,22 @@ pub async fn inventory(project: &str, trusted: bool) -> Result<Vec<Model>, Strin
     if String::from_utf8_lossy(&version).trim() != "1.19.1" {
         return Err("Unsupported ordinary OpenCode version".into());
     }
-    let out =
-        crate::native::command_probe_at(&path, &["models", "--verbose"], Some((project, trusted)))
-            .await?;
+    let runtime = tempfile::Builder::new().prefix("d2oc-inventory-").tempdir_in("/tmp")
+        .map_err(|_| "OpenCode discovery runtime unavailable")?;
+    let mut command = tokio::process::Command::new(path);
+    command.args(["models", "--verbose"]).current_dir(project).env_remove("CODEX_REMOTE");
+    if !trusted {
+        command.env("OPENCODE_DISABLE_PROJECT_CONFIG", "true")
+            .env("OPENCODE_DISABLE_EXTERNAL_SKILLS", "true");
+    }
+    if let Ok(raw) = std::env::var("OPENCODE_CONFIG_CONTENT") {
+        let mut config = jsonc(&raw)?;
+        if remove_legacy_registrations(&mut config) {
+            command.env("OPENCODE_CONFIG_CONTENT", config.to_string());
+        }
+    }
+    isolate_legacy_profile(&mut command, runtime.path(), Path::new(project), trusted)?;
+    let out = crate::native::read_command_probe(command, true, false).await?;
     role.verify()?;
     if configuration(project, trusted)? != before {
         return Err("OpenCode configuration changed during discovery".into());
