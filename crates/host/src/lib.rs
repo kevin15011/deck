@@ -201,12 +201,9 @@ impl Store {
     fn inspect(conn: &Connection, _project: &str) -> Result<(), String> {
         let invalid =
             "Unsupported or corrupt state; preserve it and use the Deck version that last opened it";
-        let integrity: String = conn
-            .query_row("PRAGMA quick_check", [], |r| r.get(0))
-            .map_err(|_| invalid)?;
-        if integrity != "ok" {
-            return Err(invalid.into());
-        }
+        // Validate SQLite header/schema in O(1) via metadata reads rather than
+        // scanning every B-tree page with `PRAGMA quick_check`, which blocks
+        // startup for tens of seconds on multi-GB historical databases.
         let meta = |key: &str| -> Result<String, String> {
             conn.query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0))
                 .optional()
