@@ -40,6 +40,8 @@ const MODEL: &str = "dictation/models/ggml-large-v3-turbo-q5_0.bin";
 
 #[derive(Clone)]
 pub(super) struct Environment {
+    pub home: PathBuf,
+    pub pi: PathBuf,
     pub sources: Sources,
     pub destination: PathBuf,
     pub runners: runners::Locations,
@@ -72,6 +74,8 @@ impl Environment {
                 .join("deck")
         };
         Ok(Self {
+            home: home.clone(),
+            pi: crate::standalone_skills::pi_directory(&home),
             sources: Sources {
                 state: legacy("XDG_STATE_HOME", ".local/state"),
                 config: Some(config.join("deck")),
@@ -164,6 +168,7 @@ pub(super) struct Preview {
     pub summary: Summary,
     pub runners: Vec<runners::Candidate>,
     pub runner_edits: Vec<runners::Edit>,
+    pub design_removals: Vec<crate::standalone_skills::DesignRemoval>,
     pub directories: BTreeMap<PathBuf, Stamp>,
     pub deletions: Vec<Deletion>,
     pub reclaimable_bytes: u64,
@@ -769,11 +774,26 @@ pub(super) fn scan(env: &Environment, mut protected: Vec<PathBuf>) -> Result<Pre
     runner_protected.extend([env.destination.clone(), env.managed.clone()]);
     let (runners, runner_issues) = runners::scan(&env.runners, &roots, &runner_protected);
     blockers.extend(runner_issues);
+    let mut opencode = env.runners.opencode_dirs.clone();
+    opencode.push(env.home.join(".config/opencode"));
+    let legacy_skill_roots = crate::standalone_skills::legacy_roots(
+        &env.home,
+        &env.runners.codex,
+        &env.runners.claude,
+        &opencode,
+        &env.pi,
+    )
+    .into_iter()
+    .map(|(_, root)| root)
+    .collect::<Vec<_>>();
+    runner_protected.extend(roots.iter().cloned());
+    let design_removals =
+        crate::standalone_skills::design_candidates(&legacy_skill_roots, &runner_protected)?;
     let runner_edits: Vec<_> = runners
         .iter()
         .flat_map(|candidate| candidate.edits().cloned())
         .collect();
-    detected |= !runner_edits.is_empty();
+    detected |= !runner_edits.is_empty() || !design_removals.is_empty();
 
     protected.extend([env.destination.clone(), env.managed.clone()]);
     protected.extend(env.runners.protected().map(Path::to_path_buf));
@@ -856,6 +876,7 @@ pub(super) fn scan(env: &Environment, mut protected: Vec<PathBuf>) -> Result<Pre
             &summary,
             &inventory.seen,
             &runner_edits,
+            &design_removals,
             &deletions,
             &retained,
             &warnings,
@@ -875,6 +896,7 @@ pub(super) fn scan(env: &Environment, mut protected: Vec<PathBuf>) -> Result<Pre
         summary,
         runners,
         runner_edits,
+        design_removals,
         deletions,
         directories: inventory.dirs,
         reclaimable_bytes,

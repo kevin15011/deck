@@ -4,6 +4,7 @@ import React,{useEffect,useRef,useState} from 'react';
 import {API,hostRequest as request,type ProjectBinding,type Workspace} from './api';
 import {useDisclosureMotion} from './view-motion';
 import {CodebaseMemory,settingsError} from './cbm';
+import {StandaloneSkills} from './standalone-skills';
 
 export function ConfigurationView({w,connected,project,onChanged}:{w:Workspace;connected:boolean;project:ProjectBinding;onChanged:()=>Promise<void>}){
  const trusted=w.project_trust?.[project.id]??(project.root===w.project&&w.trusted);
@@ -79,7 +80,7 @@ export function RtkSettings({w,connected,projectId}:{w:Workspace;connected:boole
   finally{if(generation.current===turn)setBusy(undefined);}
  }
  const rows:Tool[]=data??(['codebase-memory','rtk','context7'] as ToolId[]).map(id=>({id,enabled:false,installed:false,version:null,update:{state:'not_installed'} as ToolUpdate}));
- return <div className="configuration-content simple-project-settings"><div className="settings-card">
+ return <><div className="configuration-content simple-project-settings"><div className="settings-card">
  {rows.map(t=>{
   const toolRow=<div className="settings-row settings-tool-row" data-setting-id={t.id}><div><div className="settings-tool-heading"><h3 id={t.id==='rtk'?'rtk-settings-heading':undefined}>{names[t.id]}</h3><span className="settings-badge" role="status">{busy?.startsWith(t.id+':')&&!busy.startsWith('rtk:runner:')?(busy.endsWith(':enable')?'Saving…':busy.endsWith(':install')?'Installing…':busy.endsWith(':check_updates')?'Checking for updates…':'Updating…'):!connected?'Waiting for connection':!data?'Checking…':t.installed?`Installed · ${t.version}`:'Not installed'}</span></div><p>{descriptions[t.id]}</p></div><div className="settings-row-actions">{t.installed?<><ToolUpdateButton update={t.update} blocked={!connected||!data||!!busy} onClick={()=>{if(!busy)void change(t,'update');}}/><button type="button" className="quiet" disabled={!connected||!data||!!busy} aria-label={`${t.update.state==='check_failed'?'Retry update check':'Check for updates'} for ${names[t.id]}`} onClick={()=>void change(t,'check_updates')}>{t.update.state==='check_failed'?'Retry':'Check for updates'}</button></>:<button type="button" className="quiet settings-primary" disabled={!connected||!data||!!busy} onClick={()=>void change(t,'install')}>Install</button>}<button type="button" className="quiet settings-switch" role="switch" aria-label={names[t.id]} aria-checked={t.enabled} disabled={!connected||!data} aria-disabled={!connected||!!busy||!data} onClick={()=>{if(!busy)void change(t,'enable');}}>{t.enabled?'On':'Off'}</button></div></div>;
   if(t.id!=='rtk')return <React.Fragment key={t.id}>{toolRow}</React.Fragment>;
@@ -116,7 +117,8 @@ export function RtkSettings({w,connected,projectId}:{w:Workspace;connected:boole
    {(['codex','claude','agy'] as const).map(runner=><ContextModeSettings key={w.host_id+':'+projectId+':'+runner} runner={runner} projectId={projectId} connected={connected} blocked={!!busy} onBusy={setBusy}/>)}
   </section>
  </section>
- </div><div ref={alert} hidden={!error} inert={!error}>{error&&<p className="error" role="alert">{error}</p>}</div></div>;
+ </div><div ref={alert} hidden={!error} inert={!error}>{error&&<p className="error" role="alert">{error}</p>}</div></div>
+ <StandaloneSkills key={w.host_id} hostId={w.host_id} connected={connected}/></>;
 }
 
 const contextModePath='/api/tools/context-mode';

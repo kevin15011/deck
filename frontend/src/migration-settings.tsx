@@ -20,6 +20,7 @@ type MigrationPreview = {
   devices: number;
  };
  runnerEdits: RunnerEdit[];
+ frontendDesignSkillsToRemove?: string[];
  deletionCount: number;
  retainedCount: number;
  reclaimableBytes: number;
@@ -37,6 +38,7 @@ type MigrationJob = {
   runnerEditsApplied: RunnerEdit[];
   runnerEditIdsSkipped: string[];
   skippedUnreadableSessions?: string[];
+  frontendDesignSkillsRemoved?: string[];
   reclaimedBytes: number;
   retained: RetainedPath[];
  };
@@ -143,10 +145,11 @@ function RunnerOptions({edits, skipped, disabled, onChange}: {
 
 function Completion({job}: {job: MigrationJob}) {
  const [showDetails, setShowDetails] = useState(false);
- const {imported, runnerEditsApplied, reclaimedBytes, retained, skippedUnreadableSessions = []} = job.report;
+ const {imported, runnerEditsApplied, reclaimedBytes, retained, frontendDesignSkillsRemoved = [], skippedUnreadableSessions = []} = job.report;
  const hasDetails = runnerEditsApplied.length > 0 || skippedUnreadableSessions.length > 0 || retained.length > 0;
  return <div className="migration-section">
   <p><strong>{storage(reclaimedBytes)}</strong> reclaimed</p>
+  <FrontendDesignPaths paths={frontendDesignSkillsRemoved} label="Deck 1 frontend design skills removed"/>
   <div>
    <h4>Imported items</h4>
    <dl className="migration-counts migration-imports">{Object.entries(imported).map(([kind, count]) =>
@@ -179,6 +182,14 @@ function Completion({job}: {job: MigrationJob}) {
    <RetainedPaths paths={retained}/>
   </>}
  </div>;
+}
+
+function FrontendDesignPaths({paths, label}: {paths: string[]; label: string}) {
+ if (paths.length === 0) return null;
+ return <details>
+  <summary>{label} ({paths.length})</summary>
+  <ul>{paths.map(path => <li key={path}><code className="settings-path">{path}</code></li>)}</ul>
+ </details>;
 }
 
 function ImportSummary({summary}: {summary: MigrationPreview['summary']}) {
@@ -383,6 +394,7 @@ export function MigrationSettings() {
   }}>
    <p><strong>{storage(preview.reclaimableBytes)}</strong> estimated reclaimable storage</p>
    <ImportSummary summary={preview.summary}/>
+   <FrontendDesignPaths paths={preview.frontendDesignSkillsToRemove ?? []} label="Deck 1 frontend design skills to remove"/>
    {preview.blockers.length > 0 && <div className="migration-warning" role="alert">
     <h4>Resolve before migrating</h4><ul>{preview.blockers.map(item => <li key={item}>{item}</li>)}</ul>
    </div>}

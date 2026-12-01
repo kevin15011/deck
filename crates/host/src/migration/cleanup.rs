@@ -43,6 +43,8 @@ pub(super) struct Report {
     pub runner_edit_ids_skipped: BTreeSet<String>,
     #[serde(default)]
     pub skipped_unreadable_sessions: BTreeSet<String>,
+    #[serde(default)]
+    pub frontend_design_skills_removed: Vec<PathBuf>,
     pub reclaimed_bytes: u64,
     pub retained: Vec<Retained>,
 }
@@ -70,6 +72,10 @@ struct Plan {
     runner_locations: Option<runners::Locations>,
     directories: BTreeMap<PathBuf, Stamp>,
     runner_records: Vec<runners::Record>,
+    #[serde(default)]
+    design_removals: Vec<crate::standalone_skills::DesignRemoval>,
+    #[serde(default)]
+    design_removal_attempted: BTreeSet<PathBuf>,
     import_id: Option<String>,
     #[serde(default)]
     skip_unreadable_sessions: bool,
@@ -342,6 +348,8 @@ pub(super) fn admit(
         runner_locations: Some(env.runners.clone()),
         directories: preview.directories.clone(),
         runner_records: vec![],
+        design_removals: preview.design_removals.clone(),
+        design_removal_attempted: BTreeSet::new(),
         import_id: None,
         skip_unreadable_sessions: request.skip_unreadable_sessions,
         unreadable_session_ids: preview
@@ -768,7 +776,7 @@ fn finish_cleanup(store: &mut Store, run: &mut Run) -> Result<(), String> {
         .ok_or("Missing verified import")?;
     journal::require_verified(store, import_id, run.plan.acknowledged_skips()?)?;
     let items = pending(store, &run.id)?;
-    let (protected, references) = if items.is_empty() {
+    let (protected, references) = if items.is_empty() && run.plan.design_removals.is_empty() {
         (Vec::new(), BTreeSet::new())
     } else {
         let locations = run.plan.runner_locations.as_ref()
@@ -777,7 +785,14 @@ fn finish_cleanup(store: &mut Store, run: &mut Run) -> Result<(), String> {
             return Err("Deck 1 appears to be running; reclamation paused".into());
         }
         let protected = preview::protected_from_store(store)?;
-        let references = runners::references(locations, &run.plan.legacy_roots)
+        let mut reference_roots = run.plan.legacy_roots.clone();
+        reference_roots.extend(
+            run.plan
+                .design_removals
+                .iter()
+                .map(|item| item.path.clone()),
+        );
+        let references = runners::references(locations, &reference_roots)
             .map_err(|error| format!("Could not check runner references: {error}"))?;
         (protected, references)
     };
@@ -805,6 +820,36 @@ fn finish_cleanup(store: &mut Store, run: &mut Run) -> Result<(), String> {
             "UPDATE migration_reclamation SET status=?3,bytes=?4,issue=?5 WHERE run=?1 AND path=?2",
             params![run.id, path, status, bytes, issue],
         ).map_err(sql)?;
+    }
+    for candidate in &run.plan.design_removals {
+        if preview::active(&run.plan.state) {
+            return Err("Deck 1 appears to be running; skill cleanup paused".into());
+        }
+        let path = &candidate.path;
+        if run.report.frontend_design_skills_removed.contains(path)
+            || run.report.retained.iter().any(|entry| &entry.path == path)
+        {
+            continue;
+        }
+        let blocked = protected
+            .iter()
+            .chain(references.iter())
+            .any(|protected| path.starts_with(protected) || protected.starts_with(path));
+        let result = if blocked {
+            Err("Protected project or runner configuration reference".into())
+        } else {
+            let attempted = !run.plan.design_removal_attempted.insert(path.clone());
+            run.persist(&store.conn)?;
+            crate::standalone_skills::remove_design(candidate, &run.id, attempted)
+        };
+        match result {
+            Ok(()) => run.report.frontend_design_skills_removed.push(path.clone()),
+            Err(reason) => run.report.retained.push(Retained {
+                path: path.clone(),
+                reason,
+            }),
+        }
+        run.persist(&store.conn)?;
     }
     runners::prune_backups(&run.plan.runner_records, &run.backup())?;
     run.issue = None;

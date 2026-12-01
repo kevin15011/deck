@@ -94,6 +94,8 @@ impl Fixture {
     fn environment(&self) -> preview::Environment {
         let base = self._temp.path().join("runner-homes");
         preview::Environment {
+            home: base.clone(),
+            pi: base.join(".pi/agent"),
             sources: self.sources.clone(),
             destination: self.destination.clone(),
             managed: self.sources.artifact_store.clone().unwrap(),
@@ -1978,4 +1980,42 @@ fn live_preview_is_read_only() {
             .parse::<usize>()
             .unwrap()
     );
+}
+
+// Confirmed migration removes only the design payload identified at preview.
+#[test]
+fn migration_removes_deck1_frontend_design_skills_and_reports_paths() {
+    let fixture = Fixture::new();
+    let env = fixture.environment();
+    let shared = env.home.join(".agents/skills");
+    let codex = &env.runners.codex;
+    let known = ["frontend-design", "deck-frontend-design", "baseline-ui", "better-ui"]
+        .map(|id| shared.join(id));
+    let mut hashes = serde_json::Map::new();
+    for skill in &known {
+        let path = skill.join("SKILL.md");
+        let id = skill.file_name().unwrap().to_str().unwrap();
+        let body = format!("Legacy Deck 1 package for {id}");
+        fs::create_dir_all(skill).unwrap();
+        fs::write(path, &body).unwrap();
+        hashes.insert(format!(".agents/skills/{id}/SKILL.md"), json!(crate::tasks::digest(body.as_bytes())));
+    }
+    let receipt = json!({"version": 1, "runnerId": "codex", "root": codex, "files": hashes});
+    fs::create_dir_all(codex.join("deck")).unwrap();
+    fs::write(codex.join("deck/manifest.json"), receipt.to_string()).unwrap();
+    let edited = known[3].join("custom-notes.md");
+    fs::write(&edited, "User notes").unwrap();
+    let mut store = fixture.open();
+    let preview = fixture.scan(&store);
+    assert_eq!(preview.design_removals.len(), 3);
+    let work = fixture.admit(&mut store, &preview.revision);
+    cleanup::execute(&mut store, work).unwrap();
+    let result = cleanup::status(&store).unwrap().unwrap();
+    assert_eq!(result.stage, "completed");
+    assert_eq!(result.report.frontend_design_skills_removed.len(), 3);
+    for path in &known[..3] {
+        assert!(result.report.frontend_design_skills_removed.contains(path));
+        assert!(!path.exists());
+    }
+    assert_eq!(fs::read_to_string(&edited).unwrap(), "User notes");
 }

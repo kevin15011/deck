@@ -224,3 +224,97 @@ export function sessionContract(v:unknown):SessionContract|undefined {
  for(const [id,a] of Object.entries(v.members)){if(!['lead','investigate','architect','apply-fast','apply-deep','quality','setup'].includes(id)||!object(a)||typeof a.runnerId!=='string'||!a.runnerId||a.runnerId.length>64||typeof a.modelId!=='string'||!a.modelId||(a.thinking!==undefined&&typeof a.thinking!=='string'))throw Error('Invalid member assignment');}
  return v as unknown as SessionContract;
 }
+
+const skillDestinationIds = ['shared', 'claude', 'agy'] as const;
+const skillInstallationStates = ['available', 'installed_by_deck', 'installed_by_deck1', 'external', 'modified', 'conflict'] as const;
+const skillOperationOutcomes = ['installed', 'removed', 'skipped', 'preserved', 'error'] as const;
+export type SkillDestinationId = typeof skillDestinationIds[number];
+export type SkillInstallationState = typeof skillInstallationStates[number];
+export type SkillOperationOutcome = typeof skillOperationOutcomes[number];
+export type SkillOperationAction = 'install' | 'uninstall';
+export interface SkillDestination {
+ id: SkillDestinationId;
+ label: string;
+ path: string;
+ affectedRunners: string[];
+}
+export interface SkillObservation {
+ destinationId: SkillDestinationId;
+ path: string;
+ state: SkillInstallationState;
+}
+export interface StandaloneSkill {
+ id: string;
+ name: string;
+ description: string;
+ category: string;
+ destinations: SkillDestinationId[];
+ observations: SkillObservation[];
+}
+export interface SkillCatalog {
+ catalogRevision: string;
+ skills: StandaloneSkill[];
+ destinations: SkillDestination[];
+}
+export interface SkillOperationRequest {
+ action: SkillOperationAction;
+ skillIds: string[] | 'all';
+ destinationIds?: SkillDestinationId[] | null;
+ expectedCatalogRevision: string;
+ idempotencyKey: string;
+}
+export interface SkillOperationItem extends SkillObservation {
+ skillId: string;
+ outcome: SkillOperationOutcome;
+ message: string | null;
+}
+export interface SkillOperation {
+ id: string;
+ action: SkillOperationAction;
+ catalogRevision: string;
+ completed: boolean;
+ results: SkillOperationItem[];
+}
+
+const skillsPath = '/api/skills';
+const strings = (value: Record<string, unknown>, ...keys: string[]) => keys.every(key => typeof value[key] === 'string');
+const skillDestinationId = (value: unknown) => skillDestinationIds.includes(value as SkillDestinationId);
+const skillObservation = (value: unknown): value is SkillObservation =>
+ object(value) && skillDestinationId(value.destinationId) && typeof value.path === 'string' &&
+ skillInstallationStates.includes(value.state as SkillInstallationState);
+
+export async function getSkillCatalog(signal?: AbortSignal): Promise<SkillCatalog> {
+ const value = await hostRequest('GET', skillsPath, undefined, signal);
+ if (!object(value) || !strings(value, 'catalogRevision') ||
+  !Array.isArray(value.destinations) || !value.destinations.every(destination => object(destination) &&
+   skillDestinationId(destination.id) && strings(destination, 'label', 'path') &&
+   Array.isArray(destination.affectedRunners) && destination.affectedRunners.every(runner => typeof runner === 'string')) ||
+  !Array.isArray(value.skills) || !value.skills.every(skill => object(skill) &&
+   strings(skill, 'id', 'name', 'description', 'category') &&
+   Array.isArray(skill.destinations) && skill.destinations.every(skillDestinationId) &&
+   Array.isArray(skill.observations) && skill.observations.every(skillObservation))) {
+  throw new Error('Invalid standalone skills catalog.');
+ }
+ return value as unknown as SkillCatalog;
+}
+
+function skillOperation(value: unknown): SkillOperation {
+ if (!object(value) || !strings(value, 'id', 'catalogRevision') ||
+  (value.action !== 'install' && value.action !== 'uninstall') || typeof value.completed !== 'boolean' ||
+  !Array.isArray(value.results) || !value.results.every(item => object(item) &&
+   strings(item, 'skillId') && skillOperationOutcomes.includes(item.outcome as SkillOperationOutcome) &&
+   (item.message === null || typeof item.message === 'string') && skillObservation(item))) {
+  throw new Error('Invalid standalone skills operation.');
+ }
+ return value as unknown as SkillOperation;
+}
+
+export async function runSkillOperation(body: SkillOperationRequest): Promise<SkillOperation> {
+ return skillOperation(await hostRequest('POST', skillsPath + '/operations', body));
+}
+
+export async function getSkillOperation(id: string, signal?: AbortSignal): Promise<SkillOperation> {
+ const operation = skillOperation(await hostRequest('GET', skillsPath + '/operations/' + encodeURIComponent(id), undefined, signal));
+ if (operation.id !== id) throw new Error('Standalone skills operation identity mismatch.');
+ return operation;
+}

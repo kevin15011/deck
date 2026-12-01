@@ -238,6 +238,26 @@ impl Directory {
         self.lock_mode(name, true)
     }
     pub fn lock_mode(&self, name: &str, exclusive: bool) -> Result<File, String> {
+        let f = self.lock_file(name)?;
+        (if exclusive {
+            f.try_lock_exclusive()
+        } else {
+            fs2::FileExt::try_lock_shared(&f)
+        })
+        .map_err(|_| "Shared artifact operation is busy; retry this same operation".to_string())?;
+        Ok(f)
+    }
+    pub fn lock_wait(&self, name: &str, exclusive: bool) -> Result<File, String> {
+        let file = self.lock_file(name)?;
+        if exclusive {
+            fs2::FileExt::lock_exclusive(&file)
+        } else {
+            fs2::FileExt::lock_shared(&file)
+        }
+        .map_err(io)?;
+        Ok(file)
+    }
+    fn lock_file(&self, name: &str) -> Result<File, String> {
         let n = cstr(name)?;
         let fd = unsafe {
             libc::openat(
@@ -256,12 +276,6 @@ impl Directory {
         }
         let f = unsafe { File::from_raw_fd(fd) };
         Self(f.try_clone().map_err(io)?).check(false)?;
-        (if exclusive {
-            f.try_lock_exclusive()
-        } else {
-            fs2::FileExt::try_lock_shared(&f)
-        })
-        .map_err(|_| "Shared artifact operation is busy; retry this same operation".to_string())?;
         Ok(f)
     }
     pub fn path(&self) -> PathBuf {

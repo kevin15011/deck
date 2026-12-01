@@ -132,6 +132,7 @@ pub(super) fn preview_summary(preview: &preview::Preview) -> serde_json::Value {
         "detected": preview.detected,
         "summary": preview.summary,
         "runnerEdits": preview.runner_edits,
+        "frontendDesignSkillsToRemove": preview.design_removals.iter().map(|item| &item.path).collect::<Vec<_>>(),
         "deletionCount": preview.deletions.len(),
         "retainedCount": preview.retained.len(),
         "reclaimableBytes": preview.reclaimable_bytes,
