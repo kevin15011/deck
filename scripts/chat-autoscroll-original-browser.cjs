@@ -1,6 +1,6 @@
 // Original/imported session: history pages above the live transcript. Disposable fixture only.
 const fs=require('fs'),path=require('path'),os=require('os'),assert=require('assert/strict'),crypto=require('crypto'),{spawn}=require('child_process'),{chromium}=require('playwright');
-const binary=path.resolve(process.argv[2]||'dist/deck2');
+const binary=path.resolve(process.argv[2]||'dist/deck');
 const root=fs.mkdtempSync(path.join(os.tmpdir(),'deck2-autoscroll-orig-')),source=path.join(root,'original'),project=path.join(root,'project'),state=path.join(root,'state'),native=path.join(root,'native');
 const sid='original-codex-session',thread='12345678-1234-1234-1234-123456789abc',member={runnerId:'codex',modelId:'gpt-6.1-sol'};
 const digest=b=>crypto.createHash('sha256').update(b).digest('hex'),pid='project-'+digest(project).slice(0,24);

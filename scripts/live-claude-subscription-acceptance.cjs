@@ -12,7 +12,7 @@ const assert = require('node:assert/strict');
 const {spawn, execFileSync} = require('node:child_process');
 const {setTimeout: wait} = require('node:timers/promises');
 
-const binary = path.resolve(process.argv[2] || path.join(os.homedir(), '.local/bin/deck2'));
+const binary = path.resolve(process.argv[2] || path.join(os.homedir(), '.local/bin/deck'));
 const wanted = process.argv.slice(3);
 const evidenceDir = process.env.DECK2_LIVE_EVIDENCE || `/tmp/deck2-live-evidence-${Date.now()}`;
 fs.mkdirSync(evidenceDir, {recursive: true, mode: 0o700});

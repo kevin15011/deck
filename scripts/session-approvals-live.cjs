@@ -2,7 +2,7 @@
 const {chromium}=require('playwright');
 const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),assert=require('node:assert/strict'),crypto=require('node:crypto'),{spawn}=require('node:child_process');
 const native=process.env.DECK2_REAL_CODEX;if(!native)throw Error('Explicit DECK2_REAL_CODEX required');
-const binary=path.resolve(process.argv[2]||'dist/deck2'),out=path.resolve(process.env.DECK2_EVIDENCE_DIR||'target/p17-evidence/live');fs.mkdirSync(out,{recursive:true});
+const binary=path.resolve(process.argv[2]||'dist/deck'),out=path.resolve(process.env.DECK2_EVIDENCE_DIR||'target/p17-evidence/live');fs.mkdirSync(out,{recursive:true});
 const root=fs.mkdtempSync(path.join(os.tmpdir(),'deck2-session-live-')),project=path.join(root,'project');fs.mkdirSync(project);fs.writeFileSync(path.join(project,'fixture.txt'),'The isolated fixture value is PINE-4831.\n');
 const nativeHome=path.join(root,'native-home');fs.mkdirSync(nativeHome,{mode:0o700});const auth=path.join(process.env.CODEX_HOME||path.join(os.homedir(),'.codex'),'auth.json');fs.copyFileSync(auth,path.join(nativeHome,'auth.json'));fs.chmodSync(path.join(nativeHome,'auth.json'),0o600);
 const host=spawn(binary,['serve','--foreground','--project',project,'--state-dir',path.join(root,'state'),'--codex',native,'--no-open'],{stdio:'ignore',env:{...process.env,CODEX_HOME:nativeHome}}),wait=ms=>new Promise(r=>setTimeout(r,ms));let browser;

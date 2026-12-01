@@ -5,7 +5,7 @@ Owned fixture only. A queued text command is never dispatched.
 import hashlib,json,pathlib,signal,sqlite3,subprocess,tempfile,time,urllib.request
 repo=pathlib.Path(__file__).resolve().parents[1];out=repo/'target/s8b/schema';out.mkdir(parents=True,exist_ok=True)
 root=pathlib.Path(tempfile.mkdtemp(prefix='s8b-schema-',dir=out));project=root/'project';project.mkdir();state=root/'state'
-old=repo/'target/review-s8a-b9bbecf5/dist/deck2';new=repo/'dist/deck2';fake=root/'codex';fake.write_bytes((repo/'crates/host/tests/fake_native.py').read_bytes());fake.chmod(0o700);(root/'mode').write_text('normal')
+old=repo/'target/review-s8a-b9bbecf5/dist/deck';new=repo/'dist/deck';fake=root/'codex';fake.write_bytes((repo/'crates/host/tests/fake_native.py').read_bytes());fake.chmod(0o700);(root/'mode').write_text('normal')
 def digest(p):return hashlib.sha256(p.read_bytes()).hexdigest()
 def rows():
  with sqlite3.connect(f'file:{state}/state.db?mode=ro',uri=True) as c:return {t:c.execute(f'SELECT * FROM {t} ORDER BY rowid').fetchall() for t, in c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")}

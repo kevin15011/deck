@@ -7,8 +7,8 @@ from pathlib import Path
 
 repo = Path(__file__).resolve().parents[1]
 p = argparse.ArgumentParser()
-p.add_argument('--binary', type=Path, default=repo / 'dist/deck2')
-p.add_argument('--old', type=Path, default=repo / 'target/review-s5b-c92e75b7/dist/deck2')
+p.add_argument('--binary', type=Path, default=repo / 'dist/deck')
+p.add_argument('--old', type=Path, default=repo / 'target/review-s5b-c92e75b7/dist/deck')
 p.add_argument('--seed', type=Path)
 p.add_argument('--output', type=Path, required=True)
 a = p.parse_args()

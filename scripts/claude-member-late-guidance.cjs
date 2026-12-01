@@ -9,7 +9,7 @@ const path = require('node:path');
 const {setTimeout: wait} = require('node:timers/promises');
 const {chromium} = require('playwright');
 
-const binary = path.resolve(process.argv[2] || 'target/debug/deck2');
+const binary = path.resolve(process.argv[2] || 'target/debug/deck');
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'deck2-late-guidance-'));
 const file = name => path.join(root, name);
 const state = file('state'), project = file('project'), primary = file('primary');

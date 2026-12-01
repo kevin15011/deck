@@ -507,5 +507,5 @@ fn lock_identity(s: &Service) -> Result<std::collections::BTreeMap<String, (u64,
 }
 
 fn packaged_binary() -> std::ffi::OsString {
-    std::env::var_os("DECK2_CBM_BINARY").unwrap_or_else(|| env!("CARGO_BIN_EXE_deck2").into())
+    std::env::var_os("DECK2_CBM_BINARY").unwrap_or_else(|| env!("CARGO_BIN_EXE_deck").into())
 }

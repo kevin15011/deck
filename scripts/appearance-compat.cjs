@@ -1,7 +1,7 @@
 // Oracle: same-origin appearance copies once, keeps Deck 2 choices, and survives reload.
 // Exercises embedded production assets, disposable browser storage and a fake native edge.
 const fs=require('fs'),path=require('path'),os=require('os'),crypto=require('crypto'),assert=require('assert/strict'),{spawn}=require('child_process'),{chromium}=require('playwright');
-const binary=path.resolve(process.argv[2]||'dist/deck2'),out=path.resolve(process.env.DECK2_EVIDENCE_DIR||'target/appearance-compat');fs.mkdirSync(out,{recursive:true});
+const binary=path.resolve(process.argv[2]||'dist/deck'),out=path.resolve(process.env.DECK2_EVIDENCE_DIR||'target/appearance-compat');fs.mkdirSync(out,{recursive:true});
 const root=fs.mkdtempSync(path.join(os.tmpdir(),'deck2-appearance-')),state=path.join(root,'state');
 for(const name of ['project','home'])fs.mkdirSync(path.join(root,name),{mode:0o700});
 const fake=path.join(root,'codex');fs.copyFileSync(path.join(__dirname,'../crates/host/tests/fake_native.py'),fake);fs.chmodSync(fake,0o700);

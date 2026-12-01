@@ -7,7 +7,7 @@ const path = require('node:path');
 const {chromium} = require('playwright');
 
 const repo = path.resolve(__dirname, '..');
-const binary = path.resolve(process.argv[2] || 'dist/deck2');
+const binary = path.resolve(process.argv[2] || 'dist/deck');
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'deck2-quota-'));
 const state = path.join(root, 'state');
 const project = path.join(root, 'project');

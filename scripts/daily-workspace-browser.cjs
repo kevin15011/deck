@@ -1,6 +1,6 @@
 // Connected default composition: packaged UI/HTTP/store/native adapter. Only native transport is synthetic.
 const {chromium}=require('playwright'),fs=require('fs'),path=require('path'),os=require('os'),assert=require('assert/strict'),crypto=require('crypto'),{spawn}=require('child_process');
-const repo=path.resolve(__dirname,'..'),binary=path.resolve(process.argv[2]||'dist/deck2'),out=path.resolve(process.env.DECK2_EVIDENCE_DIR||'target/daily52/browser');fs.mkdirSync(out,{recursive:true});
+const repo=path.resolve(__dirname,'..'),binary=path.resolve(process.argv[2]||'dist/deck'),out=path.resolve(process.env.DECK2_EVIDENCE_DIR||'target/daily52/browser');fs.mkdirSync(out,{recursive:true});
 const root=fs.mkdtempSync(path.join(os.tmpdir(),'deck2-daily-')),project=path.join(root,'project');fs.mkdirSync(project);
 let native=fs.readFileSync(path.join(repo,'crates/host/tests/fake_session_native.py'),'utf8');
 native=native.replace("root=pathlib.Path(__file__).parent","root=pathlib.Path(__file__).parent\nsys.stderr=open(root/'errors','a')");

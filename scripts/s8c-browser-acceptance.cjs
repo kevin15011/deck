@@ -2,7 +2,7 @@
 // continuity. Oracle: real synthetic Git index/worktree contents; no provider dispatch.
 const {chromium}=require('playwright');
 const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),crypto=require('node:crypto'),assert=require('node:assert/strict'),{spawn,execFileSync}=require('node:child_process');
-const repo=path.resolve(__dirname,'..'),binary=path.resolve(process.argv[2]||'dist/deck2'),out=path.resolve(process.env.DECK2_EVIDENCE_DIR||'target/s8c/browser');fs.mkdirSync(out,{recursive:true});
+const repo=path.resolve(__dirname,'..'),binary=path.resolve(process.argv[2]||'dist/deck'),out=path.resolve(process.env.DECK2_EVIDENCE_DIR||'target/s8c/browser');fs.mkdirSync(out,{recursive:true});
 const root=fs.mkdtempSync(path.join(os.tmpdir(),'deck2-s8c-')),project=path.join(root,'project');fs.mkdirSync(project);
 const env={PATH:'/usr/bin:/bin',GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null'};
 const git=(...args)=>execFileSync('/usr/bin/git',args,{cwd:project,env,stdio:'pipe'});

@@ -1,7 +1,7 @@
 // Production composition with disposable Deck1 events. Only the native process
 // and delayed network delivery are faked; history, adoption and UI are real.
 const fs=require('fs'),path=require('path'),os=require('os'),assert=require('assert/strict'),crypto=require('crypto'),{spawn,execFileSync}=require('child_process'),{chromium}=require('playwright');
-const binary=path.resolve(process.argv[2]||'dist/deck2'),out=path.resolve(process.env.DECK2_EVIDENCE_DIR||'target/original-agents'),readonly=process.env.DECK2_AGENT_READONLY==='1';fs.mkdirSync(out,{recursive:true});
+const binary=path.resolve(process.argv[2]||'dist/deck'),out=path.resolve(process.env.DECK2_EVIDENCE_DIR||'target/original-agents'),readonly=process.env.DECK2_AGENT_READONLY==='1';fs.mkdirSync(out,{recursive:true});
 const root=fs.mkdtempSync(path.join(os.tmpdir(),'deck2-agents-')),source=path.join(root,'original'),state=path.join(root,'state'),native=path.join(root,'native'),project=path.join(root,'project'),sid='original-a',thread='12345678-1234-1234-1234-123456789abc';
 let host,browser,page,base,launcher;const wait=ms=>new Promise(r=>setTimeout(r,ms)),digest=b=>crypto.createHash('sha256').update(b).digest('hex');
 function dir(p){fs.mkdirSync(p,{recursive:true,mode:0o700});}function write(p,v){dir(path.dirname(p));fs.writeFileSync(p,Buffer.isBuffer(v)||typeof v==='string'?v:JSON.stringify(v),{mode:0o600});}

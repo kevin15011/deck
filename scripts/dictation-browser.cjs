@@ -1,7 +1,7 @@
 // Packaged UI and authenticated host. Microphone is a synthetic WebAudio stream;
 // speech responses/model states are explicit HTTP edge fakes after the real-host check.
 const {chromium}=require('playwright'),fs=require('fs'),path=require('path'),os=require('os'),assert=require('assert/strict'),crypto=require('crypto'),{spawn}=require('child_process');
-const repo=path.resolve(__dirname,'..'),binary=path.resolve(process.argv[2]||'dist/deck2'),out=path.resolve(process.env.DECK2_EVIDENCE_DIR||'target/p14/browser');fs.mkdirSync(out,{recursive:true});
+const repo=path.resolve(__dirname,'..'),binary=path.resolve(process.argv[2]||'dist/deck'),out=path.resolve(process.env.DECK2_EVIDENCE_DIR||'target/p14/browser');fs.mkdirSync(out,{recursive:true});
 const root=fs.mkdtempSync(path.join(os.tmpdir(),'deck2-dictation-')),project=path.join(root,'project');fs.mkdirSync(project);
 fs.copyFileSync(path.join(repo,'crates/host/tests/fake_session_native.py'),path.join(root,'codex'));fs.chmodSync(path.join(root,'codex'),0o700);
 const host=spawn(binary,['serve','--foreground','--project',project,'--state-dir',path.join(root,'state'),'--artifact-store',path.join(root,'owned'),'--codex',path.join(root,'codex'),'--no-open'],{stdio:'ignore',env:{...process.env,CODEX_HOME:path.join(root,'native'),DECK_WHISPER_CLI:path.join(root,'missing-engine')}});

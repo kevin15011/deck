@@ -1,6 +1,6 @@
 // Original-format fixture; no original process, provider or personal data is used.
 const fs=require('fs'),path=require('path'),os=require('os'),assert=require('assert/strict'),crypto=require('crypto'),{spawn}=require('child_process');
-const binary=path.resolve(process.argv[2]||'dist/deck2'),out=path.resolve(process.env.DECK2_EVIDENCE_DIR||'target/history-compat');fs.mkdirSync(out,{recursive:true});
+const binary=path.resolve(process.argv[2]||'dist/deck'),out=path.resolve(process.env.DECK2_EVIDENCE_DIR||'target/history-compat');fs.mkdirSync(out,{recursive:true});
 const root=fs.mkdtempSync(path.join(os.tmpdir(),'deck2-history-')),source=path.join(root,'xdg/deck');let host,browser;
 const wait=ms=>new Promise(r=>setTimeout(r,ms)),digest=b=>crypto.createHash('sha256').update(b).digest('hex');
 const project=path.join(root,'project'),pid='project-'+digest(project).slice(0,24),sid='20260101T000000-history',imageId='12345678-1234-1234-1234-123456789abc';

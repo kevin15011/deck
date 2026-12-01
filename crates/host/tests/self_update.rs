@@ -1,0 +1,475 @@
+use axum::{Router, extract::State, routing::get};
+use deck2::updater::{BUILD, ReleaseManifest};
+use openssl::{pkey::PKey, sign::Signer};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+#[derive(Clone, Default)]
+struct Artifacts {
+    manifest: Vec<u8>,
+    signature: Vec<u8>,
+    binary: Vec<u8>,
+}
+
+struct Fixture {
+    host: Child,
+    _root: tempfile::TempDir,
+    state: PathBuf,
+    executable: PathBuf,
+    client: reqwest::Client,
+    origin: String,
+    cookie: String,
+    previous_inode: u64,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = self.host.kill();
+        let _ = self.host.wait();
+    }
+}
+
+impl Fixture {
+    async fn start(key: &[u8], feed: &str) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        let root = tempfile::tempdir().unwrap();
+        let executable = root.path().join("deck");
+        let state = root.path().join("s");
+        fs::copy(env!("CARGO_BIN_EXE_deck"), &executable).unwrap();
+        let previous_inode = fs::metadata(&executable).unwrap().ino();
+        let mut host = Command::new(&executable)
+            .args(["serve", "--foreground", "--no-open", "--state-dir"])
+            .arg(&state)
+            .arg("--codex")
+            .arg(root.path().join("missing-codex"))
+            .env("HOME", root.path())
+            .env("XDG_DATA_HOME", root.path())
+            .env("DECK_UPDATE_FEED_URL", feed)
+            .env(
+                "DECK_UPDATE_PUBLIC_KEY",
+                key.iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>(),
+            )
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let link = loop {
+            assert!(Instant::now() < deadline, "Deck did not start");
+            assert!(
+                host.try_wait().unwrap().is_none(),
+                "Deck exited during startup"
+            );
+            if state.join("launcher.json").exists() {
+                let open = Command::new(&executable)
+                    .args(["open", "--print-url", "--state-dir"])
+                    .arg(&state)
+                    .output()
+                    .unwrap();
+                if open.status.success() {
+                    break reqwest::Url::parse(std::str::from_utf8(&open.stdout).unwrap().trim())
+                        .unwrap();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        let origin = link.origin().ascii_serialization();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let auth = client
+            .post(format!("{origin}/auth"))
+            .header("origin", &origin)
+            .header("content-type", "text/plain")
+            .body(link.fragment().unwrap().to_owned())
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            auth.status().is_success(),
+            "private launch capability rejected"
+        );
+        let cookie = auth.headers()["set-cookie"]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .into();
+        Self {
+            host,
+            _root: root,
+            state,
+            executable,
+            client,
+            origin,
+            cookie,
+            previous_inode,
+        }
+    }
+
+    async fn request(
+        &self,
+        action: Option<&str>,
+        authenticated: bool,
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        let builder = match action {
+            Some(action) => self
+                .client
+                .post(format!("{}/api/update/{action}", self.origin))
+                .header("origin", &self.origin)
+                .json(&json!({})),
+            None => self.client.get(format!("{}/api/update", self.origin)),
+        };
+        let builder = if authenticated {
+            builder.header("cookie", &self.cookie)
+        } else {
+            builder
+        };
+        builder.send().await
+    }
+
+    async fn act(&self, action: &str) {
+        let response = self.request(Some(action), true).await.unwrap();
+        assert_eq!(
+            response.status(),
+            202,
+            "{action} failed: {}",
+            response.text().await.unwrap()
+        );
+    }
+
+    async fn wait(&self, condition: impl Fn(&Value) -> bool) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Ok(response) = self.request(None, true).await
+                && response.status().is_success()
+            {
+                let value: Value = response.json().await.unwrap();
+                if condition(&value) {
+                    return value;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Expected update state was not observed"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    async fn ordinary_restart(&self, prior_boot: &Value) {
+        let url = format!("{}/api/application/restart", self.origin);
+        let status: Value = self
+            .client
+            .get(&url)
+            .header("cookie", &self.cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let result = self
+            .client
+            .post(url)
+            .header("origin", &self.origin)
+            .header("cookie", &self.cookie)
+            .json(&json!({ "api": deck2_shared::API, "generation": status["generation"] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            result.status(),
+            202,
+            "ordinary restart: {}",
+            result.text().await.unwrap()
+        );
+        self.wait(|value| value["boot_id"] != *prior_boot).await;
+    }
+}
+
+async fn release_server() -> (String, Arc<Mutex<Artifacts>>) {
+    type FixtureState = State<Arc<Mutex<Artifacts>>>;
+    let router = Router::new()
+        .route(
+            "/manifest",
+            get(|State(a): FixtureState| async move { a.lock().unwrap().manifest.clone() }),
+        )
+        .route(
+            "/manifest.sig",
+            get(|State(a): FixtureState| async move { a.lock().unwrap().signature.clone() }),
+        )
+        .route(
+            "/deck",
+            get(|State(a): FixtureState| async move { a.lock().unwrap().binary.clone() }),
+        );
+    let a = Arc::new(Mutex::new(Artifacts::default()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let router = router.with_state(a.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (origin, a)
+}
+
+fn signed(
+    origin: &str,
+    binary: Vec<u8>,
+    build_id: &str,
+    version: &str,
+    key: &PKey<openssl::pkey::Private>,
+) -> Artifacts {
+    let manifest = serde_json::to_vec(&ReleaseManifest {
+        version: version.into(),
+        build_id: build_id.into(),
+        channel: "stable".into(),
+        target: BUILD.target.into(),
+        sha256: format!("{:x}", Sha256::digest(&binary)),
+        url: format!("{origin}/deck"),
+        min_compatible_schema: deck2::STATE_SCHEMA,
+        published_at: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    })
+    .unwrap();
+    let signature = Signer::new_without_digest(key)
+        .unwrap()
+        .sign_oneshot_to_vec(&manifest)
+        .unwrap();
+    Artifacts {
+        manifest,
+        signature,
+        binary,
+    }
+}
+
+fn candidate(build: &str, version: &str, behavior: &str) -> Vec<u8> {
+    format!(
+        r#"#!/usr/bin/python3
+import json, os, pathlib, socket, sys, uuid
+if {behavior:?} == "crash":
+    sys.exit(42)
+channel = socket.socket(fileno=0)
+wire = channel.makefile("rw")
+challenge, cookie = wire.readline().strip(), wire.readline().strip()
+state = sys.argv[sys.argv.index("--state-dir") + 1]
+identity = {build:?} if {behavior:?} != "bad readiness" else str(uuid.uuid4())
+proof = dict(challenge=challenge, build_id=identity, boot_id=str(uuid.uuid4()),
+    state_dir=state, version={version:?}, target={target:?}, schema={schema}, schema_revision=0,
+    queue_ready=True, embedded_ui=True, embedded_bridge=True)
+wire.write(json.dumps(proof) + "\n")
+wire.flush()
+commit = json.loads(wire.readline())
+assert commit == {{k: proof[k] for k in ("challenge", "build_id", "boot_id", "state_dir")}}
+assert len(cookie) == 64
+wire.write("ready\n")
+wire.flush()
+assert wire.readline() == "go\n"
+pathlib.Path(state, "candidate-committed").write_text(identity)
+"#,
+        target = BUILD.target,
+        schema = deck2::STATE_SCHEMA
+    )
+    .into_bytes()
+}
+
+fn no_backup(path: &Path) -> bool {
+    path.parent().unwrap().read_dir().unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".deck-previous-")
+    })
+}
+
+#[tokio::test]
+async fn update_download_authenticity_checksum_and_durable_later() {
+    use std::os::unix::fs::MetadataExt;
+    let (origin, artifacts) = release_server().await;
+    let key = PKey::generate_ed25519().unwrap();
+    let build = uuid::Uuid::new_v4().to_string();
+    let valid = signed(
+        &origin,
+        b"verified update fixture".to_vec(),
+        &build,
+        "2.1.0",
+        &key,
+    );
+    let mut invalid = valid.clone();
+    invalid.signature[5] ^= 1;
+    *artifacts.lock().unwrap() = invalid;
+    let deck = Fixture::start(
+        &key.raw_public_key().unwrap(),
+        &format!("{origin}/manifest"),
+    )
+    .await;
+
+    assert_eq!(deck.request(None, false).await.unwrap().status(), 403);
+    for action in ["check", "stage", "defer", "activate"] {
+        assert_eq!(
+            deck.request(Some(action), false).await.unwrap().status(),
+            403
+        );
+    }
+    let failed = deck.wait(|status| status["status"] == "failed").await;
+    assert!(failed["last_error"].as_str().unwrap().contains("signature"));
+    assert!(failed["available"].is_null());
+
+    let mut corrupt = valid.clone();
+    corrupt.binary = b"different binary".to_vec();
+    *artifacts.lock().unwrap() = corrupt;
+    deck.act("check").await;
+    deck.wait(|status| status["status"] == "available").await;
+    deck.act("stage").await;
+    let failed = deck.wait(|status| status["status"] == "failed").await;
+    assert!(failed["last_error"].as_str().unwrap().contains("checksum"));
+    assert!(failed["staged"].is_null());
+
+    *artifacts.lock().unwrap() = valid.clone();
+    deck.act("stage").await;
+    let staged = deck.wait(|status| status["status"] == "staged").await;
+    assert_eq!(staged["staged"]["build_id"], build);
+    assert_eq!(
+        fs::metadata(&deck.executable).unwrap().ino(),
+        deck.previous_inode
+    );
+    assert_eq!(
+        fs::read(deck.state.join("update").join(format!("candidate-{build}"))).unwrap(),
+        valid.binary
+    );
+    deck.act("defer").await;
+    deck.wait(|status| status["deferred"] == true).await;
+    deck.ordinary_restart(&staged["boot_id"]).await;
+    let after = deck.wait(|status| status["deferred"] == true).await;
+    assert_eq!(after["staged"]["build_id"], build);
+}
+
+#[tokio::test]
+async fn supervised_activation_refuses_busy_work_and_rolls_back_crashes_and_bad_readiness() {
+    use std::os::unix::fs::MetadataExt;
+    let (origin, artifacts) = release_server().await;
+    let key = PKey::generate_ed25519().unwrap();
+    let build = uuid::Uuid::new_v4().to_string();
+    *artifacts.lock().unwrap() = signed(
+        &origin,
+        candidate(&build, "2.1.0", "crash"),
+        &build,
+        "2.1.0",
+        &key,
+    );
+    let mut deck = Fixture::start(
+        &key.raw_public_key().unwrap(),
+        &format!("{origin}/manifest"),
+    )
+    .await;
+    deck.wait(|status| status["status"] == "available").await;
+    deck.act("stage").await;
+    let staged = deck.wait(|status| status["status"] == "staged").await;
+
+    let connection = rusqlite::Connection::open(deck.state.join("state.db")).unwrap();
+    // Exercise the durable active-work gate without dispatching a runner.
+    connection
+        .execute(
+            "INSERT INTO receipts(id,body) VALUES('fixture',?1)",
+            [json!({
+                "id":"fixture", "phase":"running", "session":"busy-session",
+            })
+            .to_string()],
+        )
+        .unwrap();
+    let blocked = deck.request(Some("activate"), true).await.unwrap();
+    assert_eq!(blocked.status(), 409);
+    let body: Value = blocked.json().await.unwrap();
+    assert_eq!(body["busy_sessions"], json!(["busy-session"]));
+    assert_eq!(
+        fs::metadata(&deck.executable).unwrap().ino(),
+        deck.previous_inode
+    );
+    connection
+        .execute("DELETE FROM receipts WHERE id='fixture'", [])
+        .unwrap();
+    drop(connection);
+
+    deck.act("activate").await;
+    let crash = deck
+        .wait(|status| status["status"] == "failed" && status["boot_id"] != staged["boot_id"])
+        .await;
+    assert_eq!(crash["build_id"], BUILD.build_id);
+    assert!(crash["recovery"].as_str().unwrap().contains("restored"));
+    assert_eq!(
+        fs::metadata(&deck.executable).unwrap().ino(),
+        deck.previous_inode
+    );
+    assert!(no_backup(&deck.executable));
+
+    let build = uuid::Uuid::new_v4().to_string();
+    *artifacts.lock().unwrap() = signed(
+        &origin,
+        candidate(&build, "2.2.0", "bad readiness"),
+        &build,
+        "2.2.0",
+        &key,
+    );
+    deck.act("check").await;
+    deck.wait(|status| status["available"]["build_id"] == build && status["status"] != "checking")
+        .await;
+    deck.act("stage").await;
+    deck.wait(|status| status["status"] == "staged" && status["staged"]["build_id"] == build)
+        .await;
+    deck.act("activate").await;
+    let bad = deck
+        .wait(|status| status["status"] == "failed" && status["boot_id"] != crash["boot_id"])
+        .await;
+    assert_eq!(bad["build_id"], BUILD.build_id);
+    assert!(
+        bad["last_error"].as_str().unwrap().contains("readiness"),
+        "{bad}"
+    );
+    assert_eq!(
+        fs::metadata(&deck.executable).unwrap().ino(),
+        deck.previous_inode
+    );
+    assert!(no_backup(&deck.executable));
+
+    let build = uuid::Uuid::new_v4().to_string();
+    let binary = candidate(&build, "2.3.0", "ready");
+    *artifacts.lock().unwrap() = signed(&origin, binary.clone(), &build, "2.3.0", &key);
+    deck.act("check").await;
+    deck.wait(|status| status["available"]["build_id"] == build && status["status"] != "checking")
+        .await;
+    deck.act("stage").await;
+    deck.wait(|status| status["status"] == "staged" && status["staged"]["build_id"] == build)
+        .await;
+    deck.act("activate").await;
+    let exit = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if let Some(exit) = deck.host.try_wait().unwrap() {
+                break exit;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(exit.success());
+    let marker = deck.state.join("candidate-committed");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !marker.exists() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(fs::read_to_string(marker).unwrap(), build);
+    assert_eq!(fs::read(&deck.executable).unwrap(), binary);
+    assert!(no_backup(&deck.executable));
+}

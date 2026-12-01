@@ -1,10 +1,45 @@
+use std::{path::PathBuf, process::Command};
+
+fn git(args: &[&str]) -> Option<String> {
+    let output = Command::new("git").args(args).output().ok()?;
+    output.status.success().then_some(())?;
+    Some(String::from_utf8(output.stdout).ok()?.trim().to_owned())
+}
+
 fn main() {
+    for path in [
+        "src",
+        "assets",
+        "../shared",
+        "Cargo.toml",
+        "../../Cargo.lock",
+    ] {
+        println!("cargo:rerun-if-changed={path}");
+    }
+    let head_ref = git(&["symbolic-ref", "-q", "HEAD"]);
+    for path in ["HEAD", "packed-refs"]
+        .into_iter()
+        .chain(head_ref.as_deref())
+    {
+        if let Some(path) =
+            git(&["rev-parse", "--git-path", path]).filter(|p| std::path::Path::new(p).is_file())
+        {
+            println!("cargo:rerun-if-changed={path}");
+        }
+    }
+    if let Some(sha) = git(&["rev-parse", "--verify", "HEAD"]) {
+        println!("cargo:rustc-env=DECK_BUILD_GIT_SHA={sha}");
+    }
+    println!("cargo:rustc-env=DECK_BUILD_ID={}", uuid::Uuid::new_v4());
+    println!(
+        "cargo:rustc-env=DECK_BUILD_TARGET={}",
+        std::env::var("TARGET").unwrap()
+    );
     let assets = std::path::Path::new("../../dist/assets");
     println!("cargo:rerun-if-changed=../../dist/assets");
     let bridge = std::path::Path::new("../../dist/claude-sdk.mjs");
     println!("cargo:rerun-if-changed={}", bridge.display());
-    let output =
-        std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("claude-sdk.mjs");
+    let output = PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("claude-sdk.mjs");
     if bridge.is_file() {
         std::fs::copy(bridge, output).expect("Cannot embed Claude SDK bridge");
     } else {

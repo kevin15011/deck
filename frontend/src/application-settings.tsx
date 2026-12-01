@@ -33,7 +33,7 @@ export function ApplicationSettings(){
     if(typeof next.generation!=='string'||typeof next.busy!=='boolean'||typeof next.available!=='boolean')throw Error('Invalid application status.');
     if(pending&&pending!==next.generation){window.location.reload();return;}
     setConnectionError('');setStatus(next);
-   }catch(e){if(live){setStatus(undefined);if(!pending)setConnectionError((e as Error).message);else if(Date.now()-started>30000)setConnectionError('Still waiting for Deck. Check the host with deck2 status.');}}
+   }catch(e){if(live){setStatus(undefined);if(!pending)setConnectionError((e as Error).message);else if(Date.now()-started>30000)setConnectionError('Still waiting for Deck. Check the host with deck status.');}}
    if(live)timer=setTimeout(refresh,pending?500:3000);
   }
   void refresh();

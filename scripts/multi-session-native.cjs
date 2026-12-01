@@ -1,6 +1,6 @@
 // Explicit opt-in real native/browser qualification in disposable Deck state.
 const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),assert=require('node:assert/strict'),crypto=require('node:crypto'),{spawn}=require('node:child_process'),{chromium}=require('playwright');
-const binary=path.resolve(process.argv[2]||'dist/deck2'),out=path.resolve(process.argv[3]||'target/multi-session-native.json');
+const binary=path.resolve(process.argv[2]||'dist/deck'),out=path.resolve(process.argv[3]||'target/multi-session-native.json');
 const native='/home/kevin15011/.codex/packages/standalone/releases/0.166.0-x86_64-unknown-linux-musl/bin/codex',model='gpt-6.1-terra',effort='medium';
 const sha=p=>crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');
 assert.equal(sha(native),'b8a11fedf24b2dfb59a70c9e52b030f9a508dcd49cd2dd0d41956f4c785156b8');

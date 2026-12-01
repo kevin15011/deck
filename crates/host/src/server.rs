@@ -112,6 +112,7 @@ pub struct Inner {
     broken: AtomicBool,
     pub(crate) activity_recording_warning: AtomicBool,
     pub restart: crate::application::Restart,
+    pub update: std::sync::OnceLock<Result<Arc<crate::updater::Update>, String>>,
     pub stop_request: tokio::sync::Notify,
     queue_retry_pending: AtomicBool,
     pub shutdown_requested: AtomicBool,
@@ -237,6 +238,7 @@ impl App {
             broken: AtomicBool::new(broken),
             activity_recording_warning: AtomicBool::new(false),
             restart: crate::application::Restart::new(),
+            update: std::sync::OnceLock::new(),
             stop_request: Default::default(),
             queue_retry_pending: AtomicBool::new(false),
             shutdown_requested: AtomicBool::new(false),
@@ -605,6 +607,7 @@ impl App {
     }
     pub fn shutdown(&self) {
         {let _admission=self.active.lock().unwrap();
+        if self.restart.pending() { return; }
         self.shutdown_requested.store(true, Ordering::SeqCst);}
         self.shutdown_native();
         {
@@ -801,7 +804,7 @@ pub(crate) async fn boundary(State(app): State<App>, req: Request, next: Next) -
         if !storage_request { record_problem(&app, &response); }
         return response;
     }
-    let _restart_admission = if !public && req.method() != axum::http::Method::GET && path != "/api/application/restart" {
+    let _restart_admission = if !public && req.method() != axum::http::Method::GET && !matches!(path, "/api/application/restart" | "/api/update/activate") {
         let guard = app.restart.admission.read().await;
         if app.restart.pending() {
             return remote_http::no_store(problem(StatusCode::CONFLICT, "shutting_down", "Deck is restarting."));
@@ -2477,6 +2480,23 @@ async fn review_replaced() -> Response {
 
 static ASSETS: include_dir::Dir =
     include_dir::include_dir!("$CARGO_MANIFEST_DIR/../../dist/assets");
+pub fn check_embedded_application() -> Result<(), &'static str> {
+    let shell = ASSETS.get_file("index.html")
+        .and_then(|file| std::str::from_utf8(file.contents()).ok())
+        .ok_or("Embedded browser shell unavailable")?;
+    for asset in ["app.js", "app.css"] {
+        if !shell.contains(&format!("/{asset}"))
+            || ASSETS.get_file(asset).is_none_or(|file| file.contents().is_empty())
+        {
+            return Err("Embedded browser app unavailable");
+        }
+    }
+    if !crate::claude::embedded_bridge_ready() {
+        return Err("Embedded Claude bridge unavailable");
+    }
+    Ok(())
+}
+
 async fn asset(req: Request) -> Response {
     let path = if req.uri().path() == "/" {
         "index.html"
@@ -2535,6 +2555,11 @@ pub fn router(app: App) -> Router {
         .route("/launch", post(launch))
         .route("/auth", post(auth))
         .route("/api/application/restart", get(crate::application::status).post(crate::application::restart))
+        .route("/api/update", get(crate::updater::status))
+        .route("/api/update/check", post(crate::updater::check))
+        .route("/api/update/stage", post(crate::updater::stage))
+        .route("/api/update/defer", post(crate::updater::defer))
+        .route("/api/update/activate", post(crate::updater::activate))
         .route("/api/health", get(|| async {
             ([(header::CACHE_CONTROL, "no-store")], Json(json!({"api": API})))
         }))

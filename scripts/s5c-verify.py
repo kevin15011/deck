@@ -24,7 +24,7 @@ commands = [
     f'python3 scripts/s5c-schema-boundary.py --output {shlex.quote(str(out / "schema"))}', 
     'python3 scripts/recovery-regression.py',
     'python3 scripts/session-origin-regression.py',
-    f'node scripts/entrance-regression.cjs dist/deck2 {shlex.quote(str(out / "entrance.json"))}', 
+    f'node scripts/entrance-regression.cjs dist/deck {shlex.quote(str(out / "entrance.json"))}',
     'node scripts/motion-regressions.cjs',
 ]
 records = []
@@ -40,6 +40,6 @@ for i, command in enumerate(commands):
     if completed.returncode:
         raise SystemExit(completed.returncode)
 assert before == inputs(), 'Implementation inputs changed during gates'
-manifest = dict(candidate=candidate,recipe='SHA256 of UTF-8 JSON inputs map, sorted keys, compact separators; each input is file SHA256',scope='implementation/build/tests/assets only; Lead docs and generated target/dist excluded',captured_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),inputs=before,binary_sha256=digest(root/'dist/deck2'),assets={str(p.relative_to(root/'dist/assets')):digest(p) for p in sorted((root/'dist/assets').rglob('*')) if p.is_file()})
+manifest = dict(candidate=candidate,recipe='SHA256 of UTF-8 JSON inputs map, sorted keys, compact separators; each input is file SHA256',scope='implementation/build/tests/assets only; Lead docs and generated target/dist excluded',captured_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),inputs=before,binary_sha256=digest(root/'dist/deck'),assets={str(p.relative_to(root/'dist/assets')):digest(p) for p in sorted((root/'dist/assets').rglob('*')) if p.is_file()})
 (out/'candidate.json').write_text(json.dumps(manifest,indent=2)+'\n')
 print('Candidate captured: '+candidate,flush=True)

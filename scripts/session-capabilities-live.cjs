@@ -3,7 +3,7 @@ const {chromium}=require('playwright');
 const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),assert=require('node:assert/strict'),crypto=require('node:crypto'),{spawn}=require('node:child_process');
 const native=process.env.DECK2_REAL_CODEX,cbm=process.env.DECK2_CBM_BINARY,rtk=process.env.DECK2_RTK_BINARY,authFixture=process.env.DECK2_CODEX_FIXTURE_HOME;if(!native||!cbm||!rtk||!authFixture)throw Error('Explicit qualified native/CBM/RTK and isolated native credential fixture required');
 const {fixture,seed}=require('./session-capability-fixture.cjs');
-const binary=path.resolve(process.argv[2]||'dist/deck2'),out=path.resolve(process.env.DECK2_EVIDENCE_DIR||'target/session43/live-browser');fs.mkdirSync(out,{recursive:true});
+const binary=path.resolve(process.argv[2]||'dist/deck'),out=path.resolve(process.env.DECK2_EVIDENCE_DIR||'target/session43/live-browser');fs.mkdirSync(out,{recursive:true});
 const root=fs.mkdtempSync(path.join(os.tmpdir(),'deck2-capability-live-')),f=fixture(root,cbm,rtk),project=f.project;
 // Opaque credentials from the prior owned qualification fixture, never printed or
 // included in review artifacts. Native owns authentication in this temporary home.

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+#[serde(default, rename_all = "camelCase")]
 pub struct HostTeamDefaults {
     pub members: BTreeMap<String, MemberAssignment>,
     pub execution_budget: Option<ExecutionBudget>,
@@ -50,10 +50,16 @@ impl Store {
         defaults.validate()?;
         let value =
             serde_json::to_string(defaults).map_err(|_| "Cannot encode host team defaults")?;
-        self.conn.execute(
-            "INSERT INTO meta(key,value) VALUES ('host_team_defaults_v1',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            [value],
-        ).map_err(|_| "Cannot save host team defaults")?;
+        self.conn
+            .execute(
+                "INSERT INTO meta(key,value) VALUES ('host_team_defaults_v1',?1)
+             ON CONFLICT(key) DO UPDATE SET value=json_set(meta.value,
+                 '$.members', json_extract(excluded.value,'$.members'),
+                 '$.executionBudget', json_extract(excluded.value,'$.executionBudget'),
+                 '$.maxConcurrentTasks', json_extract(excluded.value,'$.maxConcurrentTasks'))",
+                [value],
+            )
+            .map_err(|_| "Cannot save host team defaults")?;
         Ok(())
     }
 }
@@ -61,6 +67,32 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rewriting_known_preferences_preserves_unknown_keys() {
+        let store = Store::open_memory("/fixture").unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO meta VALUES('host_team_defaults_v1', ?1)",
+                [r#"{"maxConcurrentTasks":2,"futureUiPolicy":{"layout":"compact"}}"#],
+            )
+            .unwrap();
+        let defaults = store.host_team_defaults().unwrap();
+        assert_eq!(defaults.max_concurrent_tasks, Some(2));
+        store
+            .set_host_team_defaults(&HostTeamDefaults::default())
+            .unwrap();
+        let preserved: String = store.conn.query_row(
+            "SELECT json_extract(value, '$.futureUiPolicy.layout') FROM meta WHERE key='host_team_defaults_v1'",
+            [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(preserved, "compact");
+        assert_eq!(
+            store.host_team_defaults().unwrap().max_concurrent_tasks,
+            None
+        );
+    }
 
     #[test]
     fn defaults_persist_without_modifying_recorded_sessions() {

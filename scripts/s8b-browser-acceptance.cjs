@@ -2,7 +2,7 @@
 // no command dispatches without all intended images or with a different identity.
 const {chromium}=require('playwright');
 const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),crypto=require('node:crypto'),{spawn,execFileSync}=require('node:child_process'),assert=require('node:assert/strict');
-const repo=path.resolve(__dirname,'..'),out=path.resolve(process.env.DECK2_EVIDENCE_DIR||'target/s8b/browser'),binary=path.resolve(process.argv[2]||'dist/deck2'),real=process.env.DECK2_REAL_IMAGE==='1';
+const repo=path.resolve(__dirname,'..'),out=path.resolve(process.env.DECK2_EVIDENCE_DIR||'target/s8b/browser'),binary=path.resolve(process.argv[2]||'dist/deck'),real=process.env.DECK2_REAL_IMAGE==='1';
 const root=fs.mkdtempSync(path.join(os.tmpdir(),'deck2-s8b-'));fs.mkdirSync(out,{recursive:true});fs.mkdirSync(path.join(root,'project'));
 fs.copyFileSync(path.join(repo,'crates/host/tests/fake_native.py'),path.join(root,'codex'));fs.chmodSync(path.join(root,'codex'),0o700);fs.writeFileSync(path.join(root,'mode'),'images');fs.writeFileSync(path.join(root,'allow-prepare'),'ready');
 const fixture=fs.readFileSync(path.join(repo,'target/s8b/synthetic.png')),digest=crypto.createHash('sha256').update(fixture).digest('hex');

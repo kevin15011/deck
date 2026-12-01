@@ -12,7 +12,7 @@ async function main() {
  const state = path.join(root, 'state');
  const project=path.join(root,'project');
  fs.mkdirSync(project);
- fs.copyFileSync(path.resolve(process.argv[2] || 'dist/deck2'), installed);
+ fs.copyFileSync(path.resolve(process.argv[2] || 'dist/deck'), installed);
  const host = spawn(installed, ['serve', '--foreground', '--project', project, '--state-dir', state, '--no-open', '--no-history', '--codex', '/bin/false'], {
   env:{...process.env, HOME:root, XDG_STATE_HOME:root, XDG_DATA_HOME:root, CODEX_HOME:path.join(root,'codex')}, stdio:'ignore'
  });

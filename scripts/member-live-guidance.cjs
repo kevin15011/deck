@@ -52,7 +52,7 @@ def fixture_calls(key, binding, thread, turn):
    continue
   def tool(name,args):`);
 fs.writeFileSync(runner,fixture,{mode:0o700});
-const host=spawn(path.resolve(process.argv[2]||'target/debug/deck2'),['serve','--foreground','--project',project,'--state-dir',state,'--codex',runner,'--no-open'],{stdio:'inherit',env:{...process.env,HOME:root,CODEX_HOME:path.join(root,'native')}});
+const host=spawn(path.resolve(process.argv[2]||'target/debug/deck'),['serve','--foreground','--project',project,'--state-dir',state,'--codex',runner,'--no-open'],{stdio:'inherit',env:{...process.env,HOME:root,CODEX_HOME:path.join(root,'native')}});
 let browser,page,base,passed=false;
 async function until(check,description){for(let i=0;i<400;i++){const result=await check();if(result)return result;await wait(50);}throw Error('Timed out: '+description);}
 const binding=async key=>until(()=>{try{return JSON.parse(fs.readFileSync(path.join(root,'guidance-'+key),'utf8'));}catch{}},key);

@@ -4,7 +4,7 @@
 const {chromium}=require('playwright');
 const fs=require('node:fs'),path=require('node:path'),{spawn}=require('node:child_process'),assert=require('node:assert/strict'),crypto=require('node:crypto');
 const out=path.resolve(process.env.DECK2_EVIDENCE_DIR||'target/s5a-corrections/browser');fs.mkdirSync(out,{recursive:true});
-const root=fs.mkdtempSync(path.join(out,'fixture-')),project=path.join(root,'project'),state=path.join(root,'state'),codex=path.join(root,'codex'),binary=path.resolve(process.env.DECK2_BINARY||'dist/deck2');
+const root=fs.mkdtempSync(path.join(out,'fixture-')),project=path.join(root,'project'),state=path.join(root,'state'),codex=path.join(root,'codex'),binary=path.resolve(process.env.DECK2_BINARY||'dist/deck');
 fs.mkdirSync(project);fs.writeFileSync(path.join(project,'sentinel'),'unchanged');fs.copyFileSync('crates/host/tests/fake_native.py',codex);fs.chmodSync(codex,0o700);fs.writeFileSync(path.join(root,'mode'),'normal');
 const log=fs.openSync(path.join(root,'host.log'),'w'),host=spawn(binary,['serve','--foreground','--project',project,'--state-dir',state,'--codex',codex,'--no-open'],{stdio:['ignore',log,log]});
 const wait=ms=>new Promise(r=>setTimeout(r,ms));let browser;const result={root,binary,binary_sha256:crypto.createHash('sha256').update(fs.readFileSync(binary)).digest('hex'),checks:[]};

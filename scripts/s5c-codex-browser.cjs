@@ -7,7 +7,7 @@ const source='def handler(value):\n    return value + 42\n\ndef caller():\n    r
 fs.writeFileSync(path.join(project,'handler.py'),source);fs.writeFileSync(path.join(project,'foreign.py'),'def private_waypoint():\n    return "not in prepared scope"\n');
 // Optional exact reuse of previously qualified immutable publications. No service state is reused.
 if(process.env.DECK2_CBM_ARTIFACTS){const publications=path.join(store,'cbm-artifacts');fs.cpSync(path.join(process.env.DECK2_CBM_ARTIFACTS,'cbm-artifacts'),publications,{recursive:true,preserveTimestamps:true});fs.chmodSync(publications,0o700);for(const name of fs.readdirSync(publications))fs.chmodSync(path.join(publications,name),0o500);}
-const binary=path.resolve(process.argv[2]||'dist/deck2'),log=fs.openSync(path.join(root,'host.log'),'w');let host,secondHost,browser,page,service;
+const binary=path.resolve(process.argv[2]||'dist/deck'),log=fs.openSync(path.join(root,'host.log'),'w');let host,secondHost,browser,page,service;
 const result={root,binary,binary_sha256:crypto.createHash('sha256').update(fs.readFileSync(binary)).digest('hex'),reused_publications:!!process.env.DECK2_CBM_ARTIFACTS,checks:[],timings:{}};
 const delay=ms=>new Promise(r=>setTimeout(r,ms));
 async function until(fn,ms=180000){const start=Date.now();while(Date.now()-start<ms){const v=await fn();if(v)return v;await delay(150);}throw Error('S5c fixture deadline');}

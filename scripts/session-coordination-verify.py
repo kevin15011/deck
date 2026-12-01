@@ -23,6 +23,6 @@ for i,(command,timeout) in enumerate(commands):
 assert before==inputs(),'Candidate changed during verification'
 for n,h in before.items():
  target=out/'source'/n;target.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(root/n,target);assert sha(target)==h
-shutil.copy2(root/'dist/deck2',out/'deck2');shutil.copytree(root/'dist/assets',out/'assets',dirs_exist_ok=True)
+shutil.copy2(root/'dist/deck',out/'deck2');shutil.copytree(root/'dist/assets',out/'assets',dirs_exist_ok=True)
 manifest={'candidate':candidate,'recipe':'SHA256 of sorted compact JSON mapping implementation paths to SHA256; unborn Git head; docs excluded','captured_at':datetime.datetime.now(datetime.timezone.utc).isoformat(),'inputs':before,'binary_sha256':sha(out/'deck2'),'assets':{str(p.relative_to(out/'assets')):sha(p) for p in sorted((out/'assets').rglob('*')) if p.is_file()}}
 (out/'candidate.json').write_text(json.dumps(manifest,indent=2)+'\n');print('Frozen candidate '+str(out),flush=True)

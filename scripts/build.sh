@@ -6,6 +6,9 @@ source scripts/env.sh
 bun install --frozen-lockfile --omit optional
 bun run typecheck
 bun run build
-cargo build --locked -p deck2 --release
-cp target/release/deck2 dist/.deck2-next
-mv -f dist/.deck2-next dist/deck2
+cargo build --locked -p deck2 --release --bin deck
+target/release/deck build-info >/dev/null
+candidate=$(mktemp dist/.deck.XXXXXX)
+trap 'rm -f -- "$candidate"' EXIT
+cp -p target/release/deck "$candidate"
+mv -fT -- "$candidate" dist/deck
