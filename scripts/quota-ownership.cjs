@@ -1,6 +1,6 @@
 // DAILY52-Q01: independent packaged hosts, shared isolated native auth scope; no real native effects.
 const fs=require('fs'),path=require('path'),os=require('os'),assert=require('assert/strict'),crypto=require('crypto'),{spawn}=require('child_process');
-const binary=path.resolve(process.argv[2]||'dist/deck2'),out=path.resolve(process.env.DECK2_EVIDENCE_DIR||'target/repair53/ownership');fs.mkdirSync(out,{recursive:true});
+const binary=path.resolve(process.argv[2]||'dist/deck'),out=path.resolve(process.env.DECK2_EVIDENCE_DIR||'target/repair53/ownership');fs.mkdirSync(out,{recursive:true});
 const wait=ms=>new Promise(r=>setTimeout(r,ms)),until=async f=>{for(let i=0;i<400;i++){if(await f())return;await wait(15);}throw Error('Fixture deadline');};
 const result={binarySha256:crypto.createHash('sha256').update(fs.readFileSync(binary)).digest('hex'),checks:[],passed:false},start=performance.now();
 (async()=>{for(const exclusive of ['login','maintenance'])for(const quotaFirst of [true,false]){

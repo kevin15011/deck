@@ -9,7 +9,7 @@ const out = path.resolve(process.env.DECK2_EVIDENCE_DIR || 'target/startup-confi
 fs.mkdirSync(out, { recursive: true, mode: 0o700 });
 const root = fs.mkdtempSync(path.join(out, 'private-')), state = path.join(root, 'state');
 fs.mkdirSync(state, { mode: 0o700 });
-const db = path.join(state, 'state.db'), binary = path.resolve('dist/deck2');
+const db = path.join(state, 'state.db'), binary = path.resolve('dist/deck');
 const py = code => JSON.parse(execFileSync('python3', ['-c', code, source, db], { encoding: 'utf8' }));
 const before = py(`import sqlite3,sys,json,hashlib
 s=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True); d=sqlite3.connect(sys.argv[2]); s.backup(d); d.close()

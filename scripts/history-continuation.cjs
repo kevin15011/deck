@@ -1,7 +1,7 @@
 // Standalone original-format adoption plus supported Codex continuation. All data,
 // native transport, and browser identity belong exclusively to this disposable fixture.
 const fs=require('fs'),path=require('path'),os=require('os'),assert=require('assert/strict'),crypto=require('crypto'),{spawn}=require('child_process'),{chromium}=require('playwright');
-const binary=path.resolve(process.argv[2]||'dist/deck2'),out=path.resolve(process.env.DECK2_EVIDENCE_DIR||'target/history-continuation');fs.mkdirSync(out,{recursive:true});
+const binary=path.resolve(process.argv[2]||'dist/deck'),out=path.resolve(process.env.DECK2_EVIDENCE_DIR||'target/history-continuation');fs.mkdirSync(out,{recursive:true});
 const root=fs.mkdtempSync(path.join(os.tmpdir(),'deck2-adoption-')),source=path.join(root,'original'),project=path.join(root,'project'),state=path.join(root,'state'),native=path.join(root,'native'),sid='original-codex-session',thread='12345678-1234-1234-1234-123456789abc';let host,browser,page;
 const safeError=e=>String(e).replace(/deck2_\d+=[0-9a-f]+/g,'deck2_fixture=<redacted>');
 const wait=ms=>new Promise(r=>setTimeout(r,ms)),digest=b=>crypto.createHash('sha256').update(b).digest('hex');

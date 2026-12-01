@@ -2,7 +2,7 @@
 """Owned packaged recovery fault: an unfinished native rollout cannot resume implicitly."""
 import json,os,signal,sqlite3,subprocess,tempfile,time,urllib.request
 from pathlib import Path
-repo=Path(__file__).resolve().parents[1];root=Path(tempfile.mkdtemp(prefix='deck2-s3-recovery-'));project=root/'project';project.mkdir();state=root/'state';native=root/'codex';native.write_bytes((repo/'crates/host/tests/fake_native.py').read_bytes());native.chmod(0o700);(root/'mode').write_text('lost-ack');binary=os.environ.get('DECK2_BINARY',str(repo/'dist/deck2'));previous='';p=None
+repo=Path(__file__).resolve().parents[1];root=Path(tempfile.mkdtemp(prefix='deck2-s3-recovery-'));project=root/'project';project.mkdir();state=root/'state';native=root/'codex';native.write_bytes((repo/'crates/host/tests/fake_native.py').read_bytes());native.chmod(0o700);(root/'mode').write_text('lost-ack');binary=os.environ.get('DECK2_BINARY',str(repo/'dist/deck'));previous='';p=None
 
 def start():
  global p,previous,base,cookie

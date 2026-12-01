@@ -4,7 +4,7 @@ const {chromium}=require(process.env.DECK2_PLAYWRIGHT_MODULE || 'playwright');
 const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),assert=require('node:assert/strict');
 const {spawn,execFile}=require('node:child_process'),{promisify}=require('node:util');
 const run=promisify(execFile),repo=path.resolve(__dirname,'..');
-const binary=path.resolve(process.argv[2] || path.join(repo,'dist/deck2'));
+const binary=path.resolve(process.argv[2] || path.join(repo,'dist/deck'));
 const root=fs.mkdtempSync(path.join(os.tmpdir(),'deck2-auth-')),state=path.join(root,"state ' $() ` ; space");
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
 fs.mkdirSync(path.join(root,'project'));fs.mkdirSync(path.join(root,'bin'));

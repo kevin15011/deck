@@ -1,7 +1,7 @@
 // Opt-in actual whisper-cli/model check. Reads existing prerequisites, copies model
 // into an isolated namespace, transcribes synthetic silence, then removes only fixture state.
 const fs=require('fs'),path=require('path'),os=require('os'),assert=require('assert/strict'),crypto=require('crypto'),{spawn}=require('child_process');
-const binary=path.resolve(process.argv[2]||'dist/deck2'),model=process.env.DECK2_TEST_DICTATION_MODEL,engine=process.env.DECK2_TEST_WHISPER_CLI;
+const binary=path.resolve(process.argv[2]||'dist/deck'),model=process.env.DECK2_TEST_DICTATION_MODEL,engine=process.env.DECK2_TEST_WHISPER_CLI;
 if(!model||!engine)throw Error('Set explicit existing DECK2_TEST_DICTATION_MODEL and DECK2_TEST_WHISPER_CLI; this check never downloads or installs');
 const out=path.resolve(process.env.DECK2_EVIDENCE_DIR||'target/p14/native-real');fs.mkdirSync(out,{recursive:true});const root=fs.mkdtempSync(path.join(os.tmpdir(),'deck2-real-dictation-'));let host,hostError='';
 const result={binarySha256:crypto.createHash('sha256').update(fs.readFileSync(binary)).digest('hex'),engine:fs.realpathSync(engine),actualNative:true,audio:'synthetic mono silence; no speech accuracy claim',passed:false},start=performance.now();const wait=ms=>new Promise(r=>setTimeout(r,ms));

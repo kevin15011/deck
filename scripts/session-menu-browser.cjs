@@ -1,7 +1,7 @@
 // Real authenticated host, actual session mutations, current frontend assets.
 // Optional asset overlay qualifies UI separately while the lifecycle owner builds the host.
 const fs=require('fs'),path=require('path'),assert=require('assert/strict'),crypto=require('crypto'),{spawn}=require('child_process'),{chromium}=require('playwright');
-const binary=path.resolve(process.argv[2]||'target/release/deck2'),assets=process.argv[3]&&path.resolve(process.argv[3]),out=path.resolve(process.env.DECK2_SESSION_MENU_CONTRACT?'target/session-menu-ui/browser-contract':'target/session-menu-ui/browser');fs.mkdirSync(out,{recursive:true});
+const binary=path.resolve(process.argv[2]||'target/release/deck'),assets=process.argv[3]&&path.resolve(process.argv[3]),out=path.resolve(process.env.DECK2_SESSION_MENU_CONTRACT?'target/session-menu-ui/browser-contract':'target/session-menu-ui/browser');fs.mkdirSync(out,{recursive:true});
 const root=fs.mkdtempSync('/tmp/deck2-session-menu-'),project=path.join(root,'project'),native=path.join(root,'native'),state=path.join(root,'state');for(const dir of [project,native])fs.mkdirSync(dir,{recursive:true,mode:0o700});
 const codex=path.join(root,'codex');fs.copyFileSync('crates/host/tests/fake_session_native.py',codex);fs.chmodSync(codex,0o700);
 const env={...process.env,HOME:root,CODEX_HOME:native,XDG_CONFIG_HOME:path.join(root,'config'),XDG_DATA_HOME:path.join(root,'data')};

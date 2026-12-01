@@ -26,7 +26,7 @@ async function check() {
    continue
   if text=='Stream fixture answer':`), {mode:0o700});
     fs.writeFileSync(path.join(root, 'startup-fixture'), '');
-    const binary = path.resolve(process.argv[2] || 'dist/deck2');
+    const binary = path.resolve(process.argv[2] || 'dist/deck');
     const host = spawn(binary, ['serve', '--foreground', '--no-open', '--project', project,
         '--state-dir', state, '--codex', codex], {
         env: { ...process.env, HOME: root, CODEX_HOME: path.join(root, 'native'),

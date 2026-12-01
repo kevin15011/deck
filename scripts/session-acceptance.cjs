@@ -2,7 +2,7 @@
 const {chromium}=require('playwright');
 const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),{spawn}=require('node:child_process'),assert=require('node:assert/strict');
 const repo=path.resolve(__dirname,'..'),real=process.argv.includes('--real'),root=fs.mkdtempSync(path.join(os.tmpdir(),'deck2-s3-browser-'));
-const project=path.join(root,'project'),state=path.join(root,'state'),binary=process.env.DECK2_BINARY||path.join(repo,'dist/deck2'),evidence=process.env.DECK2_EVIDENCE_DIR||path.join(repo,'target/s3-verification');
+const project=path.join(root,'project'),state=path.join(root,'state'),binary=process.env.DECK2_BINARY||path.join(repo,'dist/deck'),evidence=process.env.DECK2_EVIDENCE_DIR||path.join(repo,'target/s3-verification');
 fs.mkdirSync(project);fs.mkdirSync(evidence,{recursive:true});fs.writeFileSync(path.join(project,'sentinel.txt'),'unrelated project file\n');
 let codex='/home/kevin15011/.local/bin/codex';if(!real){codex=path.join(root,'codex');fs.copyFileSync(path.join(repo,'crates/host/tests/fake_native.py'),codex);fs.chmodSync(codex,0o700);fs.writeFileSync(path.join(root,'mode'),'hold');}
 let host,browser,previous='',base;const start=Date.now(),wait=ms=>new Promise(r=>setTimeout(r,ms)),checks=[];

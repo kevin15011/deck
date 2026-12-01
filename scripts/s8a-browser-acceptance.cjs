@@ -3,7 +3,7 @@
 // composer covers messages, or hidden navigation reinserts during connected editing. No real provider.
 const {chromium}=require('playwright');
 const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),crypto=require('node:crypto'),{spawn}=require('node:child_process'),assert=require('node:assert/strict');
-const repo=path.resolve(__dirname,'..'),out=path.resolve(process.env.DECK2_EVIDENCE_DIR||'target/s8a/browser'),binary=path.resolve(process.argv[2]||'dist/deck2');
+const repo=path.resolve(__dirname,'..'),out=path.resolve(process.env.DECK2_EVIDENCE_DIR||'target/s8a/browser'),binary=path.resolve(process.argv[2]||'dist/deck');
 const root=fs.mkdtempSync(path.join(os.tmpdir(),'deck2-s8a-'));fs.mkdirSync(out,{recursive:true});fs.mkdirSync(path.join(root,'project'));
 fs.copyFileSync(path.join(repo,'crates/host/tests/fake_native.py'),path.join(root,'codex'));fs.chmodSync(path.join(root,'codex'),0o700);
 fs.writeFileSync(path.join(root,'mode'),'stream');fs.writeFileSync(path.join(root,'allow-prepare'),'ready');

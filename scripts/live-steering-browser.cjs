@@ -9,7 +9,7 @@ const {randomUUID} = require('node:crypto');
 const {setTimeout: wait} = require('node:timers/promises');
 const {DatabaseSync} = require('node:sqlite');
 
-const binary = path.resolve(process.argv[2] || 'target/debug/deck2');
+const binary = path.resolve(process.argv[2] || 'target/debug/deck');
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'deck2-steering-'));
 const project = path.join(root, 'project');
 const state = path.join(root, 'state');

@@ -2,7 +2,7 @@
 // The opener is the only fake effect. No browser or live-user host is touched.
 const fs=require('node:fs'),os=require('node:os'),path=require('node:path'),assert=require('node:assert/strict');
 const {spawn,execFile}=require('node:child_process'),{promisify}=require('node:util');
-const run=promisify(execFile),binary=path.resolve(process.argv[2]||'dist/deck2');
+const run=promisify(execFile),binary=path.resolve(process.argv[2]||'dist/deck');
 const root=fs.mkdtempSync(path.join(os.tmpdir(),'deck2-opener-')),state=path.join(root,"state ' $() ` ; space"),bin=path.join(root,'bin'),capture=path.join(root,'capture');
 fs.mkdirSync(bin);fs.mkdirSync(path.join(root,'project'));
 const fake=path.join(root,'codex');fs.copyFileSync('crates/host/tests/fake_native.py',fake);fs.chmodSync(fake,0o700);fs.writeFileSync(path.join(root,'mode'),'normal');

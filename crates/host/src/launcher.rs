@@ -10,7 +10,7 @@ fn quote(value: &std::ffi::OsStr) -> String {
     format!("'{}'", value.to_string_lossy().replace('\'', "'\\''"))
 }
 pub fn recovery(state: &Path) -> String {
-    let executable = std::env::current_exe().unwrap_or_else(|_| "deck2".into());
+    let executable = std::env::current_exe().unwrap_or_else(|_| "deck".into());
     format!(
         "{} open --state-dir {}",
         quote(executable.as_os_str()),

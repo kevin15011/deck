@@ -1,7 +1,7 @@
 // Oracle: original browser credential, worker, cache, appearance and session URL
 // survive a same-origin packaged host replacement. All effects are disposable.
 const fs=require('fs'),path=require('path'),os=require('os'),crypto=require('crypto'),http=require('http'),assert=require('assert/strict'),{spawn,spawnSync}=require('child_process'),{chromium}=require('playwright');
-const binary=path.resolve(process.argv[2]||'dist/deck2'),out=path.resolve(process.env.DECK2_EVIDENCE_DIR||'target/notification-contract-green');fs.mkdirSync(out,{recursive:true});
+const binary=path.resolve(process.argv[2]||'dist/deck'),out=path.resolve(process.env.DECK2_EVIDENCE_DIR||'target/notification-contract-green');fs.mkdirSync(out,{recursive:true});
 const root=fs.mkdtempSync(path.join(os.tmpdir(),'deck2-identity-')),source=path.join(root,'original'),project=path.join(root,'project'),state=path.join(root,'state'),home=path.join(root,'home'),sid='original-browser-session';
 const wait=ms=>new Promise(r=>setTimeout(r,ms)),digest=b=>crypto.createHash('sha256').update(b).digest('hex'),token=crypto.randomBytes(32).toString('base64url'),pid='project-'+digest(project).slice(0,24);
 function dir(p){fs.mkdirSync(p,{recursive:true,mode:0o700});}function write(p,v){dir(path.dirname(p));fs.writeFileSync(p,typeof v==='string'?v:JSON.stringify(v),{mode:0o600});}

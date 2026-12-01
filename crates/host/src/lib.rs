@@ -1,4 +1,12 @@
 pub mod migration;
+pub mod updater;
+
+/// Storage contract understood by the rollback binary. Compatible revisions
+/// leave this value intact and use a separate schema_revision metadata key.
+/// Scope additive changes to independent tables, indexes, or metadata keys.
+/// Keep new data for existing records in tables keyed by their durable IDs:
+/// the rollback binary may replace serialized legacy rows in full.
+pub const STATE_SCHEMA: u32 = 18;
 mod message_times;
 pub(crate) mod latency;
 use deck2_shared::{API, POLICY, Phase, Receipt, Submit};
@@ -165,6 +173,24 @@ impl Store {
             !existing,
         )
     }
+    /// Read the initialized storage compatibility level and additive revision.
+    pub fn schema_identity(&self) -> Result<(u32, u32), String> {
+        Ok((STATE_SCHEMA, Self::schema_revision(&self.conn)?))
+    }
+
+    fn schema_revision(conn: &Connection) -> Result<u32, String> {
+        let revision: Option<String> = conn
+            .query_row("SELECT value FROM meta WHERE key='schema_revision'", [], |row| row.get(0))
+            .optional()
+            .map_err(|_| "Cannot inspect additive schema revision")?;
+        revision.map_or(Ok(0), |revision| {
+            revision.parse::<u32>()
+                .ok()
+                .filter(|v| v.to_string() == revision)
+                .ok_or_else(|| "Invalid additive schema revision".into())
+        })
+    }
+
     pub fn open_memory(project: &str) -> Result<Self, String> {
         Self::init(
             Connection::open_in_memory().map_err(|_| "Cannot open state")?,
@@ -174,7 +200,7 @@ impl Store {
     }
     fn inspect(conn: &Connection, _project: &str) -> Result<(), String> {
         let invalid =
-            "Unsupported or corrupt state; preserve it and use its original deck2 version";
+            "Unsupported or corrupt state; preserve it and use the Deck version that last opened it";
         let integrity: String = conn
             .query_row("PRAGMA quick_check", [], |r| r.get(0))
             .map_err(|_| invalid)?;
@@ -187,14 +213,14 @@ impl Store {
                 .map_err(|_| invalid.to_string())?
                 .ok_or_else(|| invalid.to_string())
         };
-        if ![
-            "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18",
-        ]
-        .contains(&meta("schema")?.as_str())
-        {
+        let schema = meta("schema")?;
+        let base = schema.parse::<u32>().ok().filter(|v| {
+            (1..=STATE_SCHEMA).contains(v) && v.to_string() == schema
+        }).ok_or(invalid)?;
+        if Self::schema_revision(conn)? != 0 && base != STATE_SCHEMA {
             return Err(invalid.into());
         }
-        if meta("schema")? != "1" && !["true", "false"].contains(&meta("trusted")?.as_str()) {
+        if schema != "1" && !["true", "false"].contains(&meta("trusted")?.as_str()) {
             return Err(invalid.into());
         }
         let default_session = meta("session")?;
@@ -204,12 +230,12 @@ impl Store {
             return Err(invalid.into());
         }
         let project = project.as_str();
-        if ["15", "16", "17", "18"].contains(&meta("schema")?.as_str()) { crate::projects::inspect(conn)?; }
+        if ["15", "16", "17", "18"].contains(&schema.as_str()) { crate::projects::inspect(conn)?; }
         let mut normal_attempts = std::collections::HashMap::new();
         if [
             "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18",
         ]
-        .contains(&meta("schema")?.as_str())
+        .contains(&schema.as_str())
         {
             if meta("host")?.is_empty()
                 || !["true", "false"].contains(&meta("queue_paused")?.as_str())
@@ -227,10 +253,10 @@ impl Store {
                 let (id, body) = row.map_err(|_| invalid)?;
                 let session: deck2_shared::Session =
                     serde_json::from_str(&body).map_err(|_| invalid)?;
-                crate::native_identity::validate_legacy_session(&session, &meta("schema")?)
+                crate::native_identity::validate_legacy_session(&session, &schema)
                     .map_err(|_| invalid)?;
                 if session.id != id
-                    || (!["12", "13", "14", "15", "16", "17", "18"].contains(&meta("schema")?.as_str())
+                    || (!["12", "13", "14", "15", "16", "17", "18"].contains(&schema.as_str())
                         && session.contract.is_some())
                     || session
                         .contract
@@ -254,7 +280,7 @@ impl Store {
                 let r: Receipt =
                     serde_json::from_str(&row.map_err(|_| invalid)?).map_err(|_| invalid)?;
                 if r.mode == deck2_shared::Mode::SessionV1 {
-                    if !["12", "13", "14", "15", "16", "17", "18"].contains(&meta("schema")?.as_str()) {
+                    if !["12", "13", "14", "15", "16", "17", "18"].contains(&schema.as_str()) {
                         return Err(invalid.into());
                     }
                     let c = r
@@ -279,7 +305,7 @@ impl Store {
             }
         }
         if ["4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18"]
-            .contains(&meta("schema")?.as_str())
+            .contains(&schema.as_str())
         {
             let mut stmt = conn
                 .prepare("SELECT id,body FROM tasks")
@@ -397,35 +423,35 @@ impl Store {
             }
         }
         if ["5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18"]
-            .contains(&meta("schema")?.as_str())
+            .contains(&schema.as_str())
         {
             crate::configuration::inspect(conn, project)?;
             crate::rtk::inspect_snapshots(
                 conn,
                 project,
                 ["6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18"]
-                    .contains(&meta("schema")?.as_str()),
+                    .contains(&schema.as_str()),
             )?;
         }
-        if ["8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18"].contains(&meta("schema")?.as_str()) {
+        if ["8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18"].contains(&schema.as_str()) {
             crate::runner_management::inspect_state(conn)?;
         }
-        if ["7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18"].contains(&meta("schema")?.as_str()) {
+        if ["7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18"].contains(&schema.as_str()) {
             crate::lifecycle::inspect(conn)?;
         }
-        if ["9", "10", "11", "12", "13", "14", "15", "16", "17", "18"].contains(&meta("schema")?.as_str()) {
+        if ["9", "10", "11", "12", "13", "14", "15", "16", "17", "18"].contains(&schema.as_str()) {
             crate::cbm_management::inspect_state(conn, project)?;
         }
-        if ["10", "11", "12", "13", "14", "15", "16", "17", "18"].contains(&meta("schema")?.as_str()) {
+        if ["10", "11", "12", "13", "14", "15", "16", "17", "18"].contains(&schema.as_str()) {
             crate::images::inspect(conn)?;
         }
-        if ["11", "12", "13", "14", "15", "16", "17", "18"].contains(&meta("schema")?.as_str()) {
+        if ["11", "12", "13", "14", "15", "16", "17", "18"].contains(&schema.as_str()) {
             crate::ordinary::inspect_store(conn)?;
         }
-        if ["12", "13", "14", "15", "16", "17", "18"].contains(&meta("schema")?.as_str()) {
+        if ["12", "13", "14", "15", "16", "17", "18"].contains(&schema.as_str()) {
             crate::session_tasks::inspect_events(conn)?;
         }
-        if ["13", "14", "15", "16", "17", "18"].contains(&meta("schema")?.as_str()) {
+        if ["13", "14", "15", "16", "17", "18"].contains(&schema.as_str()) {
             crate::session_decisions::inspect(conn)?;
         }
         // Validate all persisted receipts and required columns before any write.
@@ -442,7 +468,7 @@ impl Store {
                 || (![
                     "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18",
                 ]
-                .contains(&meta("schema")?.as_str())
+                .contains(&schema.as_str())
                     && receipt.decisions.iter().any(|d| {
                         d.session != meta("session").unwrap_or_default() || d.command != receipt.id
                     }))
@@ -450,7 +476,7 @@ impl Store {
                 return Err(invalid.into());
             }
         }
-        if meta("schema")? == "18" { crate::native_identity::inspect(conn)?; }
+        if base == STATE_SCHEMA { crate::native_identity::inspect(conn)?; }
         conn.prepare("SELECT id, code, status, at_ms FROM diagnostics")
             .map_err(|_| invalid)?;
         Ok(())
@@ -611,10 +637,12 @@ impl Store {
             }
         }
         if schema != "18" { store.migrate_native_identity()?; }
-        store
-            .conn
-            .execute("UPDATE meta SET value='18' WHERE key='schema'", [])
-            .map_err(|_| "Cannot publish helper-compatible schema")?;
+        if schema != STATE_SCHEMA.to_string() {
+            store.conn.execute(
+                "UPDATE meta SET value=?1 WHERE key='schema'",
+                [STATE_SCHEMA.to_string()],
+            ).map_err(|_| "Cannot publish state compatibility version")?;
+        }
         Self::inspect(&store.conn, project)?;
         store.conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS receipts_pending ON receipts(id)

@@ -1,3 +1,6 @@
+mod activation;
+mod update_supervisor;
+
 use clap::{Parser, Subcommand};
 use deck2::{
     Store, launcher, native,
@@ -8,12 +11,12 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, OpenOptions},
     io::{Read, Write},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::PathBuf,
 };
 #[derive(Parser)]
 #[command(
-    name = "deck2",
+    name = "deck",
     version,
     about = "Deck local workspace and canonical development team. Native authentication/cache remain runner-owned."
 )]
@@ -23,6 +26,8 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Cmd {
+    /// Print immutable build identity as JSON.
+    BuildInfo,
     #[command(hide = true)]
     CodebaseBridge,
     #[command(hide = true)]
@@ -43,6 +48,10 @@ enum Cmd {
         background_child: bool,
         #[arg(long, hide = true)]
         restart_child: bool,
+        #[arg(long, hide = true, requires = "foreground", conflicts_with_all = ["background_child", "restart_child", "verification_cbm_claims"])]
+        activation_stdio: bool,
+        #[arg(long, hide = true, requires = "activation_stdio")]
+        update_activation: bool,
         #[arg(long)]
         project: Option<PathBuf>,
         #[arg(long)]
@@ -152,13 +161,13 @@ fn lock(p: &std::path::Path) -> Result<std::fs::File, String> {
         .open(p.join("host.lock"))
         .map_err(|_| "Cannot open host lock")?;
     f.try_lock_exclusive()
-        .map_err(|_| "Deck already owns this state directory; use deck2 open/status")?;
+        .map_err(|_| "Deck already owns this state directory; use deck open/status")?;
     Ok(f)
 }
 fn read_launch(p: &std::path::Path) -> Result<Launch, String> {
     serde_json::from_slice(
         &fs::read(p.join("launcher.json"))
-            .map_err(|_| "No launcher found. Start deck2 serve")?,
+            .map_err(|_| "No launcher found. Start deck serve")?,
     )
     .map_err(|_| "Invalid launcher record; inspect state before restart".into())
 }
@@ -168,7 +177,7 @@ fn launch_url(p: &std::path::Path) -> Result<String, String> {
         return Err("Invalid launcher address".into());
     }
     let mut stream = std::net::TcpStream::connect(&l.host).map_err(
-        |_| "Host is not running. Restart deck2 serve with the same state directory.",
+        |_| "Host is not running. Restart deck serve with the same state directory.",
     )?;
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(5)))
@@ -201,6 +210,7 @@ fn open_browser(p: &std::path::Path) -> Result<(), String> {
 // Keep the launch path across atomic installs, including a symlink to a versioned binary.
 fn installed_executable() -> Result<PathBuf, String> {
     let running = std::env::current_exe().map_err(|e| e.to_string())?;
+    let running_identity = fs::metadata("/proc/self/exe").map_err(|e| e.to_string())?;
     if let Some(name) = std::env::args_os().next() {
         let name = PathBuf::from(name);
         let paths: Vec<_> = if name.components().count() == 1 {
@@ -210,13 +220,24 @@ fn installed_executable() -> Result<PathBuf, String> {
         };
         for candidate in paths {
             if let Ok(path) = std::path::absolute(candidate)
-                && path.canonicalize().is_ok_and(|resolved| resolved == running) {
+                && fs::metadata(&path).is_ok_and(|metadata|
+                    metadata.dev() == running_identity.dev() && metadata.ino() == running_identity.ino()) {
                 return Ok(path);
             }
         }
     }
     Ok(running)
 }
+fn take_startup_stdin() -> Result<std::os::fd::OwnedFd, String> {
+    use std::os::fd::{AsFd, AsRawFd};
+    let fd = std::io::stdin().as_fd().try_clone_to_owned().map_err(|e| e.to_string())?;
+    let null = fs::File::open("/dev/null").map_err(|e| e.to_string())?;
+    if unsafe { libc::dup2(null.as_raw_fd(), 0) } < 0 {
+        return Err("Cannot detach stdin".into());
+    }
+    Ok(fd)
+}
+
 fn start_background(state: Option<PathBuf>) -> Result<(), String> {
     use std::os::unix::{net::UnixStream, process::CommandExt};
     use std::os::fd::OwnedFd;
@@ -225,6 +246,7 @@ fn start_background(state: Option<PathBuf>) -> Result<(), String> {
     let state = directory(state)?;
     let log_path = state.join("host.log");
     let log = {
+        let _startup = update_supervisor::transition_lock(&state)?;
         let _host = lock(&state)?;
         deck2::storage::open_background_log(&state).map_err(|e| format!("Cannot open host log: {e}"))?
     };
@@ -245,7 +267,7 @@ fn start_background(state: Option<PathBuf>) -> Result<(), String> {
         let _ = child.wait();
         return Err(format!("Host failed to start. See {}", log_path.display()));
     }
-    println!("Deck is running in the background. Use deck2 open, deck2 status or deck2 stop.");
+    println!("Deck is running in the background. Use deck open, deck status or deck stop.");
     Ok(())
 }
 
@@ -269,13 +291,17 @@ fn main() {
             .block_on(run(cli))
     };
     if let Err(e) = result {
-        eprintln!("deck2: {e}");
+        eprintln!("deck: {e}");
         std::process::exit(1)
     }
 }
 async fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
         Cmd::CbmSupervisor { .. } => unreachable!(),
+        Cmd::BuildInfo => {
+            println!("{}", serde_json::to_string(&deck2::updater::BUILD).map_err(|e| e.to_string())?);
+            Ok(())
+        }
         Cmd::CodebaseBridge => codebase_bridge().await,
         Cmd::Stop { state_dir } => {
             let p = directory(state_dir)?;
@@ -398,7 +424,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Cmd::Serve {
-            foreground: _, background_child, restart_child,
+            foreground: _, background_child, restart_child, activation_stdio, update_activation,
             project,
             state_dir,
             codex,
@@ -411,19 +437,17 @@ async fn run(cli: Cli) -> Result<(), String> {
             investigator_model,
             verification_cbm_claims,
         } => {
+            let boot_id = uuid::Uuid::new_v4();
+            let activation = if activation_stdio { Some(activation::Activation::open(update_activation).await?) } else { None };
             let launcher_path = installed_executable()?;
             let browser_cookie = if restart_child {
                 let mut bytes = [0u8; 64];
                 std::io::stdin().read_exact(&mut bytes).map_err(|_| "Missing restart handoff")?;
                 if !bytes.iter().all(u8::is_ascii_hexdigit) { return Err("Invalid restart handoff".into()); }
                 String::from_utf8(bytes.to_vec()).map_err(|_| "Invalid restart handoff")?
-            } else { server::secret() };
+            } else { activation.as_ref().and_then(activation::Activation::browser_cookie).unwrap_or_else(server::secret) };
             let startup_signal = if background_child {
-                use std::os::fd::{AsFd, AsRawFd};
-                let fd = std::io::stdin().as_fd().try_clone_to_owned().map_err(|e| e.to_string())?;
-                let null = std::fs::File::open("/dev/null").map_err(|e| e.to_string())?;
-                if unsafe { libc::dup2(null.as_raw_fd(), 0) } < 0 { return Err("Cannot detach stdin".into()); }
-                Some(std::fs::File::from(fd))
+                Some(fs::File::from(take_startup_stdin()?))
             } else { None };
             if let Some(path) = verification_cbm_claims.as_deref() {
                 deck2::cbm_management::verification_claims(path)?;
@@ -442,26 +466,11 @@ async fn run(cli: Cli) -> Result<(), String> {
                 }
                 root.into_os_string().into_string().map_err(|_| "Project path must be UTF-8".into())
             }).transpose()?;
-            let _lock = lock(&p)?;
+            let startup = if update_activation { None } else { Some(update_supervisor::transition_lock(&p)?) };
+            let host_lock = lock(&p)?;
+            drop(startup);
             let mut store = Store::open(&p.join("state.db"), project.as_deref().unwrap_or(""))?;
             store.init_runner_compaction()?;
-            if let Some(root) = &project && std::path::Path::new(root).is_dir() {
-                store.select_project_folder(root)?;
-            }
-            let project = project.unwrap_or_else(|| store.project.clone());
-            let launcher = if codex == std::path::Path::new("codex") {
-                deck2::external_tools::runner_on_path(codex.as_os_str())
-            } else {
-                None
-            };
-            let codex = if codex == std::path::Path::new("codex") {
-                launcher.clone().unwrap_or_else(|| p.join(".codex-unavailable"))
-            } else if codex.is_file() && deck2::external_tools::native_executable(&codex).is_none() {
-                p.join(".codex-unavailable")
-            } else {
-                codex
-            };
-            let availability = native::version(&codex).await.err();
             // Reuse this state's browser origin so scoped drafts survive restart.
             // Never silently move to another port if it is occupied.
             let address = if p.join("launcher.json").exists() {
@@ -486,6 +495,29 @@ async fn run(cli: Cli) -> Result<(), String> {
                 .local_addr()
                 .map_err(|_| "Cannot read local address")?
                 .to_string();
+            // Until the private supervisor commits, no routes are served, no
+            // launcher is published, and no runner or queue task is started.
+            let activation = match activation {
+                Some(activation) => Some(activation.wait_for_commit(&p, &store, boot_id).await?),
+                None => None,
+            };
+            if let Some(root) = &project && std::path::Path::new(root).is_dir() {
+                store.select_project_folder(root)?;
+            }
+            let project = project.unwrap_or_else(|| store.project.clone());
+            let launcher = if codex == std::path::Path::new("codex") {
+                deck2::external_tools::runner_on_path(codex.as_os_str())
+            } else {
+                None
+            };
+            let codex = if codex == std::path::Path::new("codex") {
+                launcher.clone().unwrap_or_else(|| p.join(".codex-unavailable"))
+            } else if codex.is_file() && deck2::external_tools::native_executable(&codex).is_none() {
+                p.join(".codex-unavailable")
+            } else {
+                codex
+            };
+            let availability = native::version(&codex).await.err();
             let admin = server::secret();
             let l = Launch {
                 host: host.clone(),
@@ -513,29 +545,14 @@ async fn run(cli: Cli) -> Result<(), String> {
                 browser_cookie,
             );
             app.restart.enable(launcher_path.clone());
-            if let Some(launcher) = launcher {
-                let mut previous = None;
-                if let Err(e) = deck2::runner_management::follow_codex_launcher(&app, &launcher, &mut previous).await {
-                    eprintln!("Codex launcher discovery: {e}");
-                }
-                let host = app.clone();
-                tokio::spawn(async move {
-                    loop {
-                        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-                        let _ = deck2::runner_management::follow_codex_launcher(&host, &launcher, &mut previous).await;
-                    }
-                });
-            }
             let app=app.project_context(&deck2::projects::id(&project)).unwrap_or(app);
             let remote_engine = deck2::remote_access::engine::Engine::production(
                 identity.remote.clone(), p.clone(), listener.local_addr().map_err(|_| "Cannot read local address")?,
             );
             app.remote_engine(remote_engine.clone());
             app.browser_identity(identity);
-            deck2::web_push::start(app.clone(),p.clone());
-            deck2::native::start_zombie_reaper(app.clone());
             println!(
-                "Deck host ready on {host}\nRead-only project execution; Codex may refresh its own auth/cache.\n{}\nStop host: deck2 stop (use the same state directory). Browser closure keeps it running.",
+                "Deck host ready on {host} (boot {boot_id})\nRead-only project execution; Codex may refresh its own auth/cache.\n{}\nStop host: deck stop (use the same state directory). Browser closure keeps it running.",
                 launcher::guidance(&p)
             );
             *app.artifact_store.lock().unwrap() = artifact_store;
@@ -589,6 +606,27 @@ async fn run(cli: Cli) -> Result<(), String> {
                     }
                 }
             }
+            if let Some(activation) = activation {
+                activation.finish().await?;
+            }
+            if let Some(launcher) = launcher {
+                let mut previous = None;
+                if let Err(e) = deck2::runner_management::follow_codex_launcher(&app, &launcher, &mut previous).await {
+                    eprintln!("Codex launcher discovery: {e}");
+                }
+                let host = app.clone();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                        let _ = deck2::runner_management::follow_codex_launcher(&host, &launcher, &mut previous).await;
+                    }
+                });
+            }
+            deck2::web_push::start(app.clone(),p.clone());
+            deck2::native::start_zombie_reaper(app.clone());
+            if let Ok(update) = app.update.get_or_init(|| deck2::updater::Update::open(&p, boot_id)) {
+                update.start_background();
+            }
             let cloned = app.clone();
             let remote_shutdown = remote_engine.clone();
             let server =
@@ -602,13 +640,13 @@ async fn run(cli: Cli) -> Result<(), String> {
                     if !cloned.restart.pending() { cloned.shutdown(); }
                     deck2::dictation::close(&cloned).await;
                 });
-            if !no_open && !restart_child {
+            if !no_open && !restart_child && !activation_stdio {
                 let path = p.clone();
                 tokio::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                     let _ = tokio::task::spawn_blocking(move || {
                         if let Err(e) = open_browser(&path) {
-                            eprintln!("deck2: {e}")
+                            eprintln!("deck: {e}")
                         }
                     })
                     .await;
@@ -635,43 +673,44 @@ async fn run(cli: Cli) -> Result<(), String> {
             }
             deck2::session_mcp::close_codebase().await;
             result?;
-            finish_shutdown(remote_cleanup, app.restart.take(), async |candidate| {
-                app.retire_native().await?;
-                use std::os::{
-                    fd::{AsRawFd, OwnedFd},
-                    unix::{net::UnixStream, process::CommandExt},
-                };
-                let (reader, mut writer) = UnixStream::pair().map_err(|e| e.to_string())?;
-                app.write_restart_cookie(&mut writer)
-                    .map_err(|e| e.to_string())?;
-                drop(writer);
-                let args = std::env::args_os()
-                    .skip(1)
-                    .filter(|v| v != "--background-child" && v != "--restart-child");
-                let err =
-                    std::process::Command::new(format!("/proc/self/fd/{}", candidate.as_raw_fd()))
-                        .arg0(launcher_path)
-                        .args(args)
-                        .arg("--restart-child")
-                        .stdin(std::process::Stdio::from(OwnedFd::from(reader)))
-                        .exec();
-                Err(format!("Cannot restart Deck: {err}"))
-            })
-            .await
+            finish_shutdown(remote_cleanup, app.restart.take(), async |plan| {
+                use deck2::application::RestartPlan;
+                let retirement = app.retire_native().await;
+                let mut cookie = Vec::new();
+                app.write_restart_cookie(&mut cookie).map_err(|e| e.to_string())?;
+                let args = std::env::args_os().skip(1)
+                    .filter(|v| v != "--background-child" && v != "--restart-child"
+                        && v != "--activation-stdio" && v != "--update-activation")
+                    .collect::<Vec<_>>();
+                match plan {
+                    RestartPlan::Installed(candidate) => {
+                        retirement?;
+                        update_supervisor::restart(&launcher_path, &candidate, &args, &cookie)
+                    }
+                    RestartPlan::Update(plan) => {
+                        let schema_revision = app.store.lock().unwrap().schema_identity()?.1;
+                        let transition = update_supervisor::transition_lock(&p);
+                        drop(app);
+                        drop(host_lock);
+                        update_supervisor::activate(plan, &launcher_path, &args, &cookie, &p,
+                            boot_id, schema_revision, retirement.and(transition)).await
+                    }
+                }
+            }).await
         }
     }
 }
 
 async fn finish_shutdown(
     remote_cleanup: Result<(), &'static str>,
-    candidate: Option<fs::File>,
-    restart: impl AsyncFnOnce(fs::File) -> Result<(), String>,
+    candidate: Option<deck2::application::RestartPlan>,
+    restart: impl AsyncFnOnce(deck2::application::RestartPlan) -> Result<(), String>,
 ) -> Result<(), String> {
     let Some(candidate) = candidate else {
         return remote_cleanup.map_err(str::to_owned);
     };
     if let Err(warning) = remote_cleanup {
-        eprintln!("deck2: {warning} Continuing with restart.");
+        eprintln!("deck: {warning} Continuing with restart.");
     }
     restart(candidate).await
 }
@@ -684,7 +723,7 @@ mod shutdown_tests {
     async fn review_regression_restart_continues_after_remote_cleanup_timeout() {
         let candidate = tempfile::tempfile().unwrap();
         let mut restarted = false;
-        let result = finish_shutdown(Err("Serve exit unconfirmed"), Some(candidate), async |_| {
+        let result = finish_shutdown(Err("Serve exit unconfirmed"), Some(deck2::application::RestartPlan::Installed(candidate)), async |_| {
             restarted = true;
             Ok(())
         })

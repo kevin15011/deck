@@ -42,6 +42,11 @@ pub(crate) const RUNNER: &str = "claude";
 const QUALIFICATION: &str = "deck2-claude-agent-sdk-text-v1";
 const SDK_VERSION: &str = "0.3.328";
 const BRIDGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/claude-sdk.mjs"));
+
+pub(crate) fn embedded_bridge_ready() -> bool {
+    !BRIDGE.is_empty() && std::str::from_utf8(BRIDGE).is_ok()
+}
+
 const MAX_FRAME: usize = 1024 * 1024;
 const MAX_TEXT: usize = 2 * MAX_FRAME;
 pub(crate) const DELTA_BATCH_WINDOW: Duration = Duration::from_millis(50);

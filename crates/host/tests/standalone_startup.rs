@@ -59,7 +59,7 @@ async fn serve_is_standalone_for_all_deck1_root_states() {
             mode(&deck1_config, 0);
         }
 
-        let mut command = Command::new(env!("CARGO_BIN_EXE_deck2"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_deck"));
         command
             .args(["serve", "--foreground", "--no-open", "--project"])
             .arg(&project)
@@ -94,7 +94,7 @@ async fn serve_is_standalone_for_all_deck1_root_states() {
             thread::sleep(Duration::from_millis(20));
         }
         let web = |command: &str| {
-            let output = Command::new(env!("CARGO_BIN_EXE_deck2"))
+            let output = Command::new(env!("CARGO_BIN_EXE_deck"))
                 .args(["web", "--state-dir"])
                 .arg(&deck2)
                 .arg(command)
@@ -146,7 +146,7 @@ async fn serve_is_standalone_for_all_deck1_root_states() {
             );
         }
         assert!(!deck2.join("original-history.db").exists());
-        let stop = Command::new(env!("CARGO_BIN_EXE_deck2"))
+        let stop = Command::new(env!("CARGO_BIN_EXE_deck"))
             .args(["stop", "--state-dir"])
             .arg(&deck2)
             .status()
@@ -185,4 +185,189 @@ async fn serve_is_standalone_for_all_deck1_root_states() {
             );
         }
     }
+}
+
+// The real CLI must keep startup work behind the private supervisor commit.
+// SessionV1 work is pumpable even when the legacy queue is paused.
+#[test]
+fn activation_holds_queued_dispatch_until_the_current_boot_commits() {
+    use deck2::Store;
+    use deck2_shared::{API, Phase, ScopedSubmit, SessionCommand};
+    use serde_json::{Value, json};
+    use std::{
+        io::{BufRead, BufReader, Write},
+        os::{fd::OwnedFd, unix::net::UnixStream},
+    };
+
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let state = root.join("state");
+    let project = root.join("project");
+    let native = root.join("codex");
+    fs::create_dir(&state).unwrap();
+    mode(&state, 0o700);
+    fs::create_dir_all(project.join(".deck2")).unwrap();
+    fs::write(
+        project.join(".deck2/config.json"),
+        br#"{"capabilities":{"codebase-memory":{"enabled":false}}}"#,
+    )
+    .unwrap();
+    fs::write(&native, include_bytes!("fake_session_native.py")).unwrap();
+    mode(&native, 0o700);
+    fs::write(root.join("startup-fixture"), "").unwrap();
+    let db = state.join("state.db");
+    let store = Store::open(&db, project.to_str().unwrap()).unwrap();
+    let app = deck2::server::App::new(
+        store,
+        "127.0.0.1:0".into(),
+        native.clone(),
+        None,
+        "fixture".into(),
+        "fixture".into(),
+    );
+    let session: SessionCommand = serde_json::from_value(json!({
+        "api": API, "id": "activation-fixture", "title": "Activation fixture",
+        "members": {"lead":{"runnerId":"codex","modelId":"gpt-6.1-sol"}}
+    }))
+    .unwrap();
+    let submit: ScopedSubmit = serde_json::from_value(json!({
+        "api": API, "id": "queued-activation", "session": session.id, "prompt": "Activation fixture",
+        "mode": "session_v1", "queue": true,
+    })).unwrap();
+    {
+        let mut store = app.store.lock().unwrap();
+        store.create_session(&session).unwrap();
+        assert_eq!(store.admit(&submit).unwrap().phase, Phase::Queued);
+    }
+    drop(app);
+
+    let read_phase = || -> String {
+        let conn =
+            rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        conn.query_row(
+            "SELECT json_extract(body,'$.phase') FROM receipts WHERE id=?1",
+            [&submit.id],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+
+    let challenge = uuid::Uuid::new_v4().to_string();
+    let start = |supervised: bool| {
+        let (mut parent, child) = UnixStream::pair().unwrap();
+        parent
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_deck"));
+        if supervised {
+            command.args(["serve", "--activation-stdio", "--update-activation"]);
+        } else {
+            command.args(["serve", "--activation-stdio"]);
+        }
+        let host = Host(
+            command
+                .args(["--foreground", "--no-open", "--state-dir"])
+                .arg(&state)
+                .arg("--codex")
+                .arg(&native)
+                .env("HOME", root)
+                .env("XDG_DATA_HOME", root)
+                .env("CODEX_HOME", root.join("codex-home"))
+                .stdin(Stdio::from(OwnedFd::from(child)))
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        writeln!(parent, "{challenge}").unwrap();
+        if supervised {
+            writeln!(parent, "{}", "ab".repeat(32)).unwrap();
+        }
+        let mut ready = String::new();
+        BufReader::new(&parent).read_line(&mut ready).unwrap();
+        let ready: Value = serde_json::from_str(&ready).expect("private candidate readiness");
+        assert_eq!(ready["challenge"], challenge);
+        assert_eq!(
+            ready["state_dir"],
+            fs::canonicalize(&state).unwrap().to_str().unwrap()
+        );
+        assert_eq!(ready["schema"], deck2::STATE_SCHEMA);
+        for key in ["queue_ready", "embedded_ui", "embedded_bridge"] {
+            assert_eq!(ready[key], true);
+        }
+        let info = Command::new(env!("CARGO_BIN_EXE_deck"))
+            .arg("build-info")
+            .output()
+            .unwrap();
+        assert!(info.status.success());
+        let build: Value = serde_json::from_slice(&info.stdout).unwrap();
+        for key in ["build_id", "version", "target", "git_sha"] {
+            assert_eq!(ready[key], build[key]);
+        }
+        assert!(uuid::Uuid::parse_str(ready["boot_id"].as_str().unwrap()).is_ok());
+        assert!(!state.join("launcher.json").exists());
+        assert!(!root.join("startup-wire").exists());
+        assert_eq!(read_phase(), "queued");
+        (host, parent, ready)
+    };
+    let commit = |channel: &mut UnixStream, ready: &Value| {
+        let commit = json!({
+            "challenge": ready["challenge"], "boot_id": ready["boot_id"],
+            "build_id": ready["build_id"], "state_dir": ready["state_dir"],
+        });
+        writeln!(channel, "{commit}").unwrap();
+    };
+
+    let (mut disconnected, channel, first) = start(false);
+    drop(channel);
+    assert!(!disconnected.0.wait().unwrap().success());
+
+    let (mut stale, mut channel, second) = start(false);
+    assert_ne!(first["boot_id"], second["boot_id"]);
+    commit(&mut channel, &first);
+    assert!(!stale.0.wait().unwrap().success());
+
+    let (mut active, mut channel, ready) = start(true);
+    commit(&mut channel, &ready);
+    let mut ack = String::new();
+    BufReader::new(&channel).read_line(&mut ack).unwrap();
+    assert_eq!(ack, "ready\n");
+    assert_eq!(read_phase(), "queued");
+    let probes = fs::read_to_string(root.join("startup-wire")).unwrap_or_default();
+    assert!(probes.lines().all(|line| {
+        let event: Value = serde_json::from_str(line).unwrap();
+        event["method"] == "spawn" && event["version"] == true
+    }));
+    writeln!(channel, "go").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while read_phase() != "completed" {
+        assert!(
+            active.0.try_wait().unwrap().is_none(),
+            "candidate exited after commit"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "queued message did not complete after commit"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+    let log = fs::read_to_string(root.join("startup-wire")).unwrap();
+    assert_eq!(
+        log.lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|entry| entry["method"] == "turn/start")
+            .count(),
+        1
+    );
+    assert!(state.join("launcher.json").exists());
+    assert!(
+        Command::new(env!("CARGO_BIN_EXE_deck"))
+            .arg("stop")
+            .arg("--state-dir")
+            .arg(&state)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(active.0.wait().unwrap().success());
 }

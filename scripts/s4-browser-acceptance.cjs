@@ -3,7 +3,7 @@ const fs=require('node:fs'),path=require('node:path'),{spawn}=require('node:chil
 const out=path.resolve(process.env.DECK2_EVIDENCE_DIR||'target/s4-verification'),root=fs.mkdtempSync(path.join(out,'browser-')),project=path.join(root,'project'),state=path.join(root,'state');fs.mkdirSync(project);fs.mkdirSync(state,{mode:0o700});
 for(const name of ['sessions.rs','decisions.rs'])fs.copyFileSync(path.join('crates/host/src',name),path.join(project,name));
 fs.writeFileSync(path.join(project,'outside.txt'),'OWNED OUTSIDE SCOPE SENTINEL');fs.symlinkSync('outside.txt',path.join(project,'link.rs'));
-const binary=path.resolve(process.argv[2]||'target/debug/deck2'),log=fs.openSync(path.join(root,'host.log'),'w');
+const binary=path.resolve(process.argv[2]||'target/debug/deck'),log=fs.openSync(path.join(root,'host.log'),'w');
 const host=spawn(binary,['serve','--foreground','--project',project,'--state-dir',state,'--codex','/home/kevin15011/.local/bin/codex','--opencode','/home/kevin15011/.opencode/bin/opencode','--investigator-model','minimax-coding-plan/MiniMax-M2.7','--no-open'],{stdio:['ignore',log,log]});
 const delay=ms=>new Promise(r=>setTimeout(r,ms));let browser,page;
 const result={root,binary,checks:[]};

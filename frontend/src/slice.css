@@ -10,6 +10,7 @@
 .slice-panes .activity-content {height:100%;overflow:auto}
 .slice-panes .activity-view {height:100%}
 .app-header .session-identity {display:flex;align-items:center;gap:.75rem;flex:1}
+.app-header>.update-indicator {flex-shrink:0;white-space:nowrap}
 .slice-readonly {white-space:nowrap}
 .app-error button {font-size:.75rem;padding:.375rem .5rem}
 @media (min-width:1001px){.view-nav .workspace-tabs button:first-of-type {display:none}}
@@ -303,6 +304,7 @@
  .app-header .inspector-actions {grid-column:2;grid-row:2;margin-left:auto}
  .app-header .session-menu {grid-column:3;grid-row:2}
  .app-header>.approval-mode-chip {grid-column:4;grid-row:2}
+ .app-header>.update-indicator {grid-column:2/-1;grid-row:3;justify-self:start}
 }
 /* Round 1: a card with a quiet tab row, independent of conversation geometry. */
 .slice-panes>.inspector {inset:12px 12px 12px auto;height:auto;max-width:calc(100% - 24px);border:1px solid var(--border);border-radius:14px;box-shadow:0 8px 32px var(--backdrop);overflow:visible}

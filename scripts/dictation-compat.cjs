@@ -1,7 +1,7 @@
 // Read-only qualification of default production composition with an existing Deck1 model.
 // All host writes and the external engine fake are confined to a disposable HOME.
 const fs=require('fs'),path=require('path'),os=require('os'),assert=require('assert/strict'),crypto=require('crypto'),{spawn}=require('child_process');
-const binary=path.resolve(process.argv[2]||'dist/deck2'),state=process.env.DECK2_TEST_SOURCE_STATE;
+const binary=path.resolve(process.argv[2]||'dist/deck'),state=process.env.DECK2_TEST_SOURCE_STATE;
 if(!state||!path.isAbsolute(state))throw Error('Set DECK2_TEST_SOURCE_STATE to an existing absolute Deck1 XDG state root; no model is copied or downloaded');
 const out=path.resolve(process.env.DECK2_EVIDENCE_DIR||'target/dictation-compat/packaged');fs.mkdirSync(out,{recursive:true});
 const source=path.join(state,'deck/dictation'),model=path.join(source,'models/ggml-large-v3-turbo-q5_0.bin'),settings=path.join(source,'settings.json');

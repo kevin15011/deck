@@ -318,3 +318,27 @@ export async function getSkillOperation(id: string, signal?: AbortSignal): Promi
  if (operation.id !== id) throw new Error('Standalone skills operation identity mismatch.');
  return operation;
 }
+
+const updateStates=['up_to_date','checking','available','downloading','staged','activating','failed'] as const;
+export type UpdateAction='check'|'stage'|'activate'|'defer';
+export type UpdateRelease={version:string;build_id:string;published_at:number};
+export type UpdateStatus={
+ version:string;build_id:string;boot_id:string;status:typeof updateStates[number];configured:boolean;
+ available:UpdateRelease|null;staged:UpdateRelease|null;deferred:boolean;busy:boolean;busy_sessions:string[];
+ last_error:string|null;recovery:string|null;
+};
+
+export async function updateStatus(signal?:AbortSignal):Promise<UpdateStatus>{
+ const value=await hostRequest('GET','/api/update',undefined,signal);
+ const release=(item:unknown)=>item===null||(object(item)&&typeof item.version==='string'&&typeof item.build_id==='string'&&integer(item.published_at));
+ if(!object(value)||typeof value.version!=='string'||typeof value.build_id!=='string'||typeof value.boot_id!=='string'
+  ||!updateStates.some(status=>status===value.status)||!release(value.available)||!release(value.staged)
+  ||typeof value.configured!=='boolean'||typeof value.deferred!=='boolean'||typeof value.busy!=='boolean'
+  ||!Array.isArray(value.busy_sessions)||!value.busy_sessions.every(session=>typeof session==='string')
+  ||!(value.last_error===null||typeof value.last_error==='string')||!(value.recovery===null||typeof value.recovery==='string')){
+  throw Error('Invalid update status from Deck.');
+ }
+ return value as UpdateStatus;
+}
+
+export const requestUpdate=(action:UpdateAction)=>hostRequest('POST','/api/update/'+action,{});

@@ -1,0 +1,724 @@
+use super::{BUILD, ReleaseManifest, ReleasePolicy, VerifiedRelease, inspect_release};
+use crate::{
+    application::RestartPlan,
+    server::{App, problem},
+};
+use axum::{
+    Json,
+    extract::State,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+use reqwest::{Client, Url};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::{
+    fs::{self, File},
+    io::{self, Write},
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+const MANIFEST_LIMIT: usize = 16 * 1024;
+const BINARY_LIMIT: u64 = 512 * 1024 * 1024;
+const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Release {
+    metadata: ReleaseManifest,
+    manifest: Vec<u8>,
+    signature: Vec<u8>,
+}
+
+#[derive(Default, Clone, Serialize, Deserialize)]
+struct Saved {
+    available: Option<Release>,
+    staged: Option<Release>,
+    deferred: bool,
+    error: Option<String>,
+    recovery: Option<String>,
+    #[serde(default)]
+    activating: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Operation {
+    Checking,
+    Downloading,
+}
+
+struct Feed {
+    manifest: Url,
+    signature: Url,
+    key: [u8; 32],
+    client: Client,
+}
+
+impl Feed {
+    fn configured() -> Result<Option<Self>, String> {
+        let url = std::env::var("DECK_UPDATE_FEED_URL")
+            .ok()
+            .or_else(|| option_env!("DECK_UPDATE_FEED_URL").map(str::to_owned));
+        let Some(url) = url else {
+            return Ok(None);
+        };
+        let key = std::env::var("DECK_UPDATE_PUBLIC_KEY")
+            .ok()
+            .or_else(|| option_env!("DECK_UPDATE_PUBLIC_KEY").map(str::to_owned))
+            .ok_or("The update feed has no configured publisher key.")?;
+        let bytes = key.as_bytes();
+        if bytes.len() != 64 || !bytes.iter().all(u8::is_ascii_hexdigit) {
+            return Err(
+                "The update publisher key must be a 32-byte hexadecimal Ed25519 key.".into(),
+            );
+        }
+        let mut decoded = [0; 32];
+        for (byte, pair) in decoded.iter_mut().zip(bytes.chunks_exact(2)) {
+            *byte = u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap();
+        }
+        Self::new(&url, decoded).map(Some)
+    }
+
+    fn new(url: &str, key: [u8; 32]) -> Result<Self, String> {
+        let manifest = Url::parse(url).map_err(|_| "Invalid update feed URL.")?;
+        if !safe_url(&manifest) {
+            return Err("The update feed requires HTTPS or a local loopback URL.".into());
+        }
+        let mut signature = manifest.clone();
+        signature.set_path(&format!("{}.sig", manifest.path()));
+        let client = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(180))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() < 5
+                    && attempt.url().scheme() == "https"
+                    && safe_url(attempt.url())
+                {
+                    attempt.follow()
+                } else {
+                    attempt.error("Unsafe or excessive update redirects")
+                }
+            }))
+            .build()
+            .map_err(|_| "Cannot initialize the update client.")?;
+        Ok(Self {
+            manifest,
+            signature,
+            key,
+            client,
+        })
+    }
+
+    fn verify(&self, bytes: &[u8], signature: &[u8]) -> Result<Option<VerifiedRelease>, String> {
+        let signature = signature
+            .try_into()
+            .map_err(|_| "Invalid detached signature length.")?;
+        let running =
+            semver::Version::parse(BUILD.version).map_err(|_| "Invalid running version.")?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| "Invalid system clock.")?
+            .as_secs();
+        let release = inspect_release(
+            bytes,
+            signature,
+            &self.key,
+            &ReleasePolicy {
+                running_version: &running,
+                channel: "stable",
+                target: BUILD.target,
+                state_schema: crate::STATE_SCHEMA,
+                earliest_publication: 1,
+                latest_publication: now.saturating_add(300),
+            },
+            (self.manifest.scheme() == "http").then_some(&self.manifest),
+        )?;
+        if let Some(release) = &release {
+            let metadata = release.manifest();
+            let version = semver::Version::parse(&metadata.version)
+                .map_err(|_| "Invalid release version.")?;
+            if version.major != running.major
+                || !version.pre.is_empty()
+                || metadata.build_id == BUILD.build_id
+            {
+                return Err("The release is outside this stable update line.".into());
+            }
+        }
+        Ok(release)
+    }
+
+    async fn response(&self, url: Url) -> Result<reqwest::Response, String> {
+        self.client
+            .get(url)
+            .header(reqwest::header::USER_AGENT, "Deck-Updater")
+            .send()
+            .await
+            .map_err(|_| "Could not contact the update server.")?
+            .error_for_status()
+            .map_err(|e| format!("Update server returned {}.", e.status().unwrap()))
+    }
+
+    async fn metadata(&self, url: Url, limit: usize) -> Result<Vec<u8>, String> {
+        let mut result = Vec::new();
+        let mut response = self.response(url).await?;
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| "Update metadata download interrupted.")?
+        {
+            if chunk.len() > limit - result.len() {
+                return Err("Update metadata exceeds the size limit.".into());
+            }
+            result.extend_from_slice(&chunk);
+        }
+        Ok(result)
+    }
+
+    async fn check(&self) -> Result<Option<Release>, String> {
+        let (manifest, signature) = tokio::try_join!(
+            self.metadata(self.manifest.clone(), MANIFEST_LIMIT),
+            self.metadata(self.signature.clone(), 64),
+        )?;
+        let Some(release) = self.verify(&manifest, &signature)? else {
+            return Ok(None);
+        };
+        Ok(Some(Release {
+            metadata: release.manifest().clone(),
+            manifest,
+            signature,
+        }))
+    }
+
+    async fn download(&self, directory: &Path, release: &Release) -> Result<(), String> {
+        let signed = self
+            .verify(&release.manifest, &release.signature)?
+            .ok_or("The staged release must be newer than the running build.")?;
+        let url = Url::parse(&signed.manifest().url).map_err(|_| "Invalid signed artifact URL.")?;
+        let mut response = self.response(url).await?;
+        if response
+            .content_length()
+            .is_some_and(|len| len > BINARY_LIMIT)
+        {
+            return Err("The update binary exceeds the size limit.".into());
+        }
+        let mut file = temporary(directory).map_err(storage)?;
+        let mut remaining = BINARY_LIMIT;
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| "Update download interrupted.")?
+        {
+            remaining = remaining
+                .checked_sub(chunk.len() as u64)
+                .ok_or("The update binary exceeds the size limit.")?;
+            file.write_all(&chunk).map_err(storage)?;
+        }
+        let path = candidate_path(directory, signed.manifest())?;
+        tokio::task::spawn_blocking(move || {
+            signed.verify_binary(file.as_file_mut())?;
+            file.as_file()
+                .set_permissions(fs::Permissions::from_mode(0o500))
+                .map_err(storage)?;
+            publish(file, &path).map_err(storage)
+        })
+        .await
+        .map_err(|_| "Could not finish update verification.")?
+    }
+}
+
+fn candidate_path(directory: &Path, metadata: &ReleaseManifest) -> Result<PathBuf, String> {
+    let id =
+        uuid::Uuid::parse_str(&metadata.build_id).map_err(|_| "Invalid staged build identity.")?;
+    Ok(directory.join(format!("candidate-{id}")))
+}
+
+fn safe_url(url: &Url) -> bool {
+    url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none()
+        && (url.scheme() == "https"
+            || (url.scheme() == "http"
+                && url
+                    .host_str()
+                    .and_then(|host| host.parse::<std::net::Ipv4Addr>().ok())
+                    .is_some_and(|ip| ip.is_loopback())))
+}
+
+fn storage(error: io::Error) -> String {
+    format!("Cannot write update storage: {error}")
+}
+
+fn temporary(directory: &Path) -> io::Result<tempfile::NamedTempFile> {
+    tempfile::Builder::new()
+        .prefix(".update-tmp-")
+        .tempfile_in(directory)
+}
+
+fn publish(file: tempfile::NamedTempFile, path: &Path) -> io::Result<()> {
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|error| error.error)?;
+    File::open(path.parent().unwrap())?.sync_all()
+}
+
+fn load(directory: &Path) -> Result<Saved, String> {
+    match fs::read(directory.join("state.json")) {
+        Ok(bytes) => {
+            serde_json::from_slice(&bytes).map_err(|_| "Cannot read saved update state.".into())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Saved::default()),
+        Err(e) => Err(format!("Cannot read saved update state: {e}")),
+    }
+}
+
+fn save(directory: &Path, data: &Saved) -> Result<(), String> {
+    let mut file = temporary(directory).map_err(storage)?;
+    serde_json::to_writer(&mut file, data)
+        .map_err(|e| format!("Cannot encode update state: {e}"))?;
+    publish(file, &directory.join("state.json")).map_err(storage)
+}
+
+struct Runtime {
+    operation: Option<Operation>,
+    saved: Saved,
+}
+
+pub struct Update {
+    directory: PathBuf,
+    boot_id: uuid::Uuid,
+    feed: Result<Option<Feed>, String>,
+    runtime: Mutex<Runtime>,
+}
+
+impl Update {
+    pub fn open(state: &Path, boot_id: uuid::Uuid) -> Result<Arc<Self>, String> {
+        let directory = state.join("update");
+        match fs::create_dir(&directory) {
+            Ok(()) => File::open(state)
+                .and_then(|file| file.sync_all())
+                .map_err(storage)?,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(e) => return Err(storage(e)),
+        }
+        let mut saved = load(&directory)?;
+        // A previous process can exit during a download without running destructors.
+        if let Ok(entries) = fs::read_dir(&directory) {
+            for entry in entries.flatten() {
+                if entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".update-tmp-")
+                {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+        if saved.activating {
+            saved.activating = false;
+            saved.error = Some("Update activation was interrupted.".into());
+            saved.recovery =
+                Some("Check the installed Deck build and retry when it is ready.".into());
+            save(&directory, &saved)?;
+        }
+        Ok(Arc::new(Self {
+            directory,
+            boot_id,
+            feed: Feed::configured(),
+            runtime: Mutex::new(Runtime {
+                operation: None,
+                saved,
+            }),
+        }))
+    }
+
+    pub fn start_background(self: &Arc<Self>) {
+        if !matches!(self.feed, Ok(Some(_))) {
+            return;
+        }
+        let update = self.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(CHECK_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let _ = update.start_check();
+            }
+        });
+    }
+
+    fn feed(&self) -> Result<&Feed, String> {
+        self.feed
+            .as_ref()
+            .map_err(Clone::clone)?
+            .as_ref()
+            .ok_or_else(|| "No signed update feed is configured for this installation.".into())
+    }
+
+    fn start_check(self: &Arc<Self>) -> Result<(), String> {
+        self.feed()?;
+        let mut runtime = self.runtime.lock().unwrap();
+        if runtime.saved.activating {
+            return Err("Deck is restarting.".into());
+        }
+        if runtime.operation == Some(Operation::Checking) {
+            return Ok(());
+        }
+        if runtime.operation.is_some() {
+            return Err("An update is already downloading.".into());
+        }
+        runtime.operation = Some(Operation::Checking);
+        let update = self.clone();
+        tokio::spawn(async move {
+            let result = update.feed().unwrap().check().await;
+            update.complete(
+                result,
+                |saved, release| saved.available = release,
+                "Check your connection or release feed configuration, then check again.",
+            );
+        });
+        Ok(())
+    }
+
+    fn start_stage(self: &Arc<Self>) -> Result<(), String> {
+        self.feed()?;
+        let mut runtime = self.runtime.lock().unwrap();
+        if runtime.saved.activating {
+            return Err("Deck is restarting.".into());
+        }
+        if runtime.operation == Some(Operation::Downloading) {
+            return Ok(());
+        }
+        if runtime.operation.is_some() {
+            return Err("Wait for the current release check to finish.".into());
+        }
+        let release = runtime
+            .saved
+            .available
+            .clone()
+            .ok_or("Check for an update first.")?;
+        if runtime
+            .saved
+            .staged
+            .as_ref()
+            .is_some_and(|staged| staged.metadata.build_id == release.metadata.build_id)
+        {
+            return Ok(());
+        }
+        runtime.operation = Some(Operation::Downloading);
+        let update = self.clone();
+        tokio::spawn(async move {
+            let result = update
+                .feed()
+                .unwrap()
+                .download(&update.directory, &release)
+                .await
+                .map(|()| release);
+            update.complete(
+                result,
+                |saved, release| {
+                    saved.staged = Some(release);
+                    saved.deferred = false;
+                },
+                "Check for a newer release or retry the download.",
+            );
+        });
+        Ok(())
+    }
+
+    fn complete<T>(
+        &self,
+        result: Result<T, String>,
+        success: impl FnOnce(&mut Saved, T),
+        recovery: &str,
+    ) {
+        let mut runtime = self.runtime.lock().unwrap();
+        let mut next = runtime.saved.clone();
+        if runtime.operation != Some(Operation::Checking) || next.staged.is_none() {
+            next.error = None;
+            next.recovery = None;
+        }
+        match result {
+            Ok(value) => success(&mut next, value),
+            Err(error) => {
+                next.error = Some(error);
+                next.recovery = Some(recovery.into());
+            }
+        }
+        match save(&self.directory, &next) {
+            Ok(()) => {
+                if let Some(old) = &runtime.saved.staged
+                    && next
+                        .staged
+                        .as_ref()
+                        .is_some_and(|r| r.metadata.build_id != old.metadata.build_id)
+                    && let Ok(path) = candidate_path(&self.directory, &old.metadata)
+                {
+                    let _ = fs::remove_file(path);
+                }
+                runtime.saved = next;
+            }
+            Err(error) => {
+                runtime.saved.error = Some(error);
+                runtime.saved.recovery =
+                    Some("Check free space and permissions in Deck’s state directory.".into());
+            }
+        }
+        runtime.operation = None;
+    }
+
+    fn defer(&self) -> Result<(), String> {
+        let mut runtime = self.runtime.lock().unwrap();
+        if runtime.saved.staged.is_none() || runtime.saved.activating {
+            return Err("There is no staged update to defer.".into());
+        }
+        let mut next = runtime.saved.clone();
+        next.deferred = true;
+        save(&self.directory, &next)?;
+        runtime.saved = next;
+        Ok(())
+    }
+
+    fn activation_plan(&self) -> Result<(VerifiedRelease, File), String> {
+        let runtime = self.runtime.lock().unwrap();
+        let release = runtime
+            .saved
+            .staged
+            .as_ref()
+            .ok_or("Download an update before restarting.")?;
+        let verified = self
+            .feed()?
+            .verify(&release.manifest, &release.signature)?
+            .ok_or("The staged release is no longer newer than the running build.")?;
+        let candidate = File::open(candidate_path(&self.directory, verified.manifest())?)
+            .map_err(|e| format!("Cannot open the staged update: {e}"))?;
+        Ok((verified, candidate))
+    }
+
+    fn activating(
+        self: &Arc<Self>,
+        release: VerifiedRelease,
+        candidate: File,
+    ) -> Result<UpdatePlan, String> {
+        let mut runtime = self.runtime.lock().unwrap();
+        if runtime.operation.is_some()
+            || runtime
+                .saved
+                .staged
+                .as_ref()
+                .is_none_or(|staged| staged.metadata.build_id != release.manifest().build_id)
+        {
+            return Err(
+                "The staged update changed. Refresh the update status and try again.".into(),
+            );
+        }
+        let mut next = runtime.saved.clone();
+        next.activating = true;
+        next.error = None;
+        next.recovery = None;
+        save(&self.directory, &next)?;
+        runtime.saved = next;
+        Ok(UpdatePlan {
+            release,
+            candidate,
+            update: self.clone(),
+        })
+    }
+}
+
+pub struct UpdatePlan {
+    pub release: VerifiedRelease,
+    pub candidate: File,
+    update: Arc<Update>,
+}
+
+impl UpdatePlan {
+    pub fn committed(&self) -> Result<(), String> {
+        save(&self.update.directory, &Saved::default())
+    }
+
+    pub fn clean_up(&self) {
+        if let Ok(path) = candidate_path(&self.update.directory, self.release.manifest()) {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    pub fn failed(&self, error: String, recovery: String) -> Result<(), String> {
+        let mut runtime = self.update.runtime.lock().unwrap();
+        let mut next = runtime.saved.clone();
+        next.activating = false;
+        next.error = Some(error);
+        next.recovery = Some(recovery);
+        save(&self.update.directory, &next)?;
+        runtime.saved = next;
+        Ok(())
+    }
+}
+
+fn unavailable(app: &App) -> Result<&Arc<Update>, Response> {
+    match app.update.get() {
+        Some(Ok(update)) => Ok(update),
+        Some(Err(error)) => Err(problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "update_storage",
+            error,
+        )),
+        None => Err(problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "update_unavailable",
+            "Update is unavailable for this host.",
+        )),
+    }
+}
+
+pub(crate) async fn status(State(app): State<App>) -> Response {
+    if let Some(Err(error)) = app.update.get() {
+        return Json(json!({
+            "version": BUILD.version, "build_id": BUILD.build_id, "boot_id": app.restart.generation().to_string(),
+            "status": "failed", "configured": false, "available": null, "staged": null,
+            "deferred": false, "busy": false, "busy_sessions": [], "last_error": error,
+            "recovery": "Check permissions and available space in Deck’s state directory, then restart Deck.",
+        })).into_response();
+    }
+    let update = match unavailable(&app) {
+        Ok(update) => update,
+        Err(resp) => return resp,
+    };
+    let busy = match crate::application::work_status(&app, false) {
+        Ok(busy) => busy,
+        Err(error) => return problem(StatusCode::SERVICE_UNAVAILABLE, "update_status", error),
+    };
+    let runtime = update.runtime.lock().unwrap();
+    let saved = &runtime.saved;
+    let status = if saved.activating {
+        "activating"
+    } else if runtime.operation == Some(Operation::Checking) {
+        "checking"
+    } else if runtime.operation == Some(Operation::Downloading) {
+        "downloading"
+    } else if saved.error.is_some() || update.feed.is_err() {
+        "failed"
+    } else if saved.staged.is_some() {
+        "staged"
+    } else if saved.available.is_some() {
+        "available"
+    } else {
+        "up_to_date"
+    };
+    let metadata = |r: &Release| {
+        json!({
+            "version": r.metadata.version, "build_id": r.metadata.build_id, "published_at": r.metadata.published_at,
+        })
+    };
+    Json(json!({
+        "version": BUILD.version, "build_id": BUILD.build_id, "boot_id": update.boot_id.to_string(),
+        "status": status, "configured": matches!(update.feed, Ok(Some(_))),
+        "available": saved.available.as_ref().map(metadata), "staged": saved.staged.as_ref().map(metadata),
+        "deferred": saved.deferred, "busy": busy.busy, "busy_sessions": busy.sessions,
+        "last_error": saved.error.as_ref().or_else(|| update.feed.as_ref().err()),
+        "recovery": saved.recovery.as_deref().or_else(|| update.feed.is_err().then_some("Review the signed update feed configuration and restart Deck.")),
+    })).into_response()
+}
+
+fn action(app: &App, run: impl FnOnce(&Arc<Update>) -> Result<(), String>) -> Response {
+    if let Some(response) = crate::web_identity::effect_denied() {
+        return response;
+    }
+    let update = match unavailable(app) {
+        Ok(update) => update,
+        Err(resp) => return resp,
+    };
+    match run(update) {
+        Ok(()) => (StatusCode::ACCEPTED, Json(json!({ "accepted": true }))).into_response(),
+        Err(error) => problem(StatusCode::CONFLICT, "update_action", error),
+    }
+}
+
+pub(crate) async fn check(State(app): State<App>) -> Response {
+    action(&app, Update::start_check)
+}
+pub(crate) async fn stage(State(app): State<App>) -> Response {
+    action(&app, Update::start_stage)
+}
+pub(crate) async fn defer(State(app): State<App>) -> Response {
+    action(&app, |update| update.defer())
+}
+
+pub(crate) async fn activate(State(app): State<App>) -> Response {
+    let update = match unavailable(&app) {
+        Ok(update) => update,
+        Err(resp) => return resp,
+    };
+    let (release, mut candidate) = match update.activation_plan() {
+        Ok(plan) => plan,
+        Err(error) => return problem(StatusCode::CONFLICT, "update_candidate", error),
+    };
+    let verified = tokio::task::spawn_blocking(move || {
+        release.verify_binary(&mut candidate)?;
+        Ok::<_, String>((release, candidate))
+    })
+    .await;
+    let (release, candidate) = match verified {
+        Ok(Ok(plan)) => plan,
+        Ok(Err(error)) => return problem(StatusCode::CONFLICT, "update_candidate", error),
+        Err(_) => {
+            return problem(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "update_candidate",
+                "Could not verify the staged binary.",
+            );
+        }
+    };
+    let Ok(_admission) = app.restart.admission.try_write() else {
+        return busy_response(&app);
+    };
+    if let Some(response) = crate::web_identity::effect_denied() {
+        return response;
+    }
+    let active = app.active.lock().unwrap();
+    let store = app.store.lock().unwrap();
+    let busy = match crate::application::inspect_work(&app, &store, &active, false) {
+        Ok(busy) => busy,
+        Err(error) => return problem(StatusCode::SERVICE_UNAVAILABLE, "update_status", error),
+    };
+    if busy.busy {
+        return blocked(busy.sessions);
+    }
+    if app
+        .shutdown_requested
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return problem(
+            StatusCode::CONFLICT,
+            "shutting_down",
+            "Deck is already shutting down.",
+        );
+    }
+    let plan = match update.activating(release, candidate) {
+        Ok(plan) => plan,
+        Err(error) => return problem(StatusCode::SERVICE_UNAVAILABLE, "update_storage", error),
+    };
+    app.restart.request(&app, RestartPlan::Update(plan));
+    (StatusCode::ACCEPTED, Json(json!({ "restarting": true }))).into_response()
+}
+
+fn busy_response(app: &App) -> Response {
+    blocked(
+        crate::application::work_status(app, false)
+            .map(|status| status.sessions)
+            .unwrap_or_default(),
+    )
+}
+
+fn blocked(sessions: Vec<String>) -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({
+            "api": deck2_shared::API,
+            "code": "update_busy",
+            "message": "Deck is working. Restart when the active work finishes.",
+            "busy_sessions": sessions,
+        })),
+    )
+        .into_response()
+}

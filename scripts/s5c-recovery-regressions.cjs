@@ -7,7 +7,7 @@ const root=fs.mkdtempSync(path.join(out,'journey-')),project=path.join(root,'pro
 fs.mkdirSync(project);fs.mkdirSync(store,{mode:0o700});const claims=path.join(root,'claims');fs.mkdirSync(claims,{mode:0o700});fs.writeFileSync(path.join(project,'handler.py'),'def handler(value):\n    return value + 42\n\ndef caller():\n    return handler(1)\n');
 assert(process.env.DECK2_CBM_ARTIFACTS,'Exact qualified publications required');fs.cpSync(path.join(process.env.DECK2_CBM_ARTIFACTS,'cbm-artifacts'),path.join(store,'cbm-artifacts'),{recursive:true,preserveTimestamps:true});
 fs.chmodSync(path.join(store,'cbm-artifacts'),0o700);for(const n of fs.readdirSync(path.join(store,'cbm-artifacts')))fs.chmodSync(path.join(store,'cbm-artifacts',n),0o500);
-const binary=path.resolve(process.argv[2]||'dist/deck2'),log=fs.openSync(path.join(root,'host.log'),'w');
+const binary=path.resolve(process.argv[2]||'dist/deck'),log=fs.openSync(path.join(root,'host.log'),'w');
 let host,supervisor,browser,page,servicePath;
 const result={root,binary,binary_sha256:crypto.createHash('sha256').update(fs.readFileSync(binary)).digest('hex'),checks:[]};
 const delay=ms=>new Promise(r=>setTimeout(r,ms));

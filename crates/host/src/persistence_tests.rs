@@ -593,3 +593,43 @@ fn persistent_scope_projection_and_reply_share_retained_authority() {
         assert!(s.resolve(&invalid.id,&reply).is_err());
     }
 }
+
+#[test]
+fn additive_schema_revision_retains_extensions_and_refuses_breaking_schema() {
+    let fixture = tempfile::tempdir().unwrap();
+    let path = fixture.path().join("state.db");
+    let project = fixture.path().to_str().unwrap();
+    let store = Store::open(&path, project).unwrap();
+    let session = store.session.clone();
+    store.conn.execute_batch(
+        "INSERT INTO meta VALUES('schema_revision','7');
+         CREATE TABLE future_session_preferences (session TEXT PRIMARY KEY, body TEXT NOT NULL);",
+    ).unwrap();
+    store.conn.execute(
+        "INSERT INTO future_session_preferences VALUES(?1, ?2)",
+        rusqlite::params![session, r#"{"futureSetting":true}"#],
+    ).unwrap();
+    drop(store);
+
+    let mut store = Store::open(&path, project).unwrap();
+    assert_eq!(schema(&store), "18");
+    assert_eq!(store.schema_identity().unwrap(), (18, 7));
+    let mut conversation = store.session_by_id(&session).unwrap();
+    conversation.title = "Renamed".into();
+    store.save_session(&conversation).unwrap();
+    let extension: String = store.conn.query_row(
+        "SELECT body FROM future_session_preferences WHERE session=?1", [&session], |r| r.get(0),
+    ).unwrap();
+    assert_eq!(extension, r#"{"futureSetting":true}"#);
+    assert_eq!(store.session_by_id(&session).unwrap().title, "Renamed");
+
+    store.conn.execute_batch(
+        "UPDATE meta SET value='19' WHERE key='schema';
+         PRAGMA wal_checkpoint(TRUNCATE);
+         PRAGMA journal_mode=DELETE;",
+    ).unwrap();
+    drop(store);
+    let before = std::fs::read(&path).unwrap();
+    assert!(Store::open(&path, project).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}
