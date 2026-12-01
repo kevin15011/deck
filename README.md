@@ -19,16 +19,22 @@ Deck runs a Developer Team across Codex, Claude Code, Antigravity CLI, and OpenC
 
 ## Install
 
-Choose a **v2** tag from the [Deck releases](https://github.com/kevin15011/deck/releases) and use it in place of `v2.x.y`. The installer on `main` requires Bash and verifies release checksums by default.
+Install the latest stable Deck v2 release on GNU/Linux x86-64 (verifies SHA-256 checksums and installs to `~/.local/bin/deck` by default):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/kevin15011/deck/main/scripts/install.sh | bash -s -- --version v2.x.y
+curl -fsSL https://raw.githubusercontent.com/kevin15011/deck/main/scripts/install.sh | bash
 ```
 
-If a packaged v2 release is unavailable for your system, build from the `deck2` branch. Install Bun 1.4.0 and have a C compiler and linker available. The bootstrap script prepares the repository-local Rust 1.92.0 toolchain.
+To install a specific release from [Deck releases](https://github.com/kevin15011/deck/releases):
 
 ```sh
-git clone --branch deck2 https://github.com/kevin15011/deck.git
+curl -fsSL https://raw.githubusercontent.com/kevin15011/deck/main/scripts/install.sh | bash -s -- --version v2.0.0
+```
+
+To build from source, install Bun 1.4.0 and have a C compiler and linker available. The bootstrap script prepares the repository-local Rust 1.92.0 toolchain.
+
+```sh
+git clone https://github.com/kevin15011/deck.git
 cd deck
 ./scripts/bootstrap.sh
 ./scripts/build.sh
