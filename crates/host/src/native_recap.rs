@@ -31,21 +31,38 @@ pub(crate) fn prompt(
     prompt: String,
 ) -> Result<String, String> {
     let history = store.lead_history(current)?;
-    Ok(frame(runner, reason, &history, prompt))
+    let imported = store.imported_recap(&current.session)?;
+    Ok(frame_with_import(runner, reason, &history, &imported, prompt))
 }
 
+#[cfg(test)]
 fn frame(runner: &str, reason: &str, history: &[Receipt], prompt: String) -> String {
+    frame_with_import(runner, reason, history, &[], prompt)
+}
+
+fn frame_with_import(runner: &str, reason: &str, history: &[Receipt], imported: &[String], prompt: String) -> String {
     let mut entries = Vec::new();
     let mut used = 0;
     let mut omitted = 0;
+    let total = history.len() + imported.len();
     for receipt in history.iter().rev() {
         let entry = entry(receipt);
         if used + entry.len() > MAX_RECAP {
-            omitted = history.len() - entries.len();
+            omitted = total - entries.len();
             break;
         }
         used += entry.len();
         entries.push(entry);
+    }
+    if omitted == 0 {
+        for entry in imported.iter().rev() {
+            if used + entry.len() > MAX_RECAP {
+                omitted = total - entries.len();
+                break;
+            }
+            used += entry.len();
+            entries.push(entry.clone());
+        }
     }
     entries.reverse();
     let mut body = String::new();
@@ -115,6 +132,38 @@ fn clip(text: &str) -> String {
 }
 
 impl Store {
+    fn imported_recap(&self, session: &str) -> Result<Vec<String>, String> {
+        let mut statement = self.conn.prepare_cached(
+            "SELECT body FROM original_messages WHERE session=?1 AND lead=1
+             ORDER BY id DESC LIMIT 32",
+        ).map_err(|_|"Imported transcript unavailable")?;
+        let mut entries = Vec::new();
+        let mut total = 0;
+        let mut rows=statement.query([session]).map_err(|_|"Imported transcript unavailable")?;
+        while let Some(row)=rows.next().map_err(|_|"Imported transcript unavailable")? {
+            let body:String=row.get(0).map_err(|_|"Invalid imported message")?;
+            let value:serde_json::Value=serde_json::from_str(&body).map_err(|_|"Invalid imported message")?;
+            let data=&value["data"];
+            let entry=match (value["kind"].as_str(),data["text"].as_str()) {
+                (Some("message.completed" | "message.delta"),Some(text)) => {
+                    let label=match data["role"].as_str() {
+                        Some("user") => "User",
+                        _ if value["kind"]=="message.delta" => "Lead (partial)",
+                        _ => "Lead",
+                    };
+                    format!("### Imported {label}\n{}\n",clip(text))
+                }
+                (Some("question.resolved"),_) => format!("### Imported historical decision\n{}\n",clip(&data.to_string())),
+                _ => continue,
+            };
+            total+=entry.len();
+            if total>MAX_RECAP {break;}
+            entries.push(entry);
+        }
+        entries.reverse();
+        Ok(entries)
+    }
+
     /// Lead turns of the session that reached the native runner before `current`.
     fn lead_history(&self, current: &Receipt) -> Result<Vec<Receipt>, String> {
         let mut stmt = self

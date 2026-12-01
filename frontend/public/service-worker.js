@@ -54,8 +54,9 @@ const plainText = (value, bytes) => typeof value === 'string' && new TextEncoder
 const approvalIdentity = value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(value);
 const approvalActionsEnabled = async () => {
   try {
-    const cache = await caches.open('deck-notification-preferences');
-    const response = await cache.match(new URL('/__deck_notification_preferences__', self.location.origin).href);
+    const url = new URL('/__deck_notification_preferences__', self.location.origin).href;
+    const response = await caches.match(url, {cacheName: 'deck2-notification-preferences'})
+      ?? await caches.match(url, {cacheName: 'deck-notification-preferences'});
     return (await response?.json())?.approvalActions === true;
   } catch { return false; }
 };

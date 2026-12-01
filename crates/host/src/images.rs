@@ -179,11 +179,16 @@ impl Store {
                 Err("Upload identity conflicts with previous image".into())
             };
         }
-        let pinned: std::collections::HashSet<_> = self
+        let mut pinned: std::collections::HashSet<_> = self
             .all()?
             .into_iter()
             .flat_map(|r| r.attachments.into_iter().map(|a| a.id))
             .collect();
+        let mut imports=self.conn.prepare("SELECT destination FROM migration_items
+            WHERE kind='image' AND destination IS NOT NULL").map_err(|_|"Cannot read imported images")?;
+        for row in imports.query_map([],|r|r.get::<_,String>(0)).map_err(|_|"Cannot read imported images")? {
+            pinned.insert(row.map_err(|_|"Cannot read imported image")?);
+        }
         let mut stmt = self
             .conn
             .prepare("SELECT id,length(bytes) FROM images")
@@ -222,7 +227,10 @@ impl Store {
     }
     pub fn remove_image(&self, session: &str, id: &str) -> Result<(), String> {
         self.image(session, id)?;
-        if self
+        let imported: bool=self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM migration_items WHERE kind='image' AND destination=?1)",
+            [id],|r|r.get(0)).map_err(|_|"Cannot read imported image")?;
+        if imported || self
             .all()?
             .iter()
             .any(|r| r.attachments.iter().any(|a| a.id == id))

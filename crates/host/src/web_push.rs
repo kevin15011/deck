@@ -184,15 +184,9 @@ impl Runtime {
         if self.blocked {
             return Err("notification-storage-unavailable".into());
         }
-        app.history
-            .lock()
-            .unwrap()
-            .web_writable()
-            .map_err(|_| "push-history-unavailable")?;
         if self.storage.is_none() {
-            let source = app.history_source().ok_or("push-unavailable")?;
             let dest = self.destination.as_deref().ok_or("push-unavailable")?;
-            self.storage = Some(Storage::open(&source, dest, crate::now())?);
+            self.storage = Some(Storage::open_local(dest)?);
         }
         // Device/expiration state remains authoritative after adoption. A later
         // credential must not silently revive an old browser subscription.
@@ -554,14 +548,13 @@ fn authorized_job(app: &App, runtime: &Runtime, j: &Job) -> bool {
     }
     // Release each synchronous authority guard before current attention takes
     // history -> Store. Never carry a temporary guard across that projection.
-    let owner = app.history.lock().unwrap().web_writable().is_ok();
     let device = app
         .web_identity
         .lock()
         .unwrap()
         .identity
         .active_device(j.record["deviceId"].as_str().unwrap());
-    owner && device && current(app, runtime, &j.item)
+    device && current(app, runtime, &j.item)
 }
 
 fn current(app: &App, runtime: &Runtime, a: &Value) -> bool {
@@ -801,8 +794,6 @@ pub(crate) fn notification_command(
         if !app.persistence_available() {
             return Err("notification-storage-unavailable".into());
         }
-        let owner = app.history.lock().unwrap();
-        owner.web_writable()?;
         let c = body.command;
         if c.v != 1
             || c.kind != "approval.respond"
@@ -1221,7 +1212,10 @@ impl crate::Store {
 }
 fn context(app: &App, headers: &HeaderMap, peer: Option<SocketAddr>) -> Result<(String, String)> {
     let identity = app.web_identity.lock().unwrap().identity.clone();
-    let device = identity.device_id(headers, peer).map_err(String::from)?;
+    let access = identity.access(headers, peer).map_err(|_| "device-required")?;
+    if let crate::web_identity::CredentialSource::ManagedRemote { origin, .. } = access.source {
+        return Ok((access.id, origin));
+    }
     let host = headers
         .get("host")
         .and_then(|h| h.to_str().ok())
@@ -1252,7 +1246,7 @@ fn context(app: &App, headers: &HeaderMap, peer: Option<SocketAddr>) -> Result<(
     if !valid || origin.split_once("://").map(|(_, h)| h) != Some(host) {
         return Err("request-forbidden".into());
     }
-    Ok((device, origin))
+    Ok((access.id, origin))
 }
 fn response_for(app: &App, result: Result<Value>) -> Response {
     if result
@@ -1764,17 +1758,12 @@ mod tests {
         // thread. The guard restores the clock when this fixture is dropped.
         let clock = crate::test_clock::scoped();
         let t = tempfile::tempdir().unwrap();
-        let source = t.path().join("original");
         let state = t.path().join("state");
-        mkdir(&source);
         mkdir(&state);
-        mkdir(&source.join("sessions"));
-        mkdir(&source.join("web"));
-        write(&source.join("projects.json"), json!({"v":1,"projects":[]}));
         let token = "A".repeat(43);
         write(
-            &source.join("web/devices.json"),
-            json!([{"id":"browser","name":"Fixture","createdAt":"2026-01-01T00:00:00Z","hash":crate::tasks::digest(token.as_bytes())}]),
+            &state.join("local-devices.json"),
+            json!([{"id":"browser","name":"Fixture","createdAt":"2026-01-01T00:00:00Z","hash":crate::web_identity::local_digest(&token, "127.0.0.1:32123")}]),
         );
         let fake = t.path().join("codex");
         let script=include_str!("../tests/fake_session_native.py").replace("  out({'method':'item/agentMessage/delta','params':{'threadId':thread,'turnId':turn,'delta':'Connected reply'}})","  out({'method':'item/agentMessage/delta','params':{'threadId':thread,'turnId':turn,'delta':'Connected reply'}})\n  out({'method':'item/completed','params':{'threadId':thread,'turnId':turn,'item':{'type':'agentMessage','id':'final-message','phase':'final_answer','text':'Connected reply'}}})");
@@ -1790,11 +1779,50 @@ mod tests {
         );
         *app.native_role_root.lock().unwrap() = t.path().join("native-role");
         *app.scope_root.lock().unwrap() = Some(t.path().join("scopes"));
-        app.history_root(Some(source.clone()));
-        app.browser_identity(crate::web_identity::Identity::discover(Some(source), true).unwrap());
-        app.adopt_history(state.join("history.db")).await;
+        app.browser_identity(crate::web_identity::Identity::discover(&state).unwrap());
         app.web_push.lock().unwrap().destination = Some(state.join("notifications"));
         (t, app, token, clock)
+    }
+    #[tokio::test]
+    async fn remote_push_context_uses_verified_origin_without_updating_original_devices() {
+        use crate::remote_access::{PairSecret, TransportStatus, VerifiedProxy};
+        let (dir, app, original_token, _clock) = fixture().await;
+        let original = dir.path().join("state/local-devices.json");
+        let before = std::fs::read(&original).unwrap();
+        let identity = app.web_identity.lock().unwrap().identity.clone()
+            .with_local_state(dir.path().join("state"));
+        app.browser_identity(identity.clone());
+        let path = identity.local_state.as_deref();
+        let peer: SocketAddr = "127.0.0.1:2110".parse().unwrap();
+        let host = "desktop.tailnet.ts.net";
+        let origin = "https://desktop.tailnet.ts.net";
+        identity.remote.update(path, 0, true, None, None).unwrap();
+        identity.remote.publish(path, 1, TransportStatus {
+            phase: "ready".into(),
+            issue: None,
+            step: None,
+            verified: Some(VerifiedProxy {
+                backend: "tailscale".into(), peer: peer.ip(), node_id: "node".into(),
+                origin: origin.into(), verified_at: crate::now(),
+            }),
+        }).unwrap();
+
+        let mut headers = HeaderMap::new();
+        for (key, val) in [("host", host), ("origin", origin), ("x-forwarded-host", host), ("x-forwarded-proto", "https")] {
+            headers.insert(key, val.parse().unwrap());
+        }
+        let pair = identity.remote.create_pairing(path).unwrap();
+        let (device, cookie) = identity.remote.redeem(path, &headers, Some(peer.ip()), PairSecret::Code(&pair.code), "Phone").unwrap();
+        let token = cookie.split(';').next().unwrap();
+        headers.insert("cookie", format!("{}={original_token}; {token}", crate::web_identity::PAIRED_COOKIE).parse().unwrap());
+        headers.remove("origin");
+        assert_eq!(context(&app, &headers, Some(peer)).unwrap(), (device.id.clone(), origin.into()));
+        let renewed = identity.renew_notification_device(&headers, Some(peer)).unwrap();
+        assert!(renewed.starts_with(token) && renewed.contains("; Secure;"));
+        assert_eq!(std::fs::read(original).unwrap(), before);
+        identity.remote.update(path, 1, false, None, None).unwrap();
+        assert!(context(&app, &headers, Some(peer)).is_err());
+        assert!(identity.active_device_ids([device.id.as_str()].into_iter()).unwrap().contains(&device.id));
     }
     fn sub() -> Value {
         use p256::elliptic_curve::sec1::ToEncodedPoint;
@@ -1815,7 +1843,7 @@ mod tests {
                     .method(method)
                     .header("host", &app.host)
                     .header("origin", format!("http://{}", app.host))
-                    .header("cookie", format!("deck_device={token}"))
+                    .header("cookie", format!("{}={token}", crate::web_identity::PAIRED_COOKIE))
                     .header("content-type", "application/json")
                     .body(Body::from(body.to_string()))
                     .unwrap(),
@@ -1829,12 +1857,15 @@ mod tests {
         (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
     }
     #[tokio::test]
-    async fn push_status_reports_unavailable_history_owner() {
-        let (_dir, app, token, _clock) = fixture().await;
-        *app.history.lock().unwrap() = Default::default();
+    async fn push_status_initializes_with_malformed_legacy_state() {
+        let (dir, app, token, _clock) = fixture().await;
+        let deck1 = dir.path().join("deck");
+        mkdir(&deck1);
+        std::fs::write(deck1.join("daemon.lock"), "malformed").unwrap();
         let (status, body) = call(&app, &token, "GET", "/api/push", Value::Null).await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(body["code"], "push-history-unavailable");
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["enabled"], false);
+        assert_eq!(std::fs::read_to_string(deck1.join("daemon.lock")).unwrap(), "malformed");
     }
     #[tokio::test]
     async fn push_registration_accepts_public_browser_providers() {
@@ -2120,8 +2151,8 @@ mod tests {
         app.shutdown();
     }
     #[tokio::test]
-    async fn revoked_device_or_unknown_owner_cannot_send_or_write_receipts() {
-        for fault in ["device", "owner", "device-unavailable"] {
+    async fn revoked_or_unreadable_device_cannot_send_or_write_receipts() {
+        for fault in ["device", "device-unavailable"] {
             let (t, app, token, _clock) = fixture().await;
             let (_, now) = waiting_reply(&app, &token).await;
             let job = {
@@ -2129,10 +2160,9 @@ mod tests {
                 let job = runtime.next(&app, now).unwrap();
                 assert!(
                     job.is_some(),
-                    "fixture eligibility missing: now={now}, actual={}, counters={:?}, owner={:?}",
+                    "fixture eligibility missing: now={now}, actual={}, counters={:?}",
                     crate::now(),
-                    runtime.delivery,
-                    app.history.lock().unwrap().web_writable()
+                    runtime.delivery
                 );
                 job.unwrap()
             };
@@ -2146,20 +2176,15 @@ mod tests {
                 .outcomes
                 .query_row("SELECT count(*) FROM outcomes", [], |r| r.get::<_, i64>(0))
                 .unwrap();
-            let device_file = t.path().join("original/web/devices.json");
+            let device_file = t.path().join("state/local-devices.json");
             let device_before = std::fs::read(&device_file).unwrap();
             if fault == "device-unavailable" {
                 write(&device_file, json!({"corrupt":true}));
             } else if fault == "device" {
                 write(
-                    &t.path().join("original/web/devices.json"),
-                    json!([{"id":"browser","name":"Fixture","createdAt":"2026-01-01T00:00:00Z","hash":crate::tasks::digest(token.as_bytes()),"revokedAt":"2026-01-02T00:00:00Z"}]),
+                    &t.path().join("state/local-devices.json"),
+                    json!([{"id":"browser","name":"Fixture","createdAt":"2026-01-01T00:00:00Z","hash":crate::web_identity::local_digest(&token, "127.0.0.1:32123"),"revokedAt":"2026-01-02T00:00:00Z"}]),
                 );
-            } else {
-                let p = t.path().join("original/daemon/daemon.lock");
-                let mut v: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
-                v["nonce"] = json!("foreign-owner");
-                write(&p, v);
             }
             assert!(!authorized_job(&app, &app.web_push.lock().unwrap(), &job));
             app.web_push

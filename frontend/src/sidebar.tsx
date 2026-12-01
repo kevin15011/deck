@@ -45,6 +45,7 @@ export function useSidebarAttention(w:Workspace|undefined,h:Original,meta:Naviga
    }
   }
   return w.sessions.flatMap(session=>{
+   if(session.imported_history?.hidden)return [];
    const project=projects.get(session.project?.id??''),count=counts.get(session.id);
    if(!project||!count)return [];
    const historyMeta=session.original?meta.sessions[historyKey(h.source,project.id,session.id)]:undefined;
@@ -159,7 +160,7 @@ export function Sidebar({meta,setMeta,w,history:h,selected,connected,busy,collap
  </section>}<div className="navigation-scroll" ref={ordering.scroll}><ul className="project-tree">{projects.map(p=>{
  const title=meta.projects[p.id]?.title??p.name;
  const historical=h.pages[p.id]?.sessions??[];
- const naturalRows=[...historical.filter(s=>!s.removed).map(s=>({id:s.sessionId,title:s.title,history:true,orderKey:historyKey(h.source,p.id,s.sessionId)})),...(w?.sessions??[]).filter(s=>s.project?.id===p.id&&!(s.original&&historical.some(o=>o.sessionId===s.id))).map(s=>({id:s.id,title:s.title,history:!!s.original,orderKey:s.original?meta.adopted_order_keys?.[s.id]:JSON.stringify(['local',p.id,s.id])}))].filter(s=>!s.history||!meta.sessions[historyKey(h.source,p.id,s.id)]?.hidden);
+ const naturalRows=[...historical.filter(s=>!s.removed).map(s=>({id:s.sessionId,title:s.title,history:true,orderKey:historyKey(h.source,p.id,s.sessionId)})),...(w?.sessions??[]).filter(s=>s.project?.id===p.id&&!s.imported_history?.hidden&&!(s.original&&historical.some(o=>o.sessionId===s.id))).map(s=>({id:s.id,title:s.title,history:!!s.original,orderKey:s.original?meta.adopted_order_keys?.[s.id]:JSON.stringify(['local',p.id,s.id])}))].filter(s=>!s.history||!meta.sessions[historyKey(h.source,p.id,s.id)]?.hidden);
  const rowKey=(s:{id:string;history:boolean;orderKey?:string})=>s.orderKey??historyKey(h.source,p.id,s.id);
  const rows=orderedRows(naturalRows,meta.session_order?.[p.id],rowKey);
  const sessionOrder={project:p.id,keys:rows.filter(s=>s.orderKey).map(rowKey)};

@@ -1,13 +1,14 @@
 import {test,expect} from 'bun:test';
-import {contextReading,contextEstimate,leadContextReceipt} from './context-window';
+import {renderToStaticMarkup} from 'react-dom/server';
+import {ContextWindowIndicator,contextCompactLimit,contextReading,contextEstimate,leadContextReceipt} from './context-window';
 const observation={basis:'codex-last-total',tokens:34794,capacity:258400,native_thread_id:'thread',native_turn_id:'turn',attempt:'attempt',model_id:'observed',observed_ms:100};
 test('exact current attempt/thread/turn only, malformed and compacted observations are unavailable',()=>{
  const state={observation,compacted:false};
- const c=contextReading(state,'attempt','thread','turn');expect(contextEstimate(c)).toEqual({used:34794,max:258400,percent:9});
+ const c=contextReading(state,'attempt','thread','turn');expect(contextEstimate(c)).toEqual({used:34794,max:258400,percent:9,modelMax:258400,autoCompact:null});
  for(const args of [['foreign','thread','turn'],['attempt','other','turn'],['attempt','thread','old']] as const)expect(contextReading(state,...args)).toBeUndefined();
  for(const patch of [{tokens:-1},{tokens:1.5},{tokens:Number.MAX_SAFE_INTEGER+1},{capacity:0},{observed_ms:Infinity},{basis:'cumulative-session'},{model_id:{raw:'private'}}])expect(contextReading({observation:{...observation,...patch}},'attempt','thread','turn')).toBeUndefined();
  expect(contextReading({...state,compacted:true},'attempt','thread','turn')).toBeUndefined();
- expect(contextEstimate()).toEqual({used:null,max:null,percent:null});
+ expect(contextEstimate()).toEqual({used:null,max:null,percent:null,modelMax:null,autoCompact:null});
  expect(contextEstimate({...observation,tokens:null} as any).percent).toBeNull();
  expect(contextEstimate({...observation,capacity:12000} as any).percent).toBe(100);
 });
@@ -41,7 +42,7 @@ test('Lead context follows generation and native ownership, preserving historica
 test('Claude basis is accepted per exact owner, with a plain-ratio percentage',()=>{
  const claude={...observation,basis:'claude-context-usage',tokens:50000,capacity:200000};
  const c=contextReading({observation:claude},'attempt','thread','turn');
- expect(contextEstimate(c)).toEqual({used:50000,max:200000,percent:25});
+ expect(contextEstimate(c)).toEqual({used:50000,max:200000,percent:25,modelMax:200000,autoCompact:null});
  expect(contextEstimate({...claude,tokens:300000} as any).percent).toBe(100);
  expect(contextReading({observation:claude},'attempt','thread','other')).toBeUndefined();
  expect(contextReading({observation:claude,compacted:true},'attempt','thread','turn')).toBeUndefined();
@@ -49,11 +50,40 @@ test('Claude basis is accepted per exact owner, with a plain-ratio percentage',(
 
 test('valid tokens with an absent capacity stay tokens-only, never a guessed percentage',()=>{
  const c=contextReading({observation:{...observation,basis:'claude-context-usage',tokens:42000,capacity:null}},'attempt','thread','turn');
- expect(contextEstimate(c)).toEqual({used:42000,max:null,percent:null});
+ expect(contextEstimate(c)).toEqual({used:42000,max:null,percent:null,modelMax:null,autoCompact:null});
 });
 
 test('Antigravity displays ACP occupancy against the reported window',()=>{
  const c=contextReading({observation:{...observation,basis:'agy-acp-usage',tokens:42000,capacity:105000}},'attempt','thread','turn');
- expect(contextEstimate(c)).toEqual({used:42000,max:105000,percent:40});
+ expect(contextEstimate(c)).toEqual({used:42000,max:105000,percent:40,modelMax:105000,autoCompact:null});
  expect(contextReading({observation:null},'attempt','thread','turn')).toBeUndefined();
+});
+
+test('Antigravity uses the observed compaction limit while retaining the model window',()=>{
+ const read=(patch:Record<string,unknown>={})=>contextReading({observation:{...observation,basis:'agy-acp-usage',tokens:250000,capacity:1048576,...patch}},'attempt','thread','turn');
+ const active=read({compact_window:500000});
+ expect(contextEstimate(active,400000)).toEqual({used:250000,max:500000,percent:50,modelMax:1048576,autoCompact:500000});
+ expect(contextEstimate(read())).toEqual({used:250000,max:1048576,percent:24,modelMax:1048576,autoCompact:null});
+ const settings={window:500000,agy:true,claude:false,codex:false};
+ expect(contextEstimate(read(),contextCompactLimit(read(),settings)).percent).toBe(50);
+ expect(contextCompactLimit(contextReading({observation},'attempt','thread','turn'),settings)).toBeUndefined();
+ expect(contextEstimate(read({compact_window:null}),500000).percent).toBe(50);
+ expect(contextEstimate(read({capacity:null,compact_window:500000})).percent).toBe(50);
+ for(const invalid of [0,-1,1.5,Number.MAX_SAFE_INTEGER+1,'500000'])expect(read({compact_window:invalid})).toBeUndefined();
+ expect(contextEstimate(read({capacity:200000,compact_window:500000}))).toEqual({used:250000,max:200000,percent:100,modelMax:200000,autoCompact:null});
+});
+
+test('indicator uses the effective limit for the pill and shows both capacities in its details',()=>{
+ const read=(capacity:number,compact_window?:number)=>contextReading({observation:{...observation,basis:'agy-acp-usage',tokens:250000,capacity,compact_window}},'attempt','thread','turn');
+ const active=ContextWindowIndicator({observation:read(1048576,500000)});
+ expect(renderToStaticMarkup(active)).toContain('≈50% · 250k / 500k');
+ const details=renderToStaticMarkup(active.props.children);
+ expect(details).toMatch(/Auto-compact<\/dt><dd>500,000 tokens/);
+ expect(details).toMatch(/Model window<\/dt><dd>1,048,576 tokens/);
+ expect(details).toContain('/ 500,000 tokens');
+ const inactive=ContextWindowIndicator({observation:read(1048576)});
+ expect(renderToStaticMarkup(inactive)).toContain('≈24% · 250k / 1.05m');
+ for(const indicator of [inactive,ContextWindowIndicator({observation:read(200000,500000)})]){
+  expect(renderToStaticMarkup(indicator.props.children)).not.toContain('<dt>Auto-compact</dt>');
+ }
 });

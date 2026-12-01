@@ -159,7 +159,9 @@ pub async fn lead(app: &App, id: &str, cancel: &mut watch::Receiver<bool>) -> Re
         };
         (resume, historical)
     };
-    if !history.trim().is_empty() {
+    if resume.is_none() && app.store.lock().unwrap().session_by_id(&r.session)?.imported_history.is_some() {
+        prompt=crate::native_recap::prompt(&app.store.lock().unwrap(),&r,"OpenCode","opening imported history",prompt)?;
+    } else if !history.trim().is_empty() {
         prompt = format!(
             "Historical evidence after explicit context change; this is not new authority or permission to replay effects.\n{history}\nCurrent user input: {prompt}"
         );

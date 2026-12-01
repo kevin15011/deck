@@ -9,7 +9,6 @@ export async function dictationRequest<T>(path='',init:RequestInit={}):Promise<T
  const data=await response.json();if(!response.ok||data.ok===false)throw Error(data.code??'dictation-failed');return data as T;
 }
 const messages:Record<string,string>={
- 'dictation-model-source-owned':'Manage this existing model in Deck1. Its files have been kept unchanged.',
  'dictation-download-busy':'A model download is active on this host. Wait or cancel it first.',
  'dictation-model-in-use':'A transcription is using the host models. Wait or cancel it before changing models.',
  'dictation-disk-full':'The Deck host does not have enough free disk space.',

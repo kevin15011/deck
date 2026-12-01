@@ -11,7 +11,7 @@ use std::{
     fs::File,
     io::{Read, Write},
     os::{
-        fd::{AsRawFd, FromRawFd},
+        fd::AsRawFd,
         unix::fs::{MetadataExt, PermissionsExt},
     },
     path::{Path as FsPath, PathBuf},
@@ -42,6 +42,89 @@ fn catalog() -> Artifact {
 }
 const MODEL: &str = "ggml-large-v3-turbo-q5_0.bin";
 type Result<T> = std::result::Result<T, &'static str>;
+fn settings_value(value: &Value) -> Result<(bool, &str)> {
+    let language = value["language"].as_str()
+        .filter(|lang| matches!(*lang,"es"|"en"|"auto"))
+        .ok_or("dictation-settings-invalid")?;
+    if !value.is_object() || !(value["selected"].is_null() || value["selected"] == ID) {
+        return Err("dictation-settings-invalid");
+    }
+    Ok((value["selected"]==ID,language))
+}
+
+fn copy_model(source: &mut File, mut destination: impl Write, artifact: &Artifact) -> Result<()> {
+    use sha2::{Digest,Sha256};
+    if source.metadata().map_err(|_|"dictation-model-invalid")?.len()!=artifact.bytes {
+        return Err("dictation-model-invalid");
+    }
+    let mut digest=Sha256::new();
+    let mut bytes=0u64;
+    let mut buffer=[0;64*1024];
+    loop {
+        let n=source.read(&mut buffer).map_err(|_|"dictation-model-invalid")?;
+        if n==0 {break;}
+        bytes+=n as u64;
+        if bytes>artifact.bytes {return Err("dictation-model-invalid");}
+        digest.update(&buffer[..n]);
+        destination.write_all(&buffer[..n]).map_err(|_|"dictation-disk-full")?;
+    }
+    if bytes!=artifact.bytes || format!("{:x}",digest.finalize())!=artifact.sha {
+        return Err("dictation-model-invalid");
+    }
+    Ok(())
+}
+
+pub(crate) fn import_deck1(source: &FsPath, destination: &FsPath) -> Result<Value> {
+    import_with_catalog(source,destination,catalog())
+}
+
+fn import_with_catalog(source: &FsPath, destination: &FsPath, artifact: Artifact) -> Result<Value> {
+    use crate::history::migration_input as input;
+    let directory=input::private_root(source).map_err(|_|"dictation-unsafe-path")?;
+    let from = if input::optional_entry(&directory,"settings.json").map_err(|_|"dictation-unsafe-path")? {
+        let file=input::source_file(&directory,FsPath::new("settings.json")).map_err(|_|"dictation-settings-invalid")?;
+        let bytes=input::bounded(file,4096).map_err(|_|"dictation-settings-invalid")?;
+        let value:Value=serde_json::from_slice(&bytes).map_err(|_|"dictation-settings-invalid")?;
+        settings_value(&value)?;
+        Some(value)
+    } else { None };
+    let source_has_model=match source.join("models").join(MODEL).symlink_metadata() {
+        Ok(_) => true,
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound => false,
+        Err(_) => return Err("dictation-unsafe-path"),
+    };
+    if from.as_ref().is_some_and(|value|value["selected"]==ID) && !source_has_model {
+        return Err("dictation-model-not-installed");
+    }
+    let service=Service::open(destination,artifact)?;
+    let _lease=service.lease()?;
+    if source_has_model {
+        let mut source=input::source_file(&directory,&FsPath::new("models").join(MODEL)).map_err(|_|"dictation-model-invalid")?;
+        if !service.model_present() {
+            let mut temporary=tempfile::NamedTempFile::new_in(service.models.path()).map_err(|_|"dictation-disk-full")?;
+            copy_model(&mut source,temporary.as_file_mut(),&service.artifact)?;
+            temporary.as_file().sync_all().map_err(|_|"dictation-disk-full")?;
+            temporary.persist_noclobber(service.models.path().join(MODEL)).map_err(|_|"dictation-model-invalid")?;
+            service.models.0.sync_all().map_err(|_|"dictation-disk-full")?;
+        } else {
+            copy_model(&mut source,std::io::sink(),&service.artifact)?;
+        }
+    }
+    if let Some(from)=from
+        && !input::optional_entry(&service.root.0,"settings.json").map_err(|_|"dictation-unsafe-path")?
+    {
+        let (selected,language)=settings_value(&from)?;
+        service.persist(selected,language)?;
+    }
+    service.migration_detail()
+}
+
+pub(crate) fn verify_migrated(path: &FsPath) -> Result<Value> {
+    let service=Service::open(path,catalog())?;
+    let _lease=service.lease()?;
+    service.migration_detail()
+}
+
 fn parse_wav(b: &[u8]) -> Result<u64> {
     if b.len() > MAX_BYTES {
         return Err("dictation-audio-too-large");
@@ -143,7 +226,6 @@ pub(crate) struct Service {
     tmp: Directory,
     artifact: Artifact,
     engine_override: Option<PathBuf>,
-    source: Option<PathBuf>,
     info: Mutex<Info>,
     verified_model: Mutex<Option<Identity>>,
     verified_engine: Mutex<Option<(PathBuf, Identity)>>,
@@ -157,74 +239,28 @@ struct Lease {
     _file: crate::managed_tools::OwnedLock,
     _serial: tokio::sync::OwnedMutexGuard<()>,
 }
-// Match Deck1's state-root resolution. Only the fixed catalog is read from this root.
-fn original_root(
-    xdg: Option<std::ffi::OsString>,
-    home: Option<std::ffi::OsString>,
-) -> Option<PathBuf> {
-    let base = xdg
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| {
-            home.map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .map(|p| p.join(".local/state"))
-        })?;
-    Some(base.join("deck/dictation"))
+// Both names were used by Deck 2. Promote an owned compatibility file only
+// when there is no canonical file. The operation lock serializes this with writers.
+fn promote_compatible(dir: &Directory, legacy: &str, canonical: &str) -> Result<()> {
+    if !matches!(dir.path().join(canonical).symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound) {
+        return Ok(());
+    }
+    match dir.path().join(legacy).symlink_metadata() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err("dictation-unsafe-path"),
+        Ok(_) => {}
+    }
+    dir.file(legacy, false).map_err(|_| "dictation-unsafe-path")?;
+    std::fs::rename(dir.path().join(legacy), dir.path().join(canonical))
+        .and_then(|_| dir.0.sync_all())
+        .map_err(|_| "dictation-unsafe-path")
 }
-// Unlike open_root, this traversal never creates directories or cleans source state.
-// Reopening every time observes replacement/removal and rejects symlink components.
-fn existing_source(path: &FsPath) -> Result<Option<Directory>> {
-    if !path.is_absolute() {
-        return Err("dictation-unsafe-path");
-    }
-    let mut dir = File::open("/").map_err(|_| "dictation-unsafe-path")?;
-    for part in path.components() {
-        let std::path::Component::Normal(name) = part else {
-            if matches!(
-                part,
-                std::path::Component::RootDir | std::path::Component::CurDir
-            ) {
-                continue;
-            }
-            return Err("dictation-unsafe-path");
-        };
-        use std::os::unix::ffi::OsStrExt;
-        let name = std::ffi::CString::new(name.as_bytes()).map_err(|_| "dictation-unsafe-path")?;
-        let fd = unsafe {
-            libc::openat(
-                dir.as_raw_fd(),
-                name.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::NotFound {
-                return Ok(None);
-            }
-            return Err("dictation-unsafe-path");
-        }
-        dir = unsafe { File::from_raw_fd(fd) };
-    }
-    let m = dir.metadata().map_err(|_| "dictation-unsafe-path")?;
-    if m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
-        return Err("dictation-unsafe-path");
-    }
-    Ok(Some(Directory(dir)))
-}
+
 impl Service {
     pub(crate) fn downloading(&self) -> bool {
         self.info.lock().unwrap().download.is_some()
     }
-    #[cfg(test)]
     fn open(path: &FsPath, artifact: Artifact) -> Result<Arc<Self>> {
-        Self::open_compatible(path, artifact, None)
-    }
-    fn open_compatible(
-        path: &FsPath,
-        artifact: Artifact,
-        source: Option<PathBuf>,
-    ) -> Result<Arc<Self>> {
         let root = Directory::open_root(path).map_err(|_| "dictation-unsafe-path")?;
         let models = root
             .directory("models", true)
@@ -237,7 +273,6 @@ impl Service {
             models,
             tmp,
             artifact,
-            source,
             engine_override: std::env::var_os("DECK_WHISPER_CLI")
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from),
@@ -261,6 +296,8 @@ impl Service {
         });
         // One lock covers startup recovery and all native/model effects across project hosts.
         let _lease = service.lease()?;
+        promote_compatible(&service.root, "settings-compatible.json", "settings.json")?;
+        promote_compatible(&service.models, "compatible-model.bin", MODEL)?;
         service.read_settings()?;
         for dir in [&service.models, &service.tmp] {
             for entry in std::fs::read_dir(dir.path()).map_err(|_| "dictation-unsafe-path")? {
@@ -296,64 +333,33 @@ impl Service {
             _file: crate::managed_tools::OwnedLock(file),
         })
     }
-    fn settings_name(&self) -> &'static str {
-        // Start compatibility from Deck1; old experimental Deck2 preferences are not inherited.
-        if self.source.is_some() {
-            "settings-compatible.json"
-        } else {
-            "settings.json"
-        }
-    }
-    fn model_name(&self) -> &'static str {
-        // An old Deck2 artifact must not override or resurrect a removed Deck1 model.
-        if self.source.is_some() {
-            "compatible-model.bin"
-        } else {
-            MODEL
-        }
-    }
     fn read_settings(&self) -> Result<()> {
-        let local = self.root.path().join(self.settings_name());
-        let source;
-        let dir = match local.symlink_metadata() {
-            Ok(_) => &self.root,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                source = self
-                    .source
-                    .as_deref()
-                    .map(existing_source)
-                    .transpose()?
-                    .flatten();
-                let Some(dir) = source.as_ref() else {
-                    return Ok(());
-                };
-                match dir.path().join("settings.json").symlink_metadata() {
-                    Ok(_) => dir,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                    Err(_) => return Err("dictation-settings-invalid"),
-                }
-            }
+        let name = "settings.json";
+        match self.root.path().join(name).symlink_metadata() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(_) => return Err("dictation-settings-invalid"),
-        };
-        let name = if std::ptr::eq(dir, &self.root) {
-            self.settings_name()
-        } else {
-            "settings.json"
-        };
-        let b = dir
-            .bytes(name, 4096)
-            .map_err(|_| "dictation-settings-invalid")?;
-        let v: Value = serde_json::from_slice(&b).map_err(|_| "dictation-settings-invalid")?;
-        if !(v["selected"].is_null() || v["selected"] == ID)
-            || !matches!(v["language"].as_str(), Some("es" | "en" | "auto"))
-        {
-            return Err("dictation-settings-invalid");
+            Ok(_) => {}
         }
+        let b = self.root.bytes(name, 4096).map_err(|_| "dictation-settings-invalid")?;
+        let v: Value = serde_json::from_slice(&b).map_err(|_| "dictation-settings-invalid")?;
+        let (selected,language)=settings_value(&v)?;
         let mut i = self.info.lock().unwrap();
-        i.selected = v["selected"] == ID;
-        i.language = v["language"].as_str().unwrap().into();
+        i.selected = selected;
+        i.language = language.into();
         Ok(())
     }
+    fn migration_detail(&self) -> Result<Value> {
+        self.read_settings()?;
+        let installed=self.model_present();
+        if installed {
+            copy_model(&mut self.model_file()?,std::io::sink(),&self.artifact)?;
+        }
+        let info=self.info.lock().unwrap();
+        if info.selected && !installed { return Err("dictation-model-not-installed"); }
+        Ok(json!({"selected":info.selected.then_some(ID),"language":info.language,
+            "modelDigest":installed.then_some(&self.artifact.sha)}))
+    }
+
     fn persist(&self, selected: bool, language: &str) -> Result<()> {
         let bytes =
             serde_json::to_vec(&json!({"selected":selected.then_some(ID),"language":language}))
@@ -364,7 +370,7 @@ impl Service {
             .map_err(|_| "dictation-disk-full")?;
         let result = std::fs::rename(
             self.root.path().join(&n),
-            self.root.path().join(self.settings_name()),
+            self.root.path().join("settings.json"),
         )
         .map_err(|_| "dictation-settings-invalid");
         let _ = std::fs::remove_file(self.root.path().join(n));
@@ -374,51 +380,11 @@ impl Service {
             .sync_all()
             .map_err(|_| "dictation-settings-invalid")
     }
-    fn external_model(&self) -> bool {
-        match self.source.as_deref().map(existing_source) {
-            Some(Ok(Some(dir))) if matches!(dir.path().join("models").symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound) => {
-                false
-            }
-            Some(Ok(Some(dir))) => match dir.existing_dir("models") {
-                Ok(models) => {
-                    !matches!(models.path().join(MODEL).symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-                }
-                Err(_) => true,
-            },
-            Some(Err(_)) => true,
-            _ => false,
-        }
-    }
     fn model_file(&self) -> Result<File> {
-        if self.external_model() {
-            let dir = existing_source(self.source.as_deref().unwrap())?
-                .ok_or("dictation-model-not-installed")?;
-            return dir
-                .existing_dir("models")
-                .and_then(|d| d.file(MODEL, false))
-                .map_err(|_| "dictation-model-not-installed");
-        }
-        self.models
-            .file(self.model_name(), false)
-            .map_err(|_| "dictation-model-not-installed")
+        self.models.file(MODEL, false).map_err(|_| "dictation-model-not-installed")
     }
     fn model_present(&self) -> bool {
-        if self.external_model() {
-            // An inaccessible/unsafe source must be reported as corrupt, never as installed.
-            return match existing_source(self.source.as_deref().unwrap()) {
-                Ok(Some(d)) => d
-                    .existing_dir("models")
-                    .map(|m| m.path().join(MODEL).symlink_metadata().is_ok())
-                    .unwrap_or(true),
-                Ok(None) => false,
-                Err(_) => true,
-            };
-        }
-        self.models
-            .path()
-            .join(self.model_name())
-            .symlink_metadata()
-            .is_ok()
+        self.models.path().join(MODEL).symlink_metadata().is_ok()
     }
     async fn verify(&self) -> Result<File> {
         *self.verified_model.lock().unwrap() = None;
@@ -520,7 +486,7 @@ impl Service {
         admitted(app)?;
         let i = self.info.lock().unwrap();
         Ok(
-            json!({"ok":true,"available":i.engine.is_some()&&i.selected&&i.model_state=="installed","runtime":i.engine.as_ref().map(|p|json!({"state":"ready","path":p})).unwrap_or(json!({"state":"missing"})),"models":[{"id":ID,"label":"Large v3 Turbo · Q5_0","bytes":self.artifact.bytes,"state":i.model_state,"source":if self.external_model(){"deck1"}else{"deck2"},"received":i.received,"error":i.error}],"selected":i.selected.then_some(ID),"language":i.language,"active":self.serial.try_lock().is_err(),"lastRun":i.last}),
+            json!({"ok":true,"available":i.engine.is_some()&&i.selected&&i.model_state=="installed","runtime":i.engine.as_ref().map(|p|json!({"state":"ready","path":p})).unwrap_or(json!({"state":"missing"})),"models":[{"id":ID,"label":"Large v3 Turbo · Q5_0","bytes":self.artifact.bytes,"state":i.model_state,"source":"deck2","received":i.received,"error":i.error}],"selected":i.selected.then_some(ID),"language":i.language,"active":self.serial.try_lock().is_err(),"lastRun":i.last}),
         )
     }
     async fn perform(
@@ -697,7 +663,7 @@ impl Service {
             if *observed.borrow() {
                 return Err("dictation-cancelled");
             }
-            std::fs::rename(&path, self.models.path().join(self.model_name()))
+            std::fs::rename(&path, self.models.path().join(MODEL))
                 .map_err(|_| "dictation-download-failed")?;
             self.models
                 .0
@@ -746,13 +712,7 @@ async fn service(app: &App) -> Result<Arc<Service>> {
                 .artifact_root()
                 .map_err(|_| "dictation-unavailable")?
                 .join("dictation");
-            // Explicit stores are intentionally isolated (fixtures and user-selected stores).
-            let source = if app.artifact_store.lock().unwrap().is_none() {
-                original_root(std::env::var_os("XDG_STATE_HOME"), std::env::var_os("HOME"))
-            } else {
-                None
-            };
-            Service::open_compatible(&root, catalog(), source)
+            Service::open(&root, catalog())
         })
         .await
         .cloned()
@@ -891,9 +851,6 @@ pub(crate) async fn download(State(app): State<App>, Path(id): Path<String>) -> 
     if s.verify().await.is_ok() {
         return response(Err("dictation-model-installed"));
     }
-    if s.external_model() {
-        return response(Err("dictation-model-source-owned"));
-    }
     if let Err(e) = admitted(&app) {
         return response(Err(e));
     }
@@ -951,16 +908,15 @@ pub(crate) async fn delete(State(app): State<App>, Path(id): Path<String>) -> Re
         let _lease = s.lease()?;
         s.read_settings()?;
         admitted(&app)?;
-        if s.external_model() {
-            return Err("dictation-model-source-owned");
-        }
         crate::web_identity::admit()?;
-        let path = s.models.path().join(s.model_name());
-        match std::fs::remove_file(path) {
-            Ok(()) => (),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            Err(_) => return Err("dictation-unsafe-path"),
-        };
+        // Remove the old alias first so a subsequent open cannot restore the model.
+        for name in ["compatible-model.bin", MODEL] {
+            match std::fs::remove_file(s.models.path().join(name)) {
+                Ok(()) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(_) => return Err("dictation-unsafe-path"),
+            }
+        }
         let language = s.info.lock().unwrap().language.clone();
         s.persist(false, &language)?;
         let mut i = s.info.lock().unwrap();

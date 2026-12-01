@@ -3,9 +3,9 @@ import {hostRequest} from './api';
 
 const endpoint='/api/browser-device';
 const duration='Keep access in this browser profile for up to 180 days, including after Deck restarts. Use only on a device you trust.';
-type DeviceStatus={available:boolean;remembered:boolean;expiresAt:string|null};
+type DeviceStatus={available:boolean;remembered:boolean;expiresAt:string|null;canManageRemoteAccess?:boolean};
 
-function useBrowserDevice(){
+export function useBrowserDevice(){
  const [status,setStatus]=useState<DeviceStatus>();
  const [pending,setPending]=useState(false);
  const [error,setError]=useState('');
@@ -53,17 +53,17 @@ export function BrowserDeviceOffer({connected}:{connected:boolean}){
  </aside>;
 }
 
-export function BrowserDeviceSettings(){
- const {status,pending,error,change}=useBrowserDevice();
+export function BrowserDeviceSettings({device}:{device:ReturnType<typeof useBrowserDevice>}){
+ const {status,pending,error,change}=device;
  const date=status?.expiresAt?new Date(status.expiresAt):undefined;
  const expiration=date&&Number.isFinite(date.getTime())?date.toLocaleDateString():undefined;
- return <div className="settings-card"><div className="settings-row">
+ return <div className="settings-card" data-setting-id="browser-access"><div className="settings-row">
   <div><h3>Browser access</h3>
    <p>{status?.remembered?'This browser is remembered.' : duration} {expiration&&`Access expires ${expiration}.`}</p>
    {status?.remembered&&<p>Forgetting this device revokes its access and signs you out.</p>}
    {status&&!status.available&&<p>Changes are unavailable at this address or while the device store is read-only.</p>}
    {error&&<p role="alert" className="error">{error}</p>}
   </div>
-  {status?.available&&<button type="button" className="quiet" disabled={pending} onClick={()=>void change(!status.remembered)}>{status.remembered?'Forget this device':'Remember this device'}</button>}
+  {status?.available&&<button type="button" className={status.remembered?'quiet settings-danger':'quiet'} disabled={pending} onClick={()=>void change(!status.remembered)}>{status.remembered?'Forget this device':'Remember this device'}</button>}
  </div></div>;
 }

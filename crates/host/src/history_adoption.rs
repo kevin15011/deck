@@ -6,8 +6,9 @@ fn sql(e: rusqlite::Error) -> String {
 fn decode(s: String) -> Result<Value> {
     serde_json::from_str(&s).map_err(|_| error("corrupt adopted projection"))
 }
-pub(super) struct Database {
-    pub(super) conn: Connection,
+pub(crate) struct Database<C = Box<Connection>> {
+    pub(crate) conn: C,
+    pub(crate) _snapshot_dir: Option<tempfile::TempDir>,
 }
 impl Database {
     fn open(path: &FsPath, source: &str) -> Result<Self> {
@@ -27,18 +28,8 @@ impl Database {
             return Err(error("unsafe adoption database"));
         }
         let conn = Connection::open(path).map_err(sql)?;
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;
-   CREATE TABLE IF NOT EXISTS adoption_meta(key TEXT PRIMARY KEY,body TEXT NOT NULL);
-   CREATE TABLE IF NOT EXISTS original_sessions(id TEXT PRIMARY KEY,project TEXT NOT NULL,created TEXT NOT NULL,fingerprint TEXT NOT NULL,metadata TEXT NOT NULL,summary TEXT NOT NULL,removed INTEGER NOT NULL,ready INTEGER NOT NULL DEFAULT 0);
-   CREATE TABLE IF NOT EXISTS original_task_views(session TEXT NOT NULL,id TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(session,id));
-   CREATE TABLE IF NOT EXISTS original_task_versions(session TEXT PRIMARY KEY,version INTEGER NOT NULL);
-   CREATE TABLE IF NOT EXISTS original_recovery(session TEXT PRIMARY KEY,body TEXT NOT NULL);
-   CREATE INDEX IF NOT EXISTS original_sessions_page ON original_sessions(project,ready,removed,created DESC,id DESC);
-   CREATE TABLE IF NOT EXISTS original_events(session TEXT NOT NULL,seq INTEGER NOT NULL,task TEXT,attempt INTEGER,kind TEXT NOT NULL,raw BLOB NOT NULL,PRIMARY KEY(session,seq));
-   CREATE INDEX IF NOT EXISTS original_event_task ON original_events(session,task,attempt,seq);
-   CREATE TABLE IF NOT EXISTS original_messages(session TEXT NOT NULL,id INTEGER NOT NULL,task TEXT NOT NULL,lead INTEGER NOT NULL,body TEXT NOT NULL,PRIMARY KEY(session,id));
-   CREATE INDEX IF NOT EXISTS original_lead_page ON original_messages(session,lead,id);
-   CREATE INDEX IF NOT EXISTS original_task_page ON original_messages(session,task,id);").map_err(sql)?;
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;").map_err(sql)?;
+        init_projection(&conn)?;
         let old: Option<String> = conn
             .query_row(
                 "SELECT body FROM adoption_meta WHERE key='source'",
@@ -55,27 +46,56 @@ impl Database {
             [source],
         )
         .map_err(sql)?;
-        Ok(Self { conn })
+        Ok(Self { conn: Box::new(conn), _snapshot_dir: None })
     }
-    fn recovery(&self, id: &str) -> Result<Value> {
+}
+
+pub(crate) fn init_projection(conn: &Connection) -> Result<()> {
+    conn.execute_batch("
+   CREATE TABLE IF NOT EXISTS adoption_meta(key TEXT PRIMARY KEY,body TEXT NOT NULL);
+   CREATE TABLE IF NOT EXISTS original_sessions(id TEXT PRIMARY KEY,project TEXT NOT NULL,created TEXT NOT NULL,fingerprint TEXT NOT NULL,metadata TEXT NOT NULL,summary TEXT NOT NULL,removed INTEGER NOT NULL,ready INTEGER NOT NULL DEFAULT 0);
+   CREATE TABLE IF NOT EXISTS original_task_views(session TEXT NOT NULL,id TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(session,id));
+   CREATE TABLE IF NOT EXISTS original_task_versions(session TEXT PRIMARY KEY,version INTEGER NOT NULL);
+   CREATE TABLE IF NOT EXISTS original_recovery(session TEXT PRIMARY KEY,body TEXT NOT NULL);
+   CREATE INDEX IF NOT EXISTS original_sessions_page ON original_sessions(project,ready,removed,created DESC,id DESC);
+   CREATE TABLE IF NOT EXISTS original_events(session TEXT NOT NULL,seq INTEGER NOT NULL,task TEXT,attempt INTEGER,kind TEXT NOT NULL,raw BLOB NOT NULL,PRIMARY KEY(session,seq));
+   CREATE INDEX IF NOT EXISTS original_event_task ON original_events(session,task,attempt,seq);
+   CREATE TABLE IF NOT EXISTS original_messages(session TEXT NOT NULL,id INTEGER NOT NULL,task TEXT NOT NULL,lead INTEGER NOT NULL,body TEXT NOT NULL,PRIMARY KEY(session,id));
+   CREATE INDEX IF NOT EXISTS original_lead_page ON original_messages(session,lead,id);
+   CREATE INDEX IF NOT EXISTS original_task_page ON original_messages(session,task,id);").map_err(sql)
+}
+
+impl<C: std::ops::Deref<Target = Connection>> Database<C> {
+    pub(crate) fn recovery(&self, id: &str) -> Result<Value> {
         decode(self.conn.query_row("SELECT body FROM original_recovery WHERE session=?1",[id],|r|r.get(0)).map_err(sql)?)
     }
     fn save_recovery(&self, id: &str, projection: &Value) -> Result<()> {
         self.conn.execute("INSERT INTO original_recovery VALUES (?1,?2) ON CONFLICT(session) DO UPDATE SET body=excluded.body",params![id,projection.to_string()]).map_err(sql)?;
         Ok(())
     }
-    pub(super) fn catalog(&self) -> Result<Value> {
-        let body: String = self
+    pub(crate) fn catalog(&self) -> Result<Value> {
+        self.optional_catalog()?
+            .ok_or_else(|| sql(rusqlite::Error::QueryReturnedNoRows))
+    }
+    pub(crate) fn optional_catalog(&self) -> Result<Option<Value>> {
+        let body: Option<String> = self
             .conn
             .query_row(
                 "SELECT body FROM adoption_meta WHERE key='catalog'",
                 [],
                 |r| r.get(0),
             )
+            .optional()
             .map_err(sql)?;
-        let mut value = decode(body)?;
-        value["adopted"] = json!(true);
-        Ok(value)
+        body.map(|body| {
+            let mut value = decode(body)?;
+            value
+                .as_object_mut()
+                .ok_or_else(|| error("corrupt adopted projection"))?
+                .insert("adopted".into(), json!(true));
+            Ok(value)
+        })
+        .transpose()
     }
     pub(super) fn verify_snapshot(&self, id: &str, token: &str) -> Result<()> {
         let fingerprint: String = self
@@ -135,17 +155,39 @@ impl Database {
     }
     // Rebuildable passive projection, including databases adopted by older binaries.
     // No executable store or original file is written.
-    fn ensure_task_views(&self, id: &str) -> Result<()> {
+    pub(crate) fn ensure_task_views(&self, id: &str) -> Result<()> {
         let version:Option<i64> = self.conn.query_row("SELECT version FROM original_task_versions WHERE session=?1",[id],|r|r.get(0)).optional().map_err(sql)?;
         if version == Some(1) {return Ok(());}
+        let tx = self.conn.unchecked_transaction().map_err(sql)?;
+        Database {conn:&*tx,_snapshot_dir:None}.rebuild_task_views(id)?;
+        tx.commit().map_err(sql)
+    }
+    pub(crate) fn rebuild_task_views(&self, id: &str) -> Result<()> {
         let mut index = task_history::Index::default();
         let mut stmt = self.conn.prepare("SELECT raw FROM original_events WHERE session=?1 ORDER BY seq").map_err(sql)?;
         let mut rows = stmt.query([id]).map_err(sql)?;
         while let Some(row) = rows.next().map_err(sql)? {let raw:Vec<u8>=row.get(0).map_err(sql)?;index.observe(&serde_json::from_slice(&raw).map_err(|_|error("invalid adopted event"))?)?;}
         drop(rows);drop(stmt);
-        let tx = self.conn.unchecked_transaction().map_err(sql)?;
+        let tx = &*self.conn;
         tx.execute("DELETE FROM original_task_views WHERE session=?1",[id]).map_err(sql)?;
-        for task in index.values() {tx.execute("INSERT INTO original_task_views VALUES (?1,?2,?3)",params![id,task["id"].as_str(),task.to_string()]).map_err(sql)?;}
+        let recovery: Option<String>=tx.query_row("SELECT body FROM original_recovery WHERE session=?1",
+            [id],|r|r.get(0)).optional().map_err(sql)?;
+        let recovery=recovery.map(decode).transpose()?.unwrap_or_default();
+        for task in index.values() {
+            let mut task=task.clone();
+            if recovery["reason"]=="explicit-migration" {
+                let current=&recovery["tasks"][task["id"].as_str().unwrap_or("")];
+                if let Some(attempts)=task["attempts"].as_array_mut() {
+                    for attempt in attempts {
+                        if attempt["number"]==current["attempt"] && current["state"]=="interrupted" {
+                            attempt["state"]=json!("interrupted");
+                        }
+                    }
+                }
+            }
+            tx.execute("INSERT INTO original_task_views VALUES (?1,?2,?3)",
+                params![id,task["id"].as_str(),task.to_string()]).map_err(sql)?;
+        }
         let mut stmt = tx.prepare("SELECT id,task,body FROM original_messages WHERE session=?1").map_err(sql)?;
         let mut rows = stmt.query([id]).map_err(sql)?;
         while let Some(row) = rows.next().map_err(sql)? {
@@ -155,7 +197,7 @@ impl Database {
         }
         drop(rows);drop(stmt);
         tx.execute("INSERT OR REPLACE INTO original_task_versions VALUES (?1,1)",[id]).map_err(sql)?;
-        tx.commit().map_err(sql)?; Ok(())
+        Ok(())
     }
     pub(super) fn page(&self, id: &str, q: &PageQuery) -> Result<Value> {
         let limit = q.limit.unwrap_or(100);
@@ -244,9 +286,6 @@ impl Reader {
     }
     pub(crate) fn notification_session_exists(&self,session:&str)->Result<bool>{
         match &self.database {Some(db)=>db.conn.query_row("SELECT EXISTS(SELECT 1 FROM original_sessions WHERE id=?1 AND removed=0 AND ready=1)",[session],|r|r.get(0)).map_err(sql),None=>Ok(false)}
-    }
-    pub(crate) fn web_writable(&self) -> Result<()> {
-        self.owner.as_ref().ok_or_else(|| error("original ownership unavailable"))?.valid()
     }
     pub fn adoption_issue(&mut self, issue: String) {
         self.adoption_issue = Some(issue);
@@ -607,6 +646,7 @@ impl Database {
         };
         let session = deck2_shared::Session {
             original_generation: Some(generation),
+            imported_history: None,
             project: deck2_shared::ProjectBinding {id:crate::projects::id(project),root:project.into(),identity:None},
             id: id.into(),
             title: summary["title"].as_str().unwrap_or(id).into(),
@@ -730,7 +770,7 @@ impl Reader {
 }
 /// Verify the native rollout's own session identity and project before binding.
 /// The normal resume handshake independently checks returned thread/model/policy.
-fn verify_rollout(native_root: &FsPath, thread: &str, project: &str) -> Result<()> {
+pub(crate) fn verify_rollout(native_root: &FsPath, thread: &str, project: &str) -> Result<()> {
     if !native_root.is_absolute() || uuid::Uuid::parse_str(thread).is_err() {
         return Err(error("native storage identity is unverified"));
     }

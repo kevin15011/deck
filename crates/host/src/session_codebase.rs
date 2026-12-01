@@ -3,6 +3,8 @@
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
+pub(crate) const PROJECT_INTENT: &str = ".deck2/config.json";
+
 #[derive(Clone)]
 pub(crate) struct Selection {
     pub spec: Value,
@@ -18,7 +20,7 @@ impl Selection {
         effective: &Value,
         helper: &Path,
     ) -> Result<Option<Self>, String> {
-        let path = project.join(".deck/config.json");
+        let path = project.join(PROJECT_INTENT);
         let (config, hash) = match std::fs::symlink_metadata(&path) {
             Ok(_) => {
                 let body = crate::session_roles::read(&path, 1024 * 1024)?;
@@ -373,9 +375,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let native = dir.path().join("native");
         std::fs::create_dir_all(&native).unwrap();
-        std::fs::create_dir_all(dir.path().join(".deck")).unwrap();
+        std::fs::create_dir_all(dir.path().join(".deck2")).unwrap();
         std::fs::write(
-            dir.path().join(".deck/config.json"),
+            dir.path().join(PROJECT_INTENT),
             json!({"capabilities":{"codebase-memory":{"enabled":enabled}}}).to_string(),
         )
         .unwrap();
@@ -397,11 +399,11 @@ mod tests {
             .unwrap();
         assert_eq!(selection.spec["command"], json!(helper));
         selection.verify().unwrap();
-        assert!(!d.path().join(".deck").exists());
+        assert!(!d.path().join(".deck2").exists());
         assert!(Selection::scoped(d.path(), &json!({"codebase-memory":{"command":"/personal/helper","enabled_tools":["search_graph"]}}), &helper).unwrap().is_none(), "Default selection must preserve personal native integration");
-        std::fs::create_dir(d.path().join(".deck")).unwrap();
+        std::fs::create_dir(d.path().join(".deck2")).unwrap();
         std::fs::write(
-            d.path().join(".deck/config.json"),
+            d.path().join(PROJECT_INTENT),
             r#"{"capabilities":{"codebase-memory":{"enabled":false}}}"#,
         )
         .unwrap();
@@ -415,7 +417,7 @@ mod tests {
                 .is_none()
         );
         std::fs::write(
-            d.path().join(".deck/config.json"),
+            d.path().join(PROJECT_INTENT),
             r#"{"capabilities":{"codebase-memory":{"enabled":true,"runners":{"codex":false}}}}"#,
         )
         .unwrap();
@@ -425,7 +427,7 @@ mod tests {
                 .is_none()
         );
         std::fs::write(
-            d.path().join(".deck/config.json"),
+            d.path().join(PROJECT_INTENT),
             r#"{"capabilities":{"codebase-memory":{"enabled":true}}}"#,
         )
         .unwrap();
@@ -456,7 +458,7 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        let intent = dir.path().join(".deck/config.json");
+        let intent = dir.path().join(PROJECT_INTENT);
         std::fs::write(
             &intent,
             r#"{"capabilities":{"codebase-memory":{"enabled":true,"runners":{"codex":false}}}}"#,
@@ -507,7 +509,7 @@ mod tests {
     #[test]
     fn malformed_intent_and_unsafe_paths_fail_closed_without_writes() {
         let (dir, native, effective) = fixture(true);
-        let path = dir.path().join(".deck/config.json");
+        let path = dir.path().join(PROJECT_INTENT);
         std::fs::write(
             &path,
             r#"{"capabilities":{"codebase-memory":{"enabled":"yes"}}}"#,
@@ -556,7 +558,7 @@ mod tests {
         );
         std::fs::write(native.join("config.toml"), source + "# changed\n").unwrap();
         selected.verify().unwrap();
-        std::fs::write(dir.path().join(".deck/config.json"), "{}").unwrap();
+        std::fs::write(dir.path().join(PROJECT_INTENT), "{}").unwrap();
         assert!(selected.verify().is_err());
     }
     #[test]

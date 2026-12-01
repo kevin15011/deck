@@ -12,6 +12,48 @@ use serde_json::{Value, json};
 use rusqlite::OptionalExtension;
 use std::{path::{Path as FsPath, PathBuf}, time::Duration};
 
+pub(crate) fn deck1_path(path: &FsPath) -> bool {
+    path.components().any(|part| part.as_os_str() == "deck")
+}
+
+pub(crate) fn deck1_reference(value: &str) -> bool {
+    value.split(|c: char| c.is_whitespace() || ['\'', '"', '=', ';'].contains(&c))
+        .any(|word| word == "deck" || word.ends_with("/deck") || word.contains("/deck/"))
+}
+
+pub fn native_executable(path: &FsPath) -> Option<PathBuf> {
+    use std::{io::Read, os::unix::fs::{OpenOptionsExt, PermissionsExt}};
+    if deck1_path(path) { return None; }
+    let target = path.canonicalize().ok()?;
+    if deck1_path(&target) { return None; }
+    let file = std::fs::OpenOptions::new().read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&target).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 { return None; }
+    let mut prefix = Vec::new();
+    file.take(32 * 1024).read_to_end(&mut prefix).ok()?;
+    if prefix.starts_with(b"#!") {
+        let script = String::from_utf8_lossy(&prefix);
+        if script.lines().any(|line| {
+            let line = line.trim();
+            if line.starts_with('#') { return false; }
+            line.contains("/deck/") || line.contains("/bin/deck ")
+                || line.contains("/bin/deck\"") || line.contains("/bin/deck'")
+                || line.starts_with("deck ") || line.contains("exec deck ")
+                || line.contains("command deck ") || line.contains("deck runner-launch ")
+        }) {
+            return None;
+        }
+    }
+    Some(target)
+}
+
+pub fn runner_on_path(name: &std::ffi::OsStr) -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .filter(|dir| dir.is_absolute()).map(|dir| dir.join(name))
+        .find(|path| native_executable(path).is_some())
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all="kebab-case")]
 pub enum Tool { CodebaseMemory, Rtk, Context7 }
@@ -53,12 +95,11 @@ impl Store {
     }
 }
 pub(crate) fn home()->Result<PathBuf,String>{std::env::var_os("HOME").map(PathBuf::from).filter(|p|p.is_absolute()).ok_or("Home unavailable".into())}
-pub(crate) fn executable(t:Tool)->Result<PathBuf,String>{Ok(t.executable(&home()?))}
+pub(crate) fn executable(t:Tool)->Result<PathBuf,String>{native_executable(&t.executable(&home()?)).ok_or("Native tool executable unavailable".into())}
 #[derive(Serialize)]
 pub struct Status {id:Tool,enabled:bool,installed:bool,version:Option<String>,update:updates::Update,runners:Vec<runners::RunnerStatus>}
 async fn version(t:Tool,home:&FsPath)->Option<String>{
-    let exe=t.executable(home);
-    if !exe.is_file(){return None;}
+    let exe=native_executable(&t.executable(home))?;
     if t==Tool::Context7 {
         let body=tokio::fs::read(home.join(".local/lib/node_modules/@upstash/context7-mcp/package.json")).await.ok()?;
         let v:Value=serde_json::from_slice(&body).ok()?;
@@ -224,7 +265,7 @@ pub(crate) fn servers(settings:&Settings,home:&FsPath,project:&FsPath,trusted:bo
     let mut entries=serde_json::Map::new();
     for (t,name) in [(Tool::CodebaseMemory,"deck-codebase-memory"),(Tool::Context7,"deck-context7")] {
         let exe=t.executable(home);
-        let enabled=trusted && settings.enabled(t) && exe.is_file();
+        let enabled=trusted && settings.enabled(t) && native_executable(&exe).is_some();
         let mut spec=json!({"command":exe,"args":[],"enabled":enabled,"required":false});
         if t==Tool::CodebaseMemory {spec["env"]=json!({"CBM_ALLOWED_ROOT":project,"PWD":project});}
         if readonly {spec["enabled_tools"]=if t==Tool::Context7{json!(["resolve-library-id","query-docs"])}else{json!(["search_graph","trace_path","get_code_snippet","check_index_coverage","query_graph","get_architecture","search_code","index_status","list_projects"])};}

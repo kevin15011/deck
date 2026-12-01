@@ -47,7 +47,7 @@ export function ApplicationSettings(){
   try{await hostRequest('POST',endpoint,{api:API,generation:confirmation});}
   catch(e){submitting.current=false;setPending(undefined);setError((e as Error).message);}
  }
- return <div className="settings-card"><div className="settings-row"><div><h3>Restart Deck</h3>
+ return <div className="settings-card" data-setting-id="restart-deck"><div className="settings-row"><div><h3>Restart Deck</h3>
   <p>Restart the daemon to load the installed version of Deck.</p>
   <p role="status">{pending?'Restarting Deck. Waiting to reconnect…':unavailable}</p>
   {(error||connectionError)&&<p role="alert" className="error">{error||connectionError}</p>}

@@ -476,7 +476,7 @@ async fn assignment_http_discovery_races_preserve_current_state() {
     for race in ["busy","revision","executable","native-config","project-config"] {
         let (dir,app,binary)=boundary_fixture();
         std::fs::create_dir_all(dir.path().join("native-role-fixture")).unwrap();
-        std::fs::create_dir_all(dir.path().join(".deck")).unwrap();
+        std::fs::create_dir_all(dir.path().join(".deck2")).unwrap();
         let script=include_str!("fake_session_native.py").replace("elif m=='model/list':result", "elif m=='model/list':\n  (root/'entered').touch()\n  deadline=time.monotonic()+10\n  while not (root/'release').exists():\n   if time.monotonic()>deadline: raise RuntimeError('discovery release deadline')\n   time.sleep(.005)\n  result");
         std::fs::write(&binary,script).unwrap();
         let running={let app=app.clone();tokio::spawn(async move {assignment_http(&app,"/api/sessions/session-boundary/assignments",json!({"api":API,"memberId":"lead","assignment":{"runnerId":"codex","modelId":"openai-codex/gpt-6.1-sol","thinking":"high"},"expectedRevision":1})).await})};
@@ -486,7 +486,7 @@ async fn assignment_http_discovery_races_preserve_current_state() {
             "revision"=>{let a=serde_json::from_value(json!({"runnerId":"codex","modelId":"recorded-worker","thinking":"high"})).unwrap();app.store.lock().unwrap().assign_member("session-boundary","quality",a,1).unwrap();},
             "executable"=>{use std::io::Write;std::fs::OpenOptions::new().append(true).open(&binary).unwrap().write_all(b"\n# changed executable\n").unwrap();},
             "native-config"=>std::fs::write(dir.path().join("native-role-fixture/config.toml"),"sandbox_mode = 'read-only'\n").unwrap(),
-            _=>std::fs::write(dir.path().join(".deck/config.json"),"{}").unwrap(),
+            _=>std::fs::write(dir.path().join(".deck2/config.json"),"{}").unwrap(),
         }
         let expected=app.store.lock().unwrap().session_by_id("session-boundary").unwrap();
         std::fs::write(dir.path().join("release"),"").unwrap();

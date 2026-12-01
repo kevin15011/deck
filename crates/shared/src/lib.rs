@@ -367,6 +367,8 @@ pub struct ProjectBinding {
 pub struct Session {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub original_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_history: Option<ImportedHistory>,
     #[serde(default)]
     pub project: ProjectBinding,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -376,6 +378,12 @@ pub struct Session {
     pub id: String,
     pub title: String,
     pub native: Option<NativeContext>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ImportedHistory {
+    pub hidden: bool,
+    pub lifecycle: String,
+    pub order: Option<i64>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OriginalContext {
@@ -729,6 +737,8 @@ pub struct ContextReading {
     pub basis: String,
     pub tokens: Option<u64>,
     pub capacity: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_window: Option<u64>,
     pub native_thread_id: String,
     pub native_turn_id: String,
     pub attempt: String,

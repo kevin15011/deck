@@ -77,6 +77,7 @@ impl Process {
             cmd.env("OPENCODE_DISABLE_PROJECT_CONFIG", "true")
                 .env("OPENCODE_DISABLE_EXTERNAL_SKILLS", "true");
         }
+        source::isolate_legacy_profile(&mut cmd, tool_runtime.path(), Path::new(project), trusted)?;
         for (k, _) in std::env::vars_os() {
             if k.to_string_lossy().starts_with("DECK_SESSION_START_") {
                 cmd.env_remove(k);
@@ -429,9 +430,10 @@ pub fn launch_config(
         Ok(s) => source::jsonc(&s)?,
         Err(_) => json!({}),
     };
-    if !config.is_object() || !config["mcp"]["deck"].is_null() {
-        return Err("Native Deck MCP configuration conflict".into());
+    if !config.is_object() {
+        return Err("Invalid OpenCode environment configuration".into());
     }
+    source::remove_legacy_registrations(&mut config);
     let remote = json!({"type":"remote","url":bridge["url"],"headers":bridge["http_headers"],"oauth":false,"enabled":true});
     let readonly = matches!(member, "investigate" | "quality");
     let mut permissions = json!({"task":"deny"});

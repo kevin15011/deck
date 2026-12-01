@@ -4,9 +4,9 @@ const hash=value=>crypto.createHash('sha256').update(value).digest('hex');
 const quote=value=>"'"+value.replaceAll("'","'\\''")+"'";
 function fixture(root,cbm,rtk){
  const repo=path.resolve(__dirname,'..'),project=path.join(root,'project'),native=path.join(root,'native'),cache=path.join(root,'cache');
- for(const p of [project,native,cache,path.join(project,'.deck'),path.join(native,'agents'),path.join(native,'deck/hooks'),path.join(root,'.agents/skills/deck-lead')])fs.mkdirSync(p,{recursive:true,mode:0o700});
+ for(const p of [project,native,cache,path.join(project,'.deck2'),path.join(native,'agents'),path.join(native,'deck/hooks'),path.join(root,'.agents/skills/deck-lead')])fs.mkdirSync(p,{recursive:true,mode:0o700});
  fs.writeFileSync(path.join(project,'handler.py'),'def cedar_handler(value):\n    """Isolated graph fixture CEDAR-9843."""\n    return value + 73\n\ndef cedar_caller():\n    return cedar_handler(1)\n');
- fs.writeFileSync(path.join(project,'.deck/config.json'),JSON.stringify({capabilities:{'codebase-memory':{enabled:true}}}));
+ fs.writeFileSync(path.join(project,'.deck2/config.json'),JSON.stringify({capabilities:{'codebase-memory':{enabled:true}}}));
  const canonical=path.resolve(process.env.DECK1_ROOT||path.join(repo,'../deck'),'packages/core/src/owned-tools/rtk-hook.ts');
  const generated=spawnSync('bun',['-e',`import {rtkHookScript} from ${JSON.stringify(canonical)}; process.stdout.write(rtkHookScript(process.argv[1], 'codex'));`,rtk],{encoding:'utf8'});if(generated.status!==0)throw Error('Canonical hook generation failed');
  const script=path.join(native,'deck/hooks/deck-rtk-hook.cjs');fs.writeFileSync(script,generated.stdout);

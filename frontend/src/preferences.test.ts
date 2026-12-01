@@ -34,3 +34,22 @@ test('sidebar pin preference takes precedence over legacy saved layout',()=>{
  expect(resolveSidebarPinned('true', 'true')).toBe(true);
  expect(resolveSidebarPinned('false', 'false')).toBe(false);
 });
+
+test('the six legacy appearance values copy once and Deck 2 values win', () => {
+    const keys = ['theme', 'font', 'pane-split', 'sidebar-collapsed', 'content-mode', 'workspace-collapsed'];
+    const values = new Map(keys.map(key => [`deck.${key}`, `legacy-${key}`]));
+    values.set('deck2.theme', 'dark');
+    values.set('deck.draft', 'legacy draft');
+    const storage = () => ({
+        getItem: (key: string) => values.get(key) ?? null,
+        setItem: (key: string, value: string) => { values.set(key, value); },
+    });
+    expect(readPreference('theme', storage)).toBe('dark');
+    for (const key of keys.slice(1)) expect(values.get(`deck2.${key}`)).toBe(`legacy-${key}`);
+    expect(values.has('deck2.draft')).toBe(false);
+    values.delete('deck2.font');
+    values.set('deck.font', 'source changed');
+    expect(readPreference('font', storage)).toBe('');
+    savePreference('font', 'inter', storage);
+    expect(values.get('deck.font')).toBe('source changed');
+});

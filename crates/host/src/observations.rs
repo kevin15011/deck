@@ -1,6 +1,11 @@
 //! Native observations are scoped by the already admitted execution, never by model names.
+use crate::runner_compaction;
 use deck2_shared::ContextState;
 use serde_json::Value;
+
+fn compact_window(enabled: bool) -> Option<u64> {
+    enabled.then_some(runner_compaction::WINDOW)
+}
 
 pub(crate) fn handles(value: &Value) -> bool {
     value.get("id").is_none()
@@ -78,6 +83,7 @@ pub(crate) fn observe(
         basis: "codex-last-total".into(),
         tokens: count(&usage["last"]["totalTokens"]),
         capacity: count(&usage["modelContextWindow"]).filter(|n| *n > 0),
+        compact_window: compact_window(runner_compaction::codex_enabled()),
         native_thread_id: thread.into(),
         native_turn_id: turn.into(),
         attempt: attempt.into(),
@@ -121,6 +127,7 @@ pub(crate) fn observe_claude(
         basis: "claude-context-usage".into(),
         tokens: Some(tokens),
         capacity,
+        compact_window: compact_window(runner_compaction::claude_enabled()),
         native_thread_id: thread.into(),
         native_turn_id: turn.into(),
         attempt: attempt.into(),
@@ -163,6 +170,7 @@ pub(crate) fn observe_agy(
             basis: "agy-acp-usage".into(),
             tokens: Some(tokens),
             capacity: Some(capacity),
+            compact_window: compact_window(runner_compaction::agy_enabled()),
             native_thread_id: thread.into(),
             native_turn_id: turn.into(),
             attempt: attempt.into(),
@@ -290,6 +298,51 @@ mod tests {
     fn usage(thread: &str, turn: &str) -> Value {
         json!({"method":"thread/tokenUsage/updated","params":{"threadId":thread,"turnId":turn,"tokenUsage":{"last":{"totalTokens":34794},"total":{"totalTokens":9000000},"modelContextWindow":258400}}})
     }
+    #[test]
+    fn readings_record_enabled_compaction_without_changing_reported_capacity() {
+        assert_eq!(compact_window(true), Some(500_000));
+        assert_eq!(compact_window(false), None);
+        let mut state = ContextState::default();
+        observe(
+            &mut state,
+            &usage("thread", "turn"),
+            "thread",
+            "turn",
+            "attempt",
+            None,
+        );
+        let reading = state.observation.as_ref().unwrap();
+        assert_eq!(
+            (reading.capacity, reading.compact_window),
+            (Some(258_400), Some(500_000))
+        );
+
+        let claude =
+            json!({"type":"context","session_id":"thread","tokens":250000,"capacity":1048576});
+        observe_claude(&mut state, &claude, "thread", "turn", "attempt", None);
+        let reading = state.observation.as_ref().unwrap();
+        assert_eq!(
+            (reading.capacity, reading.compact_window),
+            (Some(1_048_576), Some(500_000))
+        );
+
+        let agy = json!({"method":"session/update","params":{"sessionId":"thread","update":{"sessionUpdate":"usage_update","used":250000,"size":1048576}}});
+        observe_agy(&mut state, &agy, "thread", "turn", "attempt", None);
+        let reading = state.observation.unwrap();
+        assert_eq!(
+            (reading.capacity, reading.compact_window),
+            (Some(1_048_576), Some(500_000))
+        );
+        let mut disabled = reading;
+        disabled.compact_window = compact_window(false);
+        assert!(
+            serde_json::to_value(disabled)
+                .unwrap()
+                .get("compact_window")
+                .is_none()
+        );
+    }
+
     // Oracle: original mapper/projection. Cumulative totals and foreign turns never feed occupancy.
     #[test]
     fn current_identity_only_and_compaction_invalidates() {
@@ -354,6 +407,13 @@ mod tests {
             None,
         );
         let mut receipt:deck2_shared::Receipt=serde_json::from_value(json!({"id":"r","session":"s","prompt":"p","phase":"completed","text":"result","detail":"","native_pid":null,"model":null,"thread":"thread","turn":"turn","accepted_ms":1,"handshake_ms":null,"dispatch_ms":1,"first_output_ms":1,"revision":1,"policy":"fixture","runner":"codex","delivery":"settled","context":c})).unwrap();
+        let mut legacy = serde_json::to_value(&receipt).unwrap();
+        legacy["context"]["observation"]
+            .as_object_mut()
+            .unwrap()
+            .remove("compact_window");
+        let legacy: deck2_shared::Receipt = serde_json::from_value(legacy).unwrap();
+        assert_eq!(legacy.context.observation.unwrap().compact_window, None);
         let mut session: deck2_shared::Session = serde_json::from_value(
             json!({"id":"s","title":"Session","native":{"thread":"thread","mode":"read_only"}}),
         )

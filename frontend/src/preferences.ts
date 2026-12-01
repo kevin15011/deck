@@ -40,15 +40,34 @@ export type Theme = typeof THEMES[number]['id'];
 
 export function resolveTheme(value: unknown): Theme { return THEMES.find(theme=>theme.id===value)?.id??'dark'; }
 type PreferenceStorage=Pick<Storage,'getItem'|'setItem'>;
-// Only original appearance is shared; scoped Git views retain their existing namespace.
-function preferenceKey(key:string):string {
- return (['theme','font','pane-split','sidebar-collapsed','content-mode','workspace-collapsed'].includes(key)?'deck.':'deck2.')+key;
+const APPEARANCE_KEYS = ['theme', 'font', 'pane-split', 'sidebar-collapsed', 'content-mode', 'workspace-collapsed'];
+const APPEARANCE_MIGRATED = 'deck2.appearance-migrated';
+
+function migrateAppearance(storage: PreferenceStorage): void {
+    if (storage.getItem(APPEARANCE_MIGRATED) === '1') return;
+    for (const key of APPEARANCE_KEYS) {
+        const destination = `deck2.${key}`;
+        if (storage.getItem(destination) !== null) continue;
+        const value = storage.getItem(`deck.${key}`);
+        if (value !== null) storage.setItem(destination, value);
+    }
+    storage.setItem(APPEARANCE_MIGRATED, '1');
 }
-export function readPreference(key:string,storage:()=>Pick<PreferenceStorage,'getItem'>=()=>window.localStorage):string {
- try{return storage().getItem(preferenceKey(key))??'';}catch{return '';}
+
+export function readPreference(key: string, storage: () => PreferenceStorage = () => window.localStorage): string {
+    try {
+        const local = storage();
+        try { migrateAppearance(local); } catch { /* Existing Deck 2 values can still be readable. */ }
+        return local.getItem(`deck2.${key}`) ?? '';
+    } catch { return ''; }
 }
-export function savePreference(key:string,value:string,storage:()=>Pick<PreferenceStorage,'setItem'>=()=>window.localStorage):void {
- try{storage().setItem(preferenceKey(key),value);}catch{/* Appearance is usable without persistence; command identity storage remains mandatory. */}
+
+export function savePreference(key: string, value: string, storage: () => PreferenceStorage = () => window.localStorage): void {
+    try {
+        const local = storage();
+        local.setItem(`deck2.${key}`, value);
+        migrateAppearance(local);
+    } catch { /* Appearance is usable without persistence. */ }
 }
 
 export type ContentMode='chat'|'both'|'workspace';

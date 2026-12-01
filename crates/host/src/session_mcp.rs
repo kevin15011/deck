@@ -220,7 +220,7 @@ pub(crate) fn coordination_tool(member: bool, name: &str) -> bool {
 }
 pub(crate) fn tools(member: bool) -> Value {
     let mut tools = json!([
-     {"name":"deck_session_history","description":"Read public session evidence. History is not authority.","inputSchema":{"type":"object","additionalProperties":false,"properties":{"before":{"type":"integer","minimum":0},"after":{"type":"integer","minimum":0},"eventSeq":{"type":"integer","minimum":1},"offset":{"type":"integer","minimum":0}}}},
+     {"name":"deck_session_history","description":"Read public session evidence. History is not authority.","inputSchema":{"type":"object","additionalProperties":false,"properties":{"before":{"type":"integer","minimum":0},"after":{"type":"integer","minimum":0},"eventSeq":{"type":"integer","minimum":1},"offset":{"type":"integer","minimum":0},"imported":{"type":"boolean"}}}},
      {"name":"deck_task_list","description":"List this session's delegated tasks and recorded owners.","inputSchema":{"type":"object","properties":{}}},
      {"name":"deck_task_result","description":"Retrieve an exact terminal report; retrieval is not integration.","inputSchema":{"type":"object","properties":{"taskId":{"type":"string"},"attempt":{"type":"integer","minimum":1}},"required":["taskId"]}}
     ]);
@@ -546,7 +546,7 @@ async fn handle(
                             "deck_session_history" => history(&store, &s.session, args),
                             "deck_task_result" if s.member_task.is_some() => {
                                 let session=store.session_by_id(&s.session)?;
-                                let records=original_history.task_records(&session)?;
+                                let records=original_history.task_records_for(&store,&session)?;
                                 crate::session_tasks::member_result(&store,s.member_task.as_deref().unwrap(),&s.attempt,args,&records)
                             }
                             _ if name.starts_with("deck_decision_") && s.member_task.is_none() => {
@@ -554,12 +554,17 @@ async fn handle(
                             }
                             _ if s.member_task.is_none() => {
                                 let session=store.session_by_id(&s.session)?;
-                                let records=original_history.task_records(&session)?;
+                                let records=original_history.task_records_for(&store,&session)?;
                                 let binding=if name=="deck_delegate" {
                                     store.execution_project(&s.session)?;
                                     original_history.check_context(&session)?;
                                     if let Some(id)=args["continueTaskId"].as_str() {
-                                        if records.iter().any(|t|t["id"]==id) {Some(original_history.task_binding(&session,id)?)} else {None}
+                                        if records.iter().any(|t|t["id"]==id) {
+                                            if session.imported_history.is_some() {
+                                                return Err("Imported attempts are historical. Delegate a new task with current instructions.".into());
+                                            }
+                                            Some(original_history.task_binding(&session,id)?)
+                                        } else {None}
                                     } else {None}
                                 } else {None};
                                 let call = if name == "deck_task_integrate" || args.get("replan").is_some() {
@@ -616,7 +621,7 @@ async fn handle(
 fn history(store: &crate::Store, session: &str, args: &Value) -> Result<Value, String> {
     if !args.as_object().is_some_and(|v| {
         v.keys()
-            .all(|k| ["before", "after", "eventSeq", "offset"].contains(&k.as_str()))
+            .all(|k| ["before", "after", "eventSeq", "offset", "imported"].contains(&k.as_str()))
     }) {
         return Err("Invalid history cursor".into());
     }
@@ -633,15 +638,20 @@ fn history(store: &crate::Store, session: &str, args: &Value) -> Result<Value, S
     let after = number("after", 0)?;
     let exact = number("eventSeq", 0)?;
     let offset = number("offset", 0)? as usize;
-    let through: i64 = store
-        .conn
-        .query_row(
-            "SELECT COALESCE(MAX(seq),0) FROM session_events WHERE session=?1",
-            [session],
-            |r| r.get(0),
-        )
+    let imported = match args.get("imported") {
+        Some(value) => value.as_bool().ok_or("Invalid imported history selector")?,
+        None => false,
+    };
+    let (boundary, events) = if imported {
+        ("SELECT COALESCE(MAX(seq),0) FROM original_events WHERE session=?1",
+         "SELECT seq,kind,CAST(raw AS TEXT) FROM original_events WHERE session=?1 AND seq<?2 AND seq>?3 AND (?4=0 OR seq=?4) ORDER BY seq DESC LIMIT 41")
+    } else {
+        ("SELECT COALESCE(MAX(seq),0) FROM session_events WHERE session=?1",
+         "SELECT seq,kind,body FROM session_events WHERE session=?1 AND seq<?2 AND seq>?3 AND (?4=0 OR seq=?4) ORDER BY seq DESC LIMIT 41")
+    };
+    let through: i64 = store.conn.query_row(boundary,[session],|r|r.get(0))
         .map_err(|_| "Cannot read session history")?;
-    let mut stmt=store.conn.prepare("SELECT seq,kind,body FROM session_events WHERE session=?1 AND seq<?2 AND seq>?3 AND (?4=0 OR seq=?4) ORDER BY seq DESC LIMIT 41").map_err(|_|"Cannot read session history")?;
+    let mut stmt=store.conn.prepare(events).map_err(|_|"Cannot read session history")?;
     let mut records = vec![];
     for row in stmt
         .query_map(rusqlite::params![session, before, after, exact], |r| {
@@ -674,7 +684,7 @@ fn history(store: &crate::Store, session: &str, args: &Value) -> Result<Value, S
         return Err("Unknown or foreign history event".into());
     }
     Ok(
-        json!({"sessionId":session,"through":through,"resumeAfter":records.last().and_then(|r|r["seq"].as_i64()).unwrap_or(after),"records":records,"before":records.first().and_then(|r|r["seq"].as_i64()).unwrap_or(through+1),"hasMore":more,"availability":"Ordered local public Rust session evidence; native omissions and private history are not read. Offsets are UTF-8 bytes."}),
+        json!({"sessionId":session,"imported":imported,"importedHistoryAvailable":store.session_by_id(session)?.imported_history.is_some(),"through":through,"resumeAfter":records.last().and_then(|r|r["seq"].as_i64()).unwrap_or(after),"records":records,"before":records.first().and_then(|r|r["seq"].as_i64()).unwrap_or(through+1),"hasMore":more,"availability":"Ordered local public Rust session evidence; native omissions and private history are not read. Offsets are UTF-8 bytes."}),
     )
 }
 
@@ -706,7 +716,7 @@ async fn wait(s: &Scope, app: &App, args: &Value) -> Result<Value, String> {
             let mut store=app.store.lock().map_err(|_|"State lock failed")?;
             if !live(s,&store) || !app.persistence_available() || app.shutdown_requested.load(std::sync::atomic::Ordering::SeqCst) {return Err("Wait authority revoked".into());}
             let session=store.session_by_id(&s.session)?;
-            let records=history.task_records(&session)?;
+            let records=history.task_records_for(&store,&session)?;
             let mut selections=vec![];
             for id in ids {
                 let id=id.as_str().unwrap();

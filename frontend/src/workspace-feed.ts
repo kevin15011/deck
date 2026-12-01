@@ -62,6 +62,7 @@ function applyDelta(snapshot: Snapshot, event: MessageEvent<string>): Snapshot {
 }
 
 export function startWorkspaceFeed(callbacks: {
+ recheckAdmissionOnDisconnect?: boolean;
  denied(): boolean;
  accept(value: Workspace): void;
  resumed(): void;
@@ -114,6 +115,7 @@ export function startWorkspaceFeed(callbacks: {
    if (!current()) return;
    disconnect();
    recovering = true;
+   if (callbacks.recheckAdmissionOnDisconnect) needsBootstrap = true;
    callbacks.stale(undefined, message);
    schedule();
   }

@@ -25,11 +25,13 @@ tempfile = "3"
 toml = { version = "1.2.1", default-features = false, features = ["parse", "serde"] }
 web-push = { version = "0.11", default-features = false }
 base64 = "0.22"
+qrcode = { version = "0.14.1", default-features = false }
 p256 = { version = "0.13", features = ["ecdsa"] }
 openssl = { version = "0.10", features = ["vendored"] }
 semver = "1"
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
 [dev-dependencies]
+rqrr = { version = "0.11", default-features = false }
 tokio = { version = "1", features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"

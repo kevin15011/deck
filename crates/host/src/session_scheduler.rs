@@ -42,36 +42,19 @@ impl ExecutionBudget {
         Ok(())
     }
 }
-fn limits(
-    base: &crate::configuration::Configuration,
-    raw: &Value,
-) -> Result<(usize, Option<usize>), String> {
-    let budget = raw
-        .get("executionBudget")
-        .map(|value| {
-            serde_json::from_value::<ExecutionBudget>(value.clone())
-                .map_err(|_| "Invalid canonical execution budget")
-        })
-        .transpose()?
-        .unwrap_or_else(|| base.execution_budget.clone());
-    let local = raw
-        .get("maxConcurrentTasks")
-        .map(|value| {
-            value
-                .as_u64()
-                .and_then(|v| usize::try_from(v).ok())
-                .ok_or("Invalid canonical session capacity")
-        })
-        .transpose()?;
-    budget.validate(local.unwrap_or(base.max_concurrent_tasks))?;
-    Ok((budget.delegated, local))
+fn limits<'a>(
+    base: &'a crate::configuration::Configuration,
+    defaults: &'a crate::host_team_defaults::HostTeamDefaults,
+) -> Result<(&'a ExecutionBudget, Option<usize>), String> {
+    let budget = defaults.execution_budget.as_ref().unwrap_or(&base.execution_budget);
+    budget.validate(defaults.max_concurrent_tasks.unwrap_or(base.max_concurrent_tasks))?;
+    Ok((budget, defaults.max_concurrent_tasks))
 }
-pub(crate) fn lead_limit(base: &crate::configuration::Configuration, raw: &Value) -> Result<usize, String> {
-    limits(base, raw)?;
-    let budget = raw.get("executionBudget").map(|v| serde_json::from_value::<ExecutionBudget>(v.clone()).map_err(|_| "Invalid canonical execution budget")).transpose()?.unwrap_or_else(|| base.execution_budget.clone());
-    Ok(budget.lead)
-}
+
 impl Store {
+    pub(crate) fn lead_limit(&self) -> Result<usize, String> {
+        Ok(limits(&self.configuration()?, &self.host_team_defaults()?)?.0.lead)
+    }
     pub(crate) fn root_available(&self, mode: &Mode, session: &str, live: &HashSet<String>, cap: usize) -> Result<bool, String> {
         let pending = self.pending_receipts()?;
         let Some(occupied) = self.occupied_roots(&pending, live)? else { return Ok(false) };
@@ -100,6 +83,7 @@ impl Store {
         Ok(true)
     }
 }
+
 impl App {
     // The caller holds admission then Store. Live worker keys extend durable
     // ownership through process drain; unknown/legacy workers remain exclusive.
@@ -229,8 +213,10 @@ impl Store {
         cursor: &str,
         live: &HashSet<String>,
     ) -> Result<Option<Task>, String> {
-        let (cap, local) = limits(&self.configuration()?, &json!({}))?;
-        self.claim_configured_member(cursor, live, cap, local)
+        let base = self.configuration()?;
+        let defaults = self.host_team_defaults()?;
+        let (budget, local) = limits(&base, &defaults)?;
+        self.claim_configured_member(cursor, live, budget.delegated, local)
     }
     fn claim_configured_member(
         &mut self,
@@ -478,12 +464,6 @@ impl App {
         if !self.persistence_available() || self.shutdown_requested.load(Ordering::SeqCst) {
             return Ok(());
         }
-        let configured = self
-            .web_identity
-            .lock()
-            .map_err(|_| "Execution configuration lock failed")?
-            .identity
-            .scheduler_config();
         let mut active = self.active.lock().map_err(|_| "Admission lock failed")?;
         if self.shutdown_requested.load(Ordering::SeqCst) {
             return Ok(());
@@ -492,12 +472,11 @@ impl App {
             .delegated_cursor
             .lock()
             .map_err(|_| "Admission cursor failed")?;
-        let base = self
-            .store
-            .lock()
-            .map_err(|_| "State lock failed")?
-            .configuration()?;
-        let configured = configured.and_then(|value| limits(&base, &value));
+        let configured = {
+            let store = self.store.lock().map_err(|_| "State lock failed")?;
+            limits(&store.configuration()?, &store.host_team_defaults()?)
+                .map(|(budget, local)| (budget.delegated, local))
+        };
         let (cap, local) = match configured {
             Ok(value) => value,
             Err(error) => {
@@ -1005,33 +984,15 @@ mod tests {
         delegate(&mut s, "root-alpha", "a1");
         delegate(&mut s, "root-alpha", "a2");
         delegate(&mut s, "root-alpha", "a3");
-        let raw = json!({"executionBudget":{"lead":2,"delegated":2},"maxConcurrentTasks":2});
-        let (cap, local) = limits(&s.configuration().unwrap(), &raw).unwrap();
-        assert!(
-            s.claim_configured_member("", &HashSet::new(), cap, local)
-                .unwrap()
-                .is_some()
-        );
-        assert!(
-            s.claim_configured_member("", &HashSet::new(), cap, local)
-                .unwrap()
-                .is_some()
-        );
-        assert!(
-            s.claim_configured_member("", &HashSet::new(), cap, local)
-                .unwrap()
-                .is_none()
-        );
-        let (cap, local) = limits(
-            &s.configuration().unwrap(),
-            &json!({"executionBudget":{"delegated":1}}),
-        )
-        .unwrap();
-        assert!(
-            s.claim_configured_member("", &HashSet::new(), cap, local)
-                .unwrap()
-                .is_none()
-        );
+        let defaults = serde_json::from_value(json!({"executionBudget":{"lead":2,"delegated":2},"maxConcurrentTasks":2})).unwrap();
+        s.set_host_team_defaults(&defaults).unwrap();
+        assert_eq!(s.host_team_defaults().unwrap(), defaults);
+        assert_eq!(s.lead_limit().unwrap(), 2);
+        assert!(s.claim_member("", &HashSet::new()).unwrap().is_some());
+        assert!(s.claim_member("", &HashSet::new()).unwrap().is_some());
+        assert!(s.claim_member("", &HashSet::new()).unwrap().is_none());
+        s.set_host_team_defaults(&serde_json::from_value(json!({"executionBudget":{"delegated":1}})).unwrap()).unwrap();
+        assert!(s.claim_member("", &HashSet::new()).unwrap().is_none());
         assert_eq!(
             s.tasks()
                 .unwrap()
@@ -1046,7 +1007,7 @@ mod tests {
             json!({"maxConcurrentTasks":0}),
             json!({"maxConcurrentTasks":1.5}),
         ] {
-            assert!(limits(&s.configuration().unwrap(), &invalid).is_err());
+            assert!(serde_json::from_value(invalid).map_err(|e| e.to_string()).and_then(|defaults| s.set_host_team_defaults(&defaults)).is_err());
         }
     }
     // protects: persisted per-session FIFO despite clock rollback, idempotence,

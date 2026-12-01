@@ -59,10 +59,10 @@ enum Cmd {
         /// Private shared Deck-owned helper store, independent of project state.
         #[arg(long)]
         artifact_store: Option<PathBuf>,
-        /// Read-only original Deck state root. Defaults to XDG_STATE_HOME/deck.
-        #[arg(long, conflicts_with = "no_history")]
+        /// Compatibility flag directing users to explicit Deck 1 migration.
+        #[arg(long)]
         history_root: Option<PathBuf>,
-        /// Disable discovery of original Deck history for an isolated host.
+        /// Compatibility flag. Deck 2 always starts standalone.
         #[arg(long)]
         no_history: bool,
         #[arg(long, requires = "project")]
@@ -75,10 +75,17 @@ enum Cmd {
         #[arg(long)]
         state_dir: Option<PathBuf>,
     },
-    /// Manage the original browser identity through this host's private launcher.
+    /// Manage Deck 2 browser devices through this host’s private launcher.
     Web {
         #[arg(long)] state_dir: Option<PathBuf>,
         #[command(subcommand)] command: WebCommand,
+    },
+    /// Inspect or refresh the project skill registry for one active runner.
+    SkillRegistry {
+        #[arg(value_enum)] operation: deck2::skill_registry::Operation,
+        #[arg(long)] runner: String,
+        #[arg(long, default_value = ".")] root: PathBuf,
+        #[arg(long)] json: bool,
     },
     /// Open the current host with a fresh, one-use browser capability.
     Open {
@@ -217,8 +224,10 @@ fn start_background(state: Option<PathBuf>) -> Result<(), String> {
 
     let state = directory(state)?;
     let log_path = state.join("host.log");
-    let log = OpenOptions::new().append(true).create(true).mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW).open(&log_path).map_err(|e| e.to_string())?;
+    let log = {
+        let _host = lock(&state)?;
+        deck2::storage::open_background_log(&state).map_err(|e| format!("Cannot open host log: {e}"))?
+    };
     let (mut receiver, sender) = UnixStream::pair().map_err(|e| e.to_string())?;
     let mut command = Command::new(installed_executable()?);
     command.args(std::env::args_os().skip(1)).arg("--background-child")
@@ -242,6 +251,9 @@ fn start_background(state: Option<PathBuf>) -> Result<(), String> {
 
 fn main() {
     let cli = Cli::parse();
+    if matches!(&cli.command, Cmd::Serve { history_root: Some(_), background_child: false, restart_child: false, .. }) {
+        eprintln!("--history-root is no longer used by serve. Use explicit Deck 1 migration to import history when available.");
+    }
     let result = if let Cmd::Serve { foreground: false, background_child: false, restart_child: false, state_dir, .. } = &cli.command {
         start_background(state_dir.clone())
     } else if let Cmd::CbmSupervisor {
@@ -288,6 +300,16 @@ async fn run(cli: Cli) -> Result<(), String> {
             if !success {return Err(body["code"].as_str().unwrap_or("Device operation unavailable").to_string());}
             println!("{}",serde_json::to_string_pretty(&body).unwrap());Ok(())
         },
+        Cmd::SkillRegistry { operation, runner, root, json } => {
+            let result = deck2::skill_registry::run(operation, &root, &runner)?;
+            let status = result["status"].as_str().unwrap_or("unknown");
+            if json || matches!(operation, deck2::skill_registry::Operation::Discover) {
+                println!("{}", serde_json::to_string_pretty(&result).map_err(|_| "Cannot encode registry result")?);
+            } else {
+                println!("Skill registry for {runner}: {status}");
+            }
+            Ok(())
+        }
         Cmd::Open {
             state_dir,
             print_url,
@@ -384,8 +406,8 @@ async fn run(cli: Cli) -> Result<(), String> {
             opencode,
             investigator_codex,
             artifact_store,
-            history_root,
-            no_history,
+            history_root: _,
+            no_history: _,
             investigator_model,
             verification_cbm_claims,
         } => {
@@ -407,6 +429,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 deck2::cbm_management::verification_claims(path)?;
             }
             let p = directory(state_dir)?;
+            let identity = deck2::web_identity::Identity::discover(&p)?;
             let existing_state=p.join("state.db").is_file();
             let project = project.map(|path| -> Result<String, String> {
                 let root = match fs::canonicalize(&path) {
@@ -426,12 +449,18 @@ async fn run(cli: Cli) -> Result<(), String> {
                 store.select_project_folder(root)?;
             }
             let project = project.unwrap_or_else(|| store.project.clone());
-            let launcher = (codex == std::path::Path::new("codex")).then(|| {
-                std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-                    .filter(|p| p.is_absolute()).map(|p| p.join("codex"))
-                    .find(|p| p.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
-            }).flatten();
-            let codex = launcher.clone().unwrap_or(codex);
+            let launcher = if codex == std::path::Path::new("codex") {
+                deck2::external_tools::runner_on_path(codex.as_os_str())
+            } else {
+                None
+            };
+            let codex = if codex == std::path::Path::new("codex") {
+                launcher.clone().unwrap_or_else(|| p.join(".codex-unavailable"))
+            } else if codex.is_file() && deck2::external_tools::native_executable(&codex).is_none() {
+                p.join(".codex-unavailable")
+            } else {
+                codex
+            };
             let availability = native::version(&codex).await.err();
             // Reuse this state's browser origin so scoped drafts survive restart.
             // Never silently move to another port if it is occupied.
@@ -448,7 +477,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 }
                 previous.host
             } else {
-                "127.0.0.1:0".into()
+                format!("127.0.0.1:{}", identity.policy.port.unwrap_or(0))
             };
             let listener = tokio::net::TcpListener::bind(&address)
                 .await
@@ -498,22 +527,11 @@ async fn run(cli: Cli) -> Result<(), String> {
                 });
             }
             let app=app.project_context(&deck2::projects::id(&project)).unwrap_or(app);
-            app.history_root(if no_history {
-                None
-            } else {
-                history_root.or_else(|| {
-                    if artifact_store.is_none() {
-                        deck2::history::default_root()
-                    } else {
-                        None
-                    }
-                })
-            });
-            let original = app.history_source();
-            let mut identity = deck2::web_identity::Identity::discover(original, no_history || artifact_store.is_some())?;
-            identity.local_state = Some(p.clone());
+            let remote_engine = deck2::remote_access::engine::Engine::production(
+                identity.remote.clone(), p.clone(), listener.local_addr().map_err(|_| "Cannot read local address")?,
+            );
+            app.remote_engine(remote_engine.clone());
             app.browser_identity(identity);
-            app.adopt_history(p.join("original-history.db")).await;
             deck2::web_push::start(app.clone(),p.clone());
             deck2::native::start_zombie_reaper(app.clone());
             println!(
@@ -572,12 +590,14 @@ async fn run(cli: Cli) -> Result<(), String> {
                 }
             }
             let cloned = app.clone();
+            let remote_shutdown = remote_engine.clone();
             let server =
                 axum::serve(listener, server::router(app.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>()).with_graceful_shutdown(async move {
                     tokio::select! {
                         _ = tokio::signal::ctrl_c() => {},
                         _ = cloned.stop_request.notified() => {},
                     }
+                    remote_shutdown.begin_shutdown();
                     cloned.close_workspace_updates();
                     if !cloned.restart.pending() { cloned.shutdown(); }
                     deck2::dictation::close(&cloned).await;
@@ -598,28 +618,85 @@ async fn run(cli: Cli) -> Result<(), String> {
                 ready.write_all(&[1]).map_err(|_| "Startup client disconnected")?;
             }
             app.pump_queue();
-            let result = server
-                .await
-                .map_err(|_| "Local host transport failed".to_string());
+            use std::future::{Future, IntoFuture};
+            let mut server = Box::pin(server.into_future());
+            let mut serving = false;
+            let result = std::future::poll_fn(|cx| {
+                let poll = server.as_mut().poll(cx);
+                if !serving && poll.is_pending() {
+                    serving = true;
+                    remote_engine.start();
+                }
+                poll
+            }).await.map_err(|_| "Local host transport failed".to_string());
+            let remote_cleanup = remote_engine.shutdown().await;
             if app.shutdown_requested.load(std::sync::atomic::Ordering::SeqCst) && !app.restart.pending() {
                 app.drain_shutdown().await;
             }
             deck2::session_mcp::close_codebase().await;
             result?;
-            if let Some(candidate) = app.restart.take() {
+            finish_shutdown(remote_cleanup, app.restart.take(), async |candidate| {
                 app.retire_native().await?;
-                use std::os::{fd::{AsRawFd, OwnedFd}, unix::{net::UnixStream, process::CommandExt}};
+                use std::os::{
+                    fd::{AsRawFd, OwnedFd},
+                    unix::{net::UnixStream, process::CommandExt},
+                };
                 let (reader, mut writer) = UnixStream::pair().map_err(|e| e.to_string())?;
-                app.write_restart_cookie(&mut writer).map_err(|e| e.to_string())?;
+                app.write_restart_cookie(&mut writer)
+                    .map_err(|e| e.to_string())?;
                 drop(writer);
-                let args = std::env::args_os().skip(1).filter(|v| v != "--background-child" && v != "--restart-child");
-                let err = std::process::Command::new(format!("/proc/self/fd/{}", candidate.as_raw_fd()))
-                    .arg0(launcher_path).args(args).arg("--restart-child")
-                    .stdin(std::process::Stdio::from(OwnedFd::from(reader))).exec();
-                return Err(format!("Cannot restart Deck: {err}"));
-            }
-            Ok(())
+                let args = std::env::args_os()
+                    .skip(1)
+                    .filter(|v| v != "--background-child" && v != "--restart-child");
+                let err =
+                    std::process::Command::new(format!("/proc/self/fd/{}", candidate.as_raw_fd()))
+                        .arg0(launcher_path)
+                        .args(args)
+                        .arg("--restart-child")
+                        .stdin(std::process::Stdio::from(OwnedFd::from(reader)))
+                        .exec();
+                Err(format!("Cannot restart Deck: {err}"))
+            })
+            .await
         }
+    }
+}
+
+async fn finish_shutdown(
+    remote_cleanup: Result<(), &'static str>,
+    candidate: Option<fs::File>,
+    restart: impl AsyncFnOnce(fs::File) -> Result<(), String>,
+) -> Result<(), String> {
+    let Some(candidate) = candidate else {
+        return remote_cleanup.map_err(str::to_owned);
+    };
+    if let Err(warning) = remote_cleanup {
+        eprintln!("deck2: {warning} Continuing with restart.");
+    }
+    restart(candidate).await
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn review_regression_restart_continues_after_remote_cleanup_timeout() {
+        let candidate = tempfile::tempfile().unwrap();
+        let mut restarted = false;
+        let result = finish_shutdown(Err("Serve exit unconfirmed"), Some(candidate), async |_| {
+            restarted = true;
+            Ok(())
+        })
+        .await;
+        assert_eq!(result, Ok(()));
+        assert!(restarted);
+
+        let result = finish_shutdown(Err("Serve exit unconfirmed"), None, async |_| {
+            panic!("permanent shutdown cannot restart");
+        })
+        .await;
+        assert!(result.is_err());
     }
 }
 

@@ -1,3 +1,4 @@
+pub mod migration;
 mod message_times;
 pub(crate) mod latency;
 use deck2_shared::{API, POLICY, Phase, Receipt, Submit};
@@ -55,8 +56,11 @@ mod workspace_events;
 mod steering;
 mod member_guidance;
 pub mod web_identity;
+pub mod remote_access;
 pub mod web_push;
-mod notification_store;
+pub mod host_team_defaults;
+pub mod notification_store;
+pub mod skill_registry;
 mod session_codebase;
 pub mod session_contract;
 pub mod session_decisions;
@@ -76,6 +80,7 @@ pub mod sessions;
 mod sidebar;
 pub mod projects;
 pub mod tasks;
+pub mod storage;
 pub fn now() -> u64 {
     #[cfg(test)]
     if let Some(now) = test_clock::now() {
@@ -456,7 +461,7 @@ impl Store {
         // One transaction publishes the incompatible version only after all
         // recognized legacy migrations and snapshot initialization succeed.
         // On any error the owned connection closes and rolls back this transaction.
-        conn.execute_batch("BEGIN IMMEDIATE")
+        conn.execute_batch("PRAGMA recursive_triggers=ON; BEGIN IMMEDIATE")
             .map_err(|_| "Cannot begin state migration")?;
         if new {
             conn.execute_batch("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL); CREATE TABLE receipts (id TEXT PRIMARY KEY, body TEXT NOT NULL); CREATE TABLE diagnostics (id TEXT PRIMARY KEY, code TEXT NOT NULL, status INTEGER NOT NULL, at_ms INTEGER NOT NULL);").map_err(|_| "Cannot initialize new state")?;
@@ -496,6 +501,7 @@ impl Store {
                     .map_err(|_| "Cannot migrate session")?;
                 let session = deck2_shared::Session {
                     original_generation: None,
+            imported_history: None,
                     project: Default::default(),
                     original: None,
                     contract: None,
@@ -594,6 +600,7 @@ impl Store {
         store.init_settings_model()?;
         store.init_external_tools()?;
         store.init_activity()?;
+        store.init_migration()?;
         store.refresh_compiled_selections()?;
         message_times::backfill(&store.conn).map_err(|e| format!("Cannot recover message timestamps: {e}"))?;
         if !["17", "18"].contains(&schema.as_str()) {
@@ -623,6 +630,8 @@ impl Store {
              CREATE TABLE IF NOT EXISTS recovered_steering_queue(
                  id TEXT PRIMARY KEY, before_id TEXT NOT NULL);",
         ).map_err(|_| "Cannot prepare receipt lookup indexes")?;
+        storage::counters::install(&store.conn)
+            .map_err(|error| format!("Cannot initialize storage counters: {error}"))?;
         store
             .conn
             .execute_batch("COMMIT")
@@ -813,8 +822,8 @@ impl Store {
                 .execute_batch("SAVEPOINT normal_receipt_event")
                 .map_err(|_| "Cannot begin receipt event")?;
             let result = (|| -> Result<(), String> {
-                self.conn.execute("INSERT INTO receipts VALUES (?1,?2) ON CONFLICT(id) DO UPDATE SET body=excluded.body",params![r.id,body]).map_err(|_|"Durable receipt write failed; dispatch is blocked")?;
-                self.conn.execute("INSERT INTO session_events(session,task,attempt,kind,body) VALUES (?1,?2,?3,?4,?5)",params![r.session,contract.lead_task,r.attempt,format!("receipt:{}",r.revision),event.to_string()]).map_err(|_|"Durable session event write failed; dispatch is blocked")?;
+                self.conn.execute("INSERT INTO receipts VALUES (?1,?2) ON CONFLICT(id) DO UPDATE SET body=excluded.body",params![r.id,body]).map_err(|e|{eprintln!("deck2: receipt write failed: {e}");"Durable receipt write failed; dispatch is blocked"})?;
+                self.conn.execute("INSERT INTO session_events(session,task,attempt,kind,body) VALUES (?1,?2,?3,?4,?5)",params![r.session,contract.lead_task,r.attempt,format!("receipt:{}",r.revision),event.to_string()]).map_err(|e|{eprintln!("deck2: session event write failed: {e}");"Durable session event write failed; dispatch is blocked"})?;
                 steering::sync_queued_sources(self, r, prior.as_ref())?;
                 for input in r.steering.iter().filter(|input| {
                     input.state == deck2_shared::SteeringState::Accepted
@@ -844,7 +853,7 @@ impl Store {
             }
             result?;
         } else {
-            self.conn.execute("INSERT INTO receipts (id,body) VALUES (?1,?2) ON CONFLICT(id) DO UPDATE SET body=excluded.body",params![r.id,body]).map_err(|_|"Durable receipt write failed; dispatch is blocked")?;
+            self.conn.execute("INSERT INTO receipts (id,body) VALUES (?1,?2) ON CONFLICT(id) DO UPDATE SET body=excluded.body",params![r.id,body]).map_err(|e|{eprintln!("deck2: receipt write failed: {e}");"Durable receipt write failed; dispatch is blocked"})?;
         }
         Ok(())
     }
@@ -895,6 +904,9 @@ impl Store {
             return Err("Native context belongs to another execution mode. Choose Start new execution explicitly.".into());
         }
         let project = self.session_project(session)?;
+        if self.session_by_id(session)?.imported_history.is_some() {
+            crate::projects::validate(&project)?;
+        }
         let attachments = self.command_images(session, &c.attachments)?;
         if !attachments.is_empty()
             && c.mode != deck2_shared::Mode::ReadOnly
@@ -915,7 +927,7 @@ impl Store {
         if (c.mode == deck2_shared::Mode::Team || c.mode.ordinary()) && !fresh {
             return Err("Team mode requires explicit Start new execution; dynamic-tool resume is unqualified".into());
         }
-        if !queued && !self.root_available(&c.mode, session, &std::collections::HashSet::new(), self.configuration().map_err(storage_error)?.execution_budget.lead).map_err(storage_error)? {
+        if !queued && !self.root_available(&c.mode, session, &std::collections::HashSet::new(), self.lead_limit().map_err(storage_error)?).map_err(storage_error)? {
             return Err("An active or uncertain task must settle before new dispatch".into());
         }
         if !queued && c.mode.editing() && !self.trusted_project(&project.root).map_err(storage_error)? {

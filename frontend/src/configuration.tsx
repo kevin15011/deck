@@ -81,7 +81,7 @@ export function RtkSettings({w,connected,projectId}:{w:Workspace;connected:boole
  const rows:Tool[]=data??(['codebase-memory','rtk','context7'] as ToolId[]).map(id=>({id,enabled:false,installed:false,version:null,update:{state:'not_installed'} as ToolUpdate}));
  return <div className="configuration-content simple-project-settings"><div className="settings-card">
  {rows.map(t=>{
-  const toolRow=<div className="settings-row"><div><h3 id={t.id==='rtk'?'rtk-settings-heading':undefined}>{names[t.id]}</h3><p>{descriptions[t.id]}</p><p role="status">{busy?.startsWith(t.id+':')&&!busy.startsWith('rtk:runner:')?(busy.endsWith(':enable')?'Saving…':busy.endsWith(':install')?'Installing…':busy.endsWith(':check_updates')?'Checking for updates…':'Updating…'):!connected?'Waiting for connection':!data?'Checking…':t.installed?`Installed · ${t.version}`:'Not installed'}</p></div><div className="settings-row-actions">{t.installed?<><ToolUpdateButton update={t.update} blocked={!connected||!data||!!busy} onClick={()=>{if(!busy)void change(t,'update');}}/><button type="button" className="quiet" disabled={!connected||!data||!!busy} aria-label={`${t.update.state==='check_failed'?'Retry update check':'Check for updates'} for ${names[t.id]}`} onClick={()=>void change(t,'check_updates')}>{t.update.state==='check_failed'?'Retry':'Check for updates'}</button></>:<button type="button" className="quiet" disabled={!connected||!data||!!busy} onClick={()=>void change(t,'install')}>Install</button>}<button type="button" className="quiet settings-switch" role="switch" aria-label={names[t.id]} aria-checked={t.enabled} disabled={!connected||!data} aria-disabled={!connected||!!busy||!data} onClick={()=>{if(!busy)void change(t,'enable');}}>{t.enabled?'On':'Off'}</button></div></div>;
+  const toolRow=<div className="settings-row settings-tool-row" data-setting-id={t.id}><div><div className="settings-tool-heading"><h3 id={t.id==='rtk'?'rtk-settings-heading':undefined}>{names[t.id]}</h3><span className="settings-badge" role="status">{busy?.startsWith(t.id+':')&&!busy.startsWith('rtk:runner:')?(busy.endsWith(':enable')?'Saving…':busy.endsWith(':install')?'Installing…':busy.endsWith(':check_updates')?'Checking for updates…':'Updating…'):!connected?'Waiting for connection':!data?'Checking…':t.installed?`Installed · ${t.version}`:'Not installed'}</span></div><p>{descriptions[t.id]}</p></div><div className="settings-row-actions">{t.installed?<><ToolUpdateButton update={t.update} blocked={!connected||!data||!!busy} onClick={()=>{if(!busy)void change(t,'update');}}/><button type="button" className="quiet" disabled={!connected||!data||!!busy} aria-label={`${t.update.state==='check_failed'?'Retry update check':'Check for updates'} for ${names[t.id]}`} onClick={()=>void change(t,'check_updates')}>{t.update.state==='check_failed'?'Retry':'Check for updates'}</button></>:<button type="button" className="quiet settings-primary" disabled={!connected||!data||!!busy} onClick={()=>void change(t,'install')}>Install</button>}<button type="button" className="quiet settings-switch" role="switch" aria-label={names[t.id]} aria-checked={t.enabled} disabled={!connected||!data} aria-disabled={!connected||!!busy||!data} onClick={()=>{if(!busy)void change(t,'enable');}}>{t.enabled?'On':'Off'}</button></div></div>;
   if(t.id!=='rtk')return <React.Fragment key={t.id}>{toolRow}</React.Fragment>;
 
   return <section className="rtk-settings" aria-labelledby="rtk-settings-heading" key={t.id}>
@@ -92,11 +92,11 @@ export function RtkSettings({w,connected,projectId}:{w:Workspace;connected:boole
      const name=runnerNames[r.id];
      const action=r.state==='installed'?'update':'install';
      const changing=busy?.startsWith(`rtk:runner:${r.id}:`);
-     return <div className="settings-row" key={r.id}><div><h5>{name}</h5>
+     return <div className="settings-row" key={r.id} data-setting-id={`rtk-runner-${r.id}`}><div><h5>{name}</h5>
       <p role="status">{changing?(busy?.endsWith(':remove')?'Removing integration…':action==='update'?'Updating integration…':'Installing integration…'):!connected?'Waiting for connection':!data?'Checking…':r.state==='installed'?'Integration installed':r.state==='not_installed'?'Not installed':r.state==='incomplete'?'Integration incomplete':"Couldn’t check integration"}</p>
      </div><div className="settings-row-actions">
-      <button type="button" className="quiet" aria-label={`${action==='update'?'Update':'Install'} RTK for ${name}`} disabled={!connected||!data||!t.installed||!!busy||r.state==='check_failed'} onClick={()=>void changeRunner(t,r,action)}>{action==='update'?'Update':'Install'}</button>
-      <button type="button" className="quiet" aria-label={`Remove RTK from ${name}`} disabled={!connected||!data||!t.installed||!!busy||r.state==='not_installed'||r.state==='check_failed'} onClick={()=>void changeRunner(t,r,'remove')}>Remove</button>
+      <button type="button" className={action==='install'?'quiet settings-primary':'quiet'} aria-label={`${action==='update'?'Update':'Install'} RTK for ${name}`} disabled={!connected||!data||!t.installed||!!busy||r.state==='check_failed'} onClick={()=>void changeRunner(t,r,action)}>{action==='update'?'Update':'Install'}</button>
+      <button type="button" className="quiet settings-danger" aria-label={`Remove RTK from ${name}`} disabled={!connected||!data||!t.installed||!!busy||r.state==='not_installed'||r.state==='check_failed'} onClick={()=>void changeRunner(t,r,'remove')}>Remove</button>
      </div></div>;
     })}
     <div ref={notice} hidden={!changes.length} inert={!changes.length}>
@@ -111,7 +111,7 @@ export function RtkSettings({w,connected,projectId}:{w:Workspace;connected:boole
   </section>;
  })}
  <section className="rtk-settings" aria-labelledby="context-mode-heading">
-  <div className="settings-row"><div><h3 id="context-mode-heading">Context Mode</h3><p>Keeps large tool output out of the conversation.</p></div></div>
+  <div className="settings-row" data-setting-id="context-mode"><div><h3 id="context-mode-heading">Context Mode</h3><p>Keeps large tool output out of the conversation.</p></div></div>
   <section className="rtk-runners" aria-label="Context Mode runners"><h4>Runners</h4>
    {(['codex','claude','agy'] as const).map(runner=><ContextModeSettings key={w.host_id+':'+projectId+':'+runner} runner={runner} projectId={projectId} connected={connected} blocked={!!busy} onBusy={setBusy}/>)}
   </section>
@@ -213,7 +213,7 @@ function ContextModeSettings({runner,projectId,connected,blocked,onBusy}:{
  const installed=status?.state==='installed';
  const canMigrate=status?.state==='migration_available';
  const disabled=!connected||blocked||checking;
- return <section className="settings-row" aria-labelledby={heading}>
+ return <section className="settings-row" data-setting-id={`context-mode-runner-${runner}`} aria-labelledby={heading}>
   <div>
    <h5 id={heading}>{name}</h5>
    <p role="status">{action==='install'?`Setting up for ${name}…`:action==='update'?`Updating for ${name}…`:action==='migrate'?'Migrating Context Mode for Codex…':
@@ -235,10 +235,10 @@ function ContextModeSettings({runner,projectId,connected,blocked,onBusy}:{
    {error&&<p className="error" role="alert">{error}</p>}
   </div>
   <div className="settings-row-actions">
-   {installing&&<button type="button" className="quiet" disabled={disabled}
+   {installing&&<button type="button" className="quiet settings-primary" disabled={disabled}
     aria-label={status.state==='incomplete'?`Finish Context Mode setup for ${name}`:`Install Context Mode for ${name}`}
     onClick={()=>void change('install')}>{status.state==='incomplete'?'Finish setup':'Install'}</button>}
-   {canMigrate&&<button type="button" className="quiet" disabled={disabled}
+   {canMigrate&&<button type="button" className="quiet settings-primary" disabled={disabled}
     aria-label="Install Context Mode for Codex"
     onClick={()=>{
      if(window.confirm('Install the official Context Mode plugin for Codex and replace the existing standalone MCP registration?')){

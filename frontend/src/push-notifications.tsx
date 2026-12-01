@@ -3,18 +3,61 @@ import {gsap} from 'gsap';
 import { HttpError } from './api';
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 type Api = (path: string, init?: RequestInit) => Promise<any>;
-// Shared with service-worker.js: this cache holds one opt-in boolean only.
-const PREFERENCES_CACHE = 'deck-notification-preferences';
+// Keep the existing request URL so the previous service worker can read the
+// rollout copy until its replacement takes control.
+const PREFERENCES_CACHE = 'deck2-notification-preferences';
+const LEGACY_PREFERENCES_CACHE = 'deck-notification-preferences';
 const preferencesURL = (origin: string) => new URL('/__deck_notification_preferences__', origin).href;
+
+async function approvalPreference(response?: Response): Promise<boolean | undefined> {
+    const value = (await response?.json().catch(() => undefined))?.approvalActions;
+    return typeof value === 'boolean' ? value : undefined;
+}
+
+async function saveApprovalPreference(cache: Cache, url: string, enabled: boolean, preserveExisting = false): Promise<void> {
+    const previous = preserveExisting ? await (await cache.match(url))?.json().catch(() => undefined) : undefined;
+    await cache.put(url, new Response(JSON.stringify({ ...previous, approvalActions: enabled }), {
+        headers: { 'Content-Type': 'application/json' },
+    }));
+    if (await approvalPreference(await cache.match(url)) !== enabled) {
+        throw new Error('Approval notification preference could not be verified');
+    }
+}
+
+async function withPreferenceLock<T>(work: () => Promise<T>): Promise<T> {
+    return globalThis.navigator?.locks
+        ? await navigator.locks.request(PREFERENCES_CACHE, work)
+        : work();
+}
+
 export async function readApprovalNotificationPreference(store?: CacheStorage, origin?: string): Promise<boolean> {
-  try {
-    const cache = await (store ?? caches).open(PREFERENCES_CACHE);
-    return (await (await cache.match(preferencesURL(origin ?? location.origin)))?.json())?.approvalActions === true;
-  } catch { return false; }
+    try {
+        const storage = store ?? caches;
+        const url = preferencesURL(origin ?? location.origin);
+        return await withPreferenceLock(async () => {
+            const cache = await storage.open(PREFERENCES_CACHE);
+            const existing = await cache.match(url);
+            if (existing) return await approvalPreference(existing) === true;
+            const legacy = await approvalPreference(await storage.match(url, { cacheName: LEGACY_PREFERENCES_CACHE }));
+            // A false value also marks this origin as initialized.
+            const latest = await cache.match(url);
+            if (latest) return await approvalPreference(latest) === true;
+            await saveApprovalPreference(cache, url, legacy ?? false);
+            return legacy === true;
+        });
+    } catch { return false; }
 }
 export async function writeApprovalNotificationPreference(enabled: boolean, store?: CacheStorage, origin?: string): Promise<void> {
-  const cache = await (store ?? caches).open(PREFERENCES_CACHE);
-  await cache.put(preferencesURL(origin ?? location.origin), new Response(JSON.stringify({approvalActions: enabled}), {headers:{'Content-Type':'application/json'}}));
+    const storage = store ?? caches;
+    const url = preferencesURL(origin ?? location.origin);
+    await withPreferenceLock(async () => {
+        const cache = await storage.open(PREFERENCES_CACHE);
+        const legacy = await storage.has(LEGACY_PREFERENCES_CACHE) ? await storage.open(LEGACY_PREFERENCES_CACHE) : undefined;
+        // Disabling takes effect in the old worker before updating the new key.
+        if (legacy && !enabled) await saveApprovalPreference(legacy, url, false, true);
+        await saveApprovalPreference(cache, url, enabled);
+        if (legacy && enabled) await saveApprovalPreference(legacy, url, true, true);
+    });
 }
 export function pushSetupHint(): string | undefined {
   const ios =
