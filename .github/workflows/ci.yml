@@ -26,4 +26,6 @@ jobs:
       - run: bun test frontend/src
       - run: bun run build
       - run: cargo check --locked -p deck2
+      - name: Allow unprivileged user namespaces for sandbox tests
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: cargo test --locked -p deck2
