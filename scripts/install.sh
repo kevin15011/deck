@@ -10,15 +10,38 @@ fail() {
 }
 
 usage() {
-    printf 'Usage: %s [v2.MINOR.PATCH]\n' "${0##*/}"
+    printf 'Usage: %s [--version v2.MINOR.PATCH | v2.MINOR.PATCH]\n' "${0##*/}"
     printf 'Installs the latest stable Deck 2 release by default. Set DECK_INSTALL_DIR to change the destination.\n'
 }
 
-if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
-    usage
-    exit 0
-fi
-(( $# <= 1 )) || fail 'Expected at most one version argument.'
+requested_version=''
+while (( $# > 0 )); do
+    case "$1" in
+        --help|-h)
+            usage
+            exit 0
+            ;;
+        --version)
+            (( $# >= 2 )) || fail 'Expected a version after --version.'
+            [[ -z "$requested_version" ]] || fail 'Expected at most one version argument.'
+            requested_version=$2
+            shift 2
+            ;;
+        --version=*)
+            [[ -z "$requested_version" ]] || fail 'Expected at most one version argument.'
+            requested_version=${1#--version=}
+            shift
+            ;;
+        -*)
+            fail "Unknown option: $1"
+            ;;
+        *)
+            [[ -z "$requested_version" ]] || fail 'Expected at most one version argument.'
+            requested_version=$1
+            shift
+            ;;
+    esac
+done
 [[ "$(uname -s)" == Linux && "$(uname -m)" == x86_64 ]] ||
     fail 'Deck 2 is available for GNU/Linux x86-64.'
 
@@ -26,8 +49,8 @@ fetch() {
     curl --disable --fail --silent --show-error --location --proto '=https' --proto-redir '=https' "$@"
 }
 
-if (( $# == 1 )); then
-    tag="v${1#v}"
+if [[ -n "$requested_version" ]]; then
+    tag="v${requested_version#v}"
 else
     latest=$(fetch --output /dev/null --write-out '%{url_effective}' "$release_root/latest")
     [[ "$latest" == "$release_root/tag/"* ]] || fail 'Could not resolve the latest release tag.'
