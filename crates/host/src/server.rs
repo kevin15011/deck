@@ -3014,7 +3014,16 @@ mod tests {
 
     #[tokio::test]
     async fn remove_settled_local_session_with_task_history() {
-        use deck2_shared::Phase;
+        remove_settled_session_with_blocked_integration(deck2_shared::Phase::Completed).await;
+    }
+
+    #[tokio::test]
+    async fn remove_settled_local_session_with_failed_task_history() {
+        remove_settled_session_with_blocked_integration(deck2_shared::Phase::Failed).await;
+    }
+
+    async fn remove_settled_session_with_blocked_integration(terminal_phase: deck2_shared::Phase) {
+        use deck2_shared::{Phase, TaskReport};
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().to_str().unwrap();
         let path = dir.path().join("state.db");
@@ -3132,8 +3141,16 @@ mod tests {
         }
         {
             let store = app.store.lock().unwrap();
-            task.attempts[0].phase = Phase::Completed;
-            task.attempts[0].settled_ms = Some(crate::now());
+            let task_attempt = &mut task.attempts[0];
+            if terminal_phase == Phase::Completed {
+                task_attempt.report = Some(TaskReport {
+                    attempt: attempt.clone(),
+                    digest: crate::tasks::digest(b"Member report"),
+                    text: "Member report".into(),
+                });
+            }
+            task_attempt.phase = terminal_phase;
+            task_attempt.settled_ms = Some(crate::now());
             store.save_normal_task(&task).unwrap();
         }
         let response = remove().await;
@@ -3142,7 +3159,7 @@ mod tests {
             .await
             .unwrap();
         assert!(String::from_utf8_lossy(&body).contains("outstanding decisions"));
-        let outcome = {
+        let mut outcome = {
             let mut store = app.store.lock().unwrap();
             crate::session_decisions::user(
                 &mut store,
@@ -3162,20 +3179,34 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(remove().await.status(), StatusCode::CONFLICT);
-        assert_eq!(
-            sidebar_call(
-                &app,
-                &format!("/api/commands/{}/cancel", outcome.id),
-                json!({}),
-                true,
-                true
-            )
-            .await
-            .status(),
-            StatusCode::OK
-        );
         {
-            let store = app.store.lock().unwrap();
+            let mut store = app.store.lock().unwrap();
+            outcome.phase = Phase::Running;
+            store.save(&mut outcome).unwrap();
+            let result = crate::session_tasks::tool(
+                &mut store,
+                &outcome.id,
+                "deck_task_result",
+                &json!({"taskId":task.id,"attempt":1}),
+                "removal-read-outcome",
+            )
+            .unwrap();
+            let integration = crate::session_tasks::tool(
+                &mut store,
+                &outcome.id,
+                "deck_task_integrate",
+                &json!({"taskId":task.id,"attempt":1,"state":"blocked",
+                    "note":"Follow-up recorded for later","evidenceSeqs":[result["resultSeq"]]}),
+                "removal-integrate-outcome",
+            )
+            .unwrap();
+            assert_eq!(integration["state"], "blocked");
+        }
+        assert_eq!(remove().await.status(), StatusCode::CONFLICT);
+        {
+            let mut store = app.store.lock().unwrap();
+            outcome.phase = Phase::Completed;
+            store.save(&mut outcome).unwrap();
             Store::inspect(&store.conn, project).unwrap();
             store
                 .conn

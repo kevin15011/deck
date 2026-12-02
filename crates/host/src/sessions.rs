@@ -362,6 +362,8 @@ impl Store {
                 "Resolve or cancel outstanding decisions before removing this session.".into(),
             );
         }
+        // Session V1 integrations record an outcome. Live follow-up work is
+        // represented by the receipts and attempts checked above.
         if tasks.iter().any(|t| {
             t.attempts.last().is_some_and(|a| {
                 a.treatments
@@ -369,6 +371,7 @@ impl Store {
                     .is_some_and(|v| v.disposition == "followup_required")
                     && receipts.iter().any(|r| {
                         r.id == t.authority_root(a)
+                            && r.mode != Mode::SessionV1
                             && !r.cancel_requested
                             && r.phase != Phase::Cancelled
                     })
