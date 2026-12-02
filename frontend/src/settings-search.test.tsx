@@ -1,5 +1,6 @@
 import {afterAll, beforeAll, expect, test} from 'bun:test';
 import {chromium, type Browser, type Page} from 'playwright';
+import {API} from './api';
 
 let browser: Browser;
 let server: ReturnType<typeof Bun.serve>;
@@ -11,6 +12,7 @@ beforeAll(async () => {
    import React, {useState} from 'react';
    import {createRoot} from 'react-dom/client';
    import {Appearance, AgentSettings} from './frontend/src/appearance';
+   import {RtkSettings} from './frontend/src/configuration';
    import {useAutoCompact} from './frontend/src/auto-compact';
    import {useInstallDeck} from './frontend/src/install-settings';
    function Fixture() {
@@ -21,7 +23,8 @@ beforeAll(async () => {
      theme="dark" font="system" chatWidth="full" onChatWidth={()=>{}} onTheme={()=>{}}
      onFont={()=>{}} onBack={()=>setOpen(false)}/>;
    }
-   createRoot(document.getElementById('root')).render(<Fixture/>);
+   createRoot(document.getElementById('root')).render(location.search
+    ? <RtkSettings w={{host_id:'test'}} connected /> : <Fixture/>);
   `},
   target: 'browser',
  });
@@ -62,6 +65,7 @@ test('searches settings across sections and filters the sidebar by matching sett
    ['  PhÓne  TAILSCALE ', 'Connect phone', 'Application'],
    ['whisper', 'Local engine', 'Dictation'],
    ['tokens', 'RTK', 'Agents & tools'],
+   ['playwright-cli', 'Playwright CLI', 'Agents & tools'],
    ['logs', 'Storage', 'Application'],
    ['approvals', 'Answer approvals', 'Notifications'],
    ['font', 'Interface font', 'Appearance'],
@@ -112,5 +116,32 @@ test('shows both empty states and clears search before Escape closes the dialog'
   expect(await dialog.isVisible()).toBe(true);
   await searchBox(page).press('Escape');
   await dialog.waitFor({state:'hidden'});
+ } finally { await page.close(); }
+});
+
+test('installs Playwright CLI from Agents & tools and shows the detected binary', async () => {
+ const page = await browser.newPage();
+ const update = {state:'not_installed'};
+ const existing = ['codebase-memory','rtk','context7'].map(id => ({id, enabled:false, installed:false, version:null, update}));
+ const binaryPath = '/home/fixture/.local/bin/playwright-cli';
+ await page.route('**/api/tools', route => route.fulfill({json:{api:API, tools:[
+  ...existing, {id:'playwright-cli', enabled:false, installed:false, version:null, binary_path:null, update},
+ ]}}));
+ let installBody: unknown;
+ await page.route('**/api/tools/playwright-cli', route => {
+  if (route.request().method() !== 'POST') return route.abort();
+  installBody = route.request().postDataJSON();
+  return route.fulfill({json:{api:API, tools:[...existing, {
+   id:'playwright-cli', enabled:true, installed:true, version:'1.2.3', binary_path:binaryPath,
+   update:{state:'up_to_date', latest:'1.2.3'},
+  }]}});
+ });
+ try {
+  await page.goto(new URL('?tools',server.url).toString());
+  const row = page.locator('[data-setting-id="playwright-cli"]');
+  await row.getByRole('button', {name:'Install', exact:true}).click({timeout:1500});
+  await row.getByText('Installed · 1.2.3', {exact:true}).waitFor({timeout:1500});
+  await row.getByText(binaryPath, {exact:true}).waitFor({timeout:1500});
+  expect(installBody).toEqual({api:API, action:'install'});
  } finally { await page.close(); }
 });
