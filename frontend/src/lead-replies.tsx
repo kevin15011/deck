@@ -2,6 +2,7 @@ import {MessageCopy,MessageTime} from './message-copy';
 import type {Receipt} from './api';
 import {isLeadUpdateReplacement,partitionLeadSegments} from './lead-segments';
 import {Markdown} from './markdown';
+import {LeadScreenshots} from './images';
 import {useLiveLeadText} from './chat-motion';
 import {useEffect, useLayoutEffect, useRef, useState} from 'react';
 type LeadReply={sessionId:string;replyId:string;messageSeq:number};
@@ -89,7 +90,17 @@ function LeadUpdate({update,running}:{update:Update;running:boolean}){
  </div>;
 }
 
-export function LeadReplyText({text:source,times,live,running,attempt,revealOnMount,onGrowth,...props}:React.ComponentProps<typeof ReplySlice>&{
+export function LeadReplyText({screenshots,...props}:React.ComponentProps<typeof LeadReplyContent>&{
+ screenshots?:React.ComponentProps<typeof LeadScreenshots>;
+}){
+ const hasScreenshots=!!screenshots?.images.length;
+ return <>
+  <LeadReplyContent {...props} fallback={hasScreenshots?'':props.fallback}/>
+  {hasScreenshots&&<LeadScreenshots {...screenshots}/>}
+ </>;
+}
+
+function LeadReplyContent({text:source,times,live,running,attempt,revealOnMount,onGrowth,...props}:React.ComponentProps<typeof ReplySlice>&{
  times?:Receipt['message_times'];live:boolean;running:boolean;attempt:Receipt['attempt'];revealOnMount:boolean;onGrowth:()=>void;
 }){
  const text=useLiveLeadText(source,live,attempt,revealOnMount);

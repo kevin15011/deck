@@ -1,6 +1,6 @@
 import React,{useEffect,useLayoutEffect,useRef,useState} from 'react';
 import {gsap} from 'gsap';
-import {imageAttachment,load,save,request,type ImageAttachment} from './api';
+import {imageAttachment,load,save,request,type ImageAttachment,type LeadImage} from './api';
 export const imageURL=(session:string,id:string)=>`/api/sessions/${encodeURIComponent(session)}/images/${encodeURIComponent(id)}`;
 export interface ImageDraft {id:string;name:string;size:number;status:'uploading'|'ready'|'error';attachment?:ImageAttachment;file?:File;src?:string;error?:string;removing?:string}
 const key=(scope:string)=>scope+'.images';
@@ -56,6 +56,17 @@ export function ImagePicker({owner,disabled,onFiles}:{owner:string;disabled:bool
  return <><input ref={input} type="file" className="sr-only" aria-label="Choose images" accept="image/png,image/jpeg,image/webp" multiple tabIndex={-1} onChange={e=>{onFiles(Array.from(e.currentTarget.files||[]),source.current||owner);source.current='';e.currentTarget.value='';}}/><button type="button" className="quiet" aria-label="Attach images" title="Attach PNG, JPEG or WebP images · 8 maximum, 5 MiB each" disabled={disabled} onClick={()=>{source.current=owner;input.current?.click();}}><svg className="navigation-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="2" y="2" width="12" height="12" rx="1.5"/><circle cx="5.5" cy="5.5" r="1"/><path d="m2 11 4-4 3 3 2-2 3 3"/></svg></button></>;
 }
 export interface Preview {src:string;name:string}
+export function LeadScreenshots({session,images,onPreview}:{session:string;images:LeadImage[];onPreview:(image:Preview)=>void}){
+ return <div className="image-references lead-screenshots">{images.map((image,index)=>{
+  const src=imageURL(session,image.imageId),label=`Screenshot ${index+1}`;
+  return <button key={image.imageId} type="button" className="quiet image-reference"
+   aria-label={`View ${label.toLowerCase()}${image.caption?': '+image.caption:''}`}
+   onClick={()=>onPreview({src,name:`${image.caption||label} · ${image.width} × ${image.height}`})}>
+   <img src={src} alt="" width="56" height="56" loading="lazy"/>
+   <span>{image.caption||label}</span>
+  </button>;
+ })}</div>;
+}
 export function ImagePreview({image,onClose}:{image?:Preview;onClose:()=>void}){
  const dialog=useRef<HTMLDialogElement>(null),focus=useRef<HTMLElement|null>(null),[shown,setShown]=useState(false),[zoom,setZoom]=useState(1),[failed,setFailed]=useState(false),[revision,setRevision]=useState(0);
  useLayoutEffect(()=>{const node=dialog.current;if(!node)return;const media=matchMedia('(prefers-reduced-motion: reduce)');gsap.killTweensOf(node);

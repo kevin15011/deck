@@ -192,6 +192,13 @@ impl Store {
         Ok(r)
     }
     pub fn request_cancel(&mut self, command: &str) -> Result<Receipt, String> {
+        self.request_cancel_inner(command, true)
+    }
+    pub(crate) fn request_receipt_cancel(&mut self, command: &str) -> Result<Receipt, String> {
+        // Shutdown handles every task in a single sweep after cancelling receipts.
+        self.request_cancel_inner(command, false)
+    }
+    fn request_cancel_inner(&mut self, command: &str, cancel_tasks: bool) -> Result<Receipt, String> {
         self.get(command)?.ok_or("Unknown command")?;
         let all=self.all()?;
         let mut scope=std::collections::HashSet::from([command.to_string()]);
@@ -216,7 +223,9 @@ impl Store {
             r.cancel_requested=true;
             invalidate(&mut r,"Cancellation requested; prior effects may already have occurred");
             self.save(&mut r)?;
-            self.cancel_tasks(&id)?;
+            if cancel_tasks {
+                self.cancel_tasks(&id)?;
+            }
             if id==command {original=Some(r);}
         }
         original.ok_or("Cancellation origin missing".into())
