@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::{server::App, session_mcp::Bridge};
 
-fn reviewed_args(event: &Value) -> Result<Value, &'static str> {
+pub(super) fn reviewed_args(event: &Value) -> Result<Value, &'static str> {
     let input = event["input"]
         .as_object()
         .ok_or("Bash input must be an object")?;

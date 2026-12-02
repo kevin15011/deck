@@ -376,6 +376,40 @@ async fn agy_acp_normal_entrypoint_and_restart() {
         exercise_phase2(&dir, &host, &browser, &assignments, &thinking).await;
         return;
     }
+    if action == "member-no-report" {
+        let saved = browser
+            .request(
+                "POST",
+                &assignments,
+                json!({"api":API,"memberId":"investigate","expectedRevision":2,"assignment":thinking}),
+            )
+            .await;
+        assert_eq!(saved["contract"]["members"]["investigate"], thinking);
+        browser.send("agy-member-no-report", &action, false).await;
+        receipt(&host, "agy-member-no-report", |r| {
+            r.phase == Phase::Completed
+        })
+        .await;
+        for (prompt, reason, denied) in [
+            ("Denied shell fixture.", "end_turn", true),
+            ("Whitespace report fixture.", "max_tokens", false),
+        ] {
+            let attempt = wait(|| {
+                let tasks = host.store.lock().unwrap().tasks().unwrap();
+                tasks.into_iter().flat_map(|task| task.attempts).find(|a| {
+                    a.prompt == prompt && matches!(a.phase, Phase::Completed | Phase::Failed)
+                })
+            })
+            .await;
+            assert_eq!(attempt.phase, Phase::Failed, "{}", attempt.detail);
+            assert!(attempt.report.is_none());
+            assert!(attempt.detail.contains("empty"), "{}", attempt.detail);
+            assert!(attempt.detail.contains(reason), "{}", attempt.detail);
+            assert_eq!(attempt.detail.contains("permission denied"), denied);
+            assert!(!attempt.detail.contains("PRIVATE_TEST_COMMAND"));
+        }
+        return;
+    }
     if action == "reset" {
         exercise_reset(&dir, &host, &browser).await;
         return;
@@ -806,6 +840,12 @@ async fn agy_acp_normal_entrypoint_and_restart() {
         .find(|task| task.owner == "investigate")
         .unwrap();
     assert_eq!(member.attempts[0].phase, Phase::Completed);
+}
+
+#[tokio::test]
+async fn agy_member_rejects_empty_reports() {
+    let dir = fixture();
+    run_case(dir.path(), "member-no-report").await;
 }
 
 #[tokio::test]

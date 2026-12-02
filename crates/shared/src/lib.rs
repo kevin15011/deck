@@ -828,6 +828,7 @@ pub enum PermissionProvenance {
     User,
     ReusedGrant { source_decision: String },
     Intrinsic,
+    AdmittedYolo,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

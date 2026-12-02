@@ -28,10 +28,10 @@ export function sessionGrant(v:unknown):SessionGrant|undefined {
  if(redactText(v.role,65536)!==v.role||redactText(v.description,65536)!==v.description)return undefined;
  return v as unknown as SessionGrant;
 }
-export type PermissionProvenance={kind:'user'}|{kind:'intrinsic'}|{kind:'reused_grant';source_decision:string};
+export type PermissionProvenance={kind:'user'|'intrinsic'|'admitted_yolo'}|{kind:'reused_grant';source_decision:string};
 export function permissionProvenance(v:unknown):PermissionProvenance|undefined {
  if(!object(v))return undefined;
- if(v.kind==='user'||v.kind==='intrinsic')return {kind:v.kind};
+ if(v.kind==='user'||v.kind==='intrinsic'||v.kind==='admitted_yolo')return {kind:v.kind};
  if(v.kind==='reused_grant'&&text(v.source_decision))return {kind:'reused_grant',source_decision:v.source_decision as string};
  return undefined;
 }

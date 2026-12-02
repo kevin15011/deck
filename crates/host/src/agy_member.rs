@@ -9,6 +9,10 @@ use futures_util::{
 };
 
 const MEMBER_QUALIFICATION: &str = "deck2-antigravity-acp-member-v1";
+const NO_SHELL_GUIDANCE: &str = "Antigravity member tool policy: Shell and command execution are disabled for this role. \
+     Requesting a command execution tool such as run_command will abort the turn. \
+     Use allowed read and search tools, including Codebase Memory (CBM) MCP tools when available. \
+     Always return a text report, even if you are blocked. Describe what blocked the work.\n\n";
 
 pub(crate) fn bind(
     snapshot: &mut AdmissionSnapshot,
@@ -138,6 +142,36 @@ struct ShellReview {
     abort: AbortHandle,
 }
 
+struct MemberStop {
+    reason: &'static str,
+    permission_denied: bool,
+}
+
+impl MemberStop {
+    fn confirms_report(&self) -> bool {
+        matches!(self.reason, "end_turn" | "max_tokens")
+    }
+
+    fn verify_report(&self, text: &str) -> Result<(), String> {
+        let problem = if text.trim().is_empty() {
+            "returned empty report text"
+        } else if !self.confirms_report() {
+            "stopped without confirming the member report"
+        } else {
+            return Ok(());
+        };
+        let denial = if self.permission_denied {
+            "; tool permission denied"
+        } else {
+            ""
+        };
+        Err(format!(
+            "Antigravity {problem} (ACP stop reason: {}{denial}).",
+            self.reason
+        ))
+    }
+}
+
 struct Member<'a> {
     app: &'a App,
     task: &'a Task,
@@ -147,6 +181,10 @@ struct Member<'a> {
 }
 
 impl Member<'_> {
+    fn can_shell(&self) -> bool {
+        self.trusted && matches!(self.task.owner.as_str(), "apply-fast" | "apply-deep")
+    }
+
     fn current(&self, store: &Store, task: &Task, attempt: &TaskAttempt) -> Result<(), String> {
         validate_authority(store, task, attempt)?;
         let admitted = self
@@ -188,7 +226,11 @@ impl Member<'_> {
         if attempt.phase != Phase::Preparing {
             return Err("Antigravity member preparation lease revoked.".into());
         }
-        let prompt = handoff(&task, attempt, fresh)?;
+        let mut prompt = handoff(&task, attempt, fresh)?;
+        if !self.can_shell() {
+            // Also sent on native resume, which does not reapply the system prompt.
+            prompt.insert_str(0, NO_SHELL_GUIDANCE);
+        }
         let attempt = &mut task.attempts[index];
         attempt.phase = Phase::Dispatching;
         attempt.dispatch_ms = Some(now());
@@ -229,7 +271,7 @@ impl Member<'_> {
         request: u64,
         tools: &TrustedTools,
         bridge: &Bridge,
-    ) -> Result<(), String> {
+    ) -> Result<MemberStop, String> {
         let mut batch = String::new();
         let mut bytes = 0usize;
         let mut request_ids = HashSet::new();
@@ -238,14 +280,17 @@ impl Member<'_> {
         let mut tick = tokio::time::interval(crate::claude::DELTA_BATCH_WINDOW);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let can_write = !matches!(self.task.owner.as_str(), "investigate" | "quality");
-        let can_shell =
-            self.trusted && matches!(self.task.owner.as_str(), "apply-fast" | "apply-deep");
+        let can_shell = self.can_shell();
+        let yolo = self.attempt.configuration.as_ref()
+            .and_then(|snapshot| snapshot.session_contract.as_ref())
+            .is_some_and(|contract| contract.approvals == "yolo");
         let bearer = bridge.config["http_headers"]["Authorization"]
             .as_str()
             .and_then(|value| value.strip_prefix("Bearer "))
             .ok_or("Member bridge credential missing")?;
         let mut pending = HashMap::<String, ShellReview>::new();
         let mut replies = FuturesUnordered::<BoxFuture<'_, (String, bool)>>::new();
+        let mut permission_denied = false;
         let result = async {
             loop {
                 let message = tokio::select! {
@@ -259,16 +304,25 @@ impl Member<'_> {
                     Some((wire, allow)) = replies.next(), if !replies.is_empty() => {
                         if let Some(review) = pending.remove(&wire) {
                             let allow = allow && self.check_live().is_ok();
-                            client.reply(json!(wire), approval::outcome(&review.options, allow)).await?;
+                            let outcome = approval::outcome(&review.options, allow);
+                            permission_denied |= !allow || outcome["outcome"]["outcome"] != "selected";
+                            client.reply(json!(wire), outcome).await?;
                         }
                         continue;
                     }
                 };
                 let Some(method) = message["method"].as_str() else {
-                    return match response(&message, request)?["stopReason"].as_str() {
-                        Some("end_turn" | "max_tokens") => Ok(()),
-                        _ => Err("Antigravity stopped without a confirmed member report.".into()),
+                    // ACP supplies an enum. Never persist an arbitrary string from the runner.
+                    let reason = match response(&message, request)?["stopReason"].as_str() {
+                        Some("end_turn") => "end_turn",
+                        Some("max_tokens") => "max_tokens",
+                        Some("max_turn_requests") => "max_turn_requests",
+                        Some("refusal") => "refusal",
+                        Some("cancelled") => "cancelled",
+                        None => "missing or invalid",
+                        Some(_) => "unrecognized",
                     };
+                    return Ok(MemberStop { reason, permission_denied });
                 };
                 let params = &message["params"];
                 if let Some(id) = message.get("id") {
@@ -289,6 +343,7 @@ impl Member<'_> {
                         client.reply(json!(prior), approval::outcome(&Value::Null, false)).await?;
                     }
                     if !fresh_wire || !fresh_tool {
+                        permission_denied = true;
                         client.reply(id.clone(), approval::outcome(&Value::Null, false)).await?;
                         continue;
                     }
@@ -300,6 +355,13 @@ impl Member<'_> {
                         && let Some((wire, item)) = wire.zip(item)
                         && let Some(args) = approval::member_shell_args(tool, self.project, item, bearer)
                     {
+                        if yolo && !crate::permission_bounds::claude_bash_requires_fresh_review(
+                            args["input"]["command"].as_str().unwrap_or_default(),
+                            Path::new(&self.project.root),
+                        ) {
+                            client.reply(id.clone(), approval::outcome(options, true)).await?;
+                            continue;
+                        }
                         let (abort, registration) = AbortHandle::new_pair();
                         pending.insert(wire.into(), ShellReview { item: item.into(), options: options.clone(), abort });
                         let wire = wire.to_owned();
@@ -313,7 +375,9 @@ impl Member<'_> {
                     let allow = authorized && (identity == approval::ToolIdentity::Session
                         || self.trusted && (identity == approval::ToolIdentity::External
                             || approval::member_workspace_permission(tool, self.project, can_write)));
-                    client.reply(id.clone(), approval::outcome(options, allow)).await?;
+                    let outcome = approval::outcome(options, allow);
+                    permission_denied |= !allow || outcome["outcome"]["outcome"] != "selected";
+                    client.reply(id.clone(), outcome).await?;
                 } else if method == "session/update" && params["sessionId"] == thread {
                     let event = &params["update"];
                     match event["sessionUpdate"].as_str() {
@@ -493,7 +557,7 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
         member.stream(&mut client, thread, request, &tools, &bridge).await
     }.await;
     drop(bridge);
-    if result.is_err()
+    if !matches!(&result, Ok(stop) if stop.confirms_report())
         && let Some(thread) = &thread
     {
         cancel_session(&mut client, thread).await;
@@ -512,7 +576,11 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
     let authorized = member.current(&store, &settled, &settled.attempts[index]);
     let a = &mut settled.attempts[index];
     a.settled_ms = Some(now());
-    match (a.cancel_requested, result.and(authorized)) {
+    let result = result.and_then(|stop| {
+        authorized?;
+        stop.verify_report(&a.text)
+    });
+    match (a.cancel_requested, result) {
         (true, _) => {
             a.phase = Phase::Cancelled;
             a.detail = "Antigravity member stopped and its native process settled.".into();
@@ -528,6 +596,7 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
         }
         (false, Err(error)) => {
             a.phase = Phase::Failed;
+            a.report = None;
             a.detail = error;
         }
     }

@@ -1810,6 +1810,75 @@ mod tests {
         app.retire_native().await.unwrap();
     }
     #[tokio::test]
+    async fn codex_lead_admitted_yolo_releases_residual_command_approval() {
+        let (dir, app) = fixture();
+        let id = "codex-yolo-residual";
+        let command = serde_json::from_value(json!({
+            "api": API, "id": id, "session": "reuse-session",
+            "prompt": "Native command", "mode": "session_v1"
+        })).unwrap();
+        {
+            let mut store = app.store.lock().unwrap();
+            store.set_trust(dir.path().to_str().unwrap(), true).unwrap();
+            store.set_approvals("reuse-session", "yolo").unwrap();
+            store.admit(&command).unwrap();
+        }
+        let (tx, rx) = watch::channel(false);
+        app.active.lock().unwrap().insert(id.into(), tx);
+        tokio::time::timeout(Duration::from_secs(10),
+            super::super::run(app.clone(), id.into(), app.binary.clone(), rx)).await.unwrap();
+        let receipt = app.receipt(id).unwrap();
+        assert_eq!(receipt.phase, Phase::Completed, "{}", receipt.detail);
+        let [decision] = receipt.decisions.as_slice() else { panic!("Expected one native approval") };
+        assert_eq!(decision.state, deck2_shared::DecisionState::Settled);
+        assert_eq!(decision.native.as_ref().unwrap().resolution_provenance,
+            Some(deck2_shared::PermissionProvenance::AdmittedYolo));
+        assert_eq!(std::fs::read_to_string(dir.path().join("native-created.txt")).unwrap(), "allowed\n");
+        app.retire_native().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn codex_member_admitted_yolo_releases_residual_command_approval() {
+        let (dir, app) = fixture_with_script(|script| {
+            script.replace("Return a bounded fixture member report.", "Native command")
+        });
+        let id = "codex-yolo-delegate";
+        let command = serde_json::from_value(json!({
+            "api": API, "id": id, "session": "reuse-session",
+            "prompt": "Delegate fixture apply-deep member", "mode": "session_v1"
+        })).unwrap();
+        {
+            let mut store = app.store.lock().unwrap();
+            let mut session = store.session_by_id("reuse-session").unwrap();
+            let contract = session.contract.as_mut().unwrap();
+            contract.members.insert("apply-deep".into(), contract.members["lead"].clone());
+            store.save_session(&session).unwrap();
+            store.set_trust(dir.path().to_str().unwrap(), true).unwrap();
+            store.set_approvals(&session.id, "yolo").unwrap();
+            store.admit(&command).unwrap();
+        }
+        let (tx, rx) = watch::channel(false);
+        app.active.lock().unwrap().insert(id.into(), tx);
+        tokio::time::timeout(Duration::from_secs(10),
+            super::super::run(app.clone(), id.into(), app.binary.clone(), rx)).await.unwrap();
+        assert_eq!(app.receipt(id).unwrap().phase, Phase::Completed);
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let receipt = app.receipt(id).unwrap();
+                if let [decision] = receipt.decisions.as_slice() {
+                    assert!(decision.task.is_some());
+                    assert_eq!(decision.native.as_ref().unwrap().resolution_provenance,
+                        Some(deck2_shared::PermissionProvenance::AdmittedYolo));
+                    if decision.state == deck2_shared::DecisionState::Settled { break; }
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(std::fs::read_to_string(dir.path().join("native-created.txt")).unwrap(), "allowed\n");
+        app.retire_native().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn codex_direct_workspace_edits_with_and_without_yolo() {
         let (dir, app) = fixture();
         let project = dir.path().to_str().unwrap();

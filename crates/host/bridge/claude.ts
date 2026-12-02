@@ -158,6 +158,8 @@ async function run() {
   const bootstrap: Bootstrap = await next();
   if (bootstrap.type !== 'bootstrap') throw Error('Missing Deck session configuration');
   const member = operation === 'member' || operation === 'member-resume';
+  // Members keep scoped input validation in the host, including in YOLO mode.
+  const leadYolo = bootstrap.leadYolo && !member;
   let resume = operation === 'resume' || operation === 'member-resume';
   let thread = requestedThread;
   if (operation === 'member-resume') {
@@ -270,20 +272,20 @@ async function run() {
             typeof toolUseID !== 'string' || !toolUseID || toolUseID.length > 128) return deny;
         const edit = tool === 'Edit' || tool === 'Write';
         const bash = tool === 'Bash';
-        if (bash && !bootstrap.leadYolo && input.dangerouslyDisableSandbox !== undefined && input.dangerouslyDisableSandbox !== false) {
+        if (bash && !leadYolo && input.dangerouslyDisableSandbox !== undefined && input.dangerouslyDisableSandbox !== false) {
           return {...deny, message: 'Deck does not authorize Bash sandbox overrides.'};
         }
-        if (bash && !bootstrap.leadYolo && input.run_in_background !== undefined && input.run_in_background !== false) {
+        if (bash && !leadYolo && input.run_in_background !== undefined && input.run_in_background !== false) {
           return {...deny, message: 'Deck requires Bash to run in the foreground.'};
         }
-        if (edit && !bootstrap.leadYolo && (typeof input.file_path !== 'string' || input.file_path.length > 4096)) return deny;
+        if (edit && !leadYolo && (typeof input.file_path !== 'string' || input.file_path.length > 4096)) return deny;
         const request = randomUUID();
         const identity = {session_id: thread, request, native_request_id: requestId, tool, tool_use_id: toolUseID};
         const abort = new AbortController();
         const permit = await new Promise<Permit | null>(resolve => {
           pending.set(request, resolve);
           signal.addEventListener('abort', () => resolve(null), {once: true, signal: abort.signal});
-          if (bootstrap.leadYolo) {
+          if (leadYolo) {
             // The host checks the live admission. Keep tool arguments in the SDK.
             emit({type: 'yolo_permission', ...identity});
           } else if (edit) {
@@ -294,12 +296,12 @@ async function run() {
         });
         abort.abort();
         pending.delete(request);
-        if (signal.aborted && !stopped && !edit && !bootstrap.leadYolo) {
+        if (signal.aborted && !stopped && !edit && !leadYolo) {
           emit({type: bash ? 'workspace_bash_closed' : userMcp ? 'mcp_permission_closed' : 'permission_closed', session_id: thread, request});
         }
         if (!permit || stopped || signal.aborted) return deny;
         if (permit.denial) return {...deny, message: permit.denial};
-        return {behavior: 'allow', updatedInput: bootstrap.leadYolo || edit || bash || userMcp ? input : permit.input};
+        return {behavior: 'allow', updatedInput: leadYolo || edit || bash || userMcp ? input : permit.input};
       },
     },
   });

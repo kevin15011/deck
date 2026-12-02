@@ -256,6 +256,7 @@ def gate(name):
 server = None
 inventory = []
 stopping = False
+member_action = None
 received_user = False
 instructions = ""
 roster_row = re.compile(r'^- ([a-z-]+) \((".*")\) — \S', re.MULTILINE)
@@ -392,7 +393,18 @@ for line in sys.stdin:
             bash("apply-unsafe", command="touch unsafe", dangerouslyDisableSandbox=True)
         elif reply["request_id"] == "permission-apply-unsafe":
             assert reply["response"]["behavior"] == "deny"
+            if (home / "apply-yolo").exists():
+                bash("apply-yolo", command="make test > yolo-build.log && cat yolo-build.log")
+                continue
             bash("apply-denied", command="rm -rf should-not-exist")
+        elif reply["request_id"] == "permission-apply-yolo":
+            permit = reply["response"]
+            assert permit["behavior"] == "allow", permit
+            run = subprocess.run(permit["updatedInput"]["command"], shell=True, cwd=project,
+                                 env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True)
+            assert run.returncode == 0 and run.stdout.strip() == "test-passed", run
+            finish("make test exited 0: test-passed")
+            break
         elif reply["request_id"] == "permission-apply-denied":
             assert reply["response"]["behavior"] == "deny"
             bash("apply-make", command="make test")

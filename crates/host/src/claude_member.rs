@@ -189,6 +189,7 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
     let bridge = crate::session_mcp::Bridge::start_member(app, task, attempt).await?;
     let can_write = trusted && !matches!(t.owner.as_str(), "investigate" | "quality");
     let allow_bash = can_write && matches!(t.owner.as_str(), "apply-fast" | "apply-deep");
+    let yolo = can_write && contract.approvals == "yolo";
     let script = bridge_script()?;
     let mut child = super::spawn_sdk(
         &launch,
@@ -207,7 +208,7 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
     let result = async {
         update(app, task, attempt, |a| a.native_pid = Some(pid))?;
         app.history.lock().map_err(|_| "Original ownership unavailable")?.track_process(pid)?;
-        let mut config = bootstrap(&bridge, instructions, trusted, can_write, allow_bash);
+        let mut config = bootstrap(&bridge, instructions, trusted, can_write, allow_bash, yolo);
         if resume {
             let storage = launch.storage().map_err(|s| s.message())?;
             config["transcriptStorage"] = json!(storage.to_str().ok_or("Claude transcript storage path is invalid")?);
@@ -275,6 +276,8 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
         let mut first_delta = true;
         let mut deferred: Option<Result<Value, String>> = None;
         let mut relay_decisions = bash::Decisions::default();
+        let mut yolo_requests = HashSet::new();
+        let mut yolo_tools = HashSet::new();
         let bash_project = allow_bash.then_some(&project);
         let mut controls = tokio::time::interval(Duration::from_millis(100));
         controls.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -435,7 +438,38 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
                 }
                 Some("permission_closed") if initialized => {}
                 Some("workspace_bash" | "mcp_permission") if initialized => {
-                    relay_decisions.request(&event, app, &bridge, bash_project)?;
+                    let auto_allow = yolo && if event["type"] == "workspace_bash" {
+                        bash_project.is_some() && bash::reviewed_args(&event).is_ok_and(|args| {
+                            args["input"]["command"].as_str().is_some_and(|command| {
+                                !crate::permission_bounds::claude_bash_requires_fresh_review(command, Path::new(&project.root))
+                            })
+                        })
+                    } else {
+                        event["tool"].as_str().is_some_and(crate::permission_bounds::claude_mcp_tool)
+                            && event["input"].is_object()
+                    };
+                    if auto_allow {
+                        let request = event["request"].as_str()
+                            .filter(|id| Uuid::parse_str(id).is_ok())
+                            .ok_or("Invalid Claude member request ID")?;
+                        let item = approval::tool_use_id(&event).ok_or("Invalid Claude member tool-use ID")?;
+                        let allowed = {
+                            let store = app.store.lock().map_err(|_| "State lock failed")?;
+                            let t = store.task(task)?;
+                            let a = t.attempts.iter().find(|a| a.id == attempt).ok_or("Member attempt missing")?;
+                            current(&store, &t, a, &project, trusted).is_ok()
+                                && a.phase == Phase::Running
+                                && a.native_session.as_deref() == Some(thread.as_str())
+                                && app.persistence_available()
+                                && !app.shutdown_requested.load(std::sync::atomic::Ordering::SeqCst)
+                                && yolo_requests.insert(request.to_owned())
+                                && yolo_tools.insert(item.to_owned())
+                        };
+                        let result = allowed.then_some(()).ok_or("Claude member permission authority ended".into());
+                        send(&mut stdin, bash::reply(request.to_owned(), result)).await?;
+                    } else {
+                        relay_decisions.request(&event, app, &bridge, bash_project)?;
+                    }
                 }
                 Some("workspace_bash_closed" | "mcp_permission_closed") if initialized => relay_decisions.withdraw(&event),
                 Some("result") if event["outcome"] == "completed" && initialized => {

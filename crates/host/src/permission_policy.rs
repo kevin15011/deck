@@ -158,6 +158,14 @@ impl Store {
     }
     /// Current authority is checked again under the Store lock at dispatch intent.
     pub(crate) fn permission_current(&self, d: &Decision) -> Result<bool, String> {
+        if d.native.as_ref().and_then(|n| n.resolution_provenance.as_ref())
+            == Some(&PermissionProvenance::AdmittedYolo)
+        {
+            let project = self.execution_project(&d.session)?;
+            if !self.trusted_project(&project.root)? {
+                return Ok(false);
+            }
+        }
         let Some(scope) = self.permission_scope(d)? else {
             // Existing OpenCode behavior is not promoted to new cross-runner scope.
             return Ok(d.native.as_ref().is_none_or(|n| n.permission.is_none())); // No reusable scope: ordinary one-action checks still apply.
