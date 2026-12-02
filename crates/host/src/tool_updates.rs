@@ -26,8 +26,8 @@ impl Cache {
     async fn clear(&self){*self.0.lock().await=None;}
 }
 fn cache(tool:Tool)->&'static Cache {
-    static CACHES:OnceLock<[Cache;3]>=OnceLock::new();
-    &CACHES.get_or_init(Default::default)[match tool{Tool::CodebaseMemory=>0,Tool::Rtk=>1,Tool::Context7=>2}]
+    static CACHES:OnceLock<[Cache;4]>=OnceLock::new();
+    &CACHES.get_or_init(Default::default)[match tool{Tool::CodebaseMemory=>0,Tool::Rtk=>1,Tool::Context7=>2,Tool::PlaywrightCli=>3}]
 }
 #[derive(Debug,Serialize,PartialEq)]
 #[serde(tag="state",rename_all="snake_case")]
@@ -50,7 +50,11 @@ pub(super) async fn check(tool:Tool,installed:Option<&str>,force:bool)->Update {
 }
 pub(super) async fn invalidate(tool:Tool){cache(tool).clear().await;}
 async fn channel(tool:Tool)->Result<String,String>{
-    if tool==Tool::Context7 {
+    if let Some(package) = match tool {
+        Tool::Context7 => Some("@upstash/context7-mcp"),
+        Tool::PlaywrightCli => Some(super::PLAYWRIGHT_PACKAGE),
+        _ => None,
+    } {
         let scratch=tempfile::Builder::new().prefix("d2-update-").tempdir().map_err(|_|"Update scratch unavailable")?;
         // Clear env rather than pass NPM_TOKEN, NODE_OPTIONS, proxy credentials,
         // or custom registries to npm. cwd also avoids project .npmrc files.
@@ -59,11 +63,11 @@ async fn channel(tool:Tool)->Result<String,String>{
         command.env_clear().env("PATH",path).env("HOME",scratch.path())
             .env("NPM_CONFIG_USERCONFIG",scratch.path().join("user.npmrc")).env("NPM_CONFIG_GLOBALCONFIG",scratch.path().join("global.npmrc"))
             .current_dir(scratch.path())
-            .args(["view","@upstash/context7-mcp","version","--json","--registry=https://registry.npmjs.org/","--fetch-retries=0","--fetch-timeout=6000"]);
+            .args(["view",package,"version","--json","--registry=https://registry.npmjs.org/","--fetch-retries=0","--fetch-timeout=6000"]);
         let bytes=super::run(command,Duration::from_secs(7)).await?;
         return serde_json::from_slice::<String>(&bytes).map_err(|_|"Invalid npm version response".into());
     }
-    let repo=match tool {Tool::CodebaseMemory=>"DeusData/codebase-memory-mcp",Tool::Rtk=>"rtk-ai/rtk",Tool::Context7=>unreachable!()};
+    let repo=match tool {Tool::CodebaseMemory=>"DeusData/codebase-memory-mcp",Tool::Rtk=>"rtk-ai/rtk",Tool::Context7|Tool::PlaywrightCli=>unreachable!()};
     // Fixed anonymous HTTPS destination, no redirects, proxies, or auth headers.
     let client=reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(7)).user_agent("Deck-update-check")

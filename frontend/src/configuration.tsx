@@ -38,21 +38,27 @@ export function ConfigurationView({w,connected,project,onChanged}:{w:Workspace;c
   <CodebaseMemory key={String(trusted)} w={w} connected={connected} projectId={project.id} trusted={trusted} trustSaving={saving}/>
  </div></div>;
 }
-type ToolId='codebase-memory'|'rtk'|'context7';
+const toolIds=['codebase-memory','rtk','context7','playwright-cli'] as const;
+type ToolId=typeof toolIds[number];
 type RunnerState='installed'|'not_installed'|'incomplete'|'check_failed';
 type RunnerId='codex'|'claude'|'agy';
 const runnerNames:Record<RunnerId,string>={codex:'Codex',claude:'Claude Code',agy:'Antigravity'};
 interface ToolRunner {id:RunnerId;state:RunnerState}
 const validRunner=(v:unknown):v is ToolRunner=>typeof v==='object'&&v!==null&&['codex','claude','agy'].includes((v as ToolRunner).id)&&['installed','not_installed','incomplete','check_failed'].includes((v as ToolRunner).state);
-interface Tool {id:ToolId;enabled:boolean;installed:boolean;version:string|null;update:ToolUpdate;runners?:ToolRunner[]}
+interface Tool {id:ToolId;enabled:boolean;installed:boolean;version:string|null;binary_path?:string|null;update:ToolUpdate;runners?:ToolRunner[]}
 function tools(v:unknown):Tool[]{
  const data=v as {api:number;tools:Tool[]};
- if(data?.api!==API||!Array.isArray(data.tools)||data.tools.length!==3||new Set(data.tools.map(t=>t.id)).size!==3||data.tools.some(t=>!['codebase-memory','rtk','context7'].includes(t.id)||!validToolUpdate(t.update)||typeof t.enabled!=='boolean'||typeof t.installed!=='boolean'||(t.installed?typeof t.version!=='string':t.version!==null)))throw Error('Invalid tool status');
+ if(data?.api!==API||!Array.isArray(data.tools)||data.tools.length!==toolIds.length
+  ||new Set(data.tools.map(t=>t.id)).size!==toolIds.length
+  ||data.tools.some(t=>!toolIds.includes(t.id)||!validToolUpdate(t.update)
+   ||typeof t.enabled!=='boolean'||typeof t.installed!=='boolean'
+   ||(t.installed?typeof t.version!=='string':t.version!==null)
+   ||(t.id==='playwright-cli'&&(t.installed||t.binary_path!=null)&&typeof t.binary_path!=='string')))throw Error('Invalid tool status');
  if(data.tools.some(t=>t.runners!==undefined&&(!Array.isArray(t.runners)||t.runners.some(r=>!validRunner(r))||new Set(t.runners.map(r=>r.id)).size!==t.runners.length)))throw Error('Invalid runner status');
  return data.tools;
 }
-const names:Record<ToolId,string>={'codebase-memory':'Codebase Memory',rtk:'RTK',context7:'Context7'};
-const descriptions:Record<ToolId,string>={'codebase-memory':'Indexes trusted projects so agents can search functions and their relationships.',rtk:'Compresses command output agents read, so they use fewer tokens.',context7:'Gives agents current library documentation and code examples.'};
+const names:Record<ToolId,string>={'codebase-memory':'Codebase Memory',rtk:'RTK',context7:'Context7','playwright-cli':'Playwright CLI'};
+const descriptions:Record<ToolId,string>={'codebase-memory':'Indexes trusted projects so agents can search functions and their relationships.',rtk:'Compresses command output agents read, so they use fewer tokens.',context7:'Gives agents current library documentation and code examples.','playwright-cli':'Powers browser automation for the playwright-cli skill. Deck installs Chrome for Testing with the CLI. Open it with playwright-cli open --browser=chromium.'};
 export function RtkSettings({w,connected,projectId}:{w:Workspace;connected:boolean;projectId?:string}){
  const [data,setData]=useState<Tool[]>(),[error,setError]=useState(''),[busy,setBusy]=useState<string>();
  const [changes,setChanges]=useState<{path:string;change:string}[]>([]);
@@ -79,10 +85,13 @@ export function RtkSettings({w,connected,projectId}:{w:Workspace;connected:boole
   }catch(e){if(generation.current===turn)setError(settingsError(e));}
   finally{if(generation.current===turn)setBusy(undefined);}
  }
- const rows:Tool[]=data??(['codebase-memory','rtk','context7'] as ToolId[]).map(id=>({id,enabled:false,installed:false,version:null,update:{state:'not_installed'} as ToolUpdate}));
+ const rows:Tool[]=data??toolIds.map(id=>({id,enabled:false,installed:false,version:null,update:{state:'not_installed'} as ToolUpdate}));
  return <><div className="configuration-content simple-project-settings"><div className="settings-card">
  {rows.map(t=>{
-  const toolRow=<div className="settings-row settings-tool-row" data-setting-id={t.id}><div><div className="settings-tool-heading"><h3 id={t.id==='rtk'?'rtk-settings-heading':undefined}>{names[t.id]}</h3><span className="settings-badge" role="status">{busy?.startsWith(t.id+':')&&!busy.startsWith('rtk:runner:')?(busy.endsWith(':enable')?'Saving…':busy.endsWith(':install')?'Installing…':busy.endsWith(':check_updates')?'Checking for updates…':'Updating…'):!connected?'Waiting for connection':!data?'Checking…':t.installed?`Installed · ${t.version}`:'Not installed'}</span></div><p>{descriptions[t.id]}</p></div><div className="settings-row-actions">{t.installed?<><ToolUpdateButton update={t.update} blocked={!connected||!data||!!busy} onClick={()=>{if(!busy)void change(t,'update');}}/><button type="button" className="quiet" disabled={!connected||!data||!!busy} aria-label={`${t.update.state==='check_failed'?'Retry update check':'Check for updates'} for ${names[t.id]}`} onClick={()=>void change(t,'check_updates')}>{t.update.state==='check_failed'?'Retry':'Check for updates'}</button></>:<button type="button" className="quiet settings-primary" disabled={!connected||!data||!!busy} onClick={()=>void change(t,'install')}>Install</button>}<button type="button" className="quiet settings-switch" role="switch" aria-label={names[t.id]} aria-checked={t.enabled} disabled={!connected||!data} aria-disabled={!connected||!!busy||!data} onClick={()=>{if(!busy)void change(t,'enable');}}>{t.enabled?'On':'Off'}</button></div></div>;
+  const toolRow=<div className="settings-row settings-tool-row" data-setting-id={t.id}><div><div className="settings-tool-heading"><h3 id={t.id==='rtk'?'rtk-settings-heading':undefined}>{names[t.id]}</h3><span className="settings-badge" role="status">{busy?.startsWith(t.id+':')&&!busy.startsWith('rtk:runner:')?(busy.endsWith(':enable')?'Saving…':busy.endsWith(':install')?'Installing…':busy.endsWith(':check_updates')?'Checking for updates…':'Updating…'):!connected?'Waiting for connection':!data?'Checking…':t.installed?`Installed · ${t.version}`:'Not installed'}</span></div><p>{descriptions[t.id]}</p>
+   {t.id==='playwright-cli'&&t.binary_path&&<p className="settings-path">{t.binary_path}</p>}
+  </div><div className="settings-row-actions">{t.installed?<><ToolUpdateButton update={t.update} blocked={!connected||!data||!!busy} onClick={()=>{if(!busy)void change(t,'update');}}/><button type="button" className="quiet" disabled={!connected||!data||!!busy} aria-label={`${t.update.state==='check_failed'?'Retry update check':'Check for updates'} for ${names[t.id]}`} onClick={()=>void change(t,'check_updates')}>{t.update.state==='check_failed'?'Retry':'Check for updates'}</button></>:<button type="button" className="quiet settings-primary" disabled={!connected||!data||!!busy} onClick={()=>void change(t,'install')}>Install</button>}
+   {t.id!=='playwright-cli'&&<button type="button" className="quiet settings-switch" role="switch" aria-label={names[t.id]} aria-checked={t.enabled} disabled={!connected||!data} aria-disabled={!connected||!!busy||!data} onClick={()=>{if(!busy)void change(t,'enable');}}>{t.enabled?'On':'Off'}</button>}</div></div>;
   if(t.id!=='rtk')return <React.Fragment key={t.id}>{toolRow}</React.Fragment>;
 
   return <section className="rtk-settings" aria-labelledby="rtk-settings-heading" key={t.id}>

@@ -56,16 +56,16 @@ pub fn runner_on_path(name: &std::ffi::OsStr) -> Option<PathBuf> {
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all="kebab-case")]
-pub enum Tool { CodebaseMemory, Rtk, Context7 }
+pub enum Tool { CodebaseMemory, Rtk, Context7, PlaywrightCli }
 impl Tool {
-    pub const ALL:[Self;3]=[Self::CodebaseMemory,Self::Rtk,Self::Context7];
-    pub fn executable(self, home:&FsPath)->PathBuf {home.join(".local/bin").join(match self {Self::CodebaseMemory=>"codebase-memory-mcp",Self::Rtk=>"rtk",Self::Context7=>"context7-mcp"})}
+    pub const ALL:[Self;4]=[Self::CodebaseMemory,Self::Rtk,Self::Context7,Self::PlaywrightCli];
+    pub fn executable(self, home:&FsPath)->PathBuf {home.join(".local/bin").join(match self {Self::CodebaseMemory=>"codebase-memory-mcp",Self::Rtk=>"rtk",Self::Context7=>"context7-mcp",Self::PlaywrightCli=>"playwright-cli"})}
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Settings {pub codebase_memory:bool,pub rtk:bool,pub context7:bool}
 impl Settings {
-    pub fn enabled(&self,t:Tool)->bool {match t {Tool::CodebaseMemory=>self.codebase_memory,Tool::Rtk=>self.rtk,Tool::Context7=>self.context7}}
-    fn set(&mut self,t:Tool,v:bool) {match t {Tool::CodebaseMemory=>self.codebase_memory=v,Tool::Rtk=>self.rtk=v,Tool::Context7=>self.context7=v}}
+    pub fn enabled(&self,t:Tool)->bool {match t {Tool::CodebaseMemory=>self.codebase_memory,Tool::Rtk=>self.rtk,Tool::Context7=>self.context7,Tool::PlaywrightCli=>false}}
+    fn set(&mut self,t:Tool,v:bool) {match t {Tool::CodebaseMemory=>self.codebase_memory=v,Tool::Rtk=>self.rtk=v,Tool::Context7=>self.context7=v,Tool::PlaywrightCli=>unreachable!("CLI has no Deck integration switch")}}
 }
 impl Store {
     pub(crate) fn init_external_tools(&self)->Result<(),String>{
@@ -97,30 +97,51 @@ impl Store {
 pub(crate) fn home()->Result<PathBuf,String>{std::env::var_os("HOME").map(PathBuf::from).filter(|p|p.is_absolute()).ok_or("Home unavailable".into())}
 pub(crate) fn executable(t:Tool)->Result<PathBuf,String>{native_executable(&t.executable(&home()?)).ok_or("Native tool executable unavailable".into())}
 #[derive(Serialize)]
-pub struct Status {id:Tool,enabled:bool,installed:bool,version:Option<String>,update:updates::Update,runners:Vec<runners::RunnerStatus>}
+pub struct Status {id:Tool,enabled:bool,installed:bool,version:Option<String>,#[serde(skip_serializing_if = "Option::is_none")] binary_path:Option<PathBuf>,update:updates::Update,runners:Vec<runners::RunnerStatus>}
+fn detected_binary(tool: Tool, home: &FsPath) -> Option<PathBuf> {
+    let standard = tool.executable(home);
+    let native = native_executable(&standard);
+    if tool != Tool::PlaywrightCli {
+        return native;
+    }
+    native.map(|_| standard)
+        .or_else(|| runner_on_path(std::ffi::OsStr::new("playwright-cli")))
+}
+
 async fn version(t:Tool,home:&FsPath)->Option<String>{
-    let exe=native_executable(&t.executable(home))?;
+    probe_version(t, home, &detected_binary(t, home)?).await
+}
+
+async fn probe_version(t: Tool, home: &FsPath, exe: &FsPath) -> Option<String> {
     if t==Tool::Context7 {
         let body=tokio::fs::read(home.join(".local/lib/node_modules/@upstash/context7-mcp/package.json")).await.ok()?;
         let v:Value=serde_json::from_slice(&body).ok()?;
         return v["version"].as_str().filter(|s|s.len()<80 && !s.chars().any(char::is_control)).map(str::to_owned);
     }
     let mut c=tokio::process::Command::new(exe);c.arg("--version");
+    if t == Tool::PlaywrightCli { c.env("NO_UPDATE_NOTIFIER", "1"); }
     let b=run(c,Duration::from_secs(5)).await.ok()?;
     let s=String::from_utf8(b).ok()?;
-    s.split_whitespace().last().filter(|s|s.len()<80).map(str::to_owned)
+    let candidate = s.split_whitespace().last().filter(|s|s.len()<80)?;
+    if t == Tool::PlaywrightCli {
+        semver::Version::parse(candidate).ok()?;
+    }
+    Some(candidate.to_owned())
 }
 pub async fn inspect(State(app):State<App>)->Response{
     let settings=match app.store.lock().unwrap().external_settings(){Ok(s)=>s,Err(e)=>return problem(StatusCode::CONFLICT,"tool_settings",e)};
     let home=match home(){Ok(p)=>p,Err(e)=>return problem(StatusCode::CONFLICT,"tool_home",e)};
-    let mut statuses=vec![];
     let row=|t| {let home=&home;let settings=&settings;async move {
-        let v=version(t,home).await;let update=updates::check(t,v.as_deref(),false).await;
+        let binary_path = detected_binary(t, home);
+        let v = match &binary_path {
+            Some(path) => probe_version(t, home, path).await,
+            None => None,
+        };
+        let update=updates::check(t,v.as_deref(),false).await;
         let runners=if t==Tool::Rtk{runners::statuses(home).await}else{vec![]};
-        Status{id:t,enabled:settings.enabled(t),installed:v.is_some(),version:v,update,runners}
+        Status{id:t,enabled:settings.enabled(t),installed:v.is_some(),version:v,binary_path:binary_path.filter(|_| t == Tool::PlaywrightCli),update,runners}
     }};
-    let (a,b,c)=tokio::join!(row(Tool::CodebaseMemory),row(Tool::Rtk),row(Tool::Context7));
-    statuses.extend([a,b,c]);
+    let statuses = futures_util::future::join_all(Tool::ALL.map(row)).await;
     Json(json!({"api":deck2_shared::API,"tools":statuses})).into_response()
 }
 #[derive(Deserialize)]
@@ -139,6 +160,7 @@ pub async fn change(State(app):State<App>,Path(tool):Path<Tool>,Json(r):Json<Req
     let result=async {
         match r.action {
             Action::Enable=>{
+                if tool == Tool::PlaywrightCli { return Err("Playwright CLI has no Deck integration switch".into()); }
                 let enabled=r.enabled.ok_or("Choose whether the tool is enabled")?;
                 let store=app.store.lock().unwrap();let mut settings=store.external_settings()?;settings.set(tool,enabled);store.set_external(&settings)?;
             }
@@ -189,8 +211,51 @@ async fn run(mut command:tokio::process::Command,limit:Duration)->Result<Vec<u8>
     };
     tokio::time::timeout(limit,work).await.map_err(|_|"Tool command exceeded its deadline")?
 }
-fn installer_url(t:Tool)-> &'static str {match t {Tool::CodebaseMemory=>"https://raw.githubusercontent.com/DeusData/codebase-memory-mcp/main/install.sh",Tool::Rtk=>"https://raw.githubusercontent.com/rtk-ai/rtk/master/install.sh",Tool::Context7=>""}}
+fn installer_url(t:Tool)-> &'static str {match t {Tool::CodebaseMemory=>"https://raw.githubusercontent.com/DeusData/codebase-memory-mcp/main/install.sh",Tool::Rtk=>"https://raw.githubusercontent.com/rtk-ai/rtk/master/install.sh",Tool::Context7|Tool::PlaywrightCli=>unreachable!("npm packages use npm")}}
+const PLAYWRIGHT_PACKAGE: &str = "@playwright/cli";
+
+fn playwright_installer(home: &FsPath, config: &FsPath) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new("npm");
+    command
+        .args(["install", "-g", "@playwright/cli@latest"])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home)
+        .env("npm_config_prefix", home.join(".local"))
+        .env("npm_config_registry", "https://registry.npmjs.org/")
+        .env("npm_config_userconfig", config.join("user.npmrc"))
+        .env("npm_config_globalconfig", config.join("global.npmrc"))
+        .env("npm_config_ignore_scripts", "true")
+        .current_dir(config);
+    command
+}
+
 async fn install(t:Tool,home:&FsPath)->Result<(),String>{
+    if t == Tool::PlaywrightCli {
+        let config = tempfile::tempdir().map_err(|_| "Installer scratch unavailable")?;
+        run(playwright_installer(home, config.path()), Duration::from_secs(180)).await?;
+        let installed = t.executable(home);
+        if native_executable(&installed).is_none() || probe_version(t, home, &installed).await.is_none() {
+            return Err("Installer finished but the standard executable could not be detected".into());
+        }
+        // The installed CLI selects the browser revision that matches its Playwright version.
+        let mut browser = tokio::process::Command::new(&installed);
+        browser
+            .args(["install-browser", "chrome-for-testing"])
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", home)
+            .env("NO_UPDATE_NOTIFIER", "1")
+            .current_dir(config.path());
+        for key in ["XDG_CACHE_HOME", "PLAYWRIGHT_BROWSERS_PATH"] {
+            if let Some(value) = std::env::var_os(key) {
+                browser.env(key, value);
+            }
+        }
+        return run(browser, Duration::from_secs(300)).await.map(|_| ()).map_err(|error| {
+            format!("Playwright CLI was installed but Chrome for Testing setup failed. {error} Run playwright-cli install-browser chrome-for-testing to retry.")
+        });
+    }
     let mut c;
     let _script;
     if t==Tool::Context7 {
@@ -279,6 +344,102 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     fn executable_at(p:&FsPath,body:&str){std::fs::create_dir_all(p.parent().unwrap()).unwrap();std::fs::write(p,body).unwrap();std::fs::set_permissions(p,std::fs::Permissions::from_mode(0o755)).unwrap();}
+    // Exercise the production route and installer with an isolated HOME and fake npm.
+    #[tokio::test]
+    async fn external_tools_playwright_install_and_detection() {
+        const CHILD: &str = "DECK_PLAYWRIGHT_INSTALL_FIXTURE";
+        let Some(fixture) = std::env::var_os(CHILD) else {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("bin");
+            executable_at(&bin.join("npm"), r#"#!/bin/sh
+set -eu
+case "$1" in
+    view)
+        [ "$2" = @playwright/cli ] && [ "$3" = version ]
+        printf '"1.2.3"'
+        ;;
+    install)
+        [ "$npm_config_registry" = https://registry.npmjs.org/ ]
+        [ "$#" -eq 3 ] && [ "$2" = -g ] && [ "$3" = @playwright/cli@latest ]
+        [ "$npm_config_prefix" = "$HOME/.local" ]
+        mkdir -p "$npm_config_prefix/bin"
+        cat > "$npm_config_prefix/bin/playwright-cli" <<'CLI'
+#!/bin/sh
+set -eu
+case "$1" in
+    --version) printf '1.2.3\n' ;;
+    install-browser)
+        [ "$#" -eq 2 ] && [ "$2" = chrome-for-testing ] || exit 1
+        [ ! -e "$HOME/browser-download-fails" ] || exit 1
+        printf 'installed\n' >> "$HOME/browser-installations"
+        ;;
+    *) exit 1 ;;
+esac
+CLI
+        chmod 755 "$npm_config_prefix/bin/playwright-cli"
+        ;;
+    *) exit 1 ;;
+esac
+"#);
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "external_tools::tests::external_tools_playwright_install_and_detection"])
+                .env(CHILD, dir.path())
+                .env("HOME", dir.path())
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+            return;
+        };
+
+        use axum::{body::{Body, to_bytes}, http::Request};
+        use tower::ServiceExt;
+        let home = PathBuf::from(fixture);
+        let app = App::new(Store::open_memory(home.to_str().unwrap()).unwrap(),
+            "127.0.0.1:1234".into(), "/missing".into(), None, "admin".into(), "recover".into());
+        let router = crate::server::router(app.clone());
+        let origin = format!("http://{}", app.host);
+        let auth = router.clone().oneshot(Request::post("/auth")
+            .header("host", &app.host).header("origin", &origin)
+            .body(Body::from(app.issue_launch())).unwrap()).await.unwrap();
+        let cookie = auth.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap();
+        let playwright = |body: Value| body["tools"].as_array().unwrap().iter()
+            .find(|row| row["id"] == "playwright-cli").unwrap().clone();
+        let status = router.clone().oneshot(Request::get("/api/tools").header("host", &app.host)
+            .header("cookie", cookie).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(status.status(), StatusCode::OK);
+        let body = serde_json::from_slice(&to_bytes(status.into_body(), 16384).await.unwrap()).unwrap();
+        assert_eq!(playwright(body)["installed"], false);
+        let path_binary = home.join("bin/playwright-cli");
+        executable_at(&path_binary, "#!/bin/sh\nprintf '2.0.0\\n'\n");
+        assert_eq!(detected_binary(Tool::PlaywrightCli, &home), Some(path_binary));
+
+        let request = |action| Request::post("/api/tools/playwright-cli").header("host", &app.host)
+            .header("cookie", cookie).header("origin", &origin).header("content-type", "application/json")
+            .body(Body::from(json!({"api": deck2_shared::API, "action":action}).to_string())).unwrap();
+        let result = router.clone().oneshot(request("install")).await.unwrap();
+        let status = result.status();
+        let body: Value = serde_json::from_slice(&to_bytes(result.into_body(), 16384).await.unwrap()).unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let row = playwright(body);
+        assert_eq!(row["installed"], true);
+        assert_eq!(row["version"], "1.2.3");
+        let installed = Tool::PlaywrightCli.executable(&home);
+        assert_eq!(row["binary_path"], json!(installed));
+        assert_eq!(row["update"]["state"], "up_to_date");
+
+        let downloads = home.join("browser-installations");
+        assert_eq!(std::fs::read_to_string(&downloads).unwrap(), "installed\n");
+
+        executable_at(&installed, "#!/bin/sh\nprintf '1.2.2\\n'\n");
+        let result = router.clone().oneshot(request("update")).await.unwrap();
+        assert_eq!(result.status(), StatusCode::OK);
+        assert_eq!(std::fs::read_to_string(&downloads).unwrap(), "installed\ninstalled\n");
+
+        std::fs::write(home.join("browser-download-fails"), "").unwrap();
+        let result = router.oneshot(request("install")).await.unwrap();
+        assert_eq!(result.status(), StatusCode::CONFLICT);
+    }
+
     // Protects standard executable identity, read-only tool restrictions and trust.
     // Oracle: no private artifact or personal name is consulted; trust is required.
     #[tokio::test]
