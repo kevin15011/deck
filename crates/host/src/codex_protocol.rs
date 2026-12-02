@@ -3,6 +3,7 @@
 use crate::native_approval::validate_native;
 use deck2_shared::{Decision, DecisionResponse, DecisionState, NativeApproval, Phase, Receipt};
 use serde_json::{Value, json};
+use std::path::Path;
 
 pub(crate) fn record_decision(
     app: &crate::server::App,
@@ -42,6 +43,53 @@ pub fn native_method(method: &str) -> bool {
             | "item/permissions/requestApproval"
             | "mcpServer/elicitation/request"
     )
+}
+
+/// Settle only residual requests covered by the native turn's admitted profile.
+pub(crate) fn allow_admitted_yolo(
+    d: &mut Decision,
+    params: &Value,
+    project: &Path,
+    full_access: bool,
+) -> bool {
+    let Some(native) = d.native.as_mut() else {
+        return false;
+    };
+    let allowed = match native.method.as_str() {
+        "item/commandExecution/requestApproval" => {
+            full_access
+                && !d.item.is_empty()
+                && params["command"].as_str().zip(params["cwd"].as_str())
+                    .is_some_and(|(command, cwd)| {
+                        !crate::permission_bounds::protected_git_requires_fresh_review(
+                            command, project, Path::new(cwd),
+                        )
+                    })
+        }
+        "item/fileChange/requestApproval" => {
+            !d.item.is_empty()
+                && params["grantRoot"].is_null()
+                && (full_access || native.permission.as_ref().is_some_and(|scope| {
+                    scope.options.iter().any(|option| option.kind == "file_set")
+                }))
+        }
+        "item/permissions/requestApproval" => full_access && params["permissions"].is_object(),
+        "mcpServer/elicitation/request" => params["serverName"] != "deck-session"
+            && native_tool_name(params).is_some_and(|tool| !matches!(tool, "deck_approve" | "AskUserQuestion")),
+        _ => false,
+    };
+    if allowed {
+        native.resolution_provenance = Some(deck2_shared::PermissionProvenance::AdmittedYolo);
+        d.resolution = Some(deck2_shared::Resolve {
+            api: deck2_shared::API,
+            command_id: uuid::Uuid::new_v4().to_string(),
+            expected_revision: d.revision,
+            response: DecisionResponse::AllowOnce,
+        });
+        d.state = DecisionState::Responded;
+        d.detail = "Allowed once by the admitted YOLO policy.".into();
+    }
+    allowed
 }
 /// Read-only predecessor inspection only. Runtime delivery always requires tags.
 pub(crate) fn validate_legacy_native(d: &Decision) -> Result<(), String> {

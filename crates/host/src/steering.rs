@@ -134,6 +134,14 @@ fn compatible_queue_admission(root: &Receipt, source: &Receipt) -> bool {
     })
 }
 
+fn approval_mode_matches(root: &Receipt, session: &deck2_shared::Session) -> bool {
+    root.configuration
+        .as_ref()
+        .and_then(|snapshot| snapshot.session_contract.as_ref())
+        .zip(session.contract.as_ref())
+        .is_some_and(|(admitted, current)| admitted.approvals == current.approvals)
+}
+
 fn accepts_steering(root: &Receipt) -> bool {
     root.can_steer
         && !closing(root)
@@ -150,10 +158,12 @@ pub(crate) fn eligible_queue_ids(
     store: &Store,
     receipts: &[Receipt],
 ) -> Result<Vec<String>, String> {
-    let roots: Vec<_> = receipts
-        .iter()
-        .filter(|root| accepts_steering(root))
-        .collect();
+    let mut roots = Vec::new();
+    for root in receipts.iter().filter(|root| accepts_steering(root)) {
+        if approval_mode_matches(root, &store.session_by_id(&root.session)?) {
+            roots.push(root);
+        }
+    }
     let mut ids = Vec::new();
     for source in receipts {
         if roots.iter().any(|root| eligible_queue(root, source))
@@ -290,6 +300,9 @@ fn admit(
     }
     if let Err(e) = store.session_by_id(&receipt.session).and_then(|session| {
         store.execution_project(&session.id)?;
+        if !approval_mode_matches(&receipt, &session) {
+            return Err("The session approval mode changed. Live delivery is unavailable for this turn.".into());
+        }
         history.check_context(&session)
     }) {
         return problem(StatusCode::CONFLICT, "steering_context", e);
@@ -554,13 +567,16 @@ pub(crate) fn claim_input(
         if input.command.thread_id != thread || input.command.expected_turn_id != turn {
             return Err("Live input does not belong to this native turn".into());
         }
-        if let Some(source) = &input.queued_source {
+        let compatible = if let Some(source) = &input.queued_source {
             let queued = store.get(&source.id)?.ok_or("Queued live source missing")?;
-            if !compatible_queue_admission(&receipt, &queued) {
-                receipt.steering[index].state = SteeringState::Rejected;
-                store.save(&mut receipt)?;
-                return Ok(None);
-            }
+            compatible_queue_admission(&receipt, &queued)
+        } else {
+            true
+        };
+        if !compatible || !approval_mode_matches(&receipt, &store.session_by_id(&receipt.session)?) {
+            receipt.steering[index].state = SteeringState::Rejected;
+            store.save(&mut receipt)?;
+            return Ok(None);
         }
         let input = &mut receipt.steering[index];
         input.state = SteeringState::Dispatching;
@@ -673,6 +689,78 @@ pub(crate) fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approval_mode_toggles_keep_input_for_the_next_turn() {
+        for (admitted, selected) in [("relay", "yolo"), ("yolo", "relay")] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::open(&dir.path().join("state.db"), dir.path().to_str().unwrap()).unwrap();
+            store.register_codex("a".repeat(64)).unwrap();
+            let session = "steering-approval-session";
+            store.create_session(&serde_json::from_value(json!({
+                "api": API, "id": session, "title": "Fixture", "approvals": admitted,
+                "members": {"lead": {"runnerId": "codex", "modelId": "gpt-6.1-sol"}}
+            })).unwrap()).unwrap();
+            let mut admit = |id: &str, queue| store.admit(&serde_json::from_value(json!({
+                "api": API, "id": id, "session": session, "mode": "session_v1",
+                "prompt": id, "queue": queue
+            })).unwrap()).unwrap();
+            let mut root = admit("running-root", false);
+            let source = admit("next-input", true);
+            root.phase = Phase::Running;
+            root.thread = Some("thread".into());
+            root.turn = Some("turn".into());
+            root.can_steer = true;
+            let pending = crate::codex_protocol::native_decision(&root, &root.generation, "thread", "turn",
+                &json!({"id":1,"method":"item/commandExecution/requestApproval","params":{
+                    "threadId":"thread","turnId":"turn","itemId":"command","command":"printf fixture"
+                }})).unwrap();
+            root.decisions.push(pending);
+            store.save(&mut root).unwrap();
+            store.bind_native(session, "thread", Mode::SessionV1, deck2_shared::NativeRunner::Codex).unwrap();
+            let candidates = [root.clone(), source.clone()];
+            assert_eq!(eligible_queue_ids(&store, &candidates).unwrap(), [source.id.clone()]);
+            store.set_approvals(session, selected).unwrap();
+            assert!(eligible_queue_ids(&store, &candidates).unwrap().is_empty());
+
+            store.set_approvals(session, admitted).unwrap();
+            root.steering.push(SteeringReceipt {
+                command: SteeringCommand {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    session: session.into(),
+                    thread_id: "thread".into(),
+                    expected_turn_id: "turn".into(),
+                    text: source.prompt,
+                },
+                state: SteeringState::Pending,
+                admitted_ms: crate::now(),
+                resend_requested: false,
+                queued_source: Some(QueuedSteeringSource {
+                    id: source.id.clone(), attempt: source.attempt.clone(),
+                }),
+            });
+            store.save(&mut root).unwrap();
+            store.set_approvals(session, selected).unwrap();
+            let app = App::new(store, "host".into(), dir.path().join("codex"), None, "admin".into(), "recovery".into());
+            assert!(claim_input(&app, &root.id, "thread", "turn").unwrap().is_none());
+            let mut store = app.store.lock().unwrap();
+            let mut settled = store.get(&root.id).unwrap().unwrap();
+            assert_eq!(settled.steering[0].state, SteeringState::Rejected);
+            assert_eq!(settled.thread, root.thread);
+            assert_eq!(settled.phase, Phase::Running);
+            assert_eq!(settled.decisions, root.decisions);
+            assert_eq!(store.session_by_id(session).unwrap().native.unwrap().thread, "thread");
+            let restored = store.get(&source.id).unwrap().unwrap();
+            assert_eq!(restored.phase, Phase::Queued);
+            assert_eq!(restored.attempt, source.attempt);
+            assert!(store.claim_next().unwrap().is_none());
+            settled.phase = Phase::Completed;
+            store.save(&mut settled).unwrap();
+            let next = store.claim_next().unwrap().unwrap();
+            assert_eq!(next.id, source.id);
+            assert_eq!(next.configuration.unwrap().session_contract.unwrap().approvals, selected);
+        }
+    }
 
     #[test]
     fn restart_restores_only_pending_legacy_direct_steering_once() {

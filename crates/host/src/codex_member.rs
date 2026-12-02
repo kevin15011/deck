@@ -262,6 +262,9 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
       d.resolution=Some(deck2_shared::Resolve{api:deck2_shared::API,command_id:uuid::Uuid::new_v4().to_string(),expected_revision:d.revision,response:deck2_shared::DecisionResponse::AllowOnce});
       d.state=deck2_shared::DecisionState::Responded;
      }
+     if d.state==deck2_shared::DecisionState::Pending {
+      native.allow_residual_yolo(&mut d,&request["params"],Path::new(&app.project));
+     }
      if d.state==deck2_shared::DecisionState::Pending { app.store.lock().unwrap().reuse_permission(&mut d)?; }
      if let Some(reason) = crate::codex_protocol::record_decision(app, d)? {
       native.write(json!({"id":value["id"],"error":{"code":-32000,"message":reason}})).await?;

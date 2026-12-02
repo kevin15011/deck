@@ -191,6 +191,12 @@ impl Native {
     pub(crate) fn set_approval_mode(&mut self, mode: &str) {
         self.yolo = mode == "yolo";
     }
+    pub(crate) fn allow_residual_yolo(&self, decision: &mut Decision, params: &Value, project: &Path) -> bool {
+        let trust = self.lead_project_trust().or(self.member_project_trust());
+        let (profile, _, _) = self.permission_policy(false);
+        self.yolo && trust == Some(true) && profile != ":read-only"
+            && crate::codex_protocol::allow_admitted_yolo(decision, params, project, profile == ":danger-full-access")
+    }
     fn lead_project_trust(&self) -> Option<bool> {
         self.external_tools.as_ref().and_then(|(_, trusted, _)| {
             (self.connected && !self.session_member).then_some(*trusted)
@@ -2920,7 +2926,11 @@ async fn run_once(
                 let grant = {
                     let store=app.store.lock().unwrap();
                     store.bind_permission(&mut decision)?;
-                    if intrinsic { false } else { store.reuse_permission(&mut decision)? }
+                    if intrinsic || native.allow_residual_yolo(&mut decision, &request["params"], Path::new(&app.project)) {
+                        false
+                    } else {
+                        store.reuse_permission(&mut decision)?
+                    }
                 };
                 if intrinsic || grant {
                     if intrinsic { crate::permission_policy::intrinsic(&mut decision); decision.detail = "Intrinsic configured-team coordination; host authorization remains enforced".into(); }

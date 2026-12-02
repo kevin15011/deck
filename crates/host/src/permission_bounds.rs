@@ -10,7 +10,11 @@ pub(crate) fn bash_reusable(command: &str, root: &Path, cwd: &Path) -> bool {
 }
 
 pub(crate) fn claude_bash_requires_fresh_review(command: &str, root: &Path) -> bool {
-    bash::visible_protected_git(command, root, root)
+    protected_git_requires_fresh_review(command, root, root)
+}
+
+pub(crate) fn protected_git_requires_fresh_review(command: &str, root: &Path, cwd: &Path) -> bool {
+    bash::visible_protected_git(command, root, cwd)
 }
 
 pub(crate) fn codex_native_prefix_reusable(request: &Value, prefix: &[&str]) -> bool {

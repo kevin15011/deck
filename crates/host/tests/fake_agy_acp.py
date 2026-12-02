@@ -427,6 +427,19 @@ for line in sys.stdin:
                     "continuity": "native", "continuityJustification": "Correct the fixture member report"}
             result = mcp("tools/call", {"name": "deck_delegate", "arguments": args})
             assert not result.get("isError"), result
+        if prompt == "member-no-report":
+            for task in ("Denied shell fixture.", "Whitespace report fixture."):
+                result = mcp("tools/call", {"name": "deck_delegate", "arguments": {"agent": "investigate", "task": task}})
+                assert not result.get("isError"), result
+        if member and "Denied shell fixture." in prompt:
+            allow("member-shell", {"name": "run_command", "kind": "execute",
+                                   "rawInput": {"CommandLine": "printf PRIVATE_TEST_COMMAND", "Cwd": str(root / "project")}}, False)
+            send(id=request_id, result={"stopReason": "end_turn"})
+            continue
+        if member and "Whitespace report fixture." in prompt:
+            text(" \n\t\u2003")
+            send(id=request_id, result={"stopReason": "max_tokens"})
+            continue
         if member:
             role = next(role for role in ("investigate", "apply-fast", "quality") if f"Phase 2 fixture work for {role}." in prompt)
             untrusted = Path.cwd() == Path("/")
@@ -477,7 +490,8 @@ for line in sys.stdin:
                 assert "deck_git_inspect" in names and "deck_delegate" not in names
                 allow(f"{role}-git", {"name": f"mcp_{servers[0]['name']}_deck_git_inspect", "kind": "other"}, True)
                 allow(f"{role}-shell", {"name": "run_command", "kind": "execute",
-                                       "rawInput": {"CommandLine": "printf fixture", "Cwd": str(root / "project")}}, write)
+                                       "rawInput": {"CommandLine": "printf fixture > yolo-check.log" if write else "printf fixture",
+                                                    "Cwd": str(root / "project")}}, write)
                 cbm = next(spec for spec in servers[1:] if spec["name"].startswith("deckcodebasememory"))
                 allow(f"{role}-cbm-read", {"name": f"mcp_{cbm['name']}_search_graph", "kind": "other"}, True)
                 allow(f"{role}-cbm-mutation", {"name": f"mcp_{cbm['name']}_delete_project", "kind": "other"}, write)

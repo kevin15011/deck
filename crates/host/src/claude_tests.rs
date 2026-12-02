@@ -690,6 +690,15 @@ async fn verify_steering(host: &App, dir: &Path) {
     .expect("A queued message with images is eligible for live delivery on a Claude Lead");
     assert!(eligible["receipts"].as_array().unwrap().iter().any(|r| r["id"] == "queued-live-image"));
     let queued = host.receipt("queued-live-image").unwrap();
+    host.store.lock().unwrap().set_approvals(SESSION, "yolo").unwrap();
+    let workspace = browser.request("GET", "/api/workspace", Value::Null).await;
+    assert_eq!(workspace["steerable_queued"], json!([]));
+    let (status, _) = browser.response("POST", "/api/commands/steer-root-2/steering/queued",
+        queued_body(&root2, &Uuid::new_v4().to_string(), &queued)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(host.receipt(&queued.id).unwrap().phase, Phase::Queued);
+    host.store.lock().unwrap().set_approvals(SESSION, "relay").unwrap();
+
     for change in ["sdk", "executable digest", "executable path"] {
         let mut candidate = host.receipt(&queued.id).unwrap();
         let admission = candidate.configuration.as_mut().unwrap();
@@ -2079,8 +2088,8 @@ async fn claude_sdk_member_assignments_and_outcomes() {
         verify_member_resume(host, &dir, &runner).await;
         return;
     }
-    if stage == "apply" {
-        verify_bash(&host, &dir, &runner).await;
+    if matches!(stage.as_str(), "apply" | "apply-yolo") {
+        verify_bash(&host, &dir, &runner, stage == "apply-yolo").await;
         return;
     }
     if stage == "restart" {
@@ -2372,6 +2381,14 @@ async fn claude_sdk_bash_approvals_and_outcomes() {
     }
 }
 
+#[tokio::test]
+async fn claude_apply_uses_yolo_after_toggle_during_the_lead_turn() {
+    if BRIDGE.is_empty() {
+        return;
+    }
+    run_member_fixture("claude", "apply-yolo").await;
+}
+
 // The real SDK must use --resume with the previously acknowledged member
 // session. The fixture's correction value exists only in that transcript.
 #[tokio::test]
@@ -2652,8 +2669,11 @@ else:
     if stage == "parallel" {
         std::fs::write(dir.path().join("parallel-fixture"), "").unwrap();
     }
-    if stage == "apply" {
+    if matches!(stage, "apply" | "apply-yolo") {
         std::fs::write(dir.path().join("apply-fixture"), "").unwrap();
+        if stage == "apply-yolo" {
+            std::fs::write(dir.path().join("apply-yolo"), "").unwrap();
+        }
         std::fs::write(project.join("Makefile"),
             "test:\n\t@test \"$$(cat expected.txt)\" = edited\n\t@echo test-passed\n"
         ).unwrap();
@@ -2742,7 +2762,7 @@ async fn resolve_bash(
 // Protects single-use Bash consent, both delegation paths and owned teardown.
 // The external CLI wire fixture starts real make and shell processes after SDK
 // authorization. Installed Claude Code is exercised separately.
-async fn verify_bash(host: &App, dir: &Path, runner: &str) {
+async fn verify_bash(host: &App, dir: &Path, runner: &str, yolo: bool) {
     host.store.lock().unwrap().select_project_folder_with_trust(&host.project, true).unwrap();
     let browser = Browser::open(host).await;
     browser.request("POST", "/api/sessions", json!({
@@ -2757,28 +2777,35 @@ async fn verify_bash(host: &App, dir: &Path, runner: &str) {
     browser.request("POST", "/api/commands", send_command(root, prompt)).await;
     if runner == RUNNER {
         wait_for(host, root, |r| r.phase == Phase::Running).await;
+        if yolo {
+            host.store.lock().unwrap().set_approvals(SESSION, "yolo").unwrap();
+        }
         std::fs::write(dir.join("claude-apply-lead-running"), "").unwrap();
     }
     let origin = wait_for(host, root, |r| r.phase == Phase::Completed).await;
-    resolve_bash(host, &browser, root, Some("rm -rf should-not-exist"), false).await;
+    if !yolo {
+        resolve_bash(host, &browser, root, Some("rm -rf should-not-exist"), false).await;
+    }
     let delegated = member_state(&browser, SESSION, |task| task["owner"] == "apply-fast").await;
     let task = delegated["id"].as_str().unwrap().to_owned();
     let outcome = member_outcome(host, &json!({"id":task})).await;
     assert_eq!(outcome.phase, Phase::Completed, "{}", outcome.detail);
     assert_eq!(outcome.thread, origin.thread);
-    assert_eq!(host.receipt(root).unwrap().decisions.len(), 1);
+    assert_eq!(host.receipt(root).unwrap().decisions.len(), usize::from(!yolo));
     assert!(!dir.join("project/should-not-exist").exists());
     assert!(!dir.join("project/unsafe").exists());
     {
         let mut store = host.store.lock().unwrap();
         let attempt = store.task(&task).unwrap().attempts.remove(0);
+        assert_eq!(attempt.configuration.as_ref().unwrap().session_contract.as_ref().unwrap().approvals,
+            if yolo { "yolo" } else { "relay" });
         assert_eq!(attempt.report.unwrap().text, "make test exited 0: test-passed");
         assert!(process_group_stopped(attempt.native_pid.unwrap() as i32));
         store.enqueue_task_outcome(&task, &attempt.id).unwrap();
         store.enqueue_task_outcome(&task, &attempt.id).unwrap();
         assert_eq!(store.all().unwrap().iter().filter(|r| r.continuation.as_ref().is_some_and(|c| c.task == task)).count(), 1);
     }
-    if runner != RUNNER {
+    if runner != RUNNER || yolo {
         return;
     }
     browser.request("POST", "/api/commands", send_command("direct-claude-bash", "lead-make")).await;

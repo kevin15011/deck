@@ -295,11 +295,6 @@ pub(crate) fn compatible_live_input(root: &AdmissionSnapshot, source: &Admission
     if !admitted(root) || !admitted(source) {
         return false;
     }
-    if root.session_contract.as_ref().unwrap().approvals
-        != source.session_contract.as_ref().unwrap().approvals
-    {
-        return false;
-    }
     let root = root.native.as_ref().unwrap();
     let source = source.native.as_ref().unwrap();
     // Launch already checked the running bridge and executable. Use that
@@ -480,7 +475,7 @@ fn spawn_sdk(
     command.spawn().map_err(|_| "Could not start the Claude Agent SDK bridge".into())
 }
 
-fn bootstrap(bridge: &crate::session_mcp::Bridge, instructions: String, trusted: bool, can_write: bool, allow_bash: bool) -> Value {
+fn bootstrap(bridge: &crate::session_mcp::Bridge, instructions: String, trusted: bool, can_write: bool, allow_bash: bool, yolo: bool) -> Value {
     let server = json!({"type": "http", "url": bridge.config["url"], "headers": bridge.config["http_headers"], "alwaysLoad": true});
     bootstrap_with_server(
         server,
@@ -489,7 +484,7 @@ fn bootstrap(bridge: &crate::session_mcp::Bridge, instructions: String, trusted:
         trusted,
         can_write,
         allow_bash,
-        false,
+        yolo,
     )
 }
 
