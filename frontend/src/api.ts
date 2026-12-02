@@ -9,7 +9,9 @@ export type SteeringCommand={id:string;session:string;threadId:string;expectedTu
 const steeringStates=['pending','dispatching','accepted','rejected','uncertain'] as const;
 export type QueuedSteeringSource={id:string;attempt:string};
 export type SteeringReceipt=SteeringCommand&{state:typeof steeringStates[number];admittedMs:number;queuedSource?:QueuedSteeringSource;resendRequested?:boolean};
+export interface LoadedSkill {name:string;references:string[]}
 export interface Receipt {
+ skillsLoaded?:LoadedSkill[];
  can_steer?:boolean;
  steering?:SteeringReceipt[];
  presentation?:ReceiptPresentation;
@@ -41,6 +43,13 @@ export function sessionStorageScope(workspace:Workspace,session:Session){
 }
 const object=(v:unknown):v is Record<string,unknown>=>typeof v==='object' && v!==null && !Array.isArray(v);
 const integer=(v:unknown)=>typeof v==='number' && Number.isSafeInteger(v) && v>=0;
+function validateLoadedSkills(value:unknown){
+ if(value===undefined)return;
+ if(!Array.isArray(value)||value.some(skill=>!object(skill)||typeof skill.name!=='string'
+  ||!Array.isArray(skill.references)||skill.references.some(resource=>typeof resource!=='string'))){
+  throw Error('Invalid packaged skill projection');
+ }
+}
 export function isSteeringCommand(v:unknown):v is SteeringCommand {
  return object(v)&&typeof v.id==='string'&&typeof v.session==='string'&&typeof v.threadId==='string'&&typeof v.expectedTurnId==='string'&&typeof v.text==='string';
 }
@@ -57,6 +66,7 @@ export function receipt(v:unknown):Receipt {
  || !['model','thread','turn'].every(k=>v[k]===null || typeof v[k]==='string')
  || !['native_pid','handshake_ms','dispatch_ms','first_output_ms'].every(k=>v[k]===null || integer(v[k]))
  || !['accepted_ms','revision','local_tool_calls'].every(k=>integer(v[k]))) throw new Error('Incompatible host receipt. Reload a compatible Deck client; draft retained.');
+ validateLoadedSkills(v.skillsLoaded);
  if(v.message_times!==undefined&&(!Array.isArray(v.message_times)||v.message_times.some((m,i,list)=>!object(m)||!integer(m.start)||!integer(m.at_ms)||(m.kind!==undefined&&m.kind!=='progress'&&m.kind!=='answer')||(m.start as number)>=(v.text as string).length||(i===0?m.start!==0:(m.start as number)<=list[i-1].start))))throw Error('Invalid message delivery times');
  if(v.cancel_requested!==undefined&&typeof v.cancel_requested!=='boolean')throw Error('Invalid cancellation state');
  if(v.can_steer!==undefined&&typeof v.can_steer!=='boolean')throw Error('Invalid live steering capability');
@@ -192,7 +202,7 @@ export function commandNotAccepted(e:unknown,id:string,session:string):boolean {
 export interface Provenance {runner:string;integration:string;executable:string;storage:string;content:string}
 export interface FailureDismissal {command_id:string;at_ms:number;revision:number}
 const failureDismissalBlockers = ['cleanup_running', 'outcome_unsettled', 'decision_unsettled'] as const;
-export interface TaskAttempt {failure_dismissal_blocker?:typeof failureDismissalBlockers[number];authority?:{root:string;attempt:string};failure_dismissal?:FailureDismissal;number?:number;context?:unknown;preparation_ms:number|null;tool_connection_ms:number|null;id:string;prompt:string;source_report:string|null;phase:Phase;detail:string;requested_model:string;observed_model:string|null;provenance:Provenance;native_session:string|null;native_message:string|null;generation:string;accepted_ms:number;dispatch_ms:number|null;acknowledgment_ms:number|null;first_output_ms:number|null;settled_ms:number|null;cancel_requested:boolean;report:{attempt:string;digest:string;text:string}|null;treatments:{report:string|null;lead_attempt:string;disposition:string;reason:string}[]}
+export interface TaskAttempt {skillsLoaded?:LoadedSkill[];failure_dismissal_blocker?:typeof failureDismissalBlockers[number];authority?:{root:string;attempt:string};failure_dismissal?:FailureDismissal;number?:number;context?:unknown;preparation_ms:number|null;tool_connection_ms:number|null;id:string;prompt:string;source_report:string|null;phase:Phase;detail:string;requested_model:string;observed_model:string|null;provenance:Provenance;native_session:string|null;native_message:string|null;generation:string;accepted_ms:number;dispatch_ms:number|null;acknowledgment_ms:number|null;first_output_ms:number|null;settled_ms:number|null;cancel_requested:boolean;report:{attempt:string;digest:string;text:string}|null;treatments:{report:string|null;lead_attempt:string;disposition:string;reason:string}[]}
 export interface Task {original?:{display_id:string;task_id:string;fingerprint:string;maximum:number};id:string;session:string;root:string;parent_attempt:string;owner:string;scope:string[];acceptance:string;revision:number;attempts:TaskAttempt[]}
 export function task(v:unknown,leadAttempts?:Set<string>):Task {
  if(!object(v)||!['id','session','root','parent_attempt','owner','acceptance'].every(k=>typeof v[k]==='string')||!integer(v.revision)||!Array.isArray(v.scope)||!v.scope.every(s=>typeof s==='string')||!Array.isArray(v.attempts))throw new Error('Invalid task projection');
@@ -200,6 +210,7 @@ export function task(v:unknown,leadAttempts?:Set<string>):Task {
  for(const a of v.attempts){
   if(!object(a)||!['id','prompt','detail','requested_model','generation'].every(k=>typeof a[k]==='string')||!phases.includes(a.phase as Phase)||!['source_report','observed_model','native_session','native_message'].every(k=>a[k]===null||typeof a[k]==='string')||!integer(a.accepted_ms)||!['preparation_ms','tool_connection_ms','dispatch_ms','acknowledgment_ms','first_output_ms','settled_ms'].every(k=>a[k]===null||integer(a[k]))||typeof a.cancel_requested!=='boolean'||!object(a.provenance)||!['runner','integration','executable','storage','content'].every(k=>typeof (a.provenance as Record<string,unknown>)[k]==='string')||!Array.isArray(a.treatments))throw new Error('Invalid task attempt');
   if(a.authority!==undefined&&(!object(a.authority)||typeof a.authority.root!=='string'||typeof a.authority.attempt!=='string'))throw new Error('Invalid task attempt authority');
+  validateLoadedSkills(a.skillsLoaded);
   if(a.failure_dismissal_blocker!==undefined&&!failureDismissalBlockers.some(blocker=>blocker===a.failure_dismissal_blocker))throw Error('Invalid failure dismissal blocker');
   if(a.failure_dismissal!==undefined&&(!object(a.failure_dismissal)||typeof a.failure_dismissal.command_id!=='string'||(!integer(a.failure_dismissal.at_ms)||Number(a.failure_dismissal.at_ms)>8640000000000000)||!integer(a.failure_dismissal.revision)||Number(a.failure_dismissal.revision)>Number(v.revision)||a.phase!=='failed'))throw Error('Invalid failure dismissal');
   if(a.number!==undefined&&(!integer(a.number)||(a.number as number)<0))throw new Error('Invalid logical attempt number');

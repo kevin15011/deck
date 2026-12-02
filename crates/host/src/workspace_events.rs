@@ -280,7 +280,21 @@ impl Updates {
                         std::slice::from_mut(&mut task),
                         &sessions,
                     );
-                    (index, serde_json::to_value(task).unwrap())
+                    let mut next = serde_json::to_value(task).unwrap();
+                    // Skill deliveries invalidate the full projection under the
+                    // store lock. Task-only updates can reuse the unchanged ledger
+                    // projection for each matching attempt.
+                    let recorded = previous[index]["attempts"].as_array().unwrap();
+                    for attempt in next["attempts"].as_array_mut().unwrap() {
+                        if let Some(skills) = recorded
+                            .iter()
+                            .find(|item| item["id"] == attempt["id"])
+                            .and_then(|item| item.get("skillsLoaded"))
+                        {
+                            attempt["skillsLoaded"] = skills.clone();
+                        }
+                    }
+                    (index, next)
                 })
                 .collect(),
             process_active,
