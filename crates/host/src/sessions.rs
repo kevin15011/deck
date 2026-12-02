@@ -299,10 +299,7 @@ impl Store {
         Ok(s)
     }
     pub(crate) fn removal_preview(&self, id: &str) -> Result<RemovalPreview, String> {
-        let session=self.session_by_id(id)?;
-        if session.original.is_some() || session.imported_history.is_some() {
-            return Err("Original history is retained. Removing adopted sessions is not available in this migration increment.".into());
-        }
+        self.session_by_id(id)?;
         let next = self
             .sessions()?
             .into_iter()
@@ -391,13 +388,14 @@ impl Store {
     }
 
     pub fn remove_session(&mut self, id: &str) -> Result<(), String> {
-        self.remove_session_checked(id, None)
+        self.remove_session_checked(id, None, None)
     }
 
     pub(crate) fn remove_session_checked(
         &mut self,
         id: &str,
         before_retirement: Option<&RemovalPreview>,
+        history_key: Option<&str>,
     ) -> Result<(), String> {
         let tx = rusqlite::Transaction::new_unchecked(
             &self.conn,
@@ -410,6 +408,7 @@ impl Store {
         }
         let remove_default = id == self.session;
 
+        crate::migration::purge_session_items(&tx, id)?;
         // Capture dependents while their owning receipt/snapshot rows still exist.
         for sql in [
             "DELETE FROM snapshot_accesses WHERE json_extract(body,'$.snapshot') IN
@@ -425,6 +424,9 @@ impl Store {
                     WHERE json_extract(r.body,'$.session')=?1)",
             "DELETE FROM task_calls WHERE root IN
                 (SELECT id FROM receipts WHERE json_extract(body,'$.session')=?1)",
+            "DELETE FROM cbm_queries WHERE task IN
+                (SELECT id FROM tasks WHERE json_extract(body,'$.session')=?1)",
+            "DELETE FROM original_sessions WHERE id=?1",
             "DELETE FROM tasks WHERE json_extract(body,'$.session')=?1",
             "DELETE FROM recovered_steering_queue WHERE id IN
                 (SELECT id FROM receipts WHERE json_extract(body,'$.session')=?1)",
@@ -443,23 +445,41 @@ impl Store {
             "decision_replies",
             "activity_steps",
             "session_events",
+            "original_events",
+            "original_messages",
+            "original_recovery",
+            "original_task_views",
+            "original_task_versions",
+            "imported_reports",
         ] {
             tx.execute(&format!("DELETE FROM {table} WHERE session=?1"), [id])
                 .map_err(|_| "Cannot remove local session records")?;
         }
         let session = self.session_by_id(id)?;
         let mut navigation = self.navigation()?;
-        if let Some(order) = navigation.session_order.get_mut(&session.project.id) {
-            let key = serde_json::json!(["local", session.project.id, id]).to_string();
-            let count = order.len();
-            order.retain(|entry| entry != &key);
-            if order.len() != count {
-                navigation.order_revision = navigation
-                    .order_revision
-                    .checked_add(1)
-                    .ok_or("Navigation order revision exhausted")?;
-                self.save_navigation(&navigation)?;
-            }
+        let local_key = serde_json::json!(["local", session.project.id, id]).to_string();
+        let adopted_key = session.original.as_ref().map(|original| {
+            serde_json::json!(["adopted", original.fingerprint, session.project.id, id]).to_string()
+        });
+        let owns_key = |key: &str| {
+            key == local_key || adopted_key.as_deref() == Some(key) || history_key == Some(key)
+        };
+        let preferences_before = navigation.sessions.len();
+        navigation.sessions.retain(|key, _| !owns_key(key));
+        let order_changed = navigation
+            .session_order
+            .get_mut(&session.project.id)
+            .is_some_and(|order| {
+                let count = order.len();
+                order.retain(|entry| !owns_key(entry));
+                order.len() != count
+            });
+        if order_changed || navigation.sessions.len() != preferences_before {
+            navigation.order_revision = navigation
+                .order_revision
+                .checked_add(1)
+                .ok_or("Navigation order revision exhausted")?;
+            self.save_navigation(&navigation)?;
         }
         tx.execute(
             "DELETE FROM meta WHERE key='lead_cursor' AND value=?1",
