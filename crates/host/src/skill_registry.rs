@@ -42,6 +42,14 @@ fn roots(project: &Path, runner: &str) -> Result<Vec<(String, PathBuf)>, String>
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .ok_or("Runner home is unavailable")?;
+    roots_for_home(project, runner, &home)
+}
+
+pub(crate) fn roots_for_home(
+    project: &Path,
+    runner: &str,
+    home: &Path,
+) -> Result<Vec<(String, PathBuf)>, String> {
     let runner_home = match runner {
         "codex" => std::env::var_os("CODEX_HOME")
             .map(PathBuf::from)
@@ -50,7 +58,7 @@ fn roots(project: &Path, runner: &str) -> Result<Vec<(String, PathBuf)>, String>
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".claude")),
         "opencode" => crate::connected_opencode::source::root()?,
-        "agy" => home.join(".gemini/antigravity"),
+        "agy" => crate::agy::global_profile_root(home),
         _ => return Err("Choose a supported runner (codex, claude, opencode, agy)".into()),
     };
     if !runner_home.is_absolute() || crate::external_tools::deck1_path(&runner_home) {

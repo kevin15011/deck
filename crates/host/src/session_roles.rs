@@ -170,13 +170,6 @@ impl Role {
             .as_str()
             .ok_or("Canonical role missing")?
             .to_owned();
-        if member != "lead" {
-            let skill = roles[member]["skillBody"]
-                .as_str()
-                .ok_or("Canonical skill missing")?;
-            instructions.push_str("\n\n");
-            instructions.push_str(skill);
-        }
         instructions.push_str("\n\n");
         instructions.push_str(crate::session_skills::GUIDANCE);
         Ok(instructions)
@@ -256,6 +249,37 @@ mod tests {
                 instructions.lines().filter(|line| *line == heading).count(),
                 1
             );
+        }
+    }
+
+    // Protects the prompt budget and keeps specialist trigger IDs loadable.
+    #[test]
+    fn packaged_role_prompts_are_bounded_and_reference_available_skills() {
+        for &member in crate::session_contract::MEMBERS {
+            let instructions = super::Role::packaged_instructions(member).unwrap();
+            assert!(
+                instructions.len() <= 24 * 1024,
+                "{member} prompt exceeded its budget"
+            );
+            if member == "lead" {
+                continue;
+            }
+            let (_, triggers) = instructions.split_once("## Skill triggers\n").unwrap();
+            let (triggers, _) = triggers.split_once("\n## ").unwrap();
+            let ids: Vec<_> = triggers.split('`').skip(1).step_by(2).collect();
+            assert!((1..=8).contains(&ids.len()), "{member} trigger count");
+            for id in ids {
+                crate::session_skills::call("deck_skill_load", &serde_json::json!({"skill":id}))
+                    .unwrap_or_else(|error| panic!("{member} references {id}: {error}"));
+            }
+            if member == "setup" {
+                assert!(!instructions.lines().any(|line| {
+                    line.contains("`deck-setup`")
+                        && line
+                            .split_whitespace()
+                            .any(|word| word.eq_ignore_ascii_case("load"))
+                }));
+            }
         }
     }
 

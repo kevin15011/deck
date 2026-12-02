@@ -9,6 +9,8 @@ import re
 import stat
 import tarfile
 
+from skill_frontmatter import skill_description
+
 
 def digest(content):
     return hashlib.sha256(content).hexdigest()
@@ -52,9 +54,8 @@ def build(source):
         if skill in design:
             manifest["retiredDesignSkills"][skill] = legacy
             continue
-        description = re.search(r"^description:\s*(.+)$", main.decode(), re.M)
         manifest["skills"][skill] = {
-            "description": description[1].strip(" '\"") if description else skill,
+            "description": skill_description(main.decode(), skill),
             "category": next((name for name, members in groups.items() if skill in members), "engineering"),
             "legacy": legacy,
             "files": {path: {"sha256": digest(content), "mode": mode} for path, content, mode in files},

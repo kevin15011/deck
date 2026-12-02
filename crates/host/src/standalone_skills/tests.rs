@@ -26,6 +26,32 @@ fn request(action: Action, choice: Option<&str>, key: &str) -> SkillOperationReq
     }
 }
 
+// Protects AGY discovery of installed global skills and keeps that root runner-scoped.
+#[test]
+fn agy_installation_and_registry_use_the_same_runner_root() {
+    let (_temp, layout) = fixture();
+    let project = layout.home.join("project");
+    let mut install = request(Action::Install, Some("fixing-metadata"), "agy-skill");
+    install.destination_ids = Some(vec![Destination::Agy]);
+    let installed = run(&layout, install).unwrap();
+    let result = &installed.results[0];
+    assert_eq!(result.outcome, Outcome::Installed);
+    let installed_root = result.path.parent().unwrap();
+    assert_eq!(
+        installed_root,
+        layout.home.join(".gemini/antigravity-cli/skills")
+    );
+    let roots = crate::skill_registry::roots_for_home(&project, "agy", &layout.home).unwrap();
+    assert!(
+        roots
+            .iter()
+            .any(|(source, path)| source == "runner" && path == installed_root)
+    );
+    assert!(roots.iter().any(|(source, path)| {
+        source == "project-runner" && *path == project.join(".agent/skills")
+    }));
+}
+
 #[test]
 fn complete_bundle_round_trips_files_modes_and_excludes_design_skills() {
     let (_temp, layout) = fixture();
@@ -49,6 +75,11 @@ fn complete_bundle_round_trips_files_modes_and_excludes_design_skills() {
             .contains_key("frontend-design")
     );
     for skill in catalog(&layout).unwrap().skills {
+        assert!(
+            !matches!(skill.description.trim(), "" | ">" | ">-" | "|" | "|-"),
+            "Invalid description for {}",
+            skill.id
+        );
         assert!(
             !bundle
                 .manifest

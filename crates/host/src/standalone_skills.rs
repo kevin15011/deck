@@ -94,7 +94,7 @@ impl Layout {
             Destination::Claude => ("Claude Code", self.claude.join("skills"), &["claude"][..]),
             Destination::Agy => (
                 "Antigravity",
-                self.home.join(".gemini/antigravity-cli/skills"),
+                crate::agy::global_profile_root(&self.home).join("skills"),
                 &["agy"][..],
             ),
         };
@@ -135,6 +135,7 @@ pub(crate) fn legacy_roots(
     opencode: &[PathBuf],
     pi: &Path,
 ) -> Vec<(Destination, LegacyRoot)> {
+    let agy = crate::agy::global_profile_root(home);
     let mut roots = vec![
         (
             Destination::Shared,
@@ -146,8 +147,7 @@ pub(crate) fn legacy_roots(
         ),
         (
             Destination::Agy,
-            LegacyRoot::new(home.join(".gemini/antigravity-cli/skills"))
-                .owned_by("agy", &home.join(".gemini/antigravity-cli")),
+            LegacyRoot::new(agy.join("skills")).owned_by("agy", &agy),
         ),
         (
             Destination::Shared,
