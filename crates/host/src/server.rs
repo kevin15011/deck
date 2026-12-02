@@ -1118,6 +1118,8 @@ pub(crate) fn project_workspace(app: &App) -> Result<serde_json::Value, Response
     })()
     .map_err(|_| storage("Decision revisions unavailable".into()))?;
     let mut lead_images = store.lead_image_projection(None).map_err(storage)?;
+    let mut skill_deliveries =
+        crate::session_skills::DeliveryProjection::read(&store.conn).map_err(storage)?;
     drop(boundary_by_session);
     drop(availability_by_runner);
     trace.release();
@@ -1154,6 +1156,7 @@ pub(crate) fn project_workspace(app: &App) -> Result<serde_json::Value, Response
         .zip(value["receipts"].as_array_mut().unwrap())
     {
         crate::execution_view::project_receipt(receipt, value);
+        skill_deliveries.attach(&receipt.session, &receipt.id, &receipt.attempt, value);
         if receipt.lead_images.is_empty() {
             value["leadImages"] = json!([]);
         }
@@ -1165,14 +1168,19 @@ pub(crate) fn project_workspace(app: &App) -> Result<serde_json::Value, Response
             }
         }
     }
-    for (task, blocker) in value["tasks"]
+    for ((value, task), blocker) in value["tasks"]
         .as_array_mut()
         .unwrap()
         .iter_mut()
+        .zip(&snapshot.tasks)
         .zip(dismissal_blockers)
     {
+        let attempts = value["attempts"].as_array_mut().unwrap();
+        for (attempt, value) in task.attempts.iter().zip(attempts.iter_mut()) {
+            skill_deliveries.attach(&task.session, &task.id, &attempt.id, value);
+        }
         if let Some(blocker) = blocker {
-            let attempt = task["attempts"].as_array_mut().unwrap().last_mut().unwrap();
+            let attempt = attempts.last_mut().unwrap();
             attempt["failure_dismissal_blocker"] = json!(blocker);
         }
     }

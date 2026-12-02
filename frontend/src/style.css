@@ -473,6 +473,34 @@ small, .muted, .empty-note { color: var(--muted); }
 .message { margin: 0 0 1.75rem; min-width: 0; font-size: 1rem; line-height: 1.65; }
 .message.user { border: 1px solid var(--border); background: var(--canvas); padding: 1rem 1.25rem; margin-left: 1.75rem; }
 .message-meta { display: flex; align-items: center; gap: .625rem; color: var(--muted); font-size: .7rem; line-height: 1.4; margin: 0 0 .75rem; }
+.skills-loaded {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: .25rem .5rem;
+    margin: .625rem 0 0;
+    font-size: .75rem;
+}
+.skills-loaded-label { color: var(--muted); }
+.skills-loaded-list {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: .25rem;
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+.skills-loaded-chip {
+    max-width: 100%;
+    padding: .125rem .45rem;
+    border: 1px solid var(--border);
+    border-radius: .5rem;
+    overflow-wrap: anywhere;
+}
+.skills-loaded-chip summary { cursor: pointer; }
+.skills-loaded-chip ul { margin: .25rem 0; padding-inline-start: 1rem; }
 .message-meta strong { font-weight: 600; color: var(--ink); }
 .message-meta time { margin-left: auto; font-size: .65rem; }
 .message-copy-control { position: relative; display: inline-flex; flex: 0 0 auto; }

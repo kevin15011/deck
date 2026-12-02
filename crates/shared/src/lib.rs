@@ -496,6 +496,13 @@ pub struct TaskAttempt {
     pub report: Option<TaskReport>,
     pub treatments: Vec<Treatment>,
 }
+
+/// Packaged resources actually delivered to one recorded attempt.
+#[derive(Debug, Serialize)]
+pub struct LoadedSkill {
+    pub name: String,
+    pub references: Vec<String>,
+}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AttemptAuthority {
