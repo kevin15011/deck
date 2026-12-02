@@ -120,12 +120,16 @@ pub(crate) fn selection_key() -> Result<String, String> {
     binary_key(&executable()?)
 }
 
+pub(crate) fn global_profile_root(home: &Path) -> PathBuf {
+    home.join(".gemini/antigravity-cli")
+}
+
 fn profile_path() -> Result<PathBuf, String> {
     let home = std::env::var_os("HOME")
         .filter(|home| Path::new(home).is_absolute())
         .ok_or("Antigravity home directory unavailable")?;
     let home = std::fs::canonicalize(home).map_err(|_| "Antigravity home directory unavailable")?;
-    let storage = home.join(".gemini/antigravity-cli");
+    let storage = global_profile_root(&home);
     let storage = match storage.canonicalize() {
         Ok(storage) => storage,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => storage,

@@ -614,7 +614,10 @@ async fn handle(
                                     let task=s.member_task.clone().unwrap_or_else(|| s.root.clone());
                                     let kind=crate::session_skills::delivery_key(value["skill"].as_str().unwrap(),value["resource"].as_str().unwrap(),value["sha256"].as_str().unwrap());
                                     let evidence=json!({"skill":value["skill"],"resource":value["resource"],"source":value["source"],"sha256":value["sha256"],"bytes":value["bytes"],"version":value["version"],"delivery":"live scoped tool result; compliance unproven"});
-                                    store.conn.execute("INSERT INTO session_events(session,task,attempt,kind,body) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(task,attempt,kind) DO NOTHING",rusqlite::params![s.session,task,s.attempt,kind,evidence.to_string()]).map_err(|_| "Cannot persist instruction delivery")?;
+                                    let inserted = store.conn.execute("INSERT INTO session_events(session,task,attempt,kind,body) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(task,attempt,kind) DO NOTHING",rusqlite::params![s.session,task,s.attempt,kind,evidence.to_string()]).map_err(|_| "Cannot persist instruction delivery")?;
+                                    if inserted != 0 {
+                                        app.workspace_updates.notify();
+                                    }
                                 }
                                 Ok(value)
                             }
@@ -1919,6 +1922,211 @@ pub(crate) mod tests {
         for (record,resource) in recorded.iter().zip(paths) {assert_eq!(record["resource"],resource);assert_eq!(record["sha256"],values[0]["sha256"]);}
         assert_eq!(store.conn.query_row("SELECT body FROM session_events WHERE kind=?1",[legacy_kind],|r|r.get::<_,String>(0)).unwrap(),legacy_body);
     }
+    // Protects exact receipt and attempt attribution across live updates and reopen.
+    #[tokio::test]
+    async fn packaged_skill_projection_keeps_receipts_and_retries_distinct() {
+        use axum::{body::Body, http::Request};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        async fn next_delta(stream: &mut Body) -> Value {
+            loop {
+                let frame = stream.frame().await.unwrap().unwrap().into_data().unwrap();
+                let frame = std::str::from_utf8(&frame).unwrap();
+                if let Some(data) = frame.lines().find_map(|line| line.strip_prefix("data: ")) {
+                    return serde_json::from_str(data).unwrap();
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        let project = dir.path().to_str().unwrap();
+        let store = Store::open(&db, project).unwrap();
+        let (dir, app, lead) = fixture_with_store(dir, store).await;
+        let root = "coordination-root";
+        let (task, first) = {
+            let mut store = app.store.lock().unwrap();
+            let delegated = crate::session_tasks::tool(
+                &mut store,
+                root,
+                "deck_delegate",
+                &json!({"agent":"apply-deep","task":"Inspect fixture"}),
+                "skill-projection-first",
+            )
+            .unwrap();
+            let task = delegated["taskId"].as_str().unwrap().to_owned();
+            let first = store.task(&task).unwrap().attempts[0].id.clone();
+            (task, first)
+        };
+        let member = Bridge::start_member(&app, &task, &first).await.unwrap();
+        let initial = crate::server::project_workspace(&app).ok().unwrap();
+        assert!(initial["receipts"][0]["skillsLoaded"].is_null());
+        assert!(initial["tasks"][0]["attempts"][0]["skillsLoaded"].is_null());
+        let router = crate::server::router(app.clone());
+        let get = |path: &str| {
+            Request::builder()
+                .uri(path)
+                .header("host", &app.host)
+                .header("cookie", format!("deck2_32123={FIXTURE_COOKIE}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let bootstrap = router
+            .clone()
+            .oneshot(get("/api/workspace?transport=events"))
+            .await
+            .unwrap();
+        let cursor = bootstrap.headers()["x-deck-workspace-cursor"]
+            .to_str()
+            .unwrap();
+        let mut stream = router
+            .clone()
+            .oneshot(get(&format!("/api/workspace/events?after={cursor}")))
+            .await
+            .unwrap()
+            .into_body();
+        let lead_skills = json!([{"name":"deck-verification","references":[]}]);
+        let reference = "examples/event-stream.dataflow.json";
+        let second_reference = "test/fixtures/v1-baseline/event-stream.dataflow.json";
+        let member_skills = json!([{"name":"archify","references":[reference, second_reference]}]);
+        for (config, args) in [
+            (&lead.config, json!({"skill":"deck-verification"})),
+            (
+                &member.config,
+                json!({"skill":"archify","resource":reference}),
+            ),
+            (
+                &member.config,
+                json!({"skill":"archify","resource":second_reference}),
+            ),
+            (
+                &member.config,
+                json!({"skill":"archify","resource":reference}),
+            ),
+        ] {
+            let result = call(config.clone(), "deck_skill_load", args).await;
+            assert_eq!(result["result"]["isError"], false, "{result}");
+        }
+        let final_live = crate::server::project_workspace(&app).ok().unwrap();
+        assert_eq!(final_live["receipts"][0]["skillsLoaded"], lead_skills);
+        assert_eq!(
+            final_live["tasks"][0]["attempts"][0]["skillsLoaded"],
+            member_skills
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let (mut lead_seen, mut member_seen) = (false, false);
+            while !lead_seen || !member_seen {
+                let delta = next_delta(&mut stream).await;
+                lead_seen |= delta["collections"]["receipts"]["changed"][0]["skillsLoaded"] == lead_skills;
+                member_seen |= delta["collections"]["tasks"]["changed"][0]["attempts"][0]["skillsLoaded"] == member_skills;
+            }
+        }).await.expect("skill deliveries must publish through workspace SSE");
+
+        // Task-only workspace updates must retain the existing delivery projection.
+        {
+            let store = app.store.lock().unwrap();
+            let mut record = store.task(&task).unwrap();
+            record.attempts[0].phase = Phase::Running;
+            store.save_task(&record).unwrap();
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let delta = next_delta(&mut stream).await;
+                let attempt = &delta["collections"]["tasks"]["changed"][0]["attempts"][0];
+                if attempt["phase"] == "running" {
+                    assert_eq!(attempt["skillsLoaded"], member_skills);
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("task-only workspace update must publish");
+
+        let second = {
+            let mut store = app.store.lock().unwrap();
+            let mut record = store.task(&task).unwrap();
+            record.attempts[0].phase = Phase::Completed;
+            record.attempts[0].settled_ms = Some(crate::now());
+            store.save_normal_task(&record).unwrap();
+            let retried = crate::session_tasks::tool(
+                &mut store,
+                root,
+                "deck_delegate",
+                &json!({"agent":"apply-deep","task":"Continue fixture","continueTaskId":task}),
+                "skill-projection-second",
+            )
+            .unwrap();
+            assert_eq!(retried["attempt"], 2);
+            store.task(&task).unwrap().attempts[1].id.clone()
+        };
+        let retry = Bridge::start_member(&app, &task, &second).await.unwrap();
+        let result = call(
+            retry.config.clone(),
+            "deck_skill_load",
+            json!({"skill":"deck-verification"}),
+        )
+        .await;
+        assert_eq!(result["result"]["isError"], false, "{result}");
+        // Use the legacy key and a skill absent from the current package to
+        // prove that the persisted evidence alone drives historical display.
+        {
+            let store = app.store.lock().unwrap();
+            let attempt = store.get(root).unwrap().unwrap().attempt;
+            let hash = "a".repeat(64);
+            let kind = format!("instruction:delivery:retired-fixture-skill:{hash}");
+            let body = json!({
+                "skill":"retired-fixture-skill", "resource":"SKILL.md", "version":1,
+                "source":"deck/skills/external/retired-fixture-skill/SKILL.md", "sha256":hash, "bytes":5
+            });
+            assert_eq!(
+                store
+                    .conn
+                    .execute(
+                        "INSERT INTO session_events(session,task,attempt,kind,body)
+                 VALUES('coordination-session',?1,?2,?3,?4)",
+                        rusqlite::params![root, attempt, kind, body.to_string()],
+                    )
+                    .unwrap(),
+                1
+            );
+        }
+        drop(stream);
+        drop(router);
+        drop(retry);
+        drop(member);
+        drop(lead);
+        drop(app);
+        let reopened = Store::open(&db, dir.path().to_str().unwrap()).unwrap();
+        let app = App::new(
+            reopened,
+            "127.0.0.1:32123".into(),
+            "/missing".into(),
+            None,
+            "admin".into(),
+            "recover".into(),
+        );
+        let historical = crate::server::project_workspace(&app).ok().unwrap();
+        assert_eq!(historical["receipts"][0]["id"], root);
+        assert_eq!(
+            historical["receipts"][0]["skillsLoaded"],
+            json!([
+                {"name":"deck-verification","references":[]},
+                {"name":"retired-fixture-skill","references":[]}
+            ])
+        );
+        assert_eq!(historical["tasks"][0]["attempts"][0]["id"], first);
+        assert_eq!(
+            historical["tasks"][0]["attempts"][0]["skillsLoaded"],
+            member_skills
+        );
+        assert_eq!(historical["tasks"][0]["attempts"][1]["id"], second);
+        assert_eq!(
+            historical["tasks"][0]["attempts"][1]["skillsLoaded"],
+            lead_skills
+        );
+    }
+
     async fn pending(app: &App) -> deck2_shared::Decision {
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             loop {
