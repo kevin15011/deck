@@ -115,6 +115,29 @@ impl Store {
     }
 }
 
+pub(crate) fn purge_session_items(db: &Connection, id: &str) -> Result<(), String> {
+    // Failed asset imports have no destination. Match their source session
+    // within the same job before deleting its source-to-destination mapping.
+    db.execute(
+        "DELETE FROM migration_items AS asset
+          WHERE asset.kind IN ('image','report')
+            AND (json_extract(asset.detail,'$.session')=?1 OR EXISTS (
+                SELECT 1 FROM migration_items AS mapping
+                 WHERE mapping.kind='session' AND mapping.destination=?1
+                   AND mapping.job=asset.job
+                   AND mapping.source_id=substr(asset.source_id,1,instr(asset.source_id,'/')-1)
+            ))",
+        [id],
+    )
+    .map_err(sql)?;
+    db.execute(
+        "DELETE FROM migration_items WHERE kind='session' AND destination=?1",
+        [id],
+    )
+    .map_err(sql)?;
+    Ok(())
+}
+
 pub(super) fn begin(db: &Connection, id: &str) -> Result<(), String> {
     db.execute(
         "INSERT OR IGNORE INTO migration_jobs VALUES (?1,?2,0,'staged')",

@@ -2019,3 +2019,166 @@ fn migration_removes_deck1_frontend_design_skills_and_reports_paths() {
     }
     assert_eq!(fs::read_to_string(&edited).unwrap(), "User notes");
 }
+
+#[test]
+fn remove_settled_imported_session_purges_local_history() {
+    let f = Fixture::new();
+    let mut store = f.open();
+    let removed = "remove-import";
+    let kept = "keep-import";
+    let report = b"Imported report";
+    let report_path = f.sources.data.as_ref().unwrap().join("removal-report.txt");
+    write(&report_path, report);
+    for id in [removed, kept] {
+        let (attachment, _) = image(&f, id, true);
+        f.session(
+            id,
+            &f.project,
+            "codex",
+            &[
+                event(id, 1, "task.created", "review-task", "quality", json!({})),
+                event(
+                    id,
+                    2,
+                    "message.completed",
+                    "lead",
+                    "lead",
+                    json!({"role":"user","text":id,"attachments":[attachment]}),
+                ),
+                event(
+                    id,
+                    3,
+                    "task.result",
+                    "review-task",
+                    "quality",
+                    json!({"summary":"Imported report","reportArtifact":{"path":report_path,
+                        "digest":crate::tasks::digest(report),"sizeBytes":report.len()}}),
+                ),
+                event(
+                    id,
+                    4,
+                    "task.result",
+                    "review-task",
+                    "quality",
+                    json!({"summary":"Unavailable report","reportArtifactUnavailable":true}),
+                ),
+                event(
+                    id,
+                    5,
+                    "task.state",
+                    "review-task",
+                    "quality",
+                    json!({"state":"completed"}),
+                ),
+            ],
+        );
+    }
+    let job = import_deck1(&mut store, &f.sources).unwrap();
+    assert!(
+        store
+            .session_by_id(removed)
+            .unwrap()
+            .imported_history
+            .is_some()
+    );
+    let receipt_id = "post-import-turn";
+    let mut receipt = queued(&mut store, removed, receipt_id, Mode::ReadOnly);
+    assert!(store.remove_session(removed).is_err());
+    receipt.phase = Phase::Completed;
+    receipt.dispatch_ms = Some(crate::now());
+    store.save(&mut receipt).unwrap();
+
+    let session_tables = [
+        ("sessions", "id"),
+        ("original_sessions", "id"),
+        ("original_events", "session"),
+        ("original_messages", "session"),
+        ("original_recovery", "session"),
+        ("original_task_views", "session"),
+        ("original_task_versions", "session"),
+        ("imported_reports", "session"),
+        ("images", "session"),
+    ];
+    let has_rows = |store: &Store, table: &str, column: &str, id: &str| -> bool {
+        store
+            .conn
+            .query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {column}=?1)"),
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    for (table, column) in session_tables {
+        assert!(has_rows(&store, table, column, removed), "{table}");
+    }
+    let items_for = |store: &Store, id: &str| -> Vec<String> {
+        store
+            .migration_job(&job.id)
+            .unwrap()
+            .items
+            .into_iter()
+            .filter(|item| item.source_id.split('/').next() == Some(id))
+            .map(|item| item.source_id)
+            .collect()
+    };
+    assert_eq!(items_for(&store, removed).len(), 4);
+    let kept_items = items_for(&store, kept);
+    let source_file = f
+        .sources
+        .state
+        .join("sessions")
+        .join(removed)
+        .join("events/000001.jsonl");
+    let source_bytes = fs::read(&source_file).unwrap();
+    store.remove_session(removed).unwrap();
+
+    for (table, column) in session_tables {
+        assert!(
+            !has_rows(&store, table, column, removed),
+            "{table}: {removed}"
+        );
+        assert!(has_rows(&store, table, column, kept), "{table}: {kept}");
+    }
+    assert!(!has_rows(&store, "receipts", "id", receipt_id));
+    assert!(items_for(&store, removed).is_empty());
+    assert_eq!(items_for(&store, kept), kept_items);
+    assert_eq!(fs::read(source_file).unwrap(), source_bytes);
+    assert_eq!(fs::read(report_path).unwrap(), report);
+    drop(store);
+    let reopened = f.open();
+    assert!(reopened.session_by_id(removed).is_err());
+    assert!(reopened.session_by_id(kept).is_ok());
+}
+
+#[test]
+fn remove_settled_adopted_session_purges_navigation() {
+    let f = Fixture::new();
+    let mut store = f.open();
+    let id = "remove-adopted";
+    local_session(&mut store, id);
+    let mut session = store.session_by_id(id).unwrap();
+    let fingerprint = "a".repeat(64);
+    session.original = Some(OriginalContext {
+        fingerprint: fingerprint.clone(),
+        task: "lead".into(),
+        attempt: 1,
+        thread: THREAD.into(),
+        model: "fixture".into(),
+    });
+    store.save_session(&session).unwrap();
+    let key = json!(["adopted", fingerprint, session.project.id, id]).to_string();
+    let mut navigation = store.navigation().unwrap();
+    navigation.sessions.insert(key.clone(), Default::default());
+    navigation
+        .session_order
+        .insert(session.project.id.clone(), vec![key.clone()]);
+    store.save_navigation(&navigation).unwrap();
+
+    store.remove_session(id).unwrap();
+
+    let navigation = store.navigation().unwrap();
+    assert!(!navigation.sessions.contains_key(&key));
+    assert!(navigation.session_order[&session.project.id].is_empty());
+    assert!(store.session_by_id(id).is_err());
+}

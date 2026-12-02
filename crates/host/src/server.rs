@@ -2197,9 +2197,12 @@ async fn remove_local_session(app: &App, id: &str) -> Result<(), String> {
 
     // Hold the same locks as admission for the final worker and durable checks.
     let active = app.active.lock().unwrap();
+    let history = app.history.lock().unwrap();
     let mut store = app.store.lock().unwrap();
     ensure_idle(&active, &before)?;
-    store.remove_session_checked(id, Some(&before))
+    let history_key = history.adopted_navigation_key(&store.session_by_id(id)?);
+    drop(history);
+    store.remove_session_checked(id, Some(&before), history_key.as_deref())
 }
 
 async fn configuration(ProjectState(app): ProjectState<App>) -> Response {
@@ -3078,6 +3081,14 @@ mod tests {
         .unwrap();
         let mut task = store.task(task["taskId"].as_str().unwrap()).unwrap();
         let attempt = task.attempts[0].id.clone();
+        store
+            .record_graph_query(
+                &task.id,
+                &attempt,
+                "removal-graph-query",
+                &json!({"phase":"accepted","tool":"search_graph"}),
+            )
+            .unwrap();
         root.phase = Phase::Completed;
         store.save(&mut root).unwrap();
         let keep_input = store
@@ -3247,6 +3258,7 @@ mod tests {
         );
         for table in [
             "task_calls",
+            "cbm_queries",
             "read_snapshots",
             "snapshot_accesses",
             "session_events",

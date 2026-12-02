@@ -12,3 +12,5 @@ mod tests;
 
 pub use import::{NativeCodex, Sources, import_deck1, verify_import};
 pub use journal::{Continuation, Item, Job};
+
+pub(crate) use journal::purge_session_items;
