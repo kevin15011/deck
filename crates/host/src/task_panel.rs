@@ -336,7 +336,7 @@ pub(crate) async fn exchanges(
 }
 /// Startup validates projection provenance against the immutable admitted attempt.
 pub(crate) fn inspect(
-    conn: &rusqlite::Connection,
+    t: &Task,
     session: &str,
     task: &str,
     attempt: &str,
@@ -344,10 +344,6 @@ pub(crate) fn inspect(
     body: &str,
 ) -> Result<(), String> {
     let invalid = "Invalid public panel evidence";
-    let raw: String = conn
-        .query_row("SELECT body FROM tasks WHERE id=?1", [task], |r| r.get(0))
-        .map_err(|_| invalid)?;
-    let t: Task = serde_json::from_str(&raw).map_err(|_| invalid)?;
     let a = t.attempts.iter().find(|a| a.id == attempt).ok_or(invalid)?;
     let v: Value = serde_json::from_str(body).map_err(|_| invalid)?;
     if t.session != session {

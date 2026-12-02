@@ -166,6 +166,13 @@ impl Store {
         self.save_task(&t)
     }
     pub(crate) fn save_task(&self, t: &Task) -> Result<(), String> {
+        self.save_task_with_prior(t, None)
+    }
+    pub(crate) fn save_task_with_prior(
+        &self,
+        t: &Task,
+        prior: Option<&Task>,
+    ) -> Result<(), String> {
         let mut normalized;
         let t = if t.attempts.iter().any(crate::member_guidance::needs_close) {
             normalized = t.clone();
@@ -176,10 +183,17 @@ impl Store {
         } else {
             t
         };
-        let prior = self.tasks()?.into_iter().find(|old| old.id == t.id);
+        let loaded;
+        let prior = match prior {
+            Some(prior) => Some(prior),
+            None => {
+                loaded = self.tasks()?.into_iter().find(|old| old.id == t.id);
+                loaded.as_ref()
+            }
+        };
         self.conn.execute_batch("SAVEPOINT task_public_exchange").map_err(|_| "Cannot begin task write")?;
         let result = (|| {
-            crate::task_panel::record(&self.conn, t, prior.as_ref())?;
+            crate::task_panel::record(&self.conn, t, prior)?;
             self.conn.execute(
                 "INSERT INTO tasks VALUES (?1,?2) ON CONFLICT(id) DO UPDATE SET body=excluded.body",
                 params![t.id, serde_json::to_string(t).map_err(|_| "Cannot encode task")?],
@@ -457,9 +471,33 @@ impl Store {
             let ids=t.attempts.iter().filter(|a|t.authority_root(a)==root).map(|a|a.id.clone()).collect::<Vec<_>>();
             if ids.is_empty() {continue;}
             for a in &mut t.attempts {if ids.contains(&a.id) {cancel_attempt(a);}}
-            if self.get(&t.root)?.is_some_and(|r|r.mode==Mode::SessionV1) {self.save_normal_task(&t)?;}else{self.save_task(&t)?;}
+            self.save_cancelled_task(&t, None)?;
         }
         Ok(())
+    }
+    pub(crate) fn cancel_tasks_for_shutdown(&self) -> Result<(), String> {
+        let mut result = Ok(());
+        for prior in self.tasks()? {
+            if !prior.attempts.iter().any(|a| a.phase.active()) {
+                continue;
+            }
+            let mut task = prior.clone();
+            for attempt in &mut task.attempts {
+                cancel_attempt(attempt);
+            }
+            // A failure to save one task must not prevent cancellation of others.
+            if task != prior && let Err(error) = self.save_cancelled_task(&task, Some(&prior)) {
+                result = Err(error);
+            }
+        }
+        result
+    }
+    fn save_cancelled_task(&self, task: &Task, prior: Option<&Task>) -> Result<(), String> {
+        if self.get(&task.root)?.is_some_and(|r| r.mode == Mode::SessionV1) {
+            self.save_normal_task_with_prior(task, prior)
+        } else {
+            self.save_task_with_prior(task, prior)
+        }
     }
     pub(crate) fn retain_task_uncertainty(
         &self,

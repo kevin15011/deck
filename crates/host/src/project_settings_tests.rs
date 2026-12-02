@@ -306,6 +306,7 @@ fn project_settings_state_upgrade_preserves_legacy_plans_and_receipts() {
         .unwrap();
     let legacy_receipt = json!({"id":"legacy-cbm-receipt","plan":"legacy-graph-plan","allow":false,"phase":"denied","detail":"Preserved legacy decision","service":null,"effect_started":false}).to_string();
     s.conn.execute("INSERT INTO cbm_operations VALUES(?1,?2,?3)", rusqlite::params!["legacy-cbm-receipt","legacy-graph-plan",legacy_receipt]).unwrap();
+    crate::persistence_tests::remove_lead_image_extension_for_legacy_fixture(&s);
     s.conn
         .execute("UPDATE meta SET value='17' WHERE key='schema'", [])
         .unwrap();

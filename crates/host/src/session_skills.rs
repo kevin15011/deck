@@ -128,15 +128,14 @@ pub(crate) fn delivery_key(skill: &str, resource: &str, hash: &str) -> String {
 /// authority. Validate the recorded owner and source identity without importing
 /// a new package's contents into an old attempt.
 pub(crate) fn inspect_delivery(
-    conn: &rusqlite::Connection,
+    receipt: Option<&deck2_shared::Receipt>,
+    member: Option<&deck2_shared::Task>,
     seq: i64,
     session: &str,
-    task: &str,
     attempt: &str,
     kind: &str,
     body: &str,
 ) -> Result<(), String> {
-    use rusqlite::OptionalExtension;
     let invalid = "Invalid historical instruction delivery";
     if seq <= 0 || body.len() > 4096 {
         return Err(invalid.into());
@@ -167,14 +166,7 @@ pub(crate) fn inspect_delivery(
     {
         return Err(invalid.into());
     }
-    let receipt: Option<String> = conn
-        .query_row("SELECT body FROM receipts WHERE id=?1", [task], |r| {
-            r.get(0)
-        })
-        .optional()
-        .map_err(|_| invalid)?;
-    if let Some(raw) = receipt {
-        let r: deck2_shared::Receipt = serde_json::from_str(&raw).map_err(|_| invalid)?;
+    if let Some(r) = receipt {
         if r.session == session
             && r.attempt == attempt
             && r.mode == deck2_shared::Mode::SessionV1
@@ -185,10 +177,7 @@ pub(crate) fn inspect_delivery(
             return Ok(());
         }
     }
-    let raw: String = conn
-        .query_row("SELECT body FROM tasks WHERE id=?1", [task], |r| r.get(0))
-        .map_err(|_| invalid)?;
-    let t: deck2_shared::Task = serde_json::from_str(&raw).map_err(|_| invalid)?;
+    let t = member.ok_or(invalid)?;
     if t.session != session
         || !t.attempts.iter().any(|a| {
             a.id == attempt

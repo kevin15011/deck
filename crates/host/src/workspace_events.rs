@@ -436,7 +436,7 @@ unsafe extern "C" fn updated(
             }
             Scope::Full => {}
         },
-        b"receipts" | b"sessions" | b"tasks" | b"meta" | b"projects" | b"decision_commands"
+        b"receipts" | b"lead_image_shares" | b"sessions" | b"tasks" | b"meta" | b"projects" | b"decision_commands"
         | b"session_decisions" | b"decision_replies" | b"configurations" => {
             *transaction = Scope::Full;
         }

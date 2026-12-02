@@ -10,7 +10,17 @@ fn schema(s: &Store) -> String {
         })
         .unwrap()
 }
+pub(crate) fn remove_lead_image_extension_for_legacy_fixture(s: &Store) {
+    s.conn.execute_batch(
+        "DROP TRIGGER lead_image_shares_delete_receipt;
+         DROP TRIGGER IF EXISTS lead_image_shares_retain_image;
+         DROP TABLE lead_image_shares;
+         DELETE FROM meta WHERE key='schema_revision';",
+    ).unwrap();
+}
+
 fn legacy(s: &Store, version: &str) {
+    remove_lead_image_extension_for_legacy_fixture(s);
     // The predecessor fixtures have no connected-session event ledger.
     s.conn.execute_batch("DROP TABLE projects; UPDATE sessions SET body=json_remove(body,'$.project'); UPDATE receipts SET body=json_remove(body,'$.configuration.project'); UPDATE tasks SET body=json_set(body,'$.attempts',json((SELECT json_group_array(json_remove(value,'$.configuration.project')) FROM json_each(tasks.body,'$.attempts')))); DROP TABLE decision_replies; DROP TABLE decision_commands; DROP TABLE session_decisions; DROP TABLE session_events").unwrap();
     s.conn
@@ -406,6 +416,7 @@ fn schema_fifteen_task_numbers_and_current_authority_migrate_without_replay() {
     let delegated=crate::session_tasks::tool(&mut s,&r.id,"deck_delegate",&json!({"agent":"investigate","task":"Inspect"}),"legacy-task-call").unwrap();let id=delegated["taskId"].as_str().unwrap().to_string();
     let mut t=s.task(&id).unwrap();let a=&mut t.attempts[0];a.phase=Phase::Completed;a.report=Some(deck2_shared::TaskReport {attempt:a.id.clone(),digest:crate::tasks::digest(b"preserved"),text:"preserved".into()});s.save_normal_task(&t).unwrap();r.phase=Phase::Completed;s.save(&mut r).unwrap();
     // Model the real predecessor encoding, not a newly numbered execution row.
+    remove_lead_image_extension_for_legacy_fixture(&s);
     s.conn.execute_batch("UPDATE tasks SET body=json_remove(body,'$.attempts[0].number','$.attempts[0].authority'); UPDATE task_calls SET result=json_remove(result,'$.internalTaskId'); UPDATE meta SET value='15' WHERE key='schema';").unwrap();drop(s);
     let mut s=Store::open(&path,project).unwrap();assert_eq!(schema(&s),"18");let old=s.task(&id).unwrap();assert_eq!(old.number(0),1);assert!(old.attempts[0].authority.is_none());assert_eq!(old.attempts[0].report,t.attempts[0].report);assert_eq!(old.attempts[0].provenance,t.attempts[0].provenance);
     let input=serde_json::from_value(json!({"api":API,"id":"legacy-task-later","session":"legacy-task-session","mode":"session_v1","prompt":"Continue"})).unwrap();let mut r=s.admit(&input).unwrap();r.phase=Phase::Running;s.save(&mut r).unwrap();
@@ -422,6 +433,7 @@ fn assignment_schema16_migration_and_rollback_preserve_original_generation() {
     let mut session=s.create_session(&c).unwrap();session.contract.as_mut().unwrap().generation=7;
     session.original=Some(deck2_shared::OriginalContext {fingerprint:"a".repeat(64),task:session.contract.as_ref().unwrap().lead_task.clone(),attempt:3,thread:"12345678-1234-1234-1234-123456789abc".into(),model:"openai-codex/gpt-6.1-sol".into()});
     session.original_generation=Some(7);s.save_session(&session).unwrap();
+    remove_lead_image_extension_for_legacy_fixture(&s);
     s.conn.execute_batch("UPDATE sessions SET body=json_remove(body,'$.original_generation'); UPDATE meta SET value='16' WHERE key='schema'; CREATE TRIGGER assignment_migration_fault BEFORE UPDATE ON meta WHEN NEW.key='schema' AND NEW.value='18' BEGIN SELECT RAISE(ABORT,'late fault'); END; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;").unwrap();
     drop(s);let before=std::fs::read(&path).unwrap();assert!(Store::open(&path,project).is_err());assert_eq!(std::fs::read(&path).unwrap(),before);
     let conn=Connection::open(&path).unwrap();assert_eq!(conn.query_row("SELECT value FROM meta WHERE key='schema'",[],|r|r.get::<_,String>(0)).unwrap(),"16");conn.execute_batch("DROP TRIGGER assignment_migration_fault").unwrap();drop(conn);
@@ -457,6 +469,7 @@ fn schema17_runner_identity_migrates_atomically_without_inventing_authority() {
     s.conn.execute_batch("UPDATE receipts SET body=json_remove(body,'$.decisions[0].native.transport') WHERE id='transport-receipt'").unwrap();
 
     // Exact predecessor encoding, including an unknown restricted admission.
+    remove_lead_image_extension_for_legacy_fixture(&s);
     s.conn.execute_batch("UPDATE sessions SET body=json_remove(body,'$.native.runner'); UPDATE meta SET value='17' WHERE key='schema'; CREATE TRIGGER opencode_migration_fault BEFORE UPDATE ON meta WHEN NEW.key='schema' AND NEW.value='18' BEGIN SELECT RAISE(ABORT,'late fault'); END; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;").unwrap();
     let old: String = s.conn.query_row("SELECT body FROM sessions WHERE id=?1", [&id], |r|r.get(0)).unwrap();
     drop(s);
@@ -602,7 +615,7 @@ fn additive_schema_revision_retains_extensions_and_refuses_breaking_schema() {
     let store = Store::open(&path, project).unwrap();
     let session = store.session.clone();
     store.conn.execute_batch(
-        "INSERT INTO meta VALUES('schema_revision','7');
+        "UPDATE meta SET value='7' WHERE key='schema_revision';
          CREATE TABLE future_session_preferences (session TEXT PRIMARY KEY, body TEXT NOT NULL);",
     ).unwrap();
     store.conn.execute(

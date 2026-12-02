@@ -1,10 +1,10 @@
 //! Original logical member ownership over the Rust task store. Native children
 //! have independent process ownership; a waiting Lead never occupies their slot.
 use crate::{Store, server::App, tasks::digest};
-use deck2_shared::{Mode, Phase, Task, TaskAttempt, Treatment};
+use deck2_shared::{Mode, Phase, Receipt, Task, TaskAttempt, Treatment};
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 fn member_choice_error(contract: &deck2_shared::SessionContract) -> String {
     let ids = crate::session_contract::configured_member_ids(contract).collect::<Vec<_>>();
@@ -777,13 +777,20 @@ pub(crate) fn record_terminal_events(conn:&rusqlite::Connection,task:&Task)->Res
 }
 impl Store {
     pub(crate) fn save_normal_task(&self, task: &Task) -> Result<(), String> {
+        self.save_normal_task_with_prior(task, None)
+    }
+    pub(crate) fn save_normal_task_with_prior(
+        &self,
+        task: &Task,
+        prior: Option<&Task>,
+    ) -> Result<(), String> {
         // One transaction owns the report and its terminal event. A crash cannot
         // publish an integrable report without the exact corresponding sequence.
         self.conn
             .execute_batch("SAVEPOINT normal_task_report")
             .map_err(|_| "Cannot begin terminal report")?;
         let result = (|| -> Result<(), String> {
-            self.save_task(task)?;
+            self.save_task_with_prior(task, prior)?;
             record_terminal_events(&self.conn,task)?;
             self.conn
                 .execute_batch("RELEASE normal_task_report")
@@ -798,8 +805,29 @@ impl Store {
         result
     }
 }
+fn event_parents<T: serde::de::DeserializeOwned>(
+    conn: &rusqlite::Connection,
+    sql: &str,
+    invalid: &str,
+) -> Result<HashMap<String, T>, String> {
+    let mut stmt = conn.prepare(sql).map_err(|_| invalid)?;
+    stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+        .map_err(|_| invalid)?
+        .map(|row| {
+            let (id, body) = row.map_err(|_| invalid)?;
+            let parent = serde_json::from_str(&body).map_err(|_| invalid)?;
+            Ok((id, parent))
+        })
+        .collect()
+}
+
 pub fn inspect_events(conn: &rusqlite::Connection) -> Result<(), String> {
     let invalid = "Unsupported or corrupt connected session evidence; preserve state";
+    let tasks = event_parents::<Task>(conn, "SELECT id, body FROM tasks", invalid)?;
+    let receipts = event_parents::<Receipt>(conn, "SELECT id, body FROM receipts", invalid)?;
+    // Keep the ledger's original SQL selection for notification ownership, even
+    // if several receipts share a session and attempt. Resolve each pair once.
+    let mut notification_receipts: HashMap<(String, String), &Receipt> = HashMap::new();
     let mut stmt = conn
         .prepare("SELECT seq,session,task,attempt,kind,body FROM session_events ORDER BY seq")
         .map_err(|_| invalid)?;
@@ -818,19 +846,30 @@ pub fn inspect_events(conn: &rusqlite::Connection) -> Result<(), String> {
     for row in rows {
         let (seq, session, task, attempt, kind, body) = row.map_err(|_| invalid)?;
         if kind.starts_with("instruction:delivery:") {
-            crate::session_skills::inspect_delivery(conn,seq,&session,&task,&attempt,&kind,&body)?;
+            crate::session_skills::inspect_delivery(
+                receipts.get(&task), tasks.get(&task), seq, &session, &attempt, &kind, &body,
+            )?;
             continue;
         }
         if kind.starts_with("public:") || kind.starts_with("panel.dismiss:") {
-            crate::task_panel::inspect(conn,&session,&task,&attempt,&kind,&body)?;
+            let parent = tasks.get(&task).ok_or("Invalid public panel evidence")?;
+            crate::task_panel::inspect(parent, &session, &task, &attempt, &kind, &body)?;
             continue;
         }
         if kind.starts_with("notification:attention:") || kind.starts_with("notification:message:") {
             let data:Value=serde_json::from_str(&body).map_err(|_|invalid)?;
-            let mut query=conn.prepare("SELECT body FROM receipts WHERE json_extract(body,'$.session')=?1 AND json_extract(body,'$.attempt')=?2").map_err(|_|invalid)?;
-            let mut rows=query.query(params![session,attempt]).map_err(|_|invalid)?;
-            let raw:String=rows.next().map_err(|_|invalid)?.ok_or(invalid)?.get(0).map_err(|_|invalid)?;
-            let r:deck2_shared::Receipt=serde_json::from_str(&raw).map_err(|_|invalid)?;
+            let r = match notification_receipts.entry((session.clone(), attempt)) {
+                std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let (session, attempt) = entry.key();
+                    let id: String = conn.query_row(
+                        "SELECT id FROM receipts WHERE json_extract(body,'$.session')=?1 AND json_extract(body,'$.attempt')=?2",
+                        params![session, attempt],
+                        |row| row.get(0),
+                    ).map_err(|_| invalid)?;
+                    *entry.insert(receipts.get(&id).ok_or(invalid)?)
+                }
+            };
             if seq<=0 || r.configuration.as_ref().and_then(|s|s.session_contract.as_ref()).is_none_or(|c|c.lead_task!=task){return Err(invalid.into());}
             if kind.starts_with("notification:attention:") {
                 let id=data["decisionId"].as_str().ok_or(invalid)?;
@@ -843,12 +882,7 @@ pub fn inspect_events(conn: &rusqlite::Connection) -> Result<(), String> {
             let data: Value = serde_json::from_str(&body).map_err(|_| invalid)?;
             let root = data["receiptId"].as_str().ok_or(invalid)?;
             let command = data["commandId"].as_str().ok_or(invalid)?;
-            let encoded: String = conn
-                .query_row("SELECT body FROM receipts WHERE id=?1", [root], |r| {
-                    r.get(0)
-                })
-                .map_err(|_| invalid)?;
-            let r: deck2_shared::Receipt = serde_json::from_str(&encoded).map_err(|_| invalid)?;
+            let r = receipts.get(root).ok_or(invalid)?;
             let (payload, result): (String, String) = conn
                 .query_row(
                     "SELECT payload,result FROM task_calls WHERE root=?1 AND call=?2",
@@ -891,11 +925,7 @@ pub fn inspect_events(conn: &rusqlite::Connection) -> Result<(), String> {
         if kind.starts_with("receipt:") || steering_input.is_some() {
             let data: Value = serde_json::from_str(&body).map_err(|_| invalid)?;
             let id = data["receiptId"].as_str().ok_or(invalid)?;
-            let encoded: String = conn
-                .query_row("SELECT body FROM receipts WHERE id=?1", [id], |r| r.get(0))
-                .map_err(|_| invalid)?;
-            let receipt: deck2_shared::Receipt =
-                serde_json::from_str(&encoded).map_err(|_| invalid)?;
+            let receipt = receipts.get(id).ok_or(invalid)?;
             if seq <= 0
                 || receipt.session != session
                 || receipt.attempt != attempt
@@ -908,7 +938,7 @@ pub fn inspect_events(conn: &rusqlite::Connection) -> Result<(), String> {
                 return Err(invalid.into());
             }
             let event_matches = match steering_input {
-                Some(input) => crate::steering::matches_accepted_event(&receipt, input, &data),
+                Some(input) => crate::steering::matches_accepted_event(receipt, input, &data),
                 None => data["revision"]
                     .as_u64()
                     .is_some_and(|n| n > 0 && n <= receipt.revision),
@@ -919,8 +949,7 @@ pub fn inspect_events(conn: &rusqlite::Connection) -> Result<(), String> {
             continue;
         }
         if kind=="task.accepted" {
-            let raw:String=conn.query_row("SELECT body FROM tasks WHERE id=?1",[&task],|r|r.get(0)).map_err(|_|invalid)?;
-            let t:Task=serde_json::from_str(&raw).map_err(|_|invalid)?;
+            let t = tasks.get(&task).ok_or(invalid)?;
             let data:Value=serde_json::from_str(&body).map_err(|_|invalid)?;
             if seq<=0 || t.session!=session || data["taskId"]!=task || !t.attempts.iter().any(|a|a.id==attempt && t.number(t.attempts.iter().position(|v|v.id==attempt).unwrap())==data["attempt"].as_u64().unwrap_or(0)) {return Err(invalid.into());}
             continue;
@@ -929,10 +958,7 @@ pub fn inspect_events(conn: &rusqlite::Connection) -> Result<(), String> {
             return Err(invalid.into());
         }
         let data: Value = serde_json::from_str(&body).map_err(|_| invalid)?;
-        let task_body: String = conn
-            .query_row("SELECT body FROM tasks WHERE id=?1", [&task], |r| r.get(0))
-            .map_err(|_| invalid)?;
-        let t: Task = serde_json::from_str(&task_body).map_err(|_| invalid)?;
+        let t = tasks.get(&task).ok_or(invalid)?;
         let index = data["attempt"].as_u64().and_then(|n|t.attempt_index(n)).ok_or(invalid)?;
         if t.session != session
             || data["taskId"] != task
@@ -947,22 +973,9 @@ pub fn inspect_events(conn: &rusqlite::Connection) -> Result<(), String> {
             return Err(invalid.into());
         }
     }
-    let mut inputs = conn
-        .prepare("SELECT body FROM receipts")
-        .map_err(|_| invalid)?;
-    for row in inputs
-        .query_map([], |r| r.get::<_, String>(0))
-        .map_err(|_| invalid)?
-    {
-        let r: deck2_shared::Receipt =
-            serde_json::from_str(&row.map_err(|_| invalid)?).map_err(|_| invalid)?;
+    for r in receipts.values() {
         if let Some(c) = &r.continuation {
-            let task: String = conn
-                .query_row("SELECT body FROM tasks WHERE id=?1", [&c.task], |r| {
-                    r.get(0)
-                })
-                .map_err(|_| invalid)?;
-            let t: Task = serde_json::from_str(&task).map_err(|_| invalid)?;
+            let t = tasks.get(&c.task).ok_or(invalid)?;
             let seq:i64=conn.query_row("SELECT seq FROM session_events WHERE task=?1 AND attempt=?2 AND kind='task.terminal'",params![c.task,c.attempt],|r|r.get(0)).map_err(|_|invalid)?;
             if r.mode != Mode::SessionV1
                 || t.session != r.session
@@ -973,14 +986,7 @@ pub fn inspect_events(conn: &rusqlite::Connection) -> Result<(), String> {
             }
         }
     }
-    let mut stmt = conn
-        .prepare("SELECT body FROM tasks")
-        .map_err(|_| invalid)?;
-    for row in stmt
-        .query_map([], |r| r.get::<_, String>(0))
-        .map_err(|_| invalid)?
-    {
-        let t: Task = serde_json::from_str(&row.map_err(|_| invalid)?).map_err(|_| invalid)?;
+    for t in tasks.values() {
         let Some(c) = t
             .attempts
             .first()
@@ -1007,8 +1013,7 @@ pub fn inspect_events(conn: &rusqlite::Connection) -> Result<(), String> {
             let expected=t.original.as_ref().map(|o|o.maximum).unwrap_or(0)+i as u64+1;
             if t.number(i)!=expected {return Err(invalid.into());}
             if let Some(authority)=&a.authority {
-                let body:String=conn.query_row("SELECT body FROM receipts WHERE id=?1",[&authority.root],|r|r.get(0)).map_err(|_|invalid)?;
-                let r:deck2_shared::Receipt=serde_json::from_str(&body).map_err(|_|invalid)?;
+                let r = receipts.get(&authority.root).ok_or(invalid)?;
                 if r.attempt!=authority.attempt || r.session!=t.session || r.mode!=Mode::SessionV1 || r.configuration.as_ref().and_then(|s|s.session_contract.as_ref()).is_none_or(|rc|rc.lead_task!=c.lead_task) {return Err(invalid.into());}
             } else if t.original.is_some() {return Err(invalid.into());}
         }
@@ -1590,7 +1595,16 @@ mod tests {
         let delegated=tool(&mut s,"shutdown-origin","deck_delegate",&json!({"agent":"investigate","task":"First"}),"shutdown-first").unwrap();let id=delegated["taskId"].as_str().unwrap();
         let mut t=s.task(id).unwrap();t.attempts[0].phase=Phase::Completed;s.save_normal_task(&t).unwrap();let mut r=s.get("shutdown-origin").unwrap().unwrap();r.phase=Phase::Completed;s.save(&mut r).unwrap();
         root(&mut s,"shutdown-later","normal-owner-test");tool(&mut s,"shutdown-later","deck_delegate",&json!({"agent":"investigate","continueTaskId":id,"task":"Continue"}),"shutdown-next").unwrap();let mut r=s.get("shutdown-later").unwrap().unwrap();r.phase=Phase::Completed;s.save(&mut r).unwrap();
-        let app=App::new(s,"127.0.0.1:32123".into(),"/missing".into(),None,"admin".into(),"recover".into());app.shutdown();let t=app.store.lock().unwrap().task(id).unwrap();assert_eq!(t.attempts[1].phase,Phase::Cancelled);assert!(t.attempts[1].cancel_requested);
+        let app=App::new(s,"127.0.0.1:32123".into(),"/missing".into(),None,"admin".into(),"recover".into());
+        app.shutdown();
+        let store = app.store.lock().unwrap();
+        let task = store.task(id).unwrap();
+        assert_eq!(task.attempts[0].phase, Phase::Completed);
+        let cancelled = &task.attempts[1];
+        assert_eq!(cancelled.phase, Phase::Cancelled);
+        assert!(cancelled.cancel_requested);
+        assert!(terminal_seq(&store, id, &cancelled.id).is_ok());
+        inspect_events(&store.conn).unwrap();
     }
 
     // Oracle: adapter-codex session driver invalidates input after tool completion

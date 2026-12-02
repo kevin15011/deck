@@ -23,6 +23,7 @@ export interface Receipt {
  reasoning?:{model:string;effort:string;source:string};
  continuation?:{task:string;attempt:string;source_seq:number;origin:string};
  attachments:ImageAttachment[];
+ leadImages:LeadImage[];
  configuration:Snapshot|null;
  attempt?:string; session:string; fresh:boolean;
  mode:Mode; decisions:Decision[]; id:string; prompt:string; phase:Phase; text:string; detail:string; native_pid:number|null;
@@ -77,7 +78,10 @@ export function receipt(v:unknown):Receipt {
  if(Array.isArray(v.decisions)&&v.decisions.some(d=>object(d)&&d.native!==undefined&&mode!=='session_v1'))throw Error('Legacy receipt cannot expose connected native permissions');
  if(Array.isArray(v.decisions)&&v.decisions.some(d=>!object(d)||d.session!==v.session||d.command!==v.id))throw new Error('Decision conversation ownership mismatch');
  if(v.attachments!==undefined&&(!Array.isArray(v.attachments)||v.attachments.length>8))throw new Error('Invalid image projection');
- return {...v,presentation:receiptPresentation(v.presentation,v.model),attachments:(v.attachments as unknown[]|undefined)?.map(imageAttachment)??[],requested_model:v.requested_model??null,configuration:snapshot(v.configuration),acknowledgment_ms:v.acknowledgment_ms??null,mode,decisions:(v.decisions as unknown[]|undefined)?.map(decision)??[]} as unknown as Receipt;
+ if(v.leadImages!==undefined&&(!Array.isArray(v.leadImages)||v.leadImages.length>8))throw new Error('Invalid Lead image projection');
+ const leadImages=(v.leadImages as unknown[]|undefined)?.map(leadImage)??[];
+ if(new Set(leadImages.map(image=>image.imageId)).size!==leadImages.length)throw new Error('Duplicate Lead image identity');
+ return {...v,leadImages,presentation:receiptPresentation(v.presentation,v.model),attachments:(v.attachments as unknown[]|undefined)?.map(imageAttachment)??[],requested_model:v.requested_model??null,configuration:snapshot(v.configuration),acknowledgment_ms:v.acknowledgment_ms??null,mode,decisions:(v.decisions as unknown[]|undefined)?.map(decision)??[]} as unknown as Receipt;
 }
 export function workspace(v:unknown, receiptCache?:WeakMap<object,Receipt>):Workspace {
  if(!object(v) || v.api!==API || !['session','project','runner'].every(k=>typeof v[k]==='string') || !(v.availability===null || typeof v.availability==='string') || !Array.isArray(v.receipts)) throw new Error('Incompatible API or host response. Reload a compatible Deck client; draft retained.');
@@ -213,8 +217,18 @@ export function task(v:unknown,leadAttempts?:Set<string>):Task {
 }
 
 export interface ImageAttachment {id:string;digest:string;mime:string;size:number;width:number;height:number}
+export interface LeadImage {imageId:string;caption?:string;mime:string;width:number;height:number}
+const imageId=(v:unknown)=>typeof v==='string'&&/^[a-f0-9-]{36}$/.test(v);
+const imageDimensions=(v:Record<string,unknown>)=>
+ ['image/png','image/jpeg','image/webp'].includes(v.mime as string)
+ && ['width','height'].every(k=>integer(v[k])&&(v[k] as number)>0&&(v[k] as number)<=16384)
+ && (v.width as number)*(v.height as number)<=40_000_000;
+function leadImage(v:unknown):LeadImage {
+ if(!object(v)||!imageId(v.imageId)||!imageDimensions(v)||(v.caption!==undefined&&typeof v.caption!=='string'))throw Error('Invalid Lead image identity or metadata');
+ return v as unknown as LeadImage;
+}
 export function imageAttachment(v:unknown):ImageAttachment {
- if(!object(v)||typeof v.id!=='string'||!/^[a-f0-9-]{36}$/.test(v.id)||typeof v.digest!=='string'||!/^[a-f0-9]{64}$/.test(v.digest)||!['image/png','image/jpeg','image/webp'].includes(v.mime as string)||!['size','width','height'].every(k=>integer(v[k])&&(v[k] as number)>0)||(v.size as number)>5*1024*1024||(v.width as number)>16384||(v.height as number)>16384||(v.width as number)*(v.height as number)>40_000_000)throw new Error('Invalid image identity or metadata');
+ if(!object(v)||!imageId(v.id)||typeof v.digest!=='string'||!/^[a-f0-9]{64}$/.test(v.digest)||!imageDimensions(v)||!integer(v.size)||(v.size as number)<=0||(v.size as number)>5*1024*1024)throw new Error('Invalid image identity or metadata');
  return v as unknown as ImageAttachment;
 }
 

@@ -622,7 +622,7 @@ impl App {
             match roots {
                 Ok(roots) => {
                     for root in roots {
-                        if store.request_cancel(&root).is_err() {
+                        if store.request_receipt_cancel(&root).is_err() {
                             self.mark_broken();
                         }
                     }
@@ -631,14 +631,8 @@ impl App {
                     self.mark_broken();
                 }
             }
-            if let Ok(tasks) = store.tasks() {
-                for task in tasks {
-                    for attempt in &task.attempts {
-                        if store.cancel_tasks(task.authority_root(attempt)).is_err() {
-                            self.mark_broken();
-                        }
-                    }
-                }
+            if store.cancel_tasks_for_shutdown().is_err() {
+                self.mark_broken();
             }
         }
         for c in self.active.lock().unwrap().values() {
@@ -1123,6 +1117,7 @@ pub(crate) fn project_workspace(app: &App) -> Result<serde_json::Value, Response
             .collect()
     })()
     .map_err(|_| storage("Decision revisions unavailable".into()))?;
+    let mut lead_images = store.lead_image_projection(None).map_err(storage)?;
     drop(boundary_by_session);
     drop(availability_by_runner);
     trace.release();
@@ -1133,6 +1128,9 @@ pub(crate) fn project_workspace(app: &App) -> Result<serde_json::Value, Response
     let mut receipts = receipt_rows.into_iter()
         .map(|(body, _)| decode(&body))
         .collect::<Result<Vec<_>, _>>()?;
+    for receipt in &mut receipts {
+        receipt.lead_images = lead_images.remove(&receipt.id).unwrap_or_default();
+    }
     crate::observations::project(&mut receipts, &mut tasks, &sessions);
     let snapshot = Workspace {
         tasks,
@@ -1156,6 +1154,9 @@ pub(crate) fn project_workspace(app: &App) -> Result<serde_json::Value, Response
         .zip(value["receipts"].as_array_mut().unwrap())
     {
         crate::execution_view::project_receipt(receipt, value);
+        if receipt.lead_images.is_empty() {
+            value["leadImages"] = json!([]);
+        }
         if let Some(notifications) = decision_notifications.get(receipt.id.as_str()) {
             for (at, seq) in notifications.iter().enumerate() {
                 if let Some(seq) = seq {
@@ -1261,38 +1262,13 @@ async fn upload_image(
             "Persistence unavailable",
         );
     }
-    static DECODERS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
-    let permit = match DECODERS
-        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(1)))
-        .clone()
-        .acquire_owned()
-        .await
-    {
-        Ok(p) => p,
-        Err(_) => {
-            return problem(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "image_rejected",
-                "Image decoder unavailable",
-            );
-        }
-    };
-    // The decoder has a strict allocation ceiling and only one runs at a time.
-    let result = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        let metadata = crate::images::validate(&bytes);
-        (metadata, bytes)
-    })
-    .await;
-    let (metadata, bytes) = match result {
-        Ok((Ok(a), b)) => (a, b),
-        _ => {
-            return problem(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "image_rejected",
-                "Malformed, unsupported or oversized image (PNG/JPEG/WebP, 5 MiB, 16384px/40MP maximum)",
-            );
-        }
+    let (metadata, bytes) = match crate::images::decode_image(move || Ok(bytes)).await {
+        Ok(decoded) => decoded,
+        Err(_) => return problem(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "image_rejected",
+            "Malformed, unsupported or oversized image (PNG/JPEG/WebP, 5 MiB, 16384px/40MP maximum)",
+        ),
     };
     if let Some(r) = crate::web_identity::effect_denied() { return r; }
     let store = app.store.lock().unwrap();
@@ -1448,7 +1424,7 @@ async fn submit(
             return (StatusCode::CONFLICT,Json(json!({"api":API,"code":"command_not_accepted","id":command.id,"session":command.session,"message":e}))).into_response();
         }
     }
-    let receipt = match crate::session_decisions::admit(&mut store, &command, &target) {
+    let mut receipt = match crate::session_decisions::admit(&mut store, &command, &target) {
         Ok(r) => r,
         Err(e) => {
             app.release_auth_if_settled(&active, &store);
@@ -1462,6 +1438,12 @@ async fn submit(
             return problem(StatusCode::CONFLICT, "command_rejected", e.message);
         }
     };
+    if existing {
+        match store.lead_image_projection(Some(&receipt.id)) {
+            Ok(mut shares) => receipt.lead_images = shares.remove(&receipt.id).unwrap_or_default(),
+            Err(e) => return problem(StatusCode::SERVICE_UNAVAILABLE, "storage", e),
+        }
+    }
     let commit_ms = received.elapsed().as_secs_f64() * 1000.0;
     if !existing {
         crate::latency::remember_submit(&command.id, trace.waits().clone());
@@ -1483,17 +1465,14 @@ async fn submit(
     // Let the browser receive the committed receipt independently of the
     // scheduler and optional automatic index maintenance.
     let needs_pump = !existing || receipt.phase == deck2_shared::Phase::Queued;
-    let mut response = if receipt
-        .decisions
-        .iter()
-        .any(crate::execution_view::agy_approval)
-    {
-        let mut value = json!(&receipt);
+    let mut value = json!(&receipt);
+    if receipt.decisions.iter().any(crate::execution_view::agy_approval) {
         crate::execution_view::project_receipt(&receipt, &mut value);
-        Json(value).into_response()
-    } else {
-        Json(receipt).into_response()
-    };
+    }
+    if receipt.lead_images.is_empty() {
+        value["leadImages"] = json!([]);
+    }
+    let mut response = Json(value).into_response();
     let response_ms = received.elapsed().as_secs_f64() * 1000.0;
     let timing = if existing {
         format!("deck_receipt;dur={response_ms:.2}")

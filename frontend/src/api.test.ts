@@ -10,6 +10,15 @@ test('incompatible and malformed data block the projection',()=>{
  for(const value of [{...r,native_pid:'123'},{...r,accepted_ms:Infinity},{...r,thread:[]},{...r,delivery:null}])expect(()=>receipt(value)).toThrow();
 });
 
+test('Lead image references default to empty and reject malformed projections',()=>{
+ const image={imageId:'b74d52a0-9914-422c-84ed-21de0493625e',caption:'Settings preview',mime:'image/png',width:800,height:600};
+ expect(receipt(r).leadImages).toEqual([]);
+ expect(receipt({...r,leadImages:[image]}).leadImages).toEqual([image]);
+ for(const leadImages of [[image,image],[{...image,imageId:'https://example.invalid/screenshot'}],[{...image,width:0}],[{...image,caption:{html:'unsafe'}}]]) {
+  expect(()=>receipt({...r,leadImages})).toThrow();
+ }
+});
+
 test('malformed authority projections cannot enable decision controls',()=>{
  for(const change of [{mode:'unrestricted'},{decisions:{}},{decisions:[{}]}])expect(()=>receipt({...r,...change})).toThrow();
  expect(()=>workspace({...w,trusted:'true'})).toThrow();

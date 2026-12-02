@@ -109,6 +109,8 @@ pub struct Receipt {
     pub continuation: Option<OutcomeContinuation>,
     #[serde(default)]
     pub attachments: Vec<ImageAttachment>,
+    #[serde(default, rename = "leadImages", skip_serializing_if = "Vec::is_empty")]
+    pub lead_images: Vec<LeadImage>,
     #[serde(default)]
     pub configuration: Option<AdmissionSnapshot>,
     #[serde(default)]
@@ -657,6 +659,18 @@ pub struct ImageAttachment {
     pub digest: String,
     pub mime: String,
     pub size: u64,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Public reference to a screenshot shared by the Lead in a reply.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LeadImage {
+    pub image_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+    pub mime: String,
     pub width: u32,
     pub height: u32,
 }

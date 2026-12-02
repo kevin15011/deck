@@ -216,7 +216,7 @@ impl Bridge {
 pub(crate) fn coordination_tool(member: bool, name: &str) -> bool {
     matches!(name, "deck_session_history" | "deck_task_result" | "deck_approve")
         || !member && matches!(name, "deck_delegate" | "deck_task_list"
-            | "deck_task_wait" | "deck_task_cancel" | "deck_task_integrate" | "deck_task_guide")
+            | "deck_share_image" | "deck_task_wait" | "deck_task_cancel" | "deck_task_integrate" | "deck_task_guide")
 }
 pub(crate) fn tools(member: bool) -> Value {
     let mut tools = json!([
@@ -228,6 +228,7 @@ pub(crate) fn tools(member: bool) -> Value {
         tools.as_array_mut().unwrap().extend([
   json!({"name":"deck_delegate","description":"Assign substantive investigation, design, implementation, or independent review to a configured Deck specialist. For new tasks, supply agent and task. Continue with continueTaskId and recorded owner. Use commandId only for dependency replans.","inputSchema":{"type":"object","properties":{"agent":{"type":"string"},"task":{"type":"string"},"continueTaskId":{"type":"string"},"continuity":{"enum":["auto","fresh","native"],"description":"Defaults to automatic continuity. Use fresh to start a new transcript."},"continuityJustification":{"type":"string","maxLength":512,"description":"Required for an explicit native override, which is subject to launch-time policy."},"acceptance":{"type":"object"}},"required":["agent","task"],"dependentRequired":{"replan":["commandId","continueTaskId"],"commandId":["replan"]}}}),
   json!({"name":"deck_task_guide","description":"Send in-scope Lead guidance to the exact live Codex or Claude member turn. Use deck_task_list for its identities; the attempt must show guidance_open. Accepted means the member's native session acknowledged that input; guidance never changes the member's authority. Retry an interrupted call only with the same commandId and arguments. An unknown delivery never authorizes replay.","inputSchema":{"type":"object","additionalProperties":false,"required":["taskId","attemptId","threadId","expectedTurnId","commandId","text"],"properties":{"taskId":{"type":"string"},"attemptId":{"type":"string"},"threadId":{"type":"string"},"expectedTurnId":{"type":"string"},"commandId":{"type":"string","format":"uuid"},"text":{"type":"string","minLength":1,"maxLength":16384}}}}),
+  json!({"name":"deck_share_image","description":"Share a project-relative PNG, JPEG or WebP screenshot in the current Lead reply. Use a unique requestId, and reuse it with the same arguments when retrying.","inputSchema":{"type":"object","additionalProperties":false,"required":["path","requestId"],"properties":{"path":{"type":"string","minLength":1,"maxLength":4096},"caption":{"type":"string","maxLength":4096},"requestId":{"type":"string","minLength":1,"maxLength":128}}},"annotations":{"destructiveHint":false,"openWorldHint":false}}),
   json!({"name":"deck_task_cancel","description":"Cancel a delegated task.","inputSchema":{"type":"object","properties":{"taskId":{"type":"string"}},"required":["taskId"]}}),
   json!({"name":"deck_task_integrate","description":"Record Lead review of an exact retrieved terminal report. Adoption is not independent verification.","inputSchema":{"type":"object","properties":{"taskId":{"type":"string"},"attempt":{"type":"integer","minimum":1},"commandId":{"type":"string"},"state":{"enum":["integrated","blocked","discarded"]},"note":{"type":"string"},"evidenceSeqs":{"type":"array","items":{"type":"integer"}}},"required":["taskId","attempt","commandId","state","note","evidenceSeqs"]}})
  ]);
@@ -369,6 +370,78 @@ fn live(s: &Scope, store: &crate::Store) -> bool {
 
 }
 
+fn image_share_authority(
+    s: &Scope,
+    app: &App,
+    store: &crate::Store,
+) -> Result<deck2_shared::Receipt, String> {
+    if s.member_task.is_some()
+        || !app.persistence_available()
+        || app
+            .shutdown_requested
+            .load(std::sync::atomic::Ordering::SeqCst)
+        || !live(s, store)
+    {
+        return Err("Lead image sharing authority revoked".into());
+    }
+    let receipt = store
+        .get(&s.root)?
+        .filter(|r| r.mode == Mode::SessionV1)
+        .ok_or("Lead receipt unavailable")?;
+    let binding = store.session_project(&s.session)?;
+    if receipt.configuration.as_ref().map(|config| &config.project) != Some(&binding) {
+        return Err("Lead project binding changed".into());
+    }
+    Ok(receipt)
+}
+
+async fn share_image(s: &Scope, app: &App, args: &Value) -> Result<Value, String> {
+    let request = crate::images::ShareImage::parse(args)?;
+    let fingerprint = request.fingerprint();
+    let project = {
+        let store = app.store.lock().map_err(|_| "State lock failed")?;
+        let receipt = image_share_authority(s, app, &store)?;
+        if let Some(id) =
+            store.existing_lead_image(&receipt.id, &request.request_id, &fingerprint)?
+        {
+            return Ok(json!({"imageId": id}));
+        }
+        receipt
+            .configuration
+            .ok_or("Lead admission missing")?
+            .project
+    };
+    let path = request.source_path().to_owned();
+    let decoded =
+        crate::images::decode_image(move || crate::images::read_project_image(&project, &path))
+            .await;
+    let id = commit_shared_image(s, app, &request, &fingerprint, decoded)?;
+    Ok(json!({"imageId": id}))
+}
+
+fn commit_shared_image(
+    s: &Scope,
+    app: &App,
+    request: &crate::images::ShareImage,
+    fingerprint: &str,
+    decoded: Result<(deck2_shared::ImageAttachment, Vec<u8>), String>,
+) -> Result<String, String> {
+    // Shutdown uses the admission lock, cancellation and grant revocation use
+    // the Store, and bridge retirement uses the credential lock. Hold all
+    // three through publication so none can pass the final check mid-commit.
+    let _admission = app.active.lock().map_err(|_| "Admission lock failed")?;
+    let store = app.store.lock().map_err(|_| "State lock failed")?;
+    let receipt = image_share_authority(s, app, &store)?;
+    let credentials = app
+        .session_credentials
+        .lock()
+        .map_err(|_| "Session credential lock failed")?;
+    if credentials.get(&s.key()) != Some(&s.token) {
+        return Err("Lead image sharing authority revoked".into());
+    }
+    store.publish_lead_image(&receipt, request, fingerprint, decoded)
+}
+
 async fn inspect_git(s: &Arc<Scope>, app: &App, args: &Value) -> Result<Value, String> {
     if !args.as_object().is_some_and(|v| v.is_empty()) {
         return Err("Git inspection takes no arguments and uses the assigned worktree".into());
@@ -503,6 +576,8 @@ async fn handle(
                 let args = &v["params"]["arguments"];
                 let result = if name == "deck_task_wait" {
                     wait(&s, &app, args).await
+                } else if name == "deck_share_image" {
+                    share_image(&s, &app, args).await
                 } else if name == "deck_git_inspect" {
                     inspect_git(&s, &app, args).await
                 } else if name == "deck_task_guide" {
@@ -1200,6 +1275,7 @@ pub(crate) mod tests {
         let member = tools(true);
         for name in [
             "deck_task_wait",
+            "deck_share_image",
             "deck_decision_open",
             "deck_decision_list",
             "deck_decision_revise",
@@ -1260,7 +1336,11 @@ pub(crate) mod tests {
 
     pub(crate) async fn fixture() -> (tempfile::TempDir, App, Bridge) {
         let d=tempfile::tempdir().unwrap();
-        let mut store = Store::open_memory(d.path().to_str().unwrap()).unwrap();
+        let store = Store::open_memory(d.path().to_str().unwrap()).unwrap();
+        fixture_with_store(d, store).await
+    }
+
+    async fn fixture_with_store(d: tempfile::TempDir, mut store: Store) -> (tempfile::TempDir, App, Bridge) {
         store.register_codex("a".repeat(64)).unwrap();
         let c=serde_json::from_value(json!({"api":deck2_shared::API,"id":"coordination-session","title":"Session","members":{"lead":{"runnerId":"codex","modelId":"gpt-6.1-sol"},"apply-deep":{"runnerId":"codex","modelId":"gpt-6.1-sol"}}})).unwrap();
         store.create_session(&c).unwrap();
@@ -1271,13 +1351,14 @@ pub(crate) mod tests {
         r.turn = Some("turn".into());
         r.dispatch_ms = Some(crate::now());
         store.save(&mut r).unwrap();
-        let app = App::new(
+        let app = App::with_browser_cookie(
             store,
             "127.0.0.1:32123".into(),
             "/missing".into(),
             None,
             "admin".into(),
             "recover".into(),
+            FIXTURE_COOKIE.into(),
         );
         let b = Bridge::start(&app, "coordination-root").await.unwrap();
         (d, app, b)
@@ -1285,6 +1366,420 @@ pub(crate) mod tests {
     async fn call(config: Value, name: &str, args: Value) -> Value {
         reqwest::Client::new().post(config["url"].as_str().unwrap()).header("authorization",config["http_headers"]["Authorization"].as_str().unwrap()).json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}})).send().await.unwrap().json().await.unwrap()
     }
+    const FIXTURE_COOKIE: &str = "share-image-fixture-browser";
+    const SHARE_TOOL: &str = "deck_share_image";
+
+    fn screenshot() -> Vec<u8> {
+        use image::ImageEncoder;
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&[61, 161, 104], 1, 1, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        png
+    }
+
+    fn share_result(body: &Value) -> Value {
+        assert_eq!(body["result"]["isError"], false, "{body}");
+        serde_json::from_str(body["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+
+    fn share_error(body: &Value) -> &str {
+        assert_eq!(body["result"]["isError"], true, "{body}");
+        body["result"]["content"][0]["text"].as_str().unwrap()
+    }
+
+    #[tokio::test]
+    async fn lead_image_shares_project_retry_and_retention() {
+        use axum::{body::Body, http::Request};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        let store = Store::open(&db, dir.path().to_str().unwrap()).unwrap();
+        let (dir, app, lead) = fixture_with_store(dir, store).await;
+        let root = "coordination-root";
+        let session = "coordination-session";
+        let source = dir.path().join("shot.png");
+        let png = screenshot();
+        std::fs::write(&source, &png).unwrap();
+        let args = json!({"path":"./shot.png","requestId":"shot-1","caption":"Settings <preview>"});
+        assert!(lead.coordination_permitted(SHARE_TOOL, &args));
+        {
+            let store = app.store.lock().unwrap();
+            store
+                .conn
+                .execute_batch(
+                    "CREATE TRIGGER reject_share BEFORE INSERT ON lead_image_shares
+                 BEGIN SELECT RAISE(ABORT,'test fault'); END;",
+                )
+                .unwrap();
+        }
+        let failed = call(lead.config.clone(), SHARE_TOOL, args.clone()).await;
+        assert!(share_error(&failed).contains("Cannot record Lead image share"));
+        {
+            let store = app.store.lock().unwrap();
+            assert_eq!(
+                store
+                    .conn
+                    .query_row("SELECT COUNT(*) FROM images", [], |r| r.get::<_, u32>(0))
+                    .unwrap(),
+                0
+            );
+            store
+                .conn
+                .execute_batch("DROP TRIGGER reject_share")
+                .unwrap();
+        }
+        let router = crate::server::router(app.clone());
+        let get = |path: &str| {
+            Request::builder()
+                .uri(path)
+                .header("host", &app.host)
+                .header("cookie", format!("deck2_32123={FIXTURE_COOKIE}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let bootstrap = router
+            .clone()
+            .oneshot(get("/api/workspace?transport=events"))
+            .await
+            .unwrap();
+        let cursor = bootstrap.headers()["x-deck-workspace-cursor"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let before: Value =
+            serde_json::from_slice(&bootstrap.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(before["receipts"][0]["leadImages"], json!([]));
+        let path = format!("/api/workspace/events?after={cursor}");
+        let mut updates = router
+            .clone()
+            .oneshot(get(&path))
+            .await
+            .unwrap()
+            .into_body();
+        assert_eq!(
+            updates.frame().await.unwrap().unwrap().into_data().unwrap(),
+            ": ready\n\n"
+        );
+
+        // Concurrent identical calls publish one image, using exact argument
+        // identity even after the project file is removed.
+        let (first, concurrent) = tokio::join!(
+            call(lead.config.clone(), SHARE_TOOL, args.clone()),
+            call(lead.config.clone(), SHARE_TOOL, args.clone()),
+        );
+        let result = share_result(&first);
+        assert_eq!(share_result(&concurrent), result);
+        let id = result["imageId"].as_str().unwrap();
+        std::fs::remove_file(source).unwrap();
+        assert_eq!(
+            share_result(&call(lead.config.clone(), SHARE_TOOL, args.clone()).await),
+            result
+        );
+        let mut changed = args.clone();
+        changed["caption"] = json!("Different caption");
+        let conflict = call(lead.config.clone(), SHARE_TOOL, changed).await;
+        assert!(share_error(&conflict).contains("conflicts"));
+
+        let expected = json!([{
+            "imageId": id, "caption": "Settings <preview>", "mime": "image/png", "width": 1, "height": 1
+        }]);
+        let update = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let frame = updates.frame().await.unwrap().unwrap().into_data().unwrap();
+                if !frame.starts_with(b"event: heartbeat") {
+                    break frame;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let payload: Value = serde_json::from_str(
+            std::str::from_utf8(&update)
+                .unwrap()
+                .lines()
+                .find_map(|line| line.strip_prefix("data: "))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            payload["collections"]["receipts"]["changed"][0]["leadImages"],
+            expected
+        );
+        let response = router
+            .oneshot(get(&format!("/api/sessions/{session}/images/{id}")))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["content-type"], "image/png");
+        assert_eq!(
+            response
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .as_ref(),
+            png.as_slice()
+        );
+
+        let projected = crate::server::project_workspace(&app).unwrap();
+        assert_eq!(projected["receipts"][0]["leadImages"], expected);
+        assert_eq!(projected["receipts"][0]["attachments"], json!([]));
+
+        let mut store = app.store.lock().unwrap();
+        assert_eq!(store.image(session, id).unwrap().1, png);
+        assert!(store.image(&store.session, id).is_err());
+        assert!(store.remove_image(session, id).is_err());
+        assert!(store.command_images(session, &[id.into()]).is_err());
+        assert!(
+            store
+                .conn
+                .execute("DELETE FROM images WHERE id=?1", [id])
+                .is_err()
+        );
+        let mut receipt = store.get(root).unwrap().unwrap();
+        assert!(receipt.lead_images.is_empty());
+        receipt.text = "Subsequent native output".into();
+        receipt.phase = Phase::Completed;
+        store.save(&mut receipt).unwrap();
+        assert_eq!(
+            store.lead_image_projection(Some(root)).unwrap()[root][0].image_id,
+            id
+        );
+        crate::images::inspect(&store.conn).unwrap();
+        let reopened = Store::open(&db, dir.path().to_str().unwrap()).unwrap();
+        assert_eq!(reopened.schema_identity().unwrap(), (18, 1));
+        assert_eq!(
+            reopened.lead_image_projection(Some(root)).unwrap()[root][0].image_id,
+            id
+        );
+        drop(reopened);
+        store
+            .conn
+            .execute(
+                "UPDATE lead_image_shares SET attempt='wrong' WHERE image_id=?1",
+                [id],
+            )
+            .unwrap();
+        assert!(crate::images::inspect(&store.conn).is_err());
+        store
+            .conn
+            .execute(
+                "UPDATE lead_image_shares SET attempt=?1 WHERE image_id=?2",
+                rusqlite::params![receipt.attempt, id],
+            )
+            .unwrap();
+
+        store.remove_session(session).unwrap();
+        for table in ["lead_image_shares", "images"] {
+            let count: u32 = store
+                .conn
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM {table} WHERE session=?1"),
+                    [session],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn lead_image_shares_deny_members_and_recheck_revocation_at_commit() {
+        let (dir, app, lead) = fixture().await;
+        std::fs::write(dir.path().join("shot.png"), screenshot()).unwrap();
+        let args = json!({"path":"shot.png","requestId":"shot-1"});
+        let (task, attempt) = {
+            let mut store = app.store.lock().unwrap();
+            let task = crate::session_tasks::tool(
+                &mut store,
+                "coordination-root",
+                "deck_delegate",
+                &json!({"agent":"apply-deep","task":"Inspect fixture"}),
+                "share-image-member",
+            )
+            .unwrap()["taskId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let attempt = store.task(&task).unwrap().attempts[0].id.clone();
+            (task, attempt)
+        };
+        let member = Bridge::start_member(&app, &task, &attempt).await.unwrap();
+        assert!(
+            !member
+                .inventory()
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["name"] == SHARE_TOOL)
+        );
+        assert!(!member.coordination_permitted(SHARE_TOOL, &args));
+        let response = call(member.config.clone(), SHARE_TOOL, args.clone()).await;
+        assert_eq!(
+            response["error"]["message"],
+            "Unknown or unadvertised session tool"
+        );
+
+        let request = crate::images::ShareImage::parse(&args).unwrap();
+        let png = screenshot();
+        let metadata = crate::images::validate(&png).unwrap();
+        app.store
+            .lock()
+            .unwrap()
+            .revoke_session_grants("coordination-session")
+            .unwrap();
+        // File decoding succeeded before revocation. Publication still has to
+        // pass the live authority check while holding the Store through commit.
+        assert!(
+            commit_shared_image(
+                &lead.scope,
+                &app,
+                &request,
+                &request.fingerprint(),
+                Ok((metadata, png))
+            )
+            .is_err()
+        );
+        let response = call(lead.config.clone(), SHARE_TOOL, args).await;
+        assert_eq!(response["error"], "Attempt authority revoked");
+        let store = app.store.lock().unwrap();
+        assert!(store.lead_image_projection(None).unwrap().is_empty());
+        assert_eq!(
+            store
+                .conn
+                .query_row("SELECT COUNT(*) FROM images", [], |r| r.get::<_, u32>(0))
+                .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn lead_image_shares_confine_paths_and_enforce_image_limits() {
+        let (dir, app, lead) = fixture().await;
+        let outside = tempfile::tempdir().unwrap();
+        let external = outside.path().join("shot.png");
+        let png = screenshot();
+        std::fs::write(&external, &png).unwrap();
+        std::fs::write(dir.path().join("not-an-image"), b"text").unwrap();
+        std::fs::create_dir(dir.path().join("directory")).unwrap();
+        std::os::unix::fs::symlink(&external, dir.path().join("link.png")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("linked-directory")).unwrap();
+        std::fs::File::create(dir.path().join("oversize.png"))
+            .unwrap()
+            .set_len(crate::images::MAX_IMAGE as u64 + 1)
+            .unwrap();
+        let wide = dir.path().join("too-wide.png");
+        let mut encoded = Vec::new();
+        use image::ImageEncoder;
+        image::codecs::png::PngEncoder::new(&mut encoded)
+            .write_image(&vec![0; 16_385], 16_385, 1, image::ExtendedColorType::L8)
+            .unwrap();
+        std::fs::write(wide, encoded).unwrap();
+        // PNG header declares 8000 × 5001. Its compressed data only encodes one
+        // pixel, so a dimension error must precede an attempt to decode the body.
+        use base64::Engine;
+        let too_many_pixels = base64::engine::general_purpose::STANDARD.decode(
+            "iVBORw0KGgoAAAANSUhEUgAAH0AAABOJCAIAAAB41B+rAAAADElEQVR4nGOwXZgBAAJlAUcFrSSjAAAAAElFTkSuQmCC",
+        ).unwrap();
+        std::fs::write(dir.path().join("too-many-pixels.png"), too_many_pixels).unwrap();
+        let over_pixels = call(
+            lead.config.clone(),
+            SHARE_TOOL,
+            json!({"path":"too-many-pixels.png","requestId":"over-pixels"}),
+        )
+        .await;
+        assert!(share_error(&over_pixels).contains("40 megapixels"));
+        for (index, path) in [
+            external.to_str().unwrap(),
+            "../shot.png",
+            "directory/../shot.png",
+            "link.png",
+            "linked-directory/shot.png",
+            "directory",
+            "not-an-image",
+            "oversize.png",
+            "too-wide.png",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let rejected = call(
+                lead.config.clone(),
+                SHARE_TOOL,
+                json!({"path":path,"requestId":format!("invalid-{index}")}),
+            )
+            .await;
+            assert!(!share_error(&rejected).is_empty(), "{path}");
+        }
+        assert!(
+            app.store
+                .lock()
+                .unwrap()
+                .lead_image_projection(None)
+                .unwrap()
+                .is_empty()
+        );
+
+        let file = dir.path().join("shot.png");
+        let mut padded = png.clone();
+        padded.resize(crate::images::MAX_IMAGE, 0);
+        std::fs::write(&file, &padded).unwrap();
+        for index in 0..4 {
+            let result = call(
+                lead.config.clone(),
+                SHARE_TOOL,
+                json!({"path":"shot.png","requestId":format!("large-{index}")}),
+            )
+            .await;
+            share_result(&result);
+        }
+        std::fs::write(&file, &png).unwrap();
+        let over_bytes = call(
+            lead.config.clone(),
+            SHARE_TOOL,
+            json!({"path":"shot.png","requestId":"over-bytes"}),
+        )
+        .await;
+        assert!(share_error(&over_bytes).contains("20 MiB"));
+
+        // A separate turn has its own 8-image budget.
+        let second = {
+            let mut store = app.store.lock().unwrap();
+            let mut prior = store.get("coordination-root").unwrap().unwrap();
+            prior.phase = Phase::Completed;
+            store.save(&mut prior).unwrap();
+            let input = serde_json::from_value(json!({"api":deck2_shared::API,"id":"next-image-turn","session":"coordination-session","mode":"session_v1","prompt":"Share screenshots"})).unwrap();
+            store.admit(&input).unwrap()
+        };
+        let bridge = Bridge::start(&app, &second.id).await.unwrap();
+        for index in 0..8 {
+            let result = call(
+                bridge.config.clone(),
+                SHARE_TOOL,
+                json!({"path":"shot.png","requestId":format!("small-{index}")}),
+            )
+            .await;
+            share_result(&result);
+        }
+        let over_count = call(
+            bridge.config.clone(),
+            SHARE_TOOL,
+            json!({"path":"shot.png","requestId":"over-count"}),
+        )
+        .await;
+        assert!(share_error(&over_count).contains("8 images"));
+        let store = app.store.lock().unwrap();
+        assert_eq!(
+            store.lead_image_projection(None).unwrap()[&second.id].len(),
+            8
+        );
+        crate::images::inspect(&store.conn).unwrap();
+    }
+
     // Protects live host identity, configured membership and exact policy scope.
     // Oracle: intrinsic coordination has no grant prerequisite; revoked/foreign
     // authority and member delegation cannot qualify; protected relays still wait.

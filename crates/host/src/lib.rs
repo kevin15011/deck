@@ -640,6 +640,7 @@ impl Store {
                 [STATE_SCHEMA.to_string()],
             ).map_err(|_| "Cannot publish state compatibility version")?;
         }
+        store.init_lead_image_shares()?;
         Self::inspect(&store.conn, project)?;
         store.conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS receipts_pending ON receipts(id)
@@ -1085,6 +1086,7 @@ impl Store {
             steering: Vec::new(),
             continuation: None,
             attachments,
+            lead_images: Vec::new(),
             configuration: Some(snapshot),
             session: session.into(),
             fresh,

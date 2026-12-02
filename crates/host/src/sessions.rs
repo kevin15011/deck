@@ -431,6 +431,7 @@ impl Store {
         }
         for table in [
             "image_cancellations",
+            "lead_image_shares",
             "images",
             "session_selections",
             "session_epochs",
