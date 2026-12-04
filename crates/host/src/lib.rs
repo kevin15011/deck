@@ -147,6 +147,10 @@ fn storage_error(message: String) -> AdmissionError {
         message,
     }
 }
+const INVALID_STATE: &str =
+    "Unsupported or corrupt state; preserve it and use the Deck version that last opened it";
+type NormalAttempts = std::collections::HashMap<String, (String, String)>;
+
 pub struct Store {
     conn: Connection,
     pub session: String,
@@ -200,285 +204,361 @@ impl Store {
         )
     }
     fn inspect(conn: &Connection, _project: &str) -> Result<(), String> {
-        let invalid =
-            "Unsupported or corrupt state; preserve it and use the Deck version that last opened it";
+        let (base, schema) = Self::inspect_schema(conn)?;
+        let default_session = Self::inspect_meta(conn, "session")?;
+        let project = Self::inspect_meta(conn, "project")?;
+        let unbound_workspace = project.is_empty() && default_session.is_empty();
+        if default_session.is_empty() && !unbound_workspace {
+            return Err(INVALID_STATE.into());
+        }
+
+        // Keep legacy checks bounded to the schema versions that defined them.
+        if matches!(base, 15..=18) {
+            crate::projects::inspect(conn)?;
+        }
+        let mut normal_attempts = NormalAttempts::new();
+        if matches!(base, 3..=18) {
+            let ids =
+                Self::inspect_sessions(conn, base, &schema, &default_session, unbound_workspace)?;
+            Self::inspect_receipt_ownership(conn, base, &ids, &mut normal_attempts)?;
+        }
+        if matches!(base, 4..=18) {
+            Self::inspect_tasks(conn, &normal_attempts)?;
+            Self::inspect_task_calls(conn)?;
+        }
+        Self::inspect_components(conn, &project, base)?;
+        Self::inspect_receipt_rows(conn, base)?;
+        if base == STATE_SCHEMA {
+            crate::native_identity::inspect(conn)?;
+        }
+        conn.prepare("SELECT id, code, status, at_ms FROM diagnostics")
+            .map_err(|_| INVALID_STATE)?;
+        Ok(())
+    }
+
+    fn inspect_meta(conn: &Connection, key: &str) -> Result<String, String> {
+        conn.query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0))
+            .optional()
+            .map_err(|_| INVALID_STATE.to_string())?
+            .ok_or_else(|| INVALID_STATE.to_string())
+    }
+
+    fn inspect_schema(conn: &Connection) -> Result<(u32, String), String> {
         // Validate SQLite header/schema in O(1) via metadata reads rather than
         // scanning every B-tree page with `PRAGMA quick_check`, which blocks
         // startup for tens of seconds on multi-GB historical databases.
-        let meta = |key: &str| -> Result<String, String> {
-            conn.query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0))
-                .optional()
-                .map_err(|_| invalid.to_string())?
-                .ok_or_else(|| invalid.to_string())
-        };
-        let schema = meta("schema")?;
-        let base = schema.parse::<u32>().ok().filter(|v| {
-            (1..=STATE_SCHEMA).contains(v) && v.to_string() == schema
-        }).ok_or(invalid)?;
+        let schema = Self::inspect_meta(conn, "schema")?;
+        let base = schema
+            .parse::<u32>()
+            .ok()
+            .filter(|v| (1..=STATE_SCHEMA).contains(v) && v.to_string() == schema)
+            .ok_or(INVALID_STATE)?;
         if Self::schema_revision(conn)? != 0 && base != STATE_SCHEMA {
-            return Err(invalid.into());
+            return Err(INVALID_STATE.into());
         }
-        if schema != "1" && !["true", "false"].contains(&meta("trusted")?.as_str()) {
-            return Err(invalid.into());
-        }
-        let default_session = meta("session")?;
-        let project = meta("project")?;
-        let unbound_workspace = project.is_empty() && default_session.is_empty();
-        if default_session.is_empty() && !unbound_workspace {
-            return Err(invalid.into());
-        }
-        let project = project.as_str();
-        if ["15", "16", "17", "18"].contains(&schema.as_str()) { crate::projects::inspect(conn)?; }
-        let mut normal_attempts = std::collections::HashMap::new();
-        if [
-            "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18",
-        ]
-        .contains(&schema.as_str())
+        if schema != "1"
+            && !["true", "false"].contains(&Self::inspect_meta(conn, "trusted")?.as_str())
         {
-            if meta("host")?.is_empty()
-                || !["true", "false"].contains(&meta("queue_paused")?.as_str())
+            return Err(INVALID_STATE.into());
+        }
+        Ok((base, schema))
+    }
+
+    fn inspect_sessions(
+        conn: &Connection,
+        base: u32,
+        schema: &str,
+        default_session: &str,
+        unbound_workspace: bool,
+    ) -> Result<std::collections::HashSet<String>, String> {
+        if Self::inspect_meta(conn, "host")?.is_empty()
+            || !["true", "false"].contains(&Self::inspect_meta(conn, "queue_paused")?.as_str())
+        {
+            return Err(INVALID_STATE.into());
+        }
+        let mut stmt = conn
+            .prepare("SELECT id,body FROM sessions")
+            .map_err(|_| INVALID_STATE)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|_| INVALID_STATE)?;
+        let mut ids = std::collections::HashSet::new();
+        for row in rows {
+            let (id, body) = row.map_err(|_| INVALID_STATE)?;
+            let session: deck2_shared::Session =
+                serde_json::from_str(&body).map_err(|_| INVALID_STATE)?;
+            crate::native_identity::validate_legacy_session(&session, schema)
+                .map_err(|_| INVALID_STATE)?;
+            if session.id != id
+                || (!matches!(base, 12..=18) && session.contract.is_some())
+                || session
+                    .contract
+                    .as_ref()
+                    .is_some_and(|c| crate::session_contract::validate(c).is_err())
             {
-                return Err(invalid.into());
+                return Err(INVALID_STATE.into());
             }
-            let mut stmt = conn
-                .prepare("SELECT id,body FROM sessions")
-                .map_err(|_| invalid)?;
-            let rows = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-                .map_err(|_| invalid)?;
-            let mut ids = std::collections::HashSet::new();
-            for row in rows {
-                let (id, body) = row.map_err(|_| invalid)?;
-                let session: deck2_shared::Session =
-                    serde_json::from_str(&body).map_err(|_| invalid)?;
-                crate::native_identity::validate_legacy_session(&session, &schema)
-                    .map_err(|_| invalid)?;
-                if session.id != id
-                    || (!["12", "13", "14", "15", "16", "17", "18"].contains(&schema.as_str())
-                        && session.contract.is_some())
-                    || session
-                        .contract
-                        .as_ref()
-                        .is_some_and(|c| crate::session_contract::validate(c).is_err())
+            ids.insert(id);
+        }
+        if !unbound_workspace && !ids.contains(default_session) {
+            return Err(INVALID_STATE.into());
+        }
+        Ok(ids)
+    }
+
+    fn inspect_receipt_ownership(
+        conn: &Connection,
+        base: u32,
+        ids: &std::collections::HashSet<String>,
+        normal_attempts: &mut NormalAttempts,
+    ) -> Result<(), String> {
+        let mut stmt = conn
+            .prepare("SELECT body FROM receipts")
+            .map_err(|_| INVALID_STATE)?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|_| INVALID_STATE)?;
+        for row in rows {
+            let r: Receipt = serde_json::from_str(&row.map_err(|_| INVALID_STATE)?)
+                .map_err(|_| INVALID_STATE)?;
+            if r.mode == deck2_shared::Mode::SessionV1 {
+                if !matches!(base, 12..=18) {
+                    return Err(INVALID_STATE.into());
+                }
+                let c = r
+                    .configuration
+                    .as_ref()
+                    .and_then(|s| s.session_contract.as_ref())
+                    .ok_or(INVALID_STATE)?;
+                if normal_attempts
+                    .insert(r.attempt.clone(), (r.session.clone(), c.lead_task.clone()))
+                    .is_some()
                 {
-                    return Err(invalid.into());
+                    return Err(INVALID_STATE.into());
                 }
-                ids.insert(id);
             }
-            if !unbound_workspace && !ids.contains(&default_session) {
-                return Err(invalid.into());
-            }
-            let mut stmt = conn
-                .prepare("SELECT body FROM receipts")
-                .map_err(|_| invalid)?;
-            let rows = stmt
-                .query_map([], |r| r.get::<_, String>(0))
-                .map_err(|_| invalid)?;
-            for row in rows {
-                let r: Receipt =
-                    serde_json::from_str(&row.map_err(|_| invalid)?).map_err(|_| invalid)?;
-                if r.mode == deck2_shared::Mode::SessionV1 {
-                    if !["12", "13", "14", "15", "16", "17", "18"].contains(&schema.as_str()) {
-                        return Err(invalid.into());
-                    }
-                    let c = r
-                        .configuration
-                        .as_ref()
-                        .and_then(|s| s.session_contract.as_ref())
-                        .ok_or(invalid)?;
-                    if normal_attempts
-                        .insert(r.attempt.clone(), (r.session.clone(), c.lead_task.clone()))
-                        .is_some()
-                    {
-                        return Err(invalid.into());
-                    }
-                }
-                if !ids.contains(&r.session)
-                    || r.decisions
-                        .iter()
-                        .any(|d| d.session != r.session || d.command != r.id)
-                {
-                    return Err(invalid.into());
-                }
+            if !ids.contains(&r.session)
+                || r.decisions
+                    .iter()
+                    .any(|d| d.session != r.session || d.command != r.id)
+            {
+                return Err(INVALID_STATE.into());
             }
         }
-        if ["4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18"]
-            .contains(&schema.as_str())
-        {
-            let mut stmt = conn
-                .prepare("SELECT id,body FROM tasks")
-                .map_err(|_| invalid)?;
-            let rows = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-                .map_err(|_| invalid)?;
-            for row in rows {
-                let (id, body) = row.map_err(|_| invalid)?;
-                let t: deck2_shared::Task = serde_json::from_str(&body).map_err(|_| invalid)?;
-                let root: String = conn
-                    .query_row("SELECT body FROM receipts WHERE id=?1", [&t.root], |r| {
-                        r.get(0)
-                    })
-                    .map_err(|_| invalid)?;
-                let r: Receipt = serde_json::from_str(&root).map_err(|_| invalid)?;
-                if id != t.id
-                    || t.session != r.session
-                    || t.parent_attempt != r.attempt
-                    || if r.mode == deck2_shared::Mode::SessionV1 {
-                        !crate::session_contract::MEMBERS.contains(&t.owner.as_str())
-                            || t.owner == "lead"
+        Ok(())
+    }
+
+    fn inspect_tasks(conn: &Connection, normal_attempts: &NormalAttempts) -> Result<(), String> {
+        let mut stmt = conn
+            .prepare("SELECT id,body FROM tasks")
+            .map_err(|_| INVALID_STATE)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|_| INVALID_STATE)?;
+        for row in rows {
+            let (id, body) = row.map_err(|_| INVALID_STATE)?;
+            let task: deck2_shared::Task =
+                serde_json::from_str(&body).map_err(|_| INVALID_STATE)?;
+            let root_body: String = conn
+                .query_row(
+                    "SELECT body FROM receipts WHERE id=?1",
+                    [&task.root],
+                    |row| row.get(0),
+                )
+                .map_err(|_| INVALID_STATE)?;
+            let root: Receipt = serde_json::from_str(&root_body).map_err(|_| INVALID_STATE)?;
+            if id != task.id
+                || task.session != root.session
+                || task.parent_attempt != root.attempt
+                || if root.mode == deck2_shared::Mode::SessionV1 {
+                    !crate::session_contract::MEMBERS.contains(&task.owner.as_str())
+                        || task.owner == "lead"
+                } else {
+                    task.owner != "investigator"
+                }
+                || !(root.mode == deck2_shared::Mode::Team
+                    || root.mode.ordinary()
+                    || root.mode == deck2_shared::Mode::SessionV1)
+                || (root.mode != deck2_shared::Mode::SessionV1 && task.scope.is_empty())
+                || task.scope.len() > 16
+                || task
+                    .scope
+                    .iter()
+                    .any(|p| crate::tasks::validate_relative(p).is_err())
+                || task.acceptance.trim().is_empty()
+                || task.acceptance.len()
+                    > if root.mode == deck2_shared::Mode::SessionV1 {
+                        8192
                     } else {
-                        t.owner != "investigator"
+                        2048
                     }
-                    || !(r.mode == deck2_shared::Mode::Team
-                        || r.mode.ordinary()
-                        || r.mode == deck2_shared::Mode::SessionV1)
-                    || (r.mode != deck2_shared::Mode::SessionV1 && t.scope.is_empty())
-                    || t.scope.len() > 16
-                    || t.scope
-                        .iter()
-                        .any(|p| crate::tasks::validate_relative(p).is_err())
-                    || t.acceptance.trim().is_empty()
-                    || t.acceptance.len()
-                        > if r.mode == deck2_shared::Mode::SessionV1 {
-                            8192
-                        } else {
-                            2048
-                        }
-                    || t.attempts.is_empty()
-                    || t.attempts
-                        .iter()
-                        .map(|a| &a.id)
-                        .collect::<std::collections::HashSet<_>>()
-                        .len()
-                        != t.attempts.len()
-                    || t.attempts.iter().any(|a| {
-                        (r.mode != deck2_shared::Mode::SessionV1 && a.configuration
+                || task.attempts.is_empty()
+                || task
+                    .attempts
+                    .iter()
+                    .map(|attempt| &attempt.id)
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+                    != task.attempts.len()
+                || task
+                    .attempts
+                    .iter()
+                    .any(|attempt| Self::invalid_task_attempt(attempt, &root, normal_attempts))
+            {
+                return Err(INVALID_STATE.into());
+            }
+        }
+        Ok(())
+    }
+
+    fn invalid_task_attempt(
+        attempt: &deck2_shared::TaskAttempt,
+        root: &Receipt,
+        normal_attempts: &NormalAttempts,
+    ) -> bool {
+        (root.mode != deck2_shared::Mode::SessionV1
+            && attempt
+                .configuration
+                .as_ref()
+                .is_some_and(|selected| Some(selected) != root.configuration.as_ref()))
+            || attempt.report.as_ref().is_some_and(|report| {
+                report.attempt != attempt.id
+                    || report.text.len() > 1024 * 1024
+                    || report.digest != crate::tasks::digest(report.text.as_bytes())
+            })
+            || attempt.treatments.iter().any(|treatment| {
+                Self::invalid_task_treatment(treatment, attempt, root, normal_attempts)
+            })
+    }
+
+    fn invalid_task_treatment(
+        treatment: &deck2_shared::Treatment,
+        attempt: &deck2_shared::TaskAttempt,
+        root: &Receipt,
+        normal_attempts: &NormalAttempts,
+    ) -> bool {
+        (if root.mode == deck2_shared::Mode::SessionV1 {
+            normal_attempts
+                .get(&treatment.lead_attempt)
+                .is_none_or(|(session, lead)| {
+                    session != &root.session
+                        || root
+                            .configuration
                             .as_ref()
-                            .is_some_and(|selected| Some(selected) != r.configuration.as_ref()))
-                            || a.report.as_ref().is_some_and(|v| {
-                                v.attempt != a.id
-                                    || v.text.len() > 1024 * 1024
-                                    || v.digest != crate::tasks::digest(v.text.as_bytes())
-                            })
-                            || a.treatments.iter().any(|treatment| {
-                                (if r.mode == deck2_shared::Mode::SessionV1 {
-                                    normal_attempts.get(&treatment.lead_attempt).is_none_or(
-                                        |(session, lead)| {
-                                            session != &r.session
-                                                || r.configuration
-                                                    .as_ref()
-                                                    .and_then(|s| s.session_contract.as_ref())
-                                                    .is_none_or(|c| &c.lead_task != lead)
-                                        },
-                                    )
-                                } else {
-                                    treatment.lead_attempt != r.attempt
-                                }) || {
-                                    let matches_outcome = match &a.report {
-                                        Some(report) => treatment.report.as_deref() == Some(report.digest.as_str()),
-                                        None => r.mode == deck2_shared::Mode::SessionV1
-                                            && treatment.report.is_none()
-                                            && treatment.disposition == "followup_required"
-                                            && matches!(a.phase, deck2_shared::Phase::Completed | deck2_shared::Phase::Failed | deck2_shared::Phase::Cancelled),
-                                    };
-                                    !matches_outcome || !matches!(
-                                            treatment.disposition.as_str(),
-                                            "adopted" | "rejected" | "followup_required"
-                                        )
-                                }
-                            })
-                    })
-                {
-                    return Err(invalid.into());
-                }
-            }
-            let mut stmt = conn
-                .prepare("SELECT root,call,payload,result FROM task_calls")
-                .map_err(|_| invalid)?;
-            let calls = stmt
-                .query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                    ))
+                            .and_then(|s| s.session_contract.as_ref())
+                            .is_none_or(|c| &c.lead_task != lead)
                 })
-                .map_err(|_| invalid)?;
-            for call in calls {
-                let (root, call, payload, result) = call.map_err(|_| invalid)?;
-                if call.is_empty()
-                    || call.len() > 256
-                    || serde_json::from_str::<(String, crate::tasks::Operation)>(&payload).is_err()
-                    || serde_json::from_str::<serde_json::Value>(&result).is_err()
-                {
-                    return Err(invalid.into());
+        } else {
+            treatment.lead_attempt != root.attempt
+        }) || {
+            let matches_outcome = match &attempt.report {
+                Some(report) => treatment.report.as_deref() == Some(report.digest.as_str()),
+                None => {
+                    root.mode == deck2_shared::Mode::SessionV1
+                        && treatment.report.is_none()
+                        && treatment.disposition == "followup_required"
+                        && matches!(
+                            attempt.phase,
+                            deck2_shared::Phase::Completed
+                                | deck2_shared::Phase::Failed
+                                | deck2_shared::Phase::Cancelled
+                        )
                 }
-                conn.query_row("SELECT id FROM receipts WHERE id=?1", [root], |r| {
-                    r.get::<_, String>(0)
-                })
-                .map_err(|_| invalid)?;
-            }
+            };
+            !matches_outcome
+                || !matches!(
+                    treatment.disposition.as_str(),
+                    "adopted" | "rejected" | "followup_required"
+                )
         }
-        if ["5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18"]
-            .contains(&schema.as_str())
-        {
+    }
+
+    fn inspect_task_calls(conn: &Connection) -> Result<(), String> {
+        let mut stmt = conn
+            .prepare("SELECT root,call,payload,result FROM task_calls")
+            .map_err(|_| INVALID_STATE)?;
+        let calls = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(|_| INVALID_STATE)?;
+        for call in calls {
+            let (root, call, payload, result) = call.map_err(|_| INVALID_STATE)?;
+            if call.is_empty()
+                || call.len() > 256
+                || serde_json::from_str::<(String, crate::tasks::Operation)>(&payload).is_err()
+                || serde_json::from_str::<serde_json::Value>(&result).is_err()
+            {
+                return Err(INVALID_STATE.into());
+            }
+            conn.query_row("SELECT id FROM receipts WHERE id=?1", [root], |r| {
+                r.get::<_, String>(0)
+            })
+            .map_err(|_| INVALID_STATE)?;
+        }
+        Ok(())
+    }
+
+    fn inspect_components(conn: &Connection, project: &str, base: u32) -> Result<(), String> {
+        if matches!(base, 5..=18) {
             crate::configuration::inspect(conn, project)?;
-            crate::rtk::inspect_snapshots(
-                conn,
-                project,
-                ["6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18"]
-                    .contains(&schema.as_str()),
-            )?;
+            crate::rtk::inspect_snapshots(conn, project, matches!(base, 6..=18))?;
         }
-        if ["8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18"].contains(&schema.as_str()) {
+        if matches!(base, 8..=18) {
             crate::runner_management::inspect_state(conn)?;
         }
-        if ["7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18"].contains(&schema.as_str()) {
+        if matches!(base, 7..=18) {
             crate::lifecycle::inspect(conn)?;
         }
-        if ["9", "10", "11", "12", "13", "14", "15", "16", "17", "18"].contains(&schema.as_str()) {
+        if matches!(base, 9..=18) {
             crate::cbm_management::inspect_state(conn, project)?;
         }
-        if ["10", "11", "12", "13", "14", "15", "16", "17", "18"].contains(&schema.as_str()) {
+        if matches!(base, 10..=18) {
             crate::images::inspect(conn)?;
         }
-        if ["11", "12", "13", "14", "15", "16", "17", "18"].contains(&schema.as_str()) {
+        if matches!(base, 11..=18) {
             crate::ordinary::inspect_store(conn)?;
         }
-        if ["12", "13", "14", "15", "16", "17", "18"].contains(&schema.as_str()) {
+        if matches!(base, 12..=18) {
             crate::session_tasks::inspect_events(conn)?;
         }
-        if ["13", "14", "15", "16", "17", "18"].contains(&schema.as_str()) {
+        if matches!(base, 13..=18) {
             crate::session_decisions::inspect(conn)?;
         }
+        Ok(())
+    }
+
+    fn inspect_receipt_rows(conn: &Connection, base: u32) -> Result<(), String> {
         // Validate all persisted receipts and required columns before any write.
         let mut stmt = conn
             .prepare("SELECT id, body FROM receipts")
-            .map_err(|_| invalid)?;
+            .map_err(|_| INVALID_STATE)?;
         let rows = stmt
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-            .map_err(|_| invalid)?;
+            .map_err(|_| INVALID_STATE)?;
         for row in rows {
-            let (id, body) = row.map_err(|_| invalid)?;
-            let receipt: Receipt = serde_json::from_str(&body).map_err(|_| invalid)?;
+            let (id, body) = row.map_err(|_| INVALID_STATE)?;
+            let receipt: Receipt = serde_json::from_str(&body).map_err(|_| INVALID_STATE)?;
             if receipt.id != id
-                || (![
-                    "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18",
-                ]
-                .contains(&schema.as_str())
+                || (!matches!(base, 3..=18)
                     && receipt.decisions.iter().any(|d| {
-                        d.session != meta("session").unwrap_or_default() || d.command != receipt.id
+                        d.session != Self::inspect_meta(conn, "session").unwrap_or_default()
+                            || d.command != receipt.id
                     }))
             {
-                return Err(invalid.into());
+                return Err(INVALID_STATE.into());
             }
         }
-        if base == STATE_SCHEMA { crate::native_identity::inspect(conn)?; }
-        conn.prepare("SELECT id, code, status, at_ms FROM diagnostics")
-            .map_err(|_| invalid)?;
         Ok(())
     }
+
     fn init(conn: Connection, project: &str, new: bool) -> Result<Self, String> {
         if !new {
             Self::inspect(&conn, project)?;

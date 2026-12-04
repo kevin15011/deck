@@ -3,34 +3,31 @@ import {useTerminalInventory} from './terminal/inventory';
 import {RunInTerminal,terminalDraft,type PasteRequest} from './terminal/bridges';
 import {UpdateIndicator,UpdateSettings,useUpdates} from './updates';
 import {useActivity,LiveActivity,ActivityTimeline} from './activity';
-import {SkillsLoaded} from './skills-loaded';
 import {otherSessionAttention,subagentErrorCount,workerCounts} from './sidebar-state';
 import {attachComposerFocus} from './composer-focus';
-import {MessageCopy,MessageTime} from './message-copy';
-import {RunnerMark} from './runner-mark';
 import {ProcessingProgress} from './processing-progress';
 import {Sidebar,SidebarOpener,useSidebarAttention,type Navigation} from './sidebar';
 import {SidebarAttention} from './sidebar-attention';
-import {useDisplayedReplies,LeadReplyText,leadMessageText} from './lead-replies';
-import {partitionLeadSegments} from './lead-segments';
+import {useDisplayedReplies} from './lead-replies';
 import {useSentMessageMotion} from './chat-motion';
 import {usePushNotifications,usePushPresence,NotificationsDialog} from './push-notifications';
 import {useOriginalHistory,OriginalConversation,OriginalMessages} from './history';
 import {SessionLoading} from './session-loading';
 import {ApprovalChip} from './session-approvals';
 import {ComposerAction} from './composer-action';
-import {resendQueuedSteer,useLiveSteering} from './live-steering';
+import {useLiveSteering} from './live-steering';
 import {admitCommand,acknowledgedDraft} from './command-admission';
 import {InputQueue} from './input-queue-view';
 import {cancelQueuedInput} from './input-queue';
 import {SessionMenu} from './session-menu';
 import {DictationControl,type DraftStore} from './dictation/composer';
 import {Subagents} from './subagents';
-import {InlineSubagent} from './inline-subagents';
 import {Inspector} from './inspector';
 import {conversationTimeline,timelineRowCost} from './conversation-timeline';
+import {renderConversationRow} from './conversation-row';
 import {LiveTranscriptWindow} from './transcript-window';
-import {restoreTranscriptPosition} from './transcript-scroll';
+import {useSessionLinks} from './use-session-links';
+import {useConversationScroll} from './use-conversation-scroll';
 import {StatusIndicator} from './status-indicator';
 import {ContextWindowIndicator,contextCompactLimit,contextReading,leadContextReceipt} from './context-window';
 import {useAutoCompact} from './auto-compact';
@@ -42,7 +39,7 @@ import {escapeInput,restoreInput,reconcileRecalls} from './input-recall';
 import {NavigationIcon} from './navigation-icon';
 import {WorkspaceDialog} from './workspace-dialogs';
 import {SessionConfiguration} from './session-configuration';
-import {clearReviewCache,createReviewStore,useReviewStore} from './review-panel/store';
+import {useConversationReview} from './use-conversation-review';
 import './review-panel/review.css';
 import {useImageRemoval,useImages,ImagePicker,ImagePreview,imageURL,type Preview} from './images';
 import {Appearance} from './appearance';
@@ -58,16 +55,14 @@ import React,{useEffect,useLayoutEffect,useRef,useState,useMemo,useCallback} fro
 import {createRoot} from 'react-dom/client';
 import {sidebarPanelId,useSidebarPanel,useSidebarHover} from './drawer-motion';
 import {startWorkspaceFeed} from './workspace-feed';
-import {API,active,phase,receipt,request,setProjectContext,HttpError,commandNotAccepted,load,save,sessionStorageScope,type Workspace,type Receipt,type Mode} from './api';
+import {API,active,receipt,request,setProjectContext,HttpError,commandNotAccepted,load,save,sessionStorageScope,type Workspace,type Receipt,type Mode} from './api';
 import {Tasks} from './tasks';
 import {pendingCommands,forgetCommand,matchesCommand,type PendingCommand} from './command-pending';
 import {beginCommandTiming,markCommandRequest,markCommandHeaders,observeCommandReceipt} from './command-timing';
 import {ChangeView} from './change';
-import {Review} from './review';
-import {isPendingPermission,pendingPermissionRows,PermissionDock} from './permission-dock';
+import {pendingPermissionRows,PermissionDock} from './permission-dock';
 import {SessionDecisions,type DecisionSelection} from './decisions';
 import {DeckBrand} from './deck-logo';
-import {Markdown} from './markdown';
 import {ReceiptDetails,usePanelMotion,useEntrances} from './motion';
 import {useActiveIndicator,useDisclosureMotion} from './view-motion';
 import './font-faces.css';
@@ -331,53 +326,10 @@ function App({authError='',offerRemember=false,pairingFailed=false}:{authError?:
   void feed.refresh().catch(()=>{});
   return()=>{workspaceFeed.current=undefined;feed.close();};
  },[retry]);
- const [jumpToken,setJumpToken]=useState(0),[awayFromLatest,setAwayFromLatest]=useState(false);
- const newestRef=useRef(true),gapRef=useRef(false),syncRef=useRef<()=>void>(undefined);
- const followTranscript=useCallback(()=>{
-  const view=transcript.current;
-  if(following.current&&view?.getClientRects().length)restoreTranscriptPosition(view,view.scrollHeight-view.clientHeight);
- },[]);
- useLayoutEffect(followTranscript,[followTranscript,selected,w,tab,contentMode,settingsOpen,historyReady]);
- useEffect(()=>{
-  const view=transcript.current;
-  if(!view)return;
-  let frame=0;
-  const sync=()=>{cancelAnimationFrame(frame);frame=requestAnimationFrame(()=>{
-   const hidden=!view.getClientRects().length;
-   // Logical latest matters as much as geometry: the bottom of an older window or history gap is not the newest row.
-   setAwayFromLatest(!hidden&&(!newestRef.current||gapRef.current||!following.current&&view.scrollHeight-view.scrollTop-view.clientHeight>48));
-  });};
-  const events=['scroll','wheel','keydown','touchmove','pointerup'] as const;
-  events.forEach(name=>view.addEventListener(name,sync,{passive:true}));
-  const observer=new ResizeObserver(sync);
-  observer.observe(view);
-  if(view.firstElementChild)observer.observe(view.firstElementChild);
-  syncRef.current=sync;sync();
-  return()=>{syncRef.current=undefined;cancelAnimationFrame(frame);events.forEach(name=>view.removeEventListener(name,sync));observer.disconnect();};
- },[selected,tab,contentMode,historyReady]);
- useLayoutEffect(()=>{
- const dock=composerDock.current,column=composerWrap.current,pane=dock?.parentElement,stack=conversationFloat.current,permissions=permissionDock.current;
- if(!dock||!column||!pane||!stack)return;
- const measure=()=>{
-  const height=dock.getBoundingClientRect().height,width=column.getBoundingClientRect().width;
-  if(!height||!width)return;
-  const heightValue=`${height}px`,widthValue=`${width}px`;
-  if(pane.style.getPropertyValue('--composer-column-width')!==widthValue)pane.style.setProperty('--composer-column-width',widthValue);
-  const permissionHeight=permissions?.getBoundingClientRect().height??0;
-  const permissionValue=permissionHeight?permissionHeight+'px':'0px';
-  if(pane.style.getPropertyValue('--permission-dock-height')!==permissionValue)pane.style.setProperty('--permission-dock-height',permissionValue);
-  const floatValue=`${stack.getBoundingClientRect().height}px`;
-  if(pane.style.getPropertyValue('--composer-height')!==heightValue)pane.style.setProperty('--composer-height',heightValue);
-  if(pane.style.getPropertyValue('--conversation-float-height')!==floatValue)pane.style.setProperty('--conversation-float-height',floatValue);
-  followTranscript();
- };
- measure();
- const observer=new ResizeObserver(measure);
- observer.observe(dock);observer.observe(column);observer.observe(stack);if(permissions)observer.observe(permissions);
- return()=>observer.disconnect();
- },[selected,tab,contentMode,settingsOpen,followTranscript]);
-
-
+ const {jumpToken,awayFromLatest,followTranscript,onNewest,onGap,jumpToLatest}=useConversationScroll({
+  transcript,following,composerDock,composerWrap,conversationFloat,permissionDock,
+  selected,w,tab,contentMode,settingsOpen,historyReady,
+ });
  const [narrow,setNarrow]=useState(()=>matchMedia('(max-width:1000px)').matches);
  const sidebarDocked=sidebarPinned&&!narrow;
  useEffect(()=>{if(sidebarDocked)setNav(false);},[sidebarDocked]);
@@ -455,20 +407,9 @@ function App({authError='',offerRemember=false,pairingFailed=false}:{authError?:
  const currentFolder=w?.projects?.find(p=>p.id===selectedProject?.id);
  const previousFolder=!!currentFolder&&!!selectedProject&&currentFolder.identity!==selectedProject.identity;
  const reviewVisible=!settingsOpen&&!original.selection&&tab==='review'&&inspectorOpen;
- const reviewBinding=w&&conversation?JSON.stringify([w.host_id,selectedProject?.id??w.project,selectedProject?.identity??null,selected]):'';
- const reviewScope=previousFolder||denied.current||!reviewBinding?'':reviewBinding;
- const reviewStore=useMemo(()=>createReviewStore(reviewScope,selected),[reviewScope,selected]);
- useEffect(()=>{if(!reviewScope&&reviewBinding)clearReviewCache(reviewBinding);},[reviewScope,reviewBinding]);
- const relatedSessions=new Set(w?.sessions.filter(s=>selectedProject
-  ?s.project?.id===selectedProject.id&&s.project.identity===selectedProject.identity
-  :s.id===selected).map(s=>s.id));
- const reviewActivity=JSON.stringify([
-  w?.receipts.filter(r=>relatedSessions.has(r.session)).map(r=>[r.id,r.attempt,r.phase]),
-  w?.tasks.filter(t=>relatedSessions.has(t.session)).map(t=>[t.id,t.attempts.at(-1)?.id,t.attempts.at(-1)?.phase]),
- ]);
- const changedFiles=useReviewStore(reviewScope,reviewStore,connected,reviewVisible,reviewActivity);
- const [reviewLoaded,setReviewLoaded]=useState(false);
- useEffect(()=>{if(reviewVisible)setReviewLoaded(true);},[reviewVisible]);
+ const {reviewScope,reviewStore,changedFiles,reviewLoaded}=useConversationReview({
+  w,conversation,selectedProject,selected,previousFolder,denied:denied.current,connected,reviewVisible,
+ });
  const selectedAvailability=previousFolder?'This conversation is saved with the previous copy of this folder.':conversation?.contract&&w?.session_availability&&Object.hasOwn(w.session_availability,conversation.id)
   ?w.session_availability[conversation.id]
   :selectedProject&&w?.project_availability
@@ -619,7 +560,7 @@ function App({authError='',offerRemember=false,pairingFailed=false}:{authError?:
  async function cancelWaiting(input:Receipt){if(!connected)return;try{await cancelQueuedInput(input);setRetry(v=>v+1);}catch(e){setError(String(e));setRetry(v=>v+1);}}
  async function cancel(id:string){try{await request('POST',`/api/commands/${encodeURIComponent(id)}/cancel`,{});return true;}catch(e){setError((e as Error).message);return false;}}
  async function trust(trusted:boolean){if(!w||trustBusy)return;const previous=projectTrusted;setTrustBusy(true);setW(v=>v?{...v,trusted,project_trust:{...v.project_trust,[selectedProject?.id??'']:trusted}}:v);try{await request('POST','/api/project/trust',{api:API,project:selectedProject?.root??w.project,trusted});}catch(e){setW(v=>v?{...v,trusted:previous,project_trust:{...v.project_trust,[selectedProject?.id??'']:previous}}:v);setError((e as Error).message);}finally{setTrustBusy(false);}}
- function openSessionDialog(value:'new'|'assignments'|'transition'){selectionEpoch.current++;workerNavigation.current=undefined;setSessionDialog(value);}
+ function openSessionDialog(value:'new'|'assignments'|'transition'){selectionEpoch.current++;clearPendingNavigation();setSessionDialog(value);}
  async function sidebarChanged(){await refreshWorkspace();}
  async function createConversation(projectId=selectedProject?.id){if(w&&!busy){setCreationProject(projectId??w.projects?.[0]?.id??'');openSessionDialog('new');}}
  async function sessionSaved(id:string){try{const next=await refreshWorkspace();if(selectedRef.current!==id)choose(next,id);setGlobalTerminals(false);setNav(false);}catch(e){setError(String(e));}}
@@ -635,56 +576,10 @@ function App({authError='',offerRemember=false,pairingFailed=false}:{authError?:
    try{await request('POST',`/api/history/sessions/${encodeURIComponent(value.session)}/activate`,{});const next=await refreshWorkspace();if(selectionEpoch.current!==epoch)return;choose(next,value.session);}catch(e){if(selectionEpoch.current===epoch)setContinuationIssue(String(e));}
   }
  }
- const deepLinkHandled=useRef(false);
- useEffect(()=>{
-  if(!connected||!w||deepLinkHandled.current)return;
-  const id=new URL(location.href).searchParams.get('session');
-  if(!id||!safeSession(id))return;
-  let cancelled=false;const epoch=selectionEpoch.current;
-  if(w.sessions.some(s=>s.id===id)){deepLinkHandled.current=choose(w,id);return;}
-  if(!original.projects.length)return;
-  deepLinkHandled.current=true;
-  void request('GET',`/api/history/sessions/${encodeURIComponent(id)}?limit=1`).then(v=>{
-   const summary=(v as {summary:{projectId:string;members?:{lead?:{runnerId?:string}}}}).summary;
-   if(!cancelled&&selectionEpoch.current===epoch&&original.projects.some(p=>p.projectId===summary.projectId))void selectHistory({project:summary.projectId,session:id},summary.members?.lead?.runnerId);
-  }).catch(e=>{if(!cancelled&&selectionEpoch.current===epoch)setError(String(e));});
-  return()=>{cancelled=true;};
- },[connected,w?.host_id,original.projects]);
- // Acknowledge only after React has committed a visible conversation. The epoch
- // also covers repeated requests for the currently selected session.
- const workerNavigation=useRef<{epoch:number;session:string;reply?:string;port?:MessagePort}|undefined>(undefined);
- const [,renderNavigation]=useState(0);
- useLayoutEffect(()=>{
-  const pending=workerNavigation.current;if(!pending)return;
-  workerNavigation.current=undefined;
-  const visible=original.selection?.session||selected;
-  if(pending.epoch===selectionEpoch.current&&visible===pending.session&&!settingsOpen&&!nav&&!sessionDialog&&true){if(pending.reply){const url=new URL(location.href);url.searchParams.set('reply',pending.reply);history.replaceState(null,'',url.pathname+url.search);}pending.port?.postMessage({opened:true});}
+ const clearPendingNavigation=useSessionLinks({
+  connected,w,original,selected,selectionEpoch,sending,sessionDialog,narrow,contentMode,settingsOpen,nav,
+  choose,selectHistory,setError,setGlobalTerminals,setSettingsOpen,setNav,setTab,setContentMode,
  });
- useEffect(()=>{
-  if(!('serviceWorker' in navigator))return;
-  const listener=(event:MessageEvent)=>{
-   if(event.data?.type==='deck.open-terminals'&&connected){setGlobalTerminals(true);setSettingsOpen(false);setNav(false);return;}
-   const id=event.data?.sessionId;
-   if(event.data?.type!=='deck.open-session'||!safeSession(id)||!w||!connected)return;
-   const epoch=++selectionEpoch.current;
-   if(sending.current||sessionDialog)return;
-   const reveal=()=>{setSettingsOpen(false);setNav(false);if(narrow)setTab('conversation');else if(contentMode==='workspace')setContentMode('both');workerNavigation.current={epoch:selectionEpoch.current,session:id,reply:typeof event.data.replyId==='string'&&/^reply-[1-9][0-9]*-[1-9][0-9]*$/.test(event.data.replyId)&&event.data.replyId.length<=48?event.data.replyId:undefined,port:event.ports[0]};renderNavigation(v=>v+1);};
-   if(w.sessions.some(s=>s.id===id)){if(choose(w,id))reveal();return;}
-   void request('GET',`/api/history/sessions/${encodeURIComponent(id)}?limit=1`).then(v=>{
-    const summary=(v as {summary:{projectId:string;members?:{lead?:{runnerId?:string}}}}).summary;
-    if(selectionEpoch.current!==epoch||sending.current||!original.projects.some(p=>p.projectId===summary.projectId))return;
-    void selectHistory({project:summary.projectId,session:id},summary.members?.lead?.runnerId);reveal();
-   }).catch(()=>{});
-  };
-  navigator.serviceWorker.addEventListener('message',listener);
-  return()=>navigator.serviceWorker.removeEventListener('message',listener);
- },[connected,w,original.projects,sessionDialog,narrow,contentMode]);
- useEffect(()=>{
-  const id=original.selection?.session||selected;
-  const viewed=()=>{if(id&&safeSession(id)&&document.visibilityState==='visible'&&document.hasFocus())navigator.serviceWorker?.controller?.postMessage({type:'deck.session-viewed',sessionId:id});};viewed();
-  addEventListener('focus',viewed);document.addEventListener('visibilitychange',viewed);
-  return()=>{removeEventListener('focus',viewed);document.removeEventListener('visibilitychange',viewed);};
- },[original.selection?.session,selected]);
  const sessionSettings=<>{mode!=='session_v1'&&<SessionConfiguration key={selected} session={selected} connected={connected} blocked={busy||!!pending||working} onSelected={(m,newExecution)=>{if(pendingRef.current||selectedRef.current!==selected)return;setMode(m);store('mode',m);if(newExecution){setFresh(true);store('fresh','true');}}}/>}{mode!=='session_v1'&&<><div className="composer-mode"><label>Mode <select aria-label="Execution mode" value={mode} disabled={busy||!!pending} onChange={e=>{const mode=e.target.value as Mode;setMode(mode);if(mode==='team'||mode==='developer'||mode.startsWith('ordinary_')){setFresh(true);store('fresh','true');}try{store('mode',mode);}catch(err){setError(String(err));}}}><option value="read_only">Read-only</option><option value="reviewed_edit">Reviewed edits</option><option value="team">Team investigation</option><option value="developer">Developer change</option><option value="ordinary_read_only_v1">Developer session · read-only</option><option value="ordinary_reviewed_v1">Developer session · review each edit</option></select></label>{(mode==='reviewed_edit'||mode==='developer'||mode==='ordinary_reviewed_v1')&&<label><input type="checkbox" checked={projectTrusted} disabled={!connected||trustBusy} onChange={e=>void trust(e.target.checked)}/>Trust this project for reviewed editing</label>}{projectTrusted&&<button type="button" className="quiet" disabled={trustBusy} onClick={()=>void trust(false)}>Revoke edit trust</button>}</div>{mode==='team'&&<p className="activity-meta">{selectedTeamAvailability||'Codex Lead · admitted Investigator. Fresh execution required. Reports are evidence, not independent verification.'}</p>}{(mode==='reviewed_edit'||mode==='developer'||mode==='ordinary_reviewed_v1')&&<p className="activity-meta">Trust enables this mode. Every file change still requires Allow once.</p>}<label className="activity-meta"><input type="checkbox" checked={fresh} disabled={busy||!!pending||mode.startsWith('ordinary_')} onChange={e=>{setFresh(e.target.checked);store('fresh',String(e.target.checked));}}/>Start new execution without native context</label>{!fresh&&<p className="activity-meta">{conversation?.native?'Continue the saved native context.':'The first execution starts a new native context. Missing or released context requires an explicit new execution.'}</p>}
  </>}{mode==='session_v1'&&<section aria-label="Session controls"><button type="button" className="quiet" disabled={busy||!!pending} onClick={()=>openSessionDialog('assignments')}>Session assignments</button><button type="button" className="quiet" disabled={!connected} onClick={()=>void request('POST',`/api/sessions/${encodeURIComponent(selected)}/grants/revoke`,{}).catch(e=>setError(String(e)))}>Revoke session grants</button></section>}</>;
  const attention=useSidebarAttention(w,original,sidebarMeta);
@@ -743,10 +638,14 @@ function App({authError='',offerRemember=false,pairingFailed=false}:{authError?:
  </div>
  <div ref={content} inert={!!openingSession} className={'panes slice-panes '+(tab!=='conversation'?'activity-selected':'')}>
  <main className="chat-pane" id="panel-conversation" aria-label="Conversation"><section ref={transcript} id="conversation" className="conversation" tabIndex={0} aria-label="Recorded messages">
- {conversation&&retainedHistory&&<OriginalMessages jumpToken={jumpToken} onGap={gap=>{if(gapRef.current!==gap){gapRef.current=gap;syncRef.current?.();}}} key={selected} session={selected} name={conversation.title} onReady={setHistoryReady} viewport={transcript} onHistoryTarget={()=>setPositionedHistoryTarget(selected+':'+visibleReplyTarget)} onBrowse={()=>{following.current=false;}}/>}
+ {conversation&&retainedHistory&&<OriginalMessages jumpToken={jumpToken} onGap={onGap} key={selected} session={selected} name={conversation.title} onReady={setHistoryReady} viewport={transcript} onHistoryTarget={()=>setPositionedHistoryTarget(selected+':'+visibleReplyTarget)} onBrowse={()=>{following.current=false;}}/>}
  {w&&!conversation&&<div className="empty"><DeckBrand large/><h2>{w.projects?.length?'Create a conversation':'Add your first project'}</h2><p>{w.projects?.length?'Choose a project in the sidebar to start a conversation.':'Choose Add project in the sidebar and enter its directory.'}</p></div>}
  {conversation&&!receipts.length&&!retainedHistory&&<div className="empty"><DeckBrand large/><h2>What are we working on?</h2><p>{mode==='session_v1'?claudeLead?'Send a message to Claude Code.':'Send a message to start working with your team.':'Ask Codex to explain a file or trace how something works. Review proposed changes before allowing an edit, or ask a read-only question.'}</p></div>}
- <RunInTerminal.Provider value={selectedProject&&!previousFolder&&terminalInventory.items?runSnippet:undefined}><LiveTranscriptWindow jumpToken={jumpToken} onNewest={newest=>{if(newestRef.current!==newest){newestRef.current=newest;syncRef.current?.();}}} preferStart={retainedHistory&&!!visibleReplyTarget&&positionedHistoryTarget===selected+':'+visibleReplyTarget} limit={retainedHistory?60:120} rowCost={timelineRowCost} focusKey={replyCommand?'receipt:'+replyCommand:undefined} key={selected} rows={conversationTimeline(receipts,w?.tasks??[],selected)} viewport={transcript} following={following}>{row=>{if(row.task)return <InlineSubagent task={row.task} attempt={row.attempt} step={memberActivity.get(row.task.id)} connected={connected}/>;const r=row.receipt;return <div className="exchange" id={"exchange-"+r.id} key={r.id}>{!r.continuation&&<article className="message user user-message"><div className="message-meta"><strong>You</strong><MessageTime timestamp={r.accepted_ms}/><MessageCopy text={r.prompt}/></div><div className="slice-prompt"><Markdown text={r.prompt}/></div><div className="image-references">{r.attachments.map((a,i)=><button key={a.id} type="button" className="quiet image-reference" aria-label={`View image ${i+1}`} onClick={()=>setPreview({src:imageURL(r.session,a.id),name:`Image ${i+1} · ${a.width} × ${a.height}`})}><img src={imageURL(r.session,a.id)} alt="" width="56" height="56" loading="lazy"/>Image {i+1}</button>)}</div></article>}{r.steering?.filter(s=>s.state==='accepted'||s.state==='uncertain').map(s=>{const liveImages=s.queuedSource?receipts.find(q=>q.id===s.queuedSource!.id)?.attachments??[]:[];return <article className="message user user-message" key={s.id}><div className="message-meta"><strong>You</strong><span>{s.state==='accepted'?'Sent live':s.resendRequested?'Resend requested':'Live delivery unconfirmed'}</span>{s.state==='uncertain'&&!s.resendRequested&&<button className="quiet" type="button" disabled={!connected||active(r)||r.phase==='uncertain'} title="The original message may already have reached the Lead" onClick={()=>void resendQueuedSteer(r.id,s.id).catch(e=>setError((e as Error).message))}>Resend message</button>}<MessageTime timestamp={s.admittedMs}/><MessageCopy text={s.text}/></div>{s.text&&<div className="slice-prompt"><Markdown text={s.text}/></div>}{liveImages.length>0&&<div className="image-references">{liveImages.map((a,i)=><button key={a.id} type="button" className="quiet image-reference" aria-label={`View image ${i+1}`} onClick={()=>setPreview({src:imageURL(r.session,a.id),name:`Image ${i+1} · ${a.width} × ${a.height}`})}><img src={imageURL(r.session,a.id)} alt="" width="56" height="56" loading="lazy"/>Image {i+1}</button>)}</div>}</article>;})}<article className="message lead assistant-message"><div className="message-meta"><strong className="message-author">{r.presentation?.recorded_runner&&<RunnerMark runner={r.presentation.recorded_runner}/>}<span>Lead</span></strong><span>{r.presentation?.recorded_runner||'Runner unavailable'}{r.model?' · '+r.model:''}</span>{r.phase!=='completed'&&<span className="phase">{phase(r)}</span>}<MessageTime timestamp={partitionLeadSegments(r.text,r.message_times)?.answers[0]?.at_ms??(partitionLeadSegments(r.text,r.message_times)?null:r.message_times?.[0]?.at_ms??r.first_output_ms)} label="Response started"/><MessageCopy text={partitionLeadSegments(r.text,r.message_times)?.answers.map(part=>part.text).join('\n\n')??leadMessageText(r.text,0,r.message_times?.[1]?.start)}/></div><div className="answer"><LeadReplyText screenshots={{session:r.session,images:r.leadImages,onPreview:setPreview}} times={r.message_times} text={r.text} running={active(r)} live={liveChatVisible&&active(r)} attempt={r.attempt} revealOnMount={newLiveSnapshot&&active(r)} onGrowth={followTranscript} fallback={r.phase==='queued'?(r.detail.startsWith('Waiting for subagent ')?r.detail:'Waiting in the queue; definitely undispatched.'):active(r)?'Awaiting native output…':'No native answer was recorded.'} reply={displayReplies.visibleReplies.find(p=>p.commandId===r.id)} visible={notificationVisible&&!original.selection} root={transcript} onDisplayed={displayReplies.displayed}/></div><SkillsLoaded key={r.attempt} skills={r.skillsLoaded}/>{r.decisions.filter(d=>!isPendingPermission(d)).map(d=><Review conversation onResize={()=>{followTranscript();}} storageScope={scope.current} key={d.id} d={d} onError={setError} connected={connected}/>)}{r.native_reset&&<p role="status" className="activity-meta">{r.native_reset}</p>}{['failed','uncertain','cancelled','dispatching'].includes(r.phase)&&r.detail&&<p role="status" className="activity-meta">{r.detail}</p>}</article></div>;}}</LiveTranscriptWindow></RunInTerminal.Provider></section><div className="conversation-feedback">{awayFromLatest&&<button type="button" className="jump-latest-icon" aria-label="Jump to latest message" title="Jump to latest message" onClick={()=>{following.current=true;setJumpToken(v=>v+1);setAwayFromLatest(false);}}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false"><path d="M12 5v14m-6-6 6 6 6-6"/></svg></button>}<div ref={conversationFloat} className="conversation-float-stack"><ProcessingProgress rows={receipts} connected={connected} sending={busy} unconfirmed={!!pending&&!busy}><ContextWindowIndicator owner="Lead" resetKey={`${selected}:${conversation?.contract?.generation??''}:${conversation?.native?.thread??''}:${contextReceipt?.attempt??''}:${contextReceipt?receipts.indexOf(contextReceipt)+1:0}`} observation={leadContext} compactLimit={contextCompactLimit(leadContext,autoCompact.data)}/></ProcessingProgress></div></div><PermissionDock key={selected} dockRef={permissionDock} rows={permissionRows} connected={connected} storageScope={scope.current} composer={composerInput} onError={setError}/><div ref={composerDock} className="composer-dock">{mode==='session_v1'&&<SessionDecisions session={selected} connected={connected} busy={busy||!!pending} revision={(w?.decision_revisions?.[selected]??0)+":"+(w?.receipts.filter(r=>r.session===selected).map(r=>r.id+":"+r.revision).join(",")??"")} selection={decisionSelection} onReply={selectDecision} onClear={()=>selectDecision(undefined)} onError={setError}/>}
+ <RunInTerminal.Provider value={selectedProject&&!previousFolder&&terminalInventory.items?runSnippet:undefined}><LiveTranscriptWindow jumpToken={jumpToken} onNewest={onNewest} preferStart={retainedHistory&&!!visibleReplyTarget&&positionedHistoryTarget===selected+':'+visibleReplyTarget} limit={retainedHistory?60:120} rowCost={timelineRowCost} focusKey={replyCommand?'receipt:'+replyCommand:undefined} key={selected} rows={conversationTimeline(receipts,w?.tasks??[],selected)} viewport={transcript} following={following}>{row=>renderConversationRow(row,{
+  memberActivity,connected,receipts,setPreview,setError,liveChatVisible,newLiveSnapshot,
+  followTranscript,visibleReplies:displayReplies.visibleReplies,replyVisible:notificationVisible&&!original.selection,
+  transcript,onDisplayed:displayReplies.displayed,storageScope:scope,
+ })}</LiveTranscriptWindow></RunInTerminal.Provider></section><div className="conversation-feedback">{awayFromLatest&&<button type="button" className="jump-latest-icon" aria-label="Jump to latest message" title="Jump to latest message" onClick={jumpToLatest}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false"><path d="M12 5v14m-6-6 6 6 6-6"/></svg></button>}<div ref={conversationFloat} className="conversation-float-stack"><ProcessingProgress rows={receipts} connected={connected} sending={busy} unconfirmed={!!pending&&!busy}><ContextWindowIndicator owner="Lead" resetKey={`${selected}:${conversation?.contract?.generation??''}:${conversation?.native?.thread??''}:${contextReceipt?.attempt??''}:${contextReceipt?receipts.indexOf(contextReceipt)+1:0}`} observation={leadContext} compactLimit={contextCompactLimit(leadContext,autoCompact.data)}/></ProcessingProgress></div></div><PermissionDock key={selected} dockRef={permissionDock} rows={permissionRows} connected={connected} storageScope={scope.current} composer={composerInput} onError={setError}/><div ref={composerDock} className="composer-dock">{mode==='session_v1'&&<SessionDecisions session={selected} connected={connected} busy={busy||!!pending} revision={(w?.decision_revisions?.[selected]??0)+":"+(w?.receipts.filter(r=>r.session===selected).map(r=>r.id+":"+r.revision).join(",")??"")} selection={decisionSelection} onReply={selectDecision} onClear={()=>selectDecision(undefined)} onError={setError}/>}
  {legacy&&<p className="activity-meta">An unassigned draft from an earlier client is retained. <button type="button" className="quiet" disabled={!selected||busy} onClick={()=>{store('draft',legacy);setDraft(legacy);draftRef.current=legacy;setLegacy('');}}>Copy saved draft here</button></p>}
  <LiveActivity steps={activity.page?.live??[]} receipts={receipts} connected={connected}/><InputQueue key={scope.current} receipts={receipts} session={selected} connected={connected} steerable={w?.steerable_queued} sendingLive={live.pending} onSendNow={liveTarget&&!blocked&&!stopping?input=>{following.current=true;live.send(liveTarget,input);}:undefined} paused={mode!=='session_v1'&&!!w?.queue_paused} onPause={mode==='session_v1'?undefined:paused=>void queueControl(paused)} onRefresh={()=>setRetry(v=>v+1)} onError={setError}/><div ref={composerWrap} className="composer-wrap" hidden={!conversation}><section className="image-drafts" aria-label="Attached images" hidden={!imageDrafts.length}><ul>{imageDrafts.map((v,i)=><li key={v.id} className="image-draft"><button type="button" className="quiet image-thumbnail" aria-label={`Preview attached image ${i+1}`} onClick={()=>setPreview({src:v.src||(v.attachment?imageURL(selected,v.attachment.id):''),name:v.name})}>{(v.src||v.attachment)&&<img src={v.src||imageURL(selected,v.attachment!.id)} alt="" width="56" height="56"/>}<span>{v.name}</span></button><button type="button" className="quiet image-remove" aria-label={`Remove attached image ${i+1}`} disabled={busy||!!pending} onClick={e=>{removeImageMotion(e.currentTarget.closest('li'));images.remove(scope.current,selected,v.id);document.getElementById('prompt')?.focus({preventScroll:true});}}>×</button><small role="status">{v.status==='ready'?'Ready':v.status==='uploading'?'Uploading…':'Upload failed'}</small>{v.error&&<p className="image-error" role="alert">{v.error}</p>}{v.status==='error'&&v.file&&<button type="button" className="quiet image-retry" onClick={()=>images.retry(scope.current,selected,v.id)}>Retry upload</button>}</li>)}</ul></section>
  <div ref={statusRef} role="status" hidden={!keyboardStatus} inert={!keyboardStatus} className="composer-interrupt-hint">{lastStatus.current}</div>{(live.pending||live.notice)&&<p className="activity-meta steering-status" role="status">{live.notice??'Checking live delivery…'}{live.retry&&<button type="button" className="quiet" disabled={!connected} onClick={live.retry}>Retry send now</button>}</p>}<form className="composer" onSubmit={e=>{e.preventDefault();void send(e.timeStamp);}}><label htmlFor="prompt" className="sr-only">{mode==='session_v1'?claudeLead?'Message Claude Code':'Message your team':'Ask a read-only question'}</label><textarea ref={bindComposerInput} onPaste={e=>{const files=Array.from(e.clipboardData.items).filter(v=>v.kind==='file'&&v.type.startsWith('image/')).map(v=>v.getAsFile()).filter((v):v is File=>!!v);if(files.length){if(!e.clipboardData.getData('text/plain'))e.preventDefault();if(pending||(mode!=='session_v1'&&mode!=='read_only'&&!mode.startsWith('ordinary_'))){setError('Resolve pending input and choose read-only or a configured developer session before attaching images.');return;}images.add(scope.current,selectedRef.current,files);}}} id="prompt" aria-describedby="composer-help" placeholder={mode==='session_v1'?'Message your team…':'Describe what you want to understand…'} maxLength={16384} value={draft} onChange={e=>{const value=e.target.value;setDraft(value);draftRef.current=value;try{store('draft',value);}catch(err){setError(String(err));}}} onKeyDown={e=>{if(composerEnterSubmits({key:e.key,shiftKey:e.shiftKey,isComposing:e.nativeEvent.isComposing||e.keyCode===229,defaultPrevented:e.defaultPrevented},touchEnter)){e.preventDefault();if(!e.repeat)void send(e.timeStamp);}}}/>
@@ -785,7 +684,6 @@ function App({authError='',offerRemember=false,pairingFailed=false}:{authError?:
 addEventListener('hashchange',()=>{if(location.hash)location.reload();});
 document.documentElement.dataset.theme=resolveTheme(readPreference('theme'));
 document.documentElement.dataset.font=resolveFont(readPreference('font'));
-const safeSession=(id:unknown):id is string=>typeof id==='string'&&/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(id)&&!id.includes('..');
 const capability=location.hash.slice(1);history.replaceState(null,'',location.pathname+location.search);
 const pairingLink=capability.startsWith('pair=');
 let authError='';
