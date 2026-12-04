@@ -13,6 +13,7 @@ use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
+    error::Error as _,
     fs::{self, File},
     io::{self, Write},
     os::unix::fs::PermissionsExt,
@@ -159,7 +160,20 @@ impl Feed {
             .header(reqwest::header::USER_AGENT, "Deck-Updater")
             .send()
             .await
-            .map_err(|_| "Could not contact the update server.")?
+            .map_err(|err| {
+                let err = err.without_url();
+                let mut message = format!("Could not contact the update server: {err}");
+                // Source messages can contain URLs. Include only structured I/O details.
+                let mut cause = err.source();
+                while let Some(source) = cause {
+                    if let Some(io_error) = source.downcast_ref::<io::Error>() {
+                        message.push_str(&format!(" ({})", io_error.kind()));
+                        break;
+                    }
+                    cause = source.source();
+                }
+                message
+            })?
             .error_for_status()
             .map_err(|e| format!("Update server returned {}.", e.status().unwrap()))
     }
