@@ -399,17 +399,27 @@ fn no_backup(path: &Path) -> bool {
     })
 }
 
+fn next_minor_version(offset: u64) -> String {
+    let mut version = semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
+    version.minor += offset;
+    version.patch = 0;
+    version.pre = semver::Prerelease::EMPTY;
+    version.build = semver::BuildMetadata::EMPTY;
+    version.to_string()
+}
+
 #[tokio::test]
 async fn update_download_authenticity_checksum_and_durable_later() {
     use std::os::unix::fs::MetadataExt;
     let (origin, artifacts) = release_server().await;
     let key = PKey::generate_ed25519().unwrap();
     let build = uuid::Uuid::new_v4().to_string();
+    let next_v1 = next_minor_version(1);
     let valid = signed(
         &origin,
         b"verified update fixture".to_vec(),
         &build,
-        "2.1.0",
+        &next_v1,
         &key,
     );
     let mut invalid = valid.clone();
@@ -473,11 +483,12 @@ async fn supervised_activation_refuses_busy_work_and_rolls_back_crashes_and_bad_
     let (origin, artifacts) = release_server().await;
     let key = PKey::generate_ed25519().unwrap();
     let build = uuid::Uuid::new_v4().to_string();
+    let next_v1 = next_minor_version(1);
     *artifacts.lock().unwrap() = signed(
         &origin,
-        candidate(&build, "2.1.0", "crash"),
+        candidate(&build, &next_v1, "crash"),
         &build,
-        "2.1.0",
+        &next_v1,
         &key,
     );
     let mut deck = Fixture::start(
@@ -586,11 +597,12 @@ async fn supervised_activation_refuses_busy_work_and_rolls_back_crashes_and_bad_
     assert!(no_backup(&deck.executable));
 
     let build = uuid::Uuid::new_v4().to_string();
+    let next_v2 = next_minor_version(2);
     *artifacts.lock().unwrap() = signed(
         &origin,
-        candidate(&build, "2.2.0", "bad readiness"),
+        candidate(&build, &next_v2, "bad readiness"),
         &build,
-        "2.2.0",
+        &next_v2,
         &key,
     );
     deck.act("check").await;
@@ -615,8 +627,9 @@ async fn supervised_activation_refuses_busy_work_and_rolls_back_crashes_and_bad_
     assert!(no_backup(&deck.executable));
 
     let build = uuid::Uuid::new_v4().to_string();
-    let binary = candidate(&build, "2.3.0", "ready");
-    *artifacts.lock().unwrap() = signed(&origin, binary.clone(), &build, "2.3.0", &key);
+    let next_v3 = next_minor_version(3);
+    let binary = candidate(&build, &next_v3, "ready");
+    *artifacts.lock().unwrap() = signed(&origin, binary.clone(), &build, &next_v3, &key);
     deck.act("check").await;
     deck.wait(|status| status["available"]["build_id"] == build && status["status"] != "checking")
         .await;
