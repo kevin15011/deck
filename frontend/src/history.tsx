@@ -130,11 +130,39 @@ export function useOriginalHistory(connected:boolean,onError:(s:string)=>void){
  const [projects,setProjects]=useState<Project[]>([]),[issues,setIssues]=useState<string[]>([]),[expanded,setExpanded]=useState<string[]>([]),[pages,setPages]=useState<Record<string,Sessions>>({}),[busy,setBusy]=useState('');
  const [selection,setSelection]=useState<HistorySelection>();
  const source=useRef('');
+ const navigation=useRef<{selection:HistorySelection|undefined}|undefined>(undefined);
  const epoch=useRef(0),pageRef=useRef(pages);pageRef.current=pages;
- useEffect(()=>{if(!connected)return;const c=new AbortController();void request('GET','/api/history/projects',undefined,c.signal).then(v=>{if(c.signal.aborted)return;const value=v as {source?:string;adopted?:boolean;adoptionIssue?:string;projects:Project[];issues:{message:string}[]};source.current=value.source||'';setSourceId(source.current);setAdopted(value.adopted===true);let retained:HistorySelection|undefined;try{const v=JSON.parse(load('original-history-selection.'+source.current)||'null');if(v&&typeof v.project==='string'&&typeof v.session==='string'&&value.projects.some(p=>p.projectId===v.project))retained=v;}catch{}setSelection(retained);setProjects(value.projects);setIssues(value.issues.map(i=>i.message));setExpanded(old=>old.length?old:[retained?.project||value.projects.find(p=>!p.hidden)?.projectId||'']);}).catch(e=>{if(!c.signal.aborted)onError(String(e));});return()=>c.abort();},[connected]);
+ useEffect(()=>{
+  if(!connected)return;
+  const controller=new AbortController();
+  const started=navigation.current;
+  void request('GET','/api/history/projects',undefined,controller.signal).then(v=>{
+   if(controller.signal.aborted)return;
+   const value=v as {source?:string;adopted?:boolean;projects:Project[];issues:{message:string}[]};
+   const previousSource=source.current;
+   source.current=value.source||'';
+   setSourceId(source.current);
+   setAdopted(value.adopted===true);
+   let retained:HistorySelection|undefined;
+   if(navigation.current!==started||(!previousSource&&navigation.current)){
+    retained=navigation.current?.selection;
+    if(!previousSource&&source.current)save('original-history-selection.'+source.current,retained?JSON.stringify(retained):'');
+   }else{
+    try{
+     const saved=JSON.parse(load('original-history-selection.'+source.current)||'null');
+     if(saved&&typeof saved.project==='string'&&typeof saved.session==='string'&&value.projects.some(p=>p.projectId===saved.project))retained=saved;
+    }catch{}
+    setSelection(retained);
+   }
+   setProjects(value.projects);
+   setIssues(value.issues.map(i=>i.message));
+   setExpanded(old=>old.length?old:[retained?.project||value.projects.find(p=>!p.hidden)?.projectId||'']);
+  }).catch(e=>{if(!controller.signal.aborted)onError(String(e));});
+  return()=>controller.abort();
+ },[connected]);
  async function sessions(id:string,more=false){const generation=++epoch.current;setBusy(id);try{const old=pageRef.current[id],p=await request('GET',`/api/history/projects/${enc(id)}/sessions?limit=30${more&&old?.nextCursor?'&cursor='+enc(old.nextCursor):''}`) as Sessions;if(generation!==epoch.current)return;setPages(v=>({...v,[id]:{...p,sessions:more?[...(v[id]?.sessions??[]),...p.sessions]:p.sessions}}));}catch(e){if(generation===epoch.current){onError(String(e));setPages(v=>({...v,[id]:{sessions:v[id]?.sessions??[],error:String(e)}}));}}finally{if(generation===epoch.current)setBusy('');}}
  useEffect(()=>{const id=expanded.find(id=>id&&!pages[id]);if(id&&connected&&!busy)void sessions(id);},[expanded,pages,connected,busy]);
- function select(value:HistorySelection|undefined){setSelection(value);if(source.current)save('original-history-selection.'+source.current,value?JSON.stringify(value):'');}
+ function select(value:HistorySelection|undefined){navigation.current={selection:value};setSelection(value);if(source.current)save('original-history-selection.'+source.current,value?JSON.stringify(value):'');}
  function rename(project:string,id:string,title:string){setPages(v=>{let changed=false;const next=Object.fromEntries(Object.entries(v).map(([key,page])=>[key,{...page,sessions:page.sessions.map(s=>{if(key!==project||s.sessionId!==id||s.title===title)return s;changed=true;return {...s,title};})}]));return changed?next:v;});}
  return {source:sourceId,adopted,projects,issues,expanded,pages,busy,selection,select,sessions,rename,toggle:(id:string)=>setExpanded(v=>v.includes(id)?v.filter(p=>p!==id):[...v,id])};
 }

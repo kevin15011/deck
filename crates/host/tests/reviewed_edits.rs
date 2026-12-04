@@ -222,6 +222,12 @@ fn recognized_migration_rolls_back_on_failure_without_journal_changes() {
     let s = Store::open(&path, "/project").unwrap();
     drop(s);
     let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "DROP TRIGGER lead_image_shares_delete_receipt;
+         DROP TRIGGER lead_image_shares_retain_image;
+         DROP TABLE lead_image_shares;
+         DELETE FROM meta WHERE key='schema_revision';",
+    ).unwrap();
     conn.execute_batch("PRAGMA journal_mode=DELETE; DROP TABLE projects; DROP TABLE decision_replies; DROP TABLE decision_commands; DROP TABLE session_decisions; DROP TABLE session_events; DROP TABLE sessions; DROP TABLE tasks; DROP TABLE task_calls; DROP TABLE configurations; DROP TABLE configuration_plans; DROP TABLE management_operations; DROP TABLE definitions; DROP TABLE read_snapshots; DROP TABLE snapshot_views; DROP TABLE snapshot_accesses; DELETE FROM meta WHERE key IN ('trusted','host','queue_paused'); UPDATE meta SET value='1' WHERE key='schema'; CREATE TRIGGER fail_migration BEFORE UPDATE ON meta BEGIN SELECT RAISE(ABORT,'injected failure'); END;").unwrap();
     drop(conn);
     let before = std::fs::read(&path).unwrap();

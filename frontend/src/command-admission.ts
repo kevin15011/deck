@@ -11,6 +11,9 @@ export async function admitCommand(storage:Storage,owner:string,p:PendingCommand
  return accepted;
 }
 /** Undefined means keep the editable draft, including changes from another tab. */
-export function acknowledgedDraft(p:PendingCommand,current:string,saved:string):''|undefined{
- return current===p.prompt&&saved===p.prompt?'':undefined;
+export function acknowledgedDraft(p:PendingCommand,current:string,saved:string):string|undefined{
+ if(current!==saved||!current.startsWith(p.prompt))return undefined;
+ if(!p.prompt)return current;
+ // Remove a single separating line break and keep the suffix's indentation.
+ return current.slice(p.prompt.length).replace(/^\r?\n/,'');
 }

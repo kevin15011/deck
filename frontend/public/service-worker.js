@@ -69,6 +69,15 @@ self.addEventListener('push', (event) => {
       } catch {
         return;
       }
+      if (data?.kind === 'terminal_waiting' || data?.kind === 'terminal_exited') {
+        await self.registration.showNotification('Deck terminal', {
+          body: data.kind === 'terminal_waiting' ? 'A terminal is waiting for input.' : 'A terminal has exited.',
+          tag: 'deck:' + data.kind,
+          data: {terminal: true},
+        });
+        await updateBadge(await notifications());
+        return;
+      }
       if (
         !data ||
         !safeId(data.sessionId) ||
@@ -126,6 +135,20 @@ self.addEventListener('notificationclose', event => {
 });
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
+  if (event.notification.data?.terminal === true) {
+    event.waitUntil((async () => {
+      const windows = await self.clients.matchAll({type: 'window', includeUncontrolled: true});
+      const target = new URL('/?terminals=1', self.location.origin).href;
+      if (windows[0]) {
+        windows[0].postMessage({type: 'deck.open-terminals'});
+        await windows[0].focus();
+      } else {
+        await self.clients.openWindow(target);
+      }
+      await enqueueNotifications(async () => updateBadge(await notifications()));
+    })());
+    return;
+  }
   const id = event.notification.data?.sessionId;
   if (!safeId(id)) return;
   if (event.action) {

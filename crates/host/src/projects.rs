@@ -409,6 +409,7 @@ mod tests {
         let mut s = Store::open(&db, a.to_str().unwrap()).unwrap();
         let sid = s.session.clone();
         s.admit(&command(&sid, "legacy-command")).unwrap();
+        crate::persistence_tests::remove_lead_image_extension_for_legacy_fixture(&s);
         drop(s);
         let c = Connection::open(&db).unwrap();
         c.execute_batch("UPDATE meta SET value='14' WHERE key='schema'; UPDATE sessions SET body=json_remove(body,'$.project'); UPDATE receipts SET body=json_remove(body,'$.configuration.project'); DROP TABLE projects;").unwrap();

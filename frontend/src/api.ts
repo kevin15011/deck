@@ -349,7 +349,7 @@ export type UpdateAction='check'|'stage'|'activate'|'defer';
 export type UpdateRelease={version:string;build_id:string;published_at:number};
 export type UpdateStatus={
  version:string;build_id:string;boot_id:string;status:typeof updateStates[number];configured:boolean;
- available:UpdateRelease|null;staged:UpdateRelease|null;deferred:boolean;busy:boolean;busy_sessions:string[];
+ available:UpdateRelease|null;staged:UpdateRelease|null;deferred:boolean;busy:boolean;busy_sessions:string[];busyTerminals?:number;
  last_error:string|null;recovery:string|null;
 };
 
@@ -359,6 +359,7 @@ export async function updateStatus(signal?:AbortSignal):Promise<UpdateStatus>{
  if(!object(value)||typeof value.version!=='string'||typeof value.build_id!=='string'||typeof value.boot_id!=='string'
   ||!updateStates.some(status=>status===value.status)||!release(value.available)||!release(value.staged)
   ||typeof value.configured!=='boolean'||typeof value.deferred!=='boolean'||typeof value.busy!=='boolean'
+  ||(value.busyTerminals!==undefined&&!integer(value.busyTerminals))
   ||!Array.isArray(value.busy_sessions)||!value.busy_sessions.every(session=>typeof session==='string')
   ||!(value.last_error===null||typeof value.last_error==='string')||!(value.recovery===null||typeof value.recovery==='string')){
   throw Error('Invalid update status from Deck.');
@@ -366,4 +367,16 @@ export async function updateStatus(signal?:AbortSignal):Promise<UpdateStatus>{
  return value as UpdateStatus;
 }
 
-export const requestUpdate=(action:UpdateAction)=>hostRequest('POST','/api/update/'+action,{});
+export const requestUpdate=(action:UpdateAction,force=false)=>hostRequest('POST','/api/update/'+action+(action==='activate'&&force?'?force=true':''),{});
+
+const terminalConfigPath='/api/terminals/config';
+export const getTerminalConfig=(signal?:AbortSignal)=>hostRequest('GET',terminalConfigPath,undefined,signal);
+export const setTerminalConfig=(enabled:boolean,force?:boolean)=>hostRequest('PUT',terminalConfigPath,{enabled,force});
+
+export function terminalBusyCount(error:unknown){
+ const p=error instanceof HttpError&&error.status===409?error.problem:undefined;
+ return object(p)&&p.code==='terminals_busy'&&typeof p.busyTerminals==='number'&&integer(p.busyTerminals) ? p.busyTerminals : 0;
+}
+export function terminalRestartMessage(count:number){
+ return count===1?'One terminal has work in progress. Restarting will end it.':count+' terminals have work in progress. Restarting will end them.';
+}

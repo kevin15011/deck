@@ -53,9 +53,9 @@ async function main() {
   }
   await restart.click();
   preparing('running');
-  await confirmation.getByRole('status').getByText('Deck has running or queued work.',{exact:false}).waitFor();
-  assert.ok(await confirm.isDisabled());
-  await cancel.click();
+  await page.getByRole('dialog',{name:'Force restart Deck?'}).getByRole('alert').getByText(/interrupts running turns/).waitFor();
+  assert.ok(await page.getByRole('dialog',{name:'Force restart Deck?'}).getByRole('button',{name:'Force restart'}).isEnabled());
+  await page.getByRole('dialog',{name:'Force restart Deck?'}).getByRole('button',{name:'Cancel'}).click();
   assert.equal(restartRequests.length,0);
   const blocked=await page.request.post(endpoint,{headers:{Origin:new URL(url).origin},data:{api:7,generation:before.generation}});
   assert.equal(blocked.status(),409); assert.equal((await blocked.json()).code,'restart_busy');
@@ -76,13 +76,13 @@ async function main() {
   await restart.click();
   assert.equal(restartRequests.length,0);
   await Promise.all([page.waitForEvent('load'), confirm.evaluate(button=>{button.click();button.click();})]);
-  assert.deepEqual(restartRequests,[{api:7,generation:before.generation}]);
+  assert.deepEqual(restartRequests,[{api:7,generation:before.generation,force:false}]);
   assert.equal(fs.statSync('/proc/'+host.pid+'/exe').ino,updated);
   const after=await (await page.request.get(endpoint)).json();
   assert.ok(after.generation && after.generation!==before.generation);
   const stale=await page.request.post(endpoint,{headers:{Origin:new URL(url).origin},data:{api:7,generation:before.generation}});
   assert.equal(stale.status(),409);
-  console.log('Passed: cancel and Escape sent no restart request, busy and changed generations blocked confirmation, and a single confirmed restart loaded the updated executable and preserved browser authentication.');
+  console.log('Passed: cancel and Escape sent no restart request, busy work required explicit force confirmation, changed generations blocked confirmation, and a single confirmed restart loaded the updated executable and preserved browser authentication.');
  } finally {
   await browser?.close();
   if(host.exitCode===null){host.kill('SIGINT');await new Promise(resolve=>host.once('exit',resolve));}

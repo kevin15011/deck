@@ -1,3 +1,6 @@
+import './terminal/terminal.css';
+import {useTerminalInventory} from './terminal/inventory';
+import {RunInTerminal,terminalDraft,type PasteRequest} from './terminal/bridges';
 import {UpdateIndicator,UpdateSettings,useUpdates} from './updates';
 import {useActivity,LiveActivity,ActivityTimeline} from './activity';
 import {SkillsLoaded} from './skills-loaded';
@@ -47,7 +50,7 @@ import {useInstallDeck} from './install-settings';
 import {BrowserDeviceOffer} from './browser-device';
 import {PairingCodeForm} from './remote-access';
 import {createThemeReveal} from './theme-reveal';
-import {PaneDivider} from './pane-divider';
+import {PaneDivider, defaultTerminalHeight} from './pane-divider';
 import {readPreference,savePreference,resolveTheme,resolveFont,resolveSplit,resolveContentMode,resolveChatWidth,resolveSidebarPinned,type ContentMode} from './preferences';
 import {AgentSettings} from './appearance';
 import {gsap} from 'gsap';
@@ -77,6 +80,7 @@ function outsidePanel(event:React.MouseEvent<HTMLDialogElement>){
  const bounds=event.currentTarget.getBoundingClientRect();
  return event.clientX<bounds.left||event.clientX>bounds.right||event.clientY<bounds.top||event.clientY>bounds.bottom;
 }
+const TerminalView=React.lazy(()=>import('./terminal/terminal-view'));
 const ReviewPanel = React.lazy(() => import('./review-panel/panel').catch(() => ({
  default: () => <p className="review-message" role="alert">Review could not load. Reload Deck to load the current browser assets.</p>,
 })));
@@ -114,6 +118,12 @@ function App({authError='',offerRemember=false,pairingFailed=false}:{authError?:
  const [updateSettings,setUpdateSettings]=useState(false);
  const updates=useUpdates();
  const [chatWidth,setChatWidth]=useState(()=>resolveChatWidth(readPreference('chat-width')));
+ const [globalTerminals,setGlobalTerminals]=useState(()=>new URL(location.href).searchParams.get('terminals')==='1');
+ const [terminalPaste,setTerminalPaste]=useState<(PasteRequest&{session:string})>();
+ const terminalPasteId=useRef(0);
+ const [terminalSelections,setTerminalSelections]=useState<Record<string,string|undefined>>({});
+ const volatileDrafts=useRef(new Map<string,{text:string;baseline:string}>());
+ const [terminalDock,setTerminalDock]=useState(false),[terminalHeight,setTerminalHeight]=useState(defaultTerminalHeight);
  const [settingsOpen,setSettingsOpen]=useState(false),[font,setFont]=useState(()=>resolveFont(readPreference('font'))),[split,setSplit]=useState(()=>resolveSplit(readPreference('pane-split')));
  const [theme,setTheme]=useState(()=>resolveTheme(readPreference('theme'))),[tab,setTab]=useState('activity'),[nav,setNav]=useState(false),[retry,setRetry]=useState(0);
  const [sidebarPinned,setSidebarPinned]=useState(()=>resolveSidebarPinned(readPreference('sidebar-pinned'),readPreference('sidebar-collapsed'))),[contentMode,setContentMode]=useState(()=>resolveContentMode(readPreference('content-mode'),readPreference('workspace-collapsed')));
@@ -146,10 +156,17 @@ function App({authError='',offerRemember=false,pairingFailed=false}:{authError?:
  const sendError=useRef<{id:string;message:string}|undefined>(undefined);
  const draftRef=useRef(draft),pendingRef=useRef(pending),sending=useRef(false),denied=useRef(!!authError),content=useRef<HTMLDivElement>(null),drawer=useRef<HTMLDialogElement>(null),backdropPressed=useRef(false),transcript=useRef<HTMLElement>(null),following=useRef(true);
  draftRef.current=draft;pendingRef.current=pending;
- const dictationDrafts=useMemo<DraftStore>(()=>{const owner=scope.current,id=selected;return {get:(session)=>session===id?(scope.current===owner?draftRef.current:load(owner+'.draft')):undefined,set:(session,text)=>{if(session!==id||scope.current!==owner||selectedRef.current!==id)return;save(owner+'.draft',text);draftRef.current=text;setDraft(text);}};},[selected,w?.host_id]);
+ function writeDraft(owner:string,text:string){
+  const transient=volatileDrafts.current.get(owner);
+  if(!transient){save(owner+'.draft',text);return;}
+  if(text){volatileDrafts.current.set(owner,{...transient,text});return;}
+  volatileDrafts.current.delete(owner);
+  if(load(owner+'.draft')===transient.baseline)save(owner+'.draft','');
+ }
+ const dictationDrafts=useMemo<DraftStore>(()=>{const owner=scope.current,id=selected;return {get:(session)=>session===id?(scope.current===owner?draftRef.current:load(owner+'.draft')):undefined,set:(session,text)=>{if(session!==id||scope.current!==owner||selectedRef.current!==id)return;writeDraft(owner,text);draftRef.current=text;setDraft(text);}};},[selected,w?.host_id]);
  const scopedKeys=['draft','pending','pending-prompt','pending-mode','pending-fresh','pending-images','pending-target','mode','fresh'];
  const storageKey=(key:string)=>scopedKeys.includes(key)?(scope.current?scope.current+'.'+key:'unassigned-'+key):key;
- const store=(key:string,value:string)=>{save(storageKey(key),value);};
+ const store=(key:string,value:string)=>{if(key==='draft'&&scope.current)writeDraft(scope.current,value);else save(storageKey(key),value);};
  function cancelSessionSwitch(){
   if(sessionSwitch.current)cancelAnimationFrame(sessionSwitch.current.frame);
   sessionSwitch.current=undefined;
@@ -163,7 +180,7 @@ function App({authError='',offerRemember=false,pairingFailed=false}:{authError?:
   // Read the saved input before changing route ownership. A bad saved receipt
   // must leave the previous conversation intact and available on cancellation.
   const retained=pendingCommands(localStorage,owner,id)[0];
-  const draft=load(owner+'.draft'),mode=load(owner+'.mode'),fresh=load(owner+'.fresh');
+  const draft=volatileDrafts.current.get(owner)?.text??load(owner+'.draft'),mode=load(owner+'.mode'),fresh=load(owner+'.fresh');
   save(`host.${next.host_id}.selected`,id);
   if(!preserveHistory){
    original.select(undefined);
@@ -175,6 +192,7 @@ function App({authError='',offerRemember=false,pairingFailed=false}:{authError?:
   cancelSessionSwitch();
   selectionEpoch.current++;
   scope.current=owner;
+  if(selectedRef.current!==id)setTerminalPaste(undefined);
   selectedRef.current=id;setSelected(id);setProjectContext(target.project?.id??'');
   images.restore(owner,id);setPreview(undefined);
   setDraft(draft);draftRef.current=draft;
@@ -190,7 +208,7 @@ function App({authError='',offerRemember=false,pairingFailed=false}:{authError?:
  }
  function selectLiveSession(id:string){
   const target=w?.sessions.find(s=>s.id===id);
-  setSettingsOpen(false);setNav(false);
+  setGlobalTerminals(false);setSettingsOpen(false);setNav(false);
   if(!w||sending.current||sessionSwitch.current?.id===id)return;
   if(!target){
    if(openingSession?.id===id)setOpeningSession({...openingSession,error:'This conversation is no longer available.'});
@@ -198,7 +216,9 @@ function App({authError='',offerRemember=false,pairingFailed=false}:{authError?:
   }
   cancelSessionSwitch();
   const epoch=++selectionEpoch.current;
-  if(selectedRef.current===id&&!original.selection)return;
+  const wasHistorical=!!original.selection;
+  original.select(undefined);
+  if(selectedRef.current===id&&!wasHistorical)return;
 
   const opening={id,name:target.title};
   function open(next:Workspace|undefined){
@@ -243,7 +263,19 @@ function App({authError='',offerRemember=false,pairingFailed=false}:{authError?:
   // has a new owner even when its text and attachment IDs are identical.
   if(!pendingCommands(localStorage,owner,p.session).some(saved=>JSON.stringify(saved)===JSON.stringify(p)))return;
   images.consume(owner,p.attachments);
-  if(acknowledgedDraft(p,scope.current===owner?draftRef.current:load(owner+'.draft'),load(owner+'.draft'))!==undefined){save(owner+'.draft','');if(scope.current===owner){draftRef.current='';setDraft('');}}
+  const durableDraft=load(owner+'.draft');
+  const volatileDraft=volatileDrafts.current.get(owner);
+  const submittedDraft=volatileDraft?.text??durableDraft;
+  const remaining=acknowledgedDraft(p,scope.current===owner?draftRef.current:submittedDraft,submittedDraft);
+  if(remaining!==undefined){
+   if(!volatileDraft||durableDraft===volatileDraft.baseline){
+    save(owner+'.draft',remaining);
+    volatileDrafts.current.delete(owner);
+   }else if(remaining){
+    volatileDrafts.current.set(owner,{...volatileDraft,text:remaining});
+   }else volatileDrafts.current.delete(owner);
+   if(scope.current===owner){draftRef.current=remaining;setDraft(remaining);}
+  }
   if(scope.current!==owner){clearPending(p,owner);return;}
   const binding=submissionSelection.current;
   if(binding?.id===p.id&&selectionRef.current===binding.selection)selectDecision(undefined);
@@ -361,6 +393,26 @@ function App({authError='',offerRemember=false,pairingFailed=false}:{authError?:
  const receipts=w?.receipts.filter(r=>r.session===selected)||[];
  const memberDecisions=useMemo(()=>w?.receipts.filter(r=>r.session===selected).flatMap(r=>r.decisions)??[],[w,selected]);
  const notificationSession=original.selection?.session||selected;
+ const terminalProject=w?.sessions.find(session=>session.id===selected)?.project;
+ const terminalInventory=useTerminalInventory(connected&&!!terminalProject,w?.host_id);
+ const terminalScope=globalTerminals?'*':terminalProject?.id;
+ useEffect(()=>{if(globalTerminals||original.selection)setTerminalPaste(undefined);},[globalTerminals,original.selection]);
+ const runSnippet=useCallback((snippet:string)=>{
+  setTerminalPaste({id:++terminalPasteId.current,snippet,session:selectedRef.current});
+  setTerminalDock(true);
+ },[]);
+ function copyTerminalOutput(output:string){
+  const owner=scope.current;
+  if(!owner||selectedRef.current!==selected)return;
+  const next=terminalDraft(draftRef.current,output);
+  if(next===undefined){setError('There is no space left in this draft for terminal output.');return;}
+  const baseline=volatileDrafts.current.get(owner)?.baseline??load(owner+'.draft');
+  volatileDrafts.current.set(owner,{text:next,baseline});
+  draftRef.current=next;
+  setDraft(next);
+  if(narrow)setTab('conversation');else if(contentMode==='workspace')setContentMode('both');
+  requestAnimationFrame(()=>{if(scope.current===owner)composerInput.current?.focus({preventScroll:true});});
+ }
  const notificationVisible=connected&&!openingSession&&!settingsOpen&&!nav&&!sessionDialog&&(!!original.selection||true);
  const liveChatVisible=notificationVisible&&!original.selection;
  const transcriptSnapshot=useRef<{session:string;workspace:Workspace|undefined}|undefined>(undefined);
@@ -370,7 +422,7 @@ function App({authError='',offerRemember=false,pairingFailed=false}:{authError?:
   transcriptSnapshot.current=liveChatVisible?{session:selected,workspace:w}:undefined;
  },[liveChatVisible,selected,w]);
  const captureSendMotion=useSentMessageMotion(w?.receipts,selected,liveChatVisible,transcript,following);
- usePushPresence(quotaApi,connected,notificationSession,notificationVisible,!original.selection&&notificationSession===selected?Math.max(0,...receipts.flatMap(r=>r.decisions.filter(d=>d.state==='pending').map(d=>d.notificationSeq??0))):0);
+ usePushPresence(quotaApi,connected,notificationSession,notificationVisible,!original.selection&&notificationSession===selected?Math.max(0,...receipts.flatMap(r=>r.decisions.filter(d=>d.state==='pending').map(d=>d.notificationSeq??0))):0,!settingsOpen&&!nav&&!sessionDialog&&(globalTerminals||!original.selection)?terminalScope:undefined);
  const displayReplies=useDisplayedReplies(quotaApi,notificationVisible&&!original.selection,selected,receipts.filter(r=>r.phase==='completed').map(r=>r.id),receipts.reduce((a,r)=>a+r.revision,0));
  const visibleReplyTarget=new URL(location.href).searchParams.get('reply')||'';
  const replyCommand=displayReplies.visibleReplies.find(r=>r.replyId===visibleReplyTarget)?.commandId;
@@ -393,6 +445,13 @@ function App({authError='',offerRemember=false,pairingFailed=false}:{authError?:
  const conversation=w?.sessions.find(s=>s.id===selected);
  const retainedHistory=!!(conversation?.original||conversation?.imported_history);
  const selectedProject=conversation?.project;
+ const projectTerminals=terminalInventory.items?.filter(item=>item.projectId===selectedProject?.id);
+ const projectTerminalStatuses=[
+  {active:projectTerminals?.some(item=>item.waiting),state:'waiting',label:'Waiting for input',mark:'!'},
+  {active:projectTerminals?.some(item=>item.exit&&item.exit.code!==0),state:'failure',label:'Terminal exited with an error',mark:'×'},
+  {active:projectTerminals?.some(item=>item.exit?.code===0),state:'success',label:'Terminal exited successfully',mark:'✓'},
+ ].filter(status=>status.active);
+ const projectTerminalStatus=projectTerminalStatuses.map(status=>status.label).join(' · ');
  const currentFolder=w?.projects?.find(p=>p.id===selectedProject?.id);
  const previousFolder=!!currentFolder&&!!selectedProject&&currentFolder.identity!==selectedProject.identity;
  const reviewVisible=!settingsOpen&&!original.selection&&tab==='review'&&inspectorOpen;
@@ -470,7 +529,15 @@ function App({authError='',offerRemember=false,pairingFailed=false}:{authError?:
  useDisclosureMotion(statusRef,!!keyboardStatus);
  useEffect(()=>{if(!composerNotice)return;const timer=setTimeout(()=>setComposerNotice(undefined),3500);return()=>clearTimeout(timer);},[composerNotice]);
 
- function publishRecovery(owner:string,text:string){if(scope.current===owner){draftRef.current=text;setDraft(text);}}
+ function publishRecovery(owner:string,text:string){
+  const transient=volatileDrafts.current.get(owner);
+  if(transient){
+   const recovered=transient.baseline&&text.endsWith(transient.baseline)?text.slice(0,-transient.baseline.length).trimEnd():text;
+   text=recovered&&recovered!==transient.text?recovered+'\n\n'+transient.text:transient.text;
+   volatileDrafts.current.set(owner,{...transient,text});
+  }
+  if(scope.current===owner){draftRef.current=text;setDraft(text);}
+ }
  function reconcileRecovery(next:Workspace){
   const owner=scope.current,session=selectedRef.current;
   reconcileRecalls(localStorage,owner,session,next.receipts,text=>publishRecovery(owner,text),input=>images.recall(owner,input.attachments));
@@ -555,14 +622,14 @@ function App({authError='',offerRemember=false,pairingFailed=false}:{authError?:
  function openSessionDialog(value:'new'|'assignments'|'transition'){selectionEpoch.current++;workerNavigation.current=undefined;setSessionDialog(value);}
  async function sidebarChanged(){await refreshWorkspace();}
  async function createConversation(projectId=selectedProject?.id){if(w&&!busy){setCreationProject(projectId??w.projects?.[0]?.id??'');openSessionDialog('new');}}
- async function sessionSaved(id:string){try{const next=await refreshWorkspace();if(selectedRef.current!==id)choose(next,id);setNav(false);}catch(e){setError(String(e));}}
+ async function sessionSaved(id:string){try{const next=await refreshWorkspace();if(selectedRef.current!==id)choose(next,id);setGlobalTerminals(false);setNav(false);}catch(e){setError(String(e));}}
  async function sessionAction(action:'release'|'remove'){if(!w||!selected)return;if(action==='remove'&&!confirm('Remove this settled conversation from local Deck history? Project files and native history are kept.'))return;try{await request('POST',`/api/sessions/${encodeURIComponent(selected)}/${action}`,{api:API});const next=await refreshWorkspace();if(action==='remove')choose(next,next.session);}catch(e){setError(String(e));}}
  async function queueControl(paused:boolean){try{await request('POST','/api/queue',{api:API,paused});}catch(e){setError(String(e));}}
  function changeLayout(value:ContentMode){setContentMode(value);}
  function changeTab(value:string){setTab(value);try{store('panel',value);}catch(e){setError(String(e));}}
  const tabs=<div ref={tabsRef} className="workspace-tabs" role="tablist" aria-label="Workspace views" onKeyDown={e=>{if(['ArrowLeft','ArrowRight','Home','End'].includes(e.key)){e.preventDefault();const buttons=Array.from(e.currentTarget.querySelectorAll('button')).filter(button=>button.getClientRects().length>0);const at=buttons.indexOf(e.target as HTMLButtonElement);const next=e.key==='Home'?0:e.key==='End'?buttons.length-1:(at+(e.key==='ArrowLeft'?-1:1)+buttons.length)%buttons.length;buttons[next]?.click();buttons[next]?.focus();}}}>{['activity','subagents','review'].map(t=><button key={t} className={t==='conversation'?'chat-tab':undefined} role="tab" id={'tab-'+t} aria-selected={tab===t} aria-label={t==='subagents'?'Subagents':undefined} aria-describedby={t==='subagents'?'subagents-status':undefined} aria-controls={'panel-'+t} tabIndex={tab===t?0:-1} onClick={()=>changeTab(t)}>{t==='conversation'?'Conversation':t==='review'?'Review':t==='subagents'?<><span className="subagents-tab-title">Subagents<span className="tab-working" aria-hidden="true">{activeSubagents>0&&<>{connected&&<StatusIndicator state="running"/>}<span className="tab-worker-count">{activeSubagents}</span></>}{subagentErrors>0&&<StatusIndicator state="failed"/>}{!connected&&<span className="tab-stale">stale</span>}</span></span><span id="subagents-status" className="sr-only" role="status">{connected?`${activeSubagents} active subagents`:`Stale: ${activeSubagents} last known active subagents`}{subagentErrors>0?`; ${subagentErrors} unresolved errors`:''}</span></>:'Activity'}</button>)}</div>;
  const settingsButton=<div className="deck-menu"><button type="button" className="quiet deck-menu-toggle" aria-label="Settings" aria-pressed={settingsOpen} onClick={()=>{setNav(false);setSettingsOpen(true);}}><NavigationIcon kind="settings"/><span>Settings</span></button></div>;
- async function selectHistory(value:{project:string;session:string},leadRunner?:string){cancelSessionSwitch();const epoch=++selectionEpoch.current;original.select(value);const url=new URL(location.href);if(url.searchParams.get('session')!==value.session)url.searchParams.delete('reply');url.searchParams.set('session',value.session);history.replaceState(null,'',url.pathname+url.search);setContinuationIssue('');setSettingsOpen(false);setNav(false);
+ async function selectHistory(value:{project:string;session:string},leadRunner?:string){setGlobalTerminals(false);cancelSessionSwitch();const epoch=++selectionEpoch.current;original.select(value);const url=new URL(location.href);if(url.searchParams.get('session')!==value.session)url.searchParams.delete('reply');url.searchParams.set('session',value.session);history.replaceState(null,'',url.pathname+url.search);setContinuationIssue('');setSettingsOpen(false);setNav(false);
   const summary=original.pages[value.project]?.sessions.find(s=>s.sessionId===value.session);
   if(original.adopted&&w&&original.projects.some(p=>p.projectId===value.project)&&(leadRunner??summary?.members.lead?.runnerId)==='codex'){
    try{await request('POST',`/api/history/sessions/${encodeURIComponent(value.session)}/activate`,{});const next=await refreshWorkspace();if(selectionEpoch.current!==epoch)return;choose(next,value.session);}catch(e){if(selectionEpoch.current===epoch)setContinuationIssue(String(e));}
@@ -596,6 +663,7 @@ function App({authError='',offerRemember=false,pairingFailed=false}:{authError?:
  useEffect(()=>{
   if(!('serviceWorker' in navigator))return;
   const listener=(event:MessageEvent)=>{
+   if(event.data?.type==='deck.open-terminals'&&connected){setGlobalTerminals(true);setSettingsOpen(false);setNav(false);return;}
    const id=event.data?.sessionId;
    if(event.data?.type!=='deck.open-session'||!safeSession(id)||!w||!connected)return;
    const epoch=++selectionEpoch.current;
@@ -621,7 +689,7 @@ function App({authError='',offerRemember=false,pairingFailed=false}:{authError?:
  </>}{mode==='session_v1'&&<section aria-label="Session controls"><button type="button" className="quiet" disabled={busy||!!pending} onClick={()=>openSessionDialog('assignments')}>Session assignments</button><button type="button" className="quiet" disabled={!connected} onClick={()=>void request('POST',`/api/sessions/${encodeURIComponent(selected)}/grants/revoke`,{}).catch(e=>setError(String(e)))}>Revoke session grants</button></section>}</>;
  const attention=useSidebarAttention(w,original,sidebarMeta);
  const viewedSession=original.selection?.session??openingSession?.id??selected;
- const attentionBlocked=settingsOpen||!!sessionDialog||!!preview||notificationsOpen||!!openingSession;
+ const attentionBlocked=globalTerminals||settingsOpen||!!sessionDialog||!!preview||notificationsOpen||!!openingSession;
  // The desktop inspector is modeless. The narrow inspector contains keyboard focus.
  const hoverSidebar=useSidebarHover(drawer,!sidebarDocked&&!nav&&!attentionBlocked&&!(narrow&&inspectorOpen));
  const sidebarHidden=!sidebarDocked&&!nav&&!hoverSidebar.open;
@@ -631,7 +699,7 @@ function App({authError='',offerRemember=false,pairingFailed=false}:{authError?:
  const otherAttention=otherSessionAttention(attention,viewedSession);
  const opener=!sidebarDocked&&<SidebarOpener count={otherAttention.length} open={nav||hoverSidebar.open} onOpen={()=>setNav(true)}/>;
  const attentionBubbles=sidebarHidden&&!attentionBlocked&&<SidebarAttention rows={otherAttention} connected={connected} onNavigate={row=>row.history?openHistoryFromSidebar({project:row.project,session:row.id}):openLiveFromSidebar(row.id)}/>;
- return <SecondaryInfoProvider scopeKey={scope.current} blocked={settingsOpen||nav||!!sessionDialog}><div ref={root} data-chat-width={chatWidth} data-sidebar-docked={sidebarDocked?'true':undefined} className="workbench"><a className="skip" href="#conversation">Skip to conversation</a>
+ return <SecondaryInfoProvider scopeKey={scope.current} blocked={settingsOpen||nav||!!sessionDialog}><div ref={root} data-chat-width={chatWidth} data-sidebar-docked={sidebarDocked?'true':undefined} className="workbench"><a className="skip" href={globalTerminals?'#host-terminals':'#conversation'}>Skip to {globalTerminals?'terminals':'conversation'}</a>
  <dialog ref={drawer} id={sidebarPanelId} className={sidebarDocked?'sidebar':'session-drawer'}
   role={sidebarDocked?'navigation':undefined} aria-label="Projects and sessions" inert={sidebarHidden}
   onCancel={e=>{if(e.target===e.currentTarget){e.preventDefault();setNav(false);}}}
@@ -641,11 +709,19 @@ function App({authError='',offerRemember=false,pairingFailed=false}:{authError?:
    {!narrow&&<button type="button" className="quiet sidebar-pin" aria-label={sidebarDocked?'Unpin sidebar':'Pin sidebar'} title={sidebarDocked?'Unpin sidebar':'Pin sidebar'} onClick={toggleSidebarPin}><NavigationIcon kind="pin"/></button>}
    {!sidebarDocked&&<button type="button" className="quiet sidebar-close" aria-label="Close project navigation" title="Close project navigation" onClick={()=>{hoverSidebar.close();setNav(false);}}><NavigationIcon kind="close"/></button>}
   </div></div>
-  <Sidebar meta={sidebarMeta} setMeta={setSidebarMeta} w={w} history={original} selected={openingSession?.id??selected} connected={connected} busy={busy} collapsed={sidebarHidden} attention={attention} onSelect={openLiveFromSidebar} onHistory={openHistoryFromSidebar} onNew={id=>void createConversation(id)} onChanged={sidebarChanged}/>
+  <Sidebar terminalsSelected={globalTerminals} onTerminals={()=>{hoverSidebar.close();setNav(false);setGlobalTerminals(true);}} meta={sidebarMeta} setMeta={setSidebarMeta} w={w} history={original} selected={globalTerminals?'':openingSession?.id??selected} connected={connected} busy={busy} collapsed={sidebarHidden} attention={attention} onSelect={openLiveFromSidebar} onHistory={openHistoryFromSidebar} onNew={id=>void createConversation(id)} onChanged={sidebarChanged}/>
   {settingsButton}
  </dialog>
- {original.selection&&<OriginalConversation key={original.selection.session} name={original.pages[original.selection.project]?.sessions.find(s=>s.sessionId===original.selection?.session)?.title} selection={original.selection} continuationIssue={continuationIssue} navigationOpen={nav} navigationOpener={opener} attentionBubbles={attentionBubbles}/>}
- <div hidden={!!original.selection&&!openingSession} data-live-session-opening={openingSession?true:undefined} className={'app-body'+(retainedHistory&&!historyReady?' session-opening':'')+' content-both'} style={{'--pane-split':split+'%'} as React.CSSProperties}><header className="app-header">{opener}<div className="session-identity"><img className="agent-avatar" src="/avatars/lead.png" width="32" height="32" alt=""/><div className="session-identity-text"><div className="session-title-line"><h1>{conversation?.title||'Workspace'}</h1><SessionBranch session={selected}/></div><div className="session-subtitle"><span className="session-project" title={selectedProject?.root||w?.project}>{(selectedProject?.root||w?.project||'Project').split('/').filter(Boolean).at(-1)}</span><p className="lead-identity">Lead <strong>{headerRunner==='agy'?'Antigravity':headerRunner||'Runner unavailable'}</strong>{headerModel&&<span title={headerModel}>{headerModel}</span>}{headerEffort&&<small className="lead-reasoning" title="Reasoning effort">{headerEffort}</small>}</p></div></div></div><UpdateIndicator status={updates.status} onOpen={()=>{setUpdateSettings(true);setSettingsOpen(true);}}/><div className="inspector-actions" role="group" aria-label="Session inspector">{(['activity','subagents','review'] as const).map((item,i)=><button key={item} type="button" className="quiet" aria-label={`Open ${item==='review'?'Review':item==='activity'?'Activity':'Subagents'}`} title={item==='activity'?`${permissionRows.length} pending approvals`:item==='subagents'?`${activeSubagents} running subagents`:changedFiles===undefined?'Changes count unavailable':`${changedFiles} changed files`} aria-expanded={inspectorOpen&&tab===item} aria-controls="session-inspector" onClick={e=>{inspectorTrigger.current=e.currentTarget;setTab(item);setInspectorOpen(!(inspectorOpen&&tab===item));}}><svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round">{i===0?<><circle cx="8" cy="8" r="6"/><path d="M8 4v4l3 2"/></>:i===1?<><circle cx="6" cy="5" r="2.5"/><path d="M1 14c0-5 10-5 10 0M11 3c4 0 4 5 0 5M12 10c2 0 3 2 3 4"/></>:<><path d="M3.25 1.75h6l3.5 3.5v9h-9.5z M9.25 1.75v3.5h3.5 M5.25 8h3 M6.75 6.5v3 M5.25 11.5h3"/></>}</svg><small>{[permissionRows.length,activeSubagents,changedFiles??'—'][i]}</small></button>)}</div>{conversation&&!conversation.contract&&<button type="button" className="quiet" disabled={!connected||busy||!!pending} onClick={()=>openSessionDialog('transition')}>Start canonical session</button>}{mode==='session_v1'&&conversation&&<SessionMenu key={selected} session={conversation} connected={connected} blocked={busy||!!pending} working={selectedWorking} onAssignments={()=>openSessionDialog('assignments')} onChanged={async()=>{await refreshWorkspace();}}/>}{mode==='session_v1'&&<ApprovalChip mode={conversation?.contract?.approvals==='yolo'?'yolo':'relay'}/>}</header>
+ {globalTerminals&&<div id="host-terminals" className="app-body"><header className="app-header">{opener}<h1>Terminals</h1></header>
+  <React.Suspense fallback={<p className="terminal-notice" role="status">Opening terminals…</p>}>
+   <TerminalView projects={new Map(w?.projects?.map(project=>[project.id,sidebarMeta.projects[project.id]?.title??project.root]))}/>
+  </React.Suspense>
+ </div>}
+ {original.selection&&!globalTerminals&&<OriginalConversation key={original.selection.session} name={original.pages[original.selection.project]?.sessions.find(s=>s.sessionId===original.selection?.session)?.title} selection={original.selection} continuationIssue={continuationIssue} navigationOpen={nav} navigationOpener={opener} attentionBubbles={attentionBubbles}/>}
+ <div hidden={globalTerminals||!!original.selection&&!openingSession} data-live-session-opening={openingSession?true:undefined} className={'app-body'+(retainedHistory&&!historyReady?' session-opening':'')+' content-both'} style={{'--pane-split':split+'%'} as React.CSSProperties}><header className="app-header">{opener}<div className="session-identity"><img className="agent-avatar" src="/avatars/lead.png" width="32" height="32" alt=""/><div className="session-identity-text"><div className="session-title-line"><h1>{conversation?.title||'Workspace'}</h1><SessionBranch session={selected}/></div><div className="session-subtitle"><span className="session-project" title={selectedProject?.root||w?.project}>{(selectedProject?.root||w?.project||'Project').split('/').filter(Boolean).at(-1)}</span><p className="lead-identity">Lead <strong>{headerRunner==='agy'?'Antigravity':headerRunner||'Runner unavailable'}</strong>{headerModel&&<span title={headerModel}>{headerModel}</span>}{headerEffort&&<small className="lead-reasoning" title="Reasoning effort">{headerEffort}</small>}</p></div></div></div>{selectedProject&&<button type="button" className="quiet session-terminal-toggle" aria-label={projectTerminalStatus?"Project terminals · "+projectTerminalStatus:"Project terminals"} title={projectTerminalStatus} aria-expanded={terminalDock} aria-controls="session-terminal-dock" onClick={()=>{if(terminalDock)setTerminalPaste(undefined);setTerminalDock(open=>!open);}}>
+ <svg aria-hidden="true" width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round"><rect x="1.5" y="2.5" width="13" height="11" rx="2"/><path d="m4 6 2 2-2 2m4 0h3"/></svg>
+ {projectTerminalStatuses.map(status=><span key={status.state} aria-hidden="true" className="terminal-badge" data-state={status.state}>{status.mark}</span>)}
+ </button>}<UpdateIndicator status={updates.status} onOpen={()=>{setUpdateSettings(true);setSettingsOpen(true);}}/><div className="inspector-actions" role="group" aria-label="Session inspector">{(['activity','subagents','review'] as const).map((item,i)=><button key={item} type="button" className="quiet" aria-label={`Open ${item==='review'?'Review':item==='activity'?'Activity':'Subagents'}`} title={item==='activity'?`${permissionRows.length} pending approvals`:item==='subagents'?`${activeSubagents} running subagents`:changedFiles===undefined?'Changes count unavailable':`${changedFiles} changed files`} aria-expanded={inspectorOpen&&tab===item} aria-controls="session-inspector" onClick={e=>{inspectorTrigger.current=e.currentTarget;setTab(item);setInspectorOpen(!(inspectorOpen&&tab===item));}}><svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round">{i===0?<><circle cx="8" cy="8" r="6"/><path d="M8 4v4l3 2"/></>:i===1?<><circle cx="6" cy="5" r="2.5"/><path d="M1 14c0-5 10-5 10 0M11 3c4 0 4 5 0 5M12 10c2 0 3 2 3 4"/></>:<><path d="M3.25 1.75h6l3.5 3.5v9h-9.5z M9.25 1.75v3.5h3.5 M5.25 8h3 M6.75 6.5v3 M5.25 11.5h3"/></>}</svg><small>{[permissionRows.length,activeSubagents,changedFiles??'—'][i]}</small></button>)}</div>{conversation&&!conversation.contract&&<button type="button" className="quiet" disabled={!connected||busy||!!pending} onClick={()=>openSessionDialog('transition')}>Start canonical session</button>}{mode==='session_v1'&&conversation&&<SessionMenu key={selected} session={conversation} connected={connected} blocked={busy||!!pending} working={selectedWorking} onAssignments={()=>openSessionDialog('assignments')} onChanged={async()=>{await refreshWorkspace();}}/>}{mode==='session_v1'&&<ApprovalChip mode={conversation?.contract?.approvals==='yolo'?'yolo':'relay'}/>}</header>
  {!original.selection&&attentionBubbles}
  {offerRemember&&w&&<BrowserDeviceOffer connected={connected}/>}
  {conversation&&selectedAvailability&&<div className="error app-error" role="alert">{selectedAvailability}{previousFolder&&currentFolder&&<button type="button" className="quiet" disabled={!connected||busy} onClick={()=>void createConversation(currentFolder.id)}>Start a session in the current folder</button>}</div>}
@@ -670,7 +746,7 @@ function App({authError='',offerRemember=false,pairingFailed=false}:{authError?:
  {conversation&&retainedHistory&&<OriginalMessages jumpToken={jumpToken} onGap={gap=>{if(gapRef.current!==gap){gapRef.current=gap;syncRef.current?.();}}} key={selected} session={selected} name={conversation.title} onReady={setHistoryReady} viewport={transcript} onHistoryTarget={()=>setPositionedHistoryTarget(selected+':'+visibleReplyTarget)} onBrowse={()=>{following.current=false;}}/>}
  {w&&!conversation&&<div className="empty"><DeckBrand large/><h2>{w.projects?.length?'Create a conversation':'Add your first project'}</h2><p>{w.projects?.length?'Choose a project in the sidebar to start a conversation.':'Choose Add project in the sidebar and enter its directory.'}</p></div>}
  {conversation&&!receipts.length&&!retainedHistory&&<div className="empty"><DeckBrand large/><h2>What are we working on?</h2><p>{mode==='session_v1'?claudeLead?'Send a message to Claude Code.':'Send a message to start working with your team.':'Ask Codex to explain a file or trace how something works. Review proposed changes before allowing an edit, or ask a read-only question.'}</p></div>}
- <LiveTranscriptWindow jumpToken={jumpToken} onNewest={newest=>{if(newestRef.current!==newest){newestRef.current=newest;syncRef.current?.();}}} preferStart={retainedHistory&&!!visibleReplyTarget&&positionedHistoryTarget===selected+':'+visibleReplyTarget} limit={retainedHistory?60:120} rowCost={timelineRowCost} focusKey={replyCommand?'receipt:'+replyCommand:undefined} key={selected} rows={conversationTimeline(receipts,w?.tasks??[],selected)} viewport={transcript} following={following}>{row=>{if(row.task)return <InlineSubagent task={row.task} attempt={row.attempt} step={memberActivity.get(row.task.id)} connected={connected}/>;const r=row.receipt;return <div className="exchange" id={"exchange-"+r.id} key={r.id}>{!r.continuation&&<article className="message user user-message"><div className="message-meta"><strong>You</strong><MessageTime timestamp={r.accepted_ms}/><MessageCopy text={r.prompt}/></div><div className="slice-prompt"><Markdown text={r.prompt}/></div><div className="image-references">{r.attachments.map((a,i)=><button key={a.id} type="button" className="quiet image-reference" aria-label={`View image ${i+1}`} onClick={()=>setPreview({src:imageURL(r.session,a.id),name:`Image ${i+1} · ${a.width} × ${a.height}`})}><img src={imageURL(r.session,a.id)} alt="" width="56" height="56" loading="lazy"/>Image {i+1}</button>)}</div></article>}{r.steering?.filter(s=>s.state==='accepted'||s.state==='uncertain').map(s=>{const liveImages=s.queuedSource?receipts.find(q=>q.id===s.queuedSource!.id)?.attachments??[]:[];return <article className="message user user-message" key={s.id}><div className="message-meta"><strong>You</strong><span>{s.state==='accepted'?'Sent live':s.resendRequested?'Resend requested':'Live delivery unconfirmed'}</span>{s.state==='uncertain'&&!s.resendRequested&&<button className="quiet" type="button" disabled={!connected||active(r)||r.phase==='uncertain'} title="The original message may already have reached the Lead" onClick={()=>void resendQueuedSteer(r.id,s.id).catch(e=>setError((e as Error).message))}>Resend message</button>}<MessageTime timestamp={s.admittedMs}/><MessageCopy text={s.text}/></div>{s.text&&<div className="slice-prompt"><Markdown text={s.text}/></div>}{liveImages.length>0&&<div className="image-references">{liveImages.map((a,i)=><button key={a.id} type="button" className="quiet image-reference" aria-label={`View image ${i+1}`} onClick={()=>setPreview({src:imageURL(r.session,a.id),name:`Image ${i+1} · ${a.width} × ${a.height}`})}><img src={imageURL(r.session,a.id)} alt="" width="56" height="56" loading="lazy"/>Image {i+1}</button>)}</div>}</article>;})}<article className="message lead assistant-message"><div className="message-meta"><strong className="message-author">{r.presentation?.recorded_runner&&<RunnerMark runner={r.presentation.recorded_runner}/>}<span>Lead</span></strong><span>{r.presentation?.recorded_runner||'Runner unavailable'}{r.model?' · '+r.model:''}</span>{r.phase!=='completed'&&<span className="phase">{phase(r)}</span>}<MessageTime timestamp={partitionLeadSegments(r.text,r.message_times)?.answers[0]?.at_ms??(partitionLeadSegments(r.text,r.message_times)?null:r.message_times?.[0]?.at_ms??r.first_output_ms)} label="Response started"/><MessageCopy text={partitionLeadSegments(r.text,r.message_times)?.answers.map(part=>part.text).join('\n\n')??leadMessageText(r.text,0,r.message_times?.[1]?.start)}/></div><div className="answer"><LeadReplyText screenshots={{session:r.session,images:r.leadImages,onPreview:setPreview}} times={r.message_times} text={r.text} running={active(r)} live={liveChatVisible&&active(r)} attempt={r.attempt} revealOnMount={newLiveSnapshot&&active(r)} onGrowth={followTranscript} fallback={r.phase==='queued'?(r.detail.startsWith('Waiting for subagent ')?r.detail:'Waiting in the queue; definitely undispatched.'):active(r)?'Awaiting native output…':'No native answer was recorded.'} reply={displayReplies.visibleReplies.find(p=>p.commandId===r.id)} visible={notificationVisible&&!original.selection} root={transcript} onDisplayed={displayReplies.displayed}/></div><SkillsLoaded key={r.attempt} skills={r.skillsLoaded}/>{r.decisions.filter(d=>!isPendingPermission(d)).map(d=><Review conversation onResize={()=>{followTranscript();}} storageScope={scope.current} key={d.id} d={d} onError={setError} connected={connected}/>)}{r.native_reset&&<p role="status" className="activity-meta">{r.native_reset}</p>}{['failed','uncertain','cancelled','dispatching'].includes(r.phase)&&r.detail&&<p role="status" className="activity-meta">{r.detail}</p>}</article></div>;}}</LiveTranscriptWindow></section><div className="conversation-feedback">{awayFromLatest&&<button type="button" className="jump-latest-icon" aria-label="Jump to latest message" title="Jump to latest message" onClick={()=>{following.current=true;setJumpToken(v=>v+1);setAwayFromLatest(false);}}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false"><path d="M12 5v14m-6-6 6 6 6-6"/></svg></button>}<div ref={conversationFloat} className="conversation-float-stack"><ProcessingProgress rows={receipts} connected={connected} sending={busy} unconfirmed={!!pending&&!busy}><ContextWindowIndicator owner="Lead" resetKey={`${selected}:${conversation?.contract?.generation??''}:${conversation?.native?.thread??''}:${contextReceipt?.attempt??''}:${contextReceipt?receipts.indexOf(contextReceipt)+1:0}`} observation={leadContext} compactLimit={contextCompactLimit(leadContext,autoCompact.data)}/></ProcessingProgress></div></div><PermissionDock key={selected} dockRef={permissionDock} rows={permissionRows} connected={connected} storageScope={scope.current} composer={composerInput} onError={setError}/><div ref={composerDock} className="composer-dock">{mode==='session_v1'&&<SessionDecisions session={selected} connected={connected} busy={busy||!!pending} revision={(w?.decision_revisions?.[selected]??0)+":"+(w?.receipts.filter(r=>r.session===selected).map(r=>r.id+":"+r.revision).join(",")??"")} selection={decisionSelection} onReply={selectDecision} onClear={()=>selectDecision(undefined)} onError={setError}/>}
+ <RunInTerminal.Provider value={selectedProject&&!previousFolder&&terminalInventory.items?runSnippet:undefined}><LiveTranscriptWindow jumpToken={jumpToken} onNewest={newest=>{if(newestRef.current!==newest){newestRef.current=newest;syncRef.current?.();}}} preferStart={retainedHistory&&!!visibleReplyTarget&&positionedHistoryTarget===selected+':'+visibleReplyTarget} limit={retainedHistory?60:120} rowCost={timelineRowCost} focusKey={replyCommand?'receipt:'+replyCommand:undefined} key={selected} rows={conversationTimeline(receipts,w?.tasks??[],selected)} viewport={transcript} following={following}>{row=>{if(row.task)return <InlineSubagent task={row.task} attempt={row.attempt} step={memberActivity.get(row.task.id)} connected={connected}/>;const r=row.receipt;return <div className="exchange" id={"exchange-"+r.id} key={r.id}>{!r.continuation&&<article className="message user user-message"><div className="message-meta"><strong>You</strong><MessageTime timestamp={r.accepted_ms}/><MessageCopy text={r.prompt}/></div><div className="slice-prompt"><Markdown text={r.prompt}/></div><div className="image-references">{r.attachments.map((a,i)=><button key={a.id} type="button" className="quiet image-reference" aria-label={`View image ${i+1}`} onClick={()=>setPreview({src:imageURL(r.session,a.id),name:`Image ${i+1} · ${a.width} × ${a.height}`})}><img src={imageURL(r.session,a.id)} alt="" width="56" height="56" loading="lazy"/>Image {i+1}</button>)}</div></article>}{r.steering?.filter(s=>s.state==='accepted'||s.state==='uncertain').map(s=>{const liveImages=s.queuedSource?receipts.find(q=>q.id===s.queuedSource!.id)?.attachments??[]:[];return <article className="message user user-message" key={s.id}><div className="message-meta"><strong>You</strong><span>{s.state==='accepted'?'Sent live':s.resendRequested?'Resend requested':'Live delivery unconfirmed'}</span>{s.state==='uncertain'&&!s.resendRequested&&<button className="quiet" type="button" disabled={!connected||active(r)||r.phase==='uncertain'} title="The original message may already have reached the Lead" onClick={()=>void resendQueuedSteer(r.id,s.id).catch(e=>setError((e as Error).message))}>Resend message</button>}<MessageTime timestamp={s.admittedMs}/><MessageCopy text={s.text}/></div>{s.text&&<div className="slice-prompt"><Markdown text={s.text}/></div>}{liveImages.length>0&&<div className="image-references">{liveImages.map((a,i)=><button key={a.id} type="button" className="quiet image-reference" aria-label={`View image ${i+1}`} onClick={()=>setPreview({src:imageURL(r.session,a.id),name:`Image ${i+1} · ${a.width} × ${a.height}`})}><img src={imageURL(r.session,a.id)} alt="" width="56" height="56" loading="lazy"/>Image {i+1}</button>)}</div>}</article>;})}<article className="message lead assistant-message"><div className="message-meta"><strong className="message-author">{r.presentation?.recorded_runner&&<RunnerMark runner={r.presentation.recorded_runner}/>}<span>Lead</span></strong><span>{r.presentation?.recorded_runner||'Runner unavailable'}{r.model?' · '+r.model:''}</span>{r.phase!=='completed'&&<span className="phase">{phase(r)}</span>}<MessageTime timestamp={partitionLeadSegments(r.text,r.message_times)?.answers[0]?.at_ms??(partitionLeadSegments(r.text,r.message_times)?null:r.message_times?.[0]?.at_ms??r.first_output_ms)} label="Response started"/><MessageCopy text={partitionLeadSegments(r.text,r.message_times)?.answers.map(part=>part.text).join('\n\n')??leadMessageText(r.text,0,r.message_times?.[1]?.start)}/></div><div className="answer"><LeadReplyText screenshots={{session:r.session,images:r.leadImages,onPreview:setPreview}} times={r.message_times} text={r.text} running={active(r)} live={liveChatVisible&&active(r)} attempt={r.attempt} revealOnMount={newLiveSnapshot&&active(r)} onGrowth={followTranscript} fallback={r.phase==='queued'?(r.detail.startsWith('Waiting for subagent ')?r.detail:'Waiting in the queue; definitely undispatched.'):active(r)?'Awaiting native output…':'No native answer was recorded.'} reply={displayReplies.visibleReplies.find(p=>p.commandId===r.id)} visible={notificationVisible&&!original.selection} root={transcript} onDisplayed={displayReplies.displayed}/></div><SkillsLoaded key={r.attempt} skills={r.skillsLoaded}/>{r.decisions.filter(d=>!isPendingPermission(d)).map(d=><Review conversation onResize={()=>{followTranscript();}} storageScope={scope.current} key={d.id} d={d} onError={setError} connected={connected}/>)}{r.native_reset&&<p role="status" className="activity-meta">{r.native_reset}</p>}{['failed','uncertain','cancelled','dispatching'].includes(r.phase)&&r.detail&&<p role="status" className="activity-meta">{r.detail}</p>}</article></div>;}}</LiveTranscriptWindow></RunInTerminal.Provider></section><div className="conversation-feedback">{awayFromLatest&&<button type="button" className="jump-latest-icon" aria-label="Jump to latest message" title="Jump to latest message" onClick={()=>{following.current=true;setJumpToken(v=>v+1);setAwayFromLatest(false);}}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false"><path d="M12 5v14m-6-6 6 6 6-6"/></svg></button>}<div ref={conversationFloat} className="conversation-float-stack"><ProcessingProgress rows={receipts} connected={connected} sending={busy} unconfirmed={!!pending&&!busy}><ContextWindowIndicator owner="Lead" resetKey={`${selected}:${conversation?.contract?.generation??''}:${conversation?.native?.thread??''}:${contextReceipt?.attempt??''}:${contextReceipt?receipts.indexOf(contextReceipt)+1:0}`} observation={leadContext} compactLimit={contextCompactLimit(leadContext,autoCompact.data)}/></ProcessingProgress></div></div><PermissionDock key={selected} dockRef={permissionDock} rows={permissionRows} connected={connected} storageScope={scope.current} composer={composerInput} onError={setError}/><div ref={composerDock} className="composer-dock">{mode==='session_v1'&&<SessionDecisions session={selected} connected={connected} busy={busy||!!pending} revision={(w?.decision_revisions?.[selected]??0)+":"+(w?.receipts.filter(r=>r.session===selected).map(r=>r.id+":"+r.revision).join(",")??"")} selection={decisionSelection} onReply={selectDecision} onClear={()=>selectDecision(undefined)} onError={setError}/>}
  {legacy&&<p className="activity-meta">An unassigned draft from an earlier client is retained. <button type="button" className="quiet" disabled={!selected||busy} onClick={()=>{store('draft',legacy);setDraft(legacy);draftRef.current=legacy;setLegacy('');}}>Copy saved draft here</button></p>}
  <LiveActivity steps={activity.page?.live??[]} receipts={receipts} connected={connected}/><InputQueue key={scope.current} receipts={receipts} session={selected} connected={connected} steerable={w?.steerable_queued} sendingLive={live.pending} onSendNow={liveTarget&&!blocked&&!stopping?input=>{following.current=true;live.send(liveTarget,input);}:undefined} paused={mode!=='session_v1'&&!!w?.queue_paused} onPause={mode==='session_v1'?undefined:paused=>void queueControl(paused)} onRefresh={()=>setRetry(v=>v+1)} onError={setError}/><div ref={composerWrap} className="composer-wrap" hidden={!conversation}><section className="image-drafts" aria-label="Attached images" hidden={!imageDrafts.length}><ul>{imageDrafts.map((v,i)=><li key={v.id} className="image-draft"><button type="button" className="quiet image-thumbnail" aria-label={`Preview attached image ${i+1}`} onClick={()=>setPreview({src:v.src||(v.attachment?imageURL(selected,v.attachment.id):''),name:v.name})}>{(v.src||v.attachment)&&<img src={v.src||imageURL(selected,v.attachment!.id)} alt="" width="56" height="56"/>}<span>{v.name}</span></button><button type="button" className="quiet image-remove" aria-label={`Remove attached image ${i+1}`} disabled={busy||!!pending} onClick={e=>{removeImageMotion(e.currentTarget.closest('li'));images.remove(scope.current,selected,v.id);document.getElementById('prompt')?.focus({preventScroll:true});}}>×</button><small role="status">{v.status==='ready'?'Ready':v.status==='uploading'?'Uploading…':'Upload failed'}</small>{v.error&&<p className="image-error" role="alert">{v.error}</p>}{v.status==='error'&&v.file&&<button type="button" className="quiet image-retry" onClick={()=>images.retry(scope.current,selected,v.id)}>Retry upload</button>}</li>)}</ul></section>
  <div ref={statusRef} role="status" hidden={!keyboardStatus} inert={!keyboardStatus} className="composer-interrupt-hint">{lastStatus.current}</div>{(live.pending||live.notice)&&<p className="activity-meta steering-status" role="status">{live.notice??'Checking live delivery…'}{live.retry&&<button type="button" className="quiet" disabled={!connected} onClick={live.retry}>Retry send now</button>}</p>}<form className="composer" onSubmit={e=>{e.preventDefault();void send(e.timeStamp);}}><label htmlFor="prompt" className="sr-only">{mode==='session_v1'?claudeLead?'Message Claude Code':'Message your team':'Ask a read-only question'}</label><textarea ref={bindComposerInput} onPaste={e=>{const files=Array.from(e.clipboardData.items).filter(v=>v.kind==='file'&&v.type.startsWith('image/')).map(v=>v.getAsFile()).filter((v):v is File=>!!v);if(files.length){if(!e.clipboardData.getData('text/plain'))e.preventDefault();if(pending||(mode!=='session_v1'&&mode!=='read_only'&&!mode.startsWith('ordinary_'))){setError('Resolve pending input and choose read-only or a configured developer session before attaching images.');return;}images.add(scope.current,selectedRef.current,files);}}} id="prompt" aria-describedby="composer-help" placeholder={mode==='session_v1'?'Message your team…':'Describe what you want to understand…'} maxLength={16384} value={draft} onChange={e=>{const value=e.target.value;setDraft(value);draftRef.current=value;try{store('draft',value);}catch(err){setError(String(err));}}} onKeyDown={e=>{if(composerEnterSubmits({key:e.key,shiftKey:e.shiftKey,isComposing:e.nativeEvent.isComposing||e.keyCode===229,defaultPrevented:e.defaultPrevented},touchEnter)){e.preventDefault();if(!e.repeat)void send(e.timeStamp);}}}/>
@@ -679,10 +755,20 @@ function App({authError='',offerRemember=false,pairingFailed=false}:{authError?:
  <section className="workspace-panel" hidden={tab!=='subagents'} id="panel-subagents" role="tabpanel" aria-labelledby="tab-subagents"><Subagents autoCompact={autoCompact.data} steps={memberActivity} onRefresh={()=>setRetry(v=>v+1)} unassigned={!!conversation?.contract&&!Object.keys(conversation.contract.members).some(id=>id!=='lead')} onAssignments={()=>setSessionDialog('assignments')} key={scope.current} historySession={retainedHistory} tasks={w?.tasks??[]} decisions={memberDecisions} session={selected} visible={!settingsOpen&&!nav&&!sessionDialog&&tab==='subagents'&&inspectorOpen} connected={connected} onError={setError}/></section>
  <section className="workspace-panel review-pane" hidden={tab!=='review'} id="panel-review" role="tabpanel" aria-labelledby="tab-review">{reviewLoaded&&reviewScope?<React.Suspense fallback={<p className="review-message" role="status">Opening Review…</p>}><ReviewPanel key={reviewScope} store={reviewStore} scope={reviewScope} visible={reviewVisible}/></React.Suspense>:reviewVisible&&<p className="review-message" role="status">{previousFolder?'This conversation belongs to the previous copy of this folder.':'Review is unavailable.'}</p>}</section>
 </div></Inspector>
-
- 
-
- </div>{openingSession&&<SessionLoading name={openingSession.name} error={openingSession.error} onRetry={()=>selectLiveSession(openingSession.id)}/>}</div></div> <Appearance applicationOnOpen={updateSettings} updates={<UpdateSettings {...updates} sessionNames={new Map(w?.sessions.map(session=>[session.id,session.title]))}/>} installDeck={installDeck} resources={w?<AgentSettings autoCompact={autoCompact} w={w} connected={connected} projectId={w.sessions.find(s=>s.id===selected)?.project?.id}/>:null} notifications={notifications} dictation={dictationSettings} onDictation={setDictationSettings} open={settingsOpen} narrow={narrow} theme={theme} font={font} chatWidth={chatWidth} onChatWidth={value=>{
+ </div>
+ {terminalDock&&selectedProject&&!globalTerminals&&(!original.selection||openingSession)&&<>
+ <PaneDivider horizontal hidden={false} value={terminalHeight} onChange={setTerminalHeight}/>
+ <div id="session-terminal-dock" className="terminal-dock" style={{height:terminalHeight+'%'}}>
+  <React.Suspense fallback={<p className="terminal-notice" role="status">Opening terminals…</p>}>
+   <TerminalView key={selectedProject.id} project={selectedProject} inventory={terminalInventory}
+    selection={{id:terminalSelections[selectedProject.id],set:id=>setTerminalSelections(current=>({...current,[selectedProject.id]:id}))}}
+    pasteRequest={terminalPaste?.session===selected?terminalPaste:undefined}
+    onPasteHandled={id=>setTerminalPaste(request=>request?.id===id?undefined:request)}
+    onOutput={copyTerminalOutput}/>
+  </React.Suspense>
+ </div>
+ </>}
+ {openingSession&&<SessionLoading name={openingSession.name} error={openingSession.error} onRetry={()=>selectLiveSession(openingSession.id)}/>}</div></div> <Appearance applicationOnOpen={updateSettings} updates={<UpdateSettings {...updates} sessionNames={new Map(w?.sessions.map(session=>[session.id,session.title]))}/>} installDeck={installDeck} resources={w?<AgentSettings autoCompact={autoCompact} w={w} connected={connected} projectId={w.sessions.find(s=>s.id===selected)?.project?.id}/>:null} notifications={notifications} dictation={dictationSettings} onDictation={setDictationSettings} open={settingsOpen} narrow={narrow} theme={theme} font={font} chatWidth={chatWidth} onChatWidth={value=>{
   const node=root.current;if(!node||value===chatWidth)return;
   const column=node.querySelector<HTMLElement>('.app-body:not([hidden]) .conversation>.transcript-window, .history-view .conversation>.history-content');
   const current=column?.getBoundingClientRect().width;

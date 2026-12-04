@@ -74,6 +74,8 @@ for line in sys.stdin:
    with (root/'image-dispatches').open('a') as f:f.write(json.dumps(records)+'\n')
    out({'method':'item/agentMessage/delta','params':{'threadId':'native-thread','delta':'Image parts received by native fixture.'}})
    out({'method':'turn/completed','params':{'threadId':'native-thread','turn':{'id':'native-turn','status':'completed'}}})
+  elif mode=='force-stuck':
+   out({'method':'item/agentMessage/delta','params':{'threadId':'native-thread','delta':'Retained partial output'}})
   elif mode=='stream':
    def stream():
     for i in range(40):
@@ -92,6 +94,7 @@ for line in sys.stdin:
    out({'method':'item/agentMessage/delta','params':{'threadId':'native-thread','delta':'Real boundary output'}})
    out({'method':'turn/completed','params':{'threadId':'native-thread','turn':{'id':'wrong-turn' if mode=='wrong-turn' else 'native-turn','status':'failed' if mode=='failed' else 'completed'}}})
  elif m=='turn/interrupt':
+  if mode=='force-stuck':continue
   if mode=='split':sys.stdout.write(suffix+'\n');sys.stdout.flush()
   out({'method':'turn/completed','params':{'threadId':'native-thread','turn':{'id':'native-turn','status':'interrupted'}}})
   result(req,{})

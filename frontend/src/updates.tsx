@@ -1,5 +1,5 @@
 import React,{useEffect,useRef,useState} from 'react';
-import {HttpError,requestUpdate,updateStatus,type UpdateAction,type UpdateStatus} from './api';
+import {HttpError,requestUpdate,updateStatus,terminalBusyCount,terminalRestartMessage,type UpdateAction,type UpdateStatus} from './api';
 
 export function useUpdates(){
  const [status,setStatus]=useState<UpdateStatus>();
@@ -45,7 +45,7 @@ export function useUpdates(){
   return ()=>{controller.abort();clearTimeout(timer);};
  },[refresh]);
 
- async function act(action:UpdateAction){
+ async function act(action:UpdateAction,force=false){
   if(inFlight.current)return;
   const boot=previous.current?.boot_id;
   if(action==='activate'&&!boot)return;
@@ -53,12 +53,14 @@ export function useUpdates(){
   setPending(action);
   setError('');
   try{
-   await requestUpdate(action);
+   await requestUpdate(action,force);
    if(action==='activate'&&boot)restart.current={boot,started:Date.now()};
   }catch(e){
    if(action==='activate'&&boot&&!(e instanceof HttpError)){
     restart.current={boot,started:Date.now()};
    }else{
+    const count=terminalBusyCount(e);
+    if(count)setStatus(previous=>previous&&{...previous,busyTerminals:count});
     setError((e as Error).message);
    }
   }finally{
@@ -78,11 +80,12 @@ export function UpdateIndicator({status,onOpen}:{status?:UpdateStatus;onOpen:()=
 }
 
 type UpdateSettingsProps={
- status?:UpdateStatus;error?:string;pending?:UpdateAction;act:(action:UpdateAction)=>void;
+ status?:UpdateStatus;error?:string;pending?:UpdateAction;act:(action:UpdateAction,force?:boolean)=>void;
  sessionNames?:ReadonlyMap<string,string>;
 };
 
 export function UpdateSettings({status,error,pending,act,sessionNames}:UpdateSettingsProps){
+ const busyTerminals=status?.busyTerminals??0;
  const working=!!pending||status?.status==='checking'||status?.status==='downloading'||status?.status==='activating';
  const message=pending==='activate'||status?.status==='activating'?'Restarting Deck. Waiting to reconnect…'
   :status?.status==='checking'?'Checking for updates…'
@@ -99,6 +102,7 @@ export function UpdateSettings({status,error,pending,act,sessionNames}:UpdateSet
    {message&&<p role="status">{message}</p>}
    {(error||status?.last_error)&&<p role="alert" className="error">{error||status?.last_error}</p>}
    {status?.recovery&&<p>{status.recovery}</p>}
+   {status?.staged&&busyTerminals>0&&<p role="status">{terminalRestartMessage(busyTerminals)}</p>}
    {status?.staged&&status.busy&&<div><p>Restart is available when active work finishes.</p>
     {!!status.busy_sessions.length&&<ul aria-label="Busy sessions">{status.busy_sessions.map(id=><li key={id}>{sessionNames?.get(id)||id}</li>)}</ul>}
    </div>}
@@ -108,7 +112,9 @@ export function UpdateSettings({status,error,pending,act,sessionNames}:UpdateSet
    {status?.available&&status.available.build_id!==status.staged?.build_id&&
     <button type="button" disabled={working||!status.configured} onClick={()=>act('stage')}>Download update</button>}
    {status?.staged&&<><button type="button" className="quiet" disabled={working||status.deferred} onClick={()=>act('defer')}>Later</button>
-    <button type="button" disabled={working||status.busy||!status.configured} onClick={()=>act('activate')}>Restart now</button></>}
+    <button type="button" disabled={working||status.busy||!status.configured} onClick={()=>{
+     if(!busyTerminals||window.confirm(terminalRestartMessage(busyTerminals)+' Force restart?'))act('activate',busyTerminals>0);
+    }}>{busyTerminals?'Force restart':'Restart now'}</button></>}
   </div>
  </div>;
 }

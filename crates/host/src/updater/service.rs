@@ -580,7 +580,7 @@ pub(crate) async fn status(State(app): State<App>) -> Response {
         return Json(json!({
             "version": BUILD.version, "build_id": BUILD.build_id, "boot_id": app.restart.generation().to_string(),
             "status": "failed", "configured": false, "available": null, "staged": null,
-            "deferred": false, "busy": false, "busy_sessions": [], "last_error": error,
+            "deferred": false, "busy": false, "busy_sessions": [], "busyTerminals": 0, "last_error": error,
             "recovery": "Check permissions and available space in Deck’s state directory, then restart Deck.",
         })).into_response();
     }
@@ -618,7 +618,7 @@ pub(crate) async fn status(State(app): State<App>) -> Response {
         "version": BUILD.version, "build_id": BUILD.build_id, "boot_id": update.boot_id.to_string(),
         "status": status, "configured": matches!(update.feed, Ok(Some(_))),
         "available": saved.available.as_ref().map(metadata), "staged": saved.staged.as_ref().map(metadata),
-        "deferred": saved.deferred, "busy": busy.busy, "busy_sessions": busy.sessions,
+        "deferred": saved.deferred, "busy": busy.busy, "busy_sessions": busy.sessions, "busyTerminals": busy.busy_terminals,
         "last_error": saved.error.as_ref().or_else(|| update.feed.as_ref().err()),
         "recovery": saved.recovery.as_deref().or_else(|| update.feed.is_err().then_some("Review the signed update feed configuration and restart Deck.")),
     })).into_response()
@@ -648,7 +648,13 @@ pub(crate) async fn defer(State(app): State<App>) -> Response {
     action(&app, |update| update.defer())
 }
 
-pub(crate) async fn activate(State(app): State<App>) -> Response {
+#[derive(serde::Deserialize)]
+pub(crate) struct Activate {
+    #[serde(default)]
+    force: bool,
+}
+
+pub(crate) async fn activate(State(app): State<App>, axum::extract::Query(activation): axum::extract::Query<Activate>) -> Response {
     let update = match unavailable(&app) {
         Ok(update) => update,
         Err(resp) => return resp,
@@ -687,6 +693,9 @@ pub(crate) async fn activate(State(app): State<App>) -> Response {
     };
     if busy.busy {
         return blocked(busy.sessions);
+    }
+    if let Some(response) = crate::application::terminal_restart_warning(&busy, activation.force) {
+        return response;
     }
     if app
         .shutdown_requested

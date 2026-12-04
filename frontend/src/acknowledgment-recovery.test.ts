@@ -1,7 +1,7 @@
 import {test,expect} from 'bun:test';
 import {readFileSync} from 'node:fs';
 import {pendingCommands,retainCommand,forgetCommand,matchesCommand,type PendingCommand} from './command-pending';
-import {acknowledgedDraft} from './command-admission';
+import {admitCommand,acknowledgedDraft} from './command-admission';
 import {readDraft,writeDraft} from './draft-storage';
 import {restoreInput} from './input-recall';
 import type {Receipt,ImageAttachment} from './api';
@@ -11,6 +11,7 @@ function storage(){const values=new Map<string,string>();return {get length(){re
 // state/storage and image-hook effects are supplied by this harness.
 function fixture(){
  const localStorage=storage(),scope={current:'owner'},draftRef={current:'Next message'},selectionRef={current:undefined},submissionSelection={current:undefined};
+ const volatileDrafts={current:new Map<string,{text:string;baseline:string}>()};
  const load=(k:string)=>readDraft(localStorage,'deck2.'+k),save=(k:string,v:string)=>writeDraft(localStorage,'deck2.'+k,v);
  const imagesByOwner=new Map<string,ImageAttachment[]>();
  const images={consume:(owner:string,ids:string[])=>imagesByOwner.set(owner,(imagesByOwner.get(owner)||[]).filter(a=>!ids.includes(a.id)))};
@@ -19,12 +20,12 @@ function fixture(){
  const source=readFileSync(new URL('./app.tsx',import.meta.url),'utf8');
  const callback=source.slice(source.indexOf(' function acknowledge('),source.indexOf(' useLayoutEffect(()=>{savePreference',source.indexOf(' function acknowledge(')));
  const js=new Bun.Transpiler({loader:'ts'}).transformSync(callback+'\nreturn acknowledge;');
- const acknowledge=new Function('localStorage','scope','draftRef','selectionRef','submissionSelection','load','save','images','setDraft','clearPending','selectDecision','matchesCommand','pendingCommands','acknowledgedDraft',js)(localStorage,scope,draftRef,selectionRef,submissionSelection,load,save,images,setDraft,clearPending,()=>{},matchesCommand,pendingCommands,acknowledgedDraft) as (p:PendingCommand,r:Receipt,owner?:string)=>void;
+ const acknowledge=new Function('localStorage','scope','draftRef','selectionRef','submissionSelection','load','save','images','setDraft','clearPending','selectDecision','matchesCommand','pendingCommands','acknowledgedDraft','volatileDrafts',js)(localStorage,scope,draftRef,selectionRef,submissionSelection,load,save,images,setDraft,clearPending,()=>{},matchesCommand,pendingCommands,acknowledgedDraft,volatileDrafts) as (p:PendingCommand,r:Receipt,owner?:string)=>void;
  const p:PendingCommand={id:'input',session:'session',prompt:'Next message',mode:'session_v1',fresh:false,attachments:['image'],queue:true,target:null};
  const attachment={id:'image',size:12,mime:'image/png'} as unknown as ImageAttachment;
  const r={...p,attachments:[attachment],phase:'queued',dispatch_ms:null,attempt:'attempt'} as unknown as Receipt;
  save('owner.draft',p.prompt);imagesByOwner.set('owner',[attachment]);retainCommand(localStorage,'owner',p);
- return {localStorage,scope,draftRef,load,save,imagesByOwner,acknowledge,p,r};
+ return {localStorage,scope,draftRef,load,save,volatileDrafts,imagesByOwner,acknowledge,p,r};
 }
 // Protects Q99-01. Oracle: confirmed recall transfers ownership back to the
 // editable draft; a late/repeated POST acknowledgment cannot consume it again.
@@ -51,4 +52,27 @@ test('first acknowledgment after session switch cleans only its retained owner',
  expect(f.load('owner.draft')).toBe(f.p.prompt);
  f.acknowledge(f.p,f.r,'owner');expect(f.load('owner.draft')).toBe('');expect(f.imagesByOwner.get('owner')).toEqual([]);
  expect(f.load('other.draft')).toBe(f.p.prompt);expect(f.draftRef.current).toBe(f.p.prompt);expect(f.imagesByOwner.get('other')).toEqual(f.r.attachments);
+});
+
+test('a terminal draft acknowledgment preserves an edit from another browser tab',()=>{
+ const f=fixture();
+ f.volatileDrafts.current.set('owner',{text:f.p.prompt,baseline:'Typed first'});
+ f.save('owner.draft','Edit from another tab');
+ f.acknowledge(f.p,f.r);
+ expect(f.volatileDrafts.current.has('owner')).toBe(false);
+ expect(f.draftRef.current).toBe('');
+ expect(f.load('owner.draft')).toBe('Edit from another tab');
+});
+
+test('only a matching acknowledgment removes the submitted prefix after continued typing', async()=>{
+ const f=fixture();
+ const typed=f.p.prompt+'\n  Follow-up';
+ f.draftRef.current=typed;f.save('owner.draft',typed);
+ await expect(admitCommand(f.localStorage,'owner',f.p,async()=>{throw Error('connection lost');})).rejects.toThrow('connection lost');
+ expect(f.draftRef.current).toBe(typed);
+ expect(f.load('owner.draft')).toBe(typed);
+ expect(pendingCommands(f.localStorage,'owner','session')).toEqual([f.p]);
+ f.acknowledge(f.p,f.r);
+ expect(f.draftRef.current).toBe('  Follow-up');
+ expect(f.load('owner.draft')).toBe('  Follow-up');
 });

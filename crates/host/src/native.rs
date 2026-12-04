@@ -1521,6 +1521,7 @@ pub fn start_zombie_reaper(app: App) {
             }
             let mut excluded = app.claude_reuse.owned_pids();
             excluded.extend(app.native_reuse.owned_pids());
+            excluded.extend(app.terminals.owned_pids());
             let next = tokio::task::spawn_blocking(move || {
                 reap_orphaned_zombies(&excluded, &mut seen);
                 seen

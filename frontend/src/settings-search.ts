@@ -54,6 +54,7 @@ const index = [
  ]),
  ...settings('Application', [
   ['deck-updates', 'Deck updates', 'Check for updates and install a verified Deck release.', 'version build download update later restart'],
+  ['web-terminals', 'Web terminals', 'Enable interactive shells for local and paired devices.', 'pty shell mobile'],
   ['install-deck', 'Install Deck', 'Open Deck as an app on this device.', 'pwa desktop standalone shortcut'],
   ['browser-access', 'Browser access', 'Keep access in this browser profile for up to 180 days, including after Deck restarts.', 'remember forget authorization sign in device'],
   ['connect-phone', 'Connect phone', 'Open this Deck workspace on your phone with Tailscale.', 'remote access mobile qr pairing paired devices workspace address'],
