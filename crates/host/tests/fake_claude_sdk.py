@@ -48,7 +48,7 @@ assert value("--setting-sources") == ("user,project,local" if trusted else "user
 for flag in ("--strict-mcp-config", "--safe-mode", "--disable-slash-commands", "--mcp-config"):
     assert not any(arg == flag or arg.startswith(flag + "=") for arg in args), flag
 settings = json.loads(value("--settings"))
-assert settings["attribution"] == {"commit": ""}
+assert settings["attribution"] == {"commit": "", "pr": ""}
 assert settings["forceLoginMethod"] == "claudeai"
 assert not {"disableAllHooks", "disableClaudeAiConnectors", "autoMemoryEnabled", "hooks", "sandbox"} & settings.keys()
 

@@ -66,7 +66,7 @@ fn classify(success: bool, output: &[u8], has_override: bool) -> Status {
 }
 
 // These apply to the CLI probe and the SDK's native subprocess.
-pub(crate) const SETTINGS: &str = r#"{"forceLoginMethod":"claudeai","attribution":{"commit":""}}"#;
+pub(crate) const SETTINGS: &str = r#"{"forceLoginMethod":"claudeai","attribution":{"commit":"","pr":""}}"#;
 
 pub(crate) struct Launch {
     home: PathBuf,

@@ -13,6 +13,14 @@ use tower::ServiceExt;
 const HOST: &str = "127.0.0.1:32126";
 const SESSION: &str = "claude-sdk-test-session";
 
+#[test]
+fn claude_launch_settings_disable_commit_and_pr_attribution() {
+    let settings: Value =
+        serde_json::from_str(&crate::runner_compaction::claude_launch_settings()).unwrap();
+    assert_eq!(settings["attribution"]["commit"], "");
+    assert_eq!(settings["attribution"]["pr"], "");
+}
+
 fn answer_text(receipt: &Receipt) -> String {
     if receipt.message_times.is_empty() || receipt.message_times.iter().any(|m| m.kind.is_none()) {
         return receipt.text.clone();
