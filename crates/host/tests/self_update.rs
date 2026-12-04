@@ -151,18 +151,19 @@ impl Fixture {
             fs::create_dir(&project).unwrap();
             command.arg("--project").arg(project);
         }
-        let mut host = command.env("HOME", root.path())
-            .env("XDG_DATA_HOME", root.path())
-            .env("DECK_UPDATE_FEED_URL", feed)
-            .env(
-                "DECK_UPDATE_PUBLIC_KEY",
-                key.iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect::<String>(),
-            )
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut host = spawn_retrying_etxtbsy(
+            command
+                .env("HOME", root.path())
+                .env("XDG_DATA_HOME", root.path())
+                .env("DECK_UPDATE_FEED_URL", feed)
+                .env(
+                    "DECK_UPDATE_PUBLIC_KEY",
+                    key.iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<String>(),
+                )
+                .stdout(Stdio::null()),
+        );
         let deadline = Instant::now() + Duration::from_secs(15);
         let link = loop {
             assert!(Instant::now() < deadline, "Deck did not start");
@@ -171,11 +172,11 @@ impl Fixture {
                 "Deck exited during startup"
             );
             if state.join("launcher.json").exists() {
-                let open = Command::new(&executable)
-                    .args(["open", "--print-url", "--state-dir"])
-                    .arg(&state)
-                    .output()
-                    .unwrap();
+                let open = output_retrying_etxtbsy(
+                    Command::new(&executable)
+                        .args(["open", "--print-url", "--state-dir"])
+                        .arg(&state),
+                );
                 if open.status.success() {
                     break reqwest::Url::parse(std::str::from_utf8(&open.stdout).unwrap().trim())
                         .unwrap();
@@ -397,6 +398,32 @@ fn no_backup(path: &Path) -> bool {
             .to_string_lossy()
             .starts_with(".deck-previous-")
     })
+}
+
+fn spawn_retrying_etxtbsy(command: &mut Command) -> Child {
+    for _ in 0..20 {
+        match command.spawn() {
+            Ok(child) => return child,
+            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => panic!("failed to spawn command: {err}"),
+        }
+    }
+    command.spawn().unwrap()
+}
+
+fn output_retrying_etxtbsy(command: &mut Command) -> std::process::Output {
+    for _ in 0..20 {
+        match command.output() {
+            Ok(output) => return output,
+            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => panic!("failed to run command: {err}"),
+        }
+    }
+    command.output().unwrap()
 }
 
 fn next_minor_version(offset: u64) -> String {
