@@ -7,6 +7,7 @@ use std::{
     },
     path::Path,
     process::{ExitStatus, Stdio},
+    time::Duration,
 };
 use tokio::{io::unix::AsyncFd, process::Child};
 
@@ -254,16 +255,19 @@ pub(super) fn write(fd: RawFd, bytes: &[u8]) -> io::Result<usize> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct Exit {
     code: Option<i32>,
     signal: Option<i32>,
+    duration_ms: u64,
 }
 
-impl From<Option<ExitStatus>> for Exit {
-    fn from(status: Option<ExitStatus>) -> Self {
+impl Exit {
+    pub fn new(status: Option<ExitStatus>, duration: Duration) -> Self {
         Self {
             code: status.and_then(|status| status.code()),
             signal: status.and_then(|status| status.signal()),
+            duration_ms: duration.as_millis() as u64,
         }
     }
 }

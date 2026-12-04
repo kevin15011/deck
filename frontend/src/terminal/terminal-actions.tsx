@@ -23,7 +23,7 @@ export function SavedActions({project, projects, pending, run, onClose}: {
  project?: ProjectDirectory;
  projects?: ReadonlyMap<string, string>;
  pending: boolean;
- run: (actionId: string, projectId?: string) => Promise<unknown>;
+ run: (actionId: string, projectId: string|undefined, actionName: string) => Promise<unknown>;
  onClose: () => void;
 }) {
  const [items, setItems] = useState<SavedAction[]>();
@@ -108,7 +108,7 @@ export function SavedActions({project, projects, pending, run, onClose}: {
  async function runAction(action: SavedAction) {
   setError('');
   try {
-   await run(action.id, action.projectId ?? (scope || undefined));
+   await run(action.id, action.projectId ?? (scope || undefined), action.name);
   } catch (e) {
    setError((e as Error).message);
   }

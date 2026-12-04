@@ -229,6 +229,7 @@ impl Manager {
                     .ok_or(Error::Missing)
             })
             .transpose()?;
+        let started = Instant::now();
         let (master, child) = pty::spawn(&cwd, size, action.map(|action| action.command.as_str()))
             .map_err(|_| Error::Spawn)?;
         let id = Uuid::new_v4();
@@ -251,7 +252,7 @@ impl Manager {
         });
         let metadata = terminal.metadata.clone();
         state.terminals.insert(id, terminal.clone());
-        tokio::spawn(run(self.clone(), terminal, child));
+        tokio::spawn(run(self.clone(), terminal, child, started));
         Ok(metadata)
     }
 
@@ -670,7 +671,7 @@ async fn read_output(terminal: &Terminal, writer: Option<Writer>) -> io::Result<
     }
 }
 
-async fn run(manager: Manager, terminal: Arc<Terminal>, mut child: Child) {
+async fn run(manager: Manager, terminal: Arc<Terminal>, mut child: Child, started: Instant) {
     let mut tick = tokio::time::interval(Duration::from_millis(200));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut killed_groups = None;
@@ -698,7 +699,8 @@ async fn run(manager: Manager, terminal: Arc<Terminal>, mut child: Child) {
     }
     let groups = killed_groups
         .unwrap_or_else(|| pty::kill_session(terminal.master.as_raw_fd(), terminal.pid));
-    let exit = Exit::from(child.wait().await.ok());
+    let status = child.wait().await.ok();
+    let exit = Exit::new(status, started.elapsed());
     // Job-control groups become children of the host subreaper when their
     // shell exits. Bound settlement time across all the groups in the PTY.
     let _ = tokio::time::timeout(Duration::from_secs(1), async {
