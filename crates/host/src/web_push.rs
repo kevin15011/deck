@@ -134,6 +134,7 @@ struct Presence {
     seen: Option<u64>,
     revision: u64,
     until: u64,
+    terminal_scope: Option<String>,
 }
 #[derive(Clone)]
 struct Job {
@@ -269,9 +270,65 @@ impl Runtime {
             .find(|r| r["deviceId"] == j.record["deviceId"] && r["origin"] == j.record["origin"])
             .cloned()
     }
+    fn collect_terminals(&mut self, app: &App, now: u64) {
+        use crate::terminal::NoticeKind;
+        let records = self.storage.as_ref().unwrap().push["subscriptions"]
+            .as_array()
+            .unwrap()
+            .clone();
+        for notice in app.terminals.take_notices() {
+            for record in records
+                .iter()
+                .filter(|record| record["deviceId"] == notice.device)
+            {
+                if self.queue.len() >= 256 {
+                    return;
+                }
+                let device = device_key(record);
+                let Some(epoch) = self
+                    .storage
+                    .as_ref()
+                    .unwrap()
+                    .epoch(&device)
+                    .map(str::to_owned)
+                else {
+                    continue;
+                };
+                let kind = match notice.kind {
+                    NoticeKind::Waiting => "terminal_waiting",
+                    NoticeKind::Exited => "terminal_exited",
+                };
+                let id = notice.id.to_string();
+                let occurrence = notice.occurrence.to_string();
+                let key = json!([device, epoch, id, occurrence]).to_string();
+                self.record(&device, "eligible", "", None);
+                self.queue.insert(key.clone(), Job {
+                    epoch,
+                    item: json!({"kind": kind, "terminalId": id, "projectId": notice.project, "key": occurrence}),
+                    record: record.clone(),
+                    key,
+                    expires: now + 120_000,
+                    ack_by: now,
+                    retry_at: now,
+                    attempts: 0,
+                });
+            }
+        }
+    }
+
     fn viewing(&mut self, j: &Job, now: u64) -> Result<Option<bool>> {
         self.tabs.retain(|_, p| p.until > now);
         let device = j.record["deviceId"].as_str().unwrap();
+        if j.item.get("terminalId").is_some() {
+            return Ok(Some(self.tabs.values().any(|presence| {
+                presence.device == device
+                    && presence.origin == j.record["origin"]
+                    && presence
+                        .terminal_scope
+                        .as_deref()
+                        .is_some_and(|scope| scope == "*" || j.item["projectId"] == scope)
+            })));
+        }
         let session = j.item["sessionId"].as_str().unwrap();
         if let Some(reply) = j.item["replyId"].as_str()
             && self
@@ -397,6 +454,7 @@ impl Runtime {
     }
     fn next(&mut self, app: &App, now: u64) -> Result<Option<Job>> {
         self.evaluate(app, now)?;
+        self.collect_terminals(app, now);
         let keys = self.queue.keys().cloned().collect::<Vec<_>>();
         for key in keys {
             let mut j = self.queue.remove(&key).unwrap();
@@ -412,7 +470,7 @@ impl Runtime {
                 self.record(&auth, "stale", "stale", None);
                 continue;
             }
-            if !self
+            if j.item.get("terminalId").is_none() && !self
                 .storage
                 .as_ref()
                 .unwrap()
@@ -422,10 +480,7 @@ impl Runtime {
             }
             match self.viewing(&j, now)? {
                 Some(true) => {
-                    self.storage
-                        .as_ref()
-                        .unwrap()
-                        .outcome(&auth, &j.item, "suppressed", now)?;
+                    self.outcome(&auth, &j.item, "suppressed", now)?;
                     self.record(&auth, "suppressed", "viewed", None);
                     continue;
                 }
@@ -438,10 +493,7 @@ impl Runtime {
                 _ => {}
             }
             if j.expires <= now {
-                self.storage
-                    .as_ref()
-                    .unwrap()
-                    .outcome(&auth, &j.item, "failed", now)?;
+                self.outcome(&auth, &j.item, "failed", now)?;
                 self.record(&auth, "expired", "expired", None);
                 continue;
             }
@@ -456,10 +508,7 @@ impl Runtime {
         let key = device_key(&j.record);
         match result {
             Ok(status) if (200..300).contains(&status) => {
-                self.storage
-                    .as_ref()
-                    .unwrap()
-                    .outcome(&key, &j.item, "sent", now)?;
+                self.outcome(&key, &j.item, "sent", now)?;
                 self.record(&key, "sent", "accepted", Some(status));
             }
             Ok(status)
@@ -500,10 +549,7 @@ impl Runtime {
                     );
                     self.queue.insert(j.key.clone(), j);
                 } else {
-                    self.storage
-                        .as_ref()
-                        .unwrap()
-                        .outcome(&key, &j.item, "failed", now)?;
+                    self.outcome(&key, &j.item, "failed", now)?;
                     self.record(
                         &key,
                         "failed",
@@ -519,6 +565,13 @@ impl Runtime {
         }
         Ok(())
     }
+    fn outcome(&self, key: &str, item: &Value, outcome: &str, now: u64) -> Result<()> {
+        if item.get("terminalId").is_some() {
+            return Ok(());
+        }
+        self.storage.as_ref().unwrap().outcome(key, item, outcome, now)
+    }
+
     fn unsubscribe(&mut self, device: &str, origin: &str) -> Result<()> {
         self.queue
             .retain(|_, j| j.record["deviceId"] != device || j.record["origin"] != origin);
@@ -558,6 +611,22 @@ fn authorized_job(app: &App, runtime: &Runtime, j: &Job) -> bool {
 }
 
 fn current(app: &App, runtime: &Runtime, a: &Value) -> bool {
+    if let Some(id) = a["terminalId"].as_str() {
+        use crate::terminal::NoticeKind;
+        let kind = match a["kind"].as_str() {
+            Some("terminal_waiting") => NoticeKind::Waiting,
+            Some("terminal_exited") => NoticeKind::Exited,
+            _ => return false,
+        };
+        return uuid::Uuid::parse_str(id)
+            .ok()
+            .zip(
+                a["key"]
+                    .as_str()
+                    .and_then(|key| uuid::Uuid::parse_str(key).ok()),
+            )
+            .is_some_and(|(id, key)| app.terminals.notice_current(id, kind, key));
+    }
     if let (Some(session), Some(reply)) = (a["sessionId"].as_str(), a["replyId"].as_str()) {
         return runtime
             .storage
@@ -699,6 +768,9 @@ async fn transport(app: &App, j: &Job, private: &str) -> Result<u16> {
         .as_u16())
 }
 fn payload(a: &Value) -> String {
+    if matches!(a["kind"].as_str(), Some("terminal_waiting" | "terminal_exited")) {
+        return json!({"kind": a["kind"]}).to_string();
+    }
     // Never include prompt, command, file, error or arbitrary native text. Prose
     // summaries remain generic until the original redaction parser is ported.
     let mut v = json!({"sessionId":a["sessionId"],"seq":a["seq"],"kind":if a["kind"]=="decision"{"question"}else{a["kind"].as_str().unwrap_or("failure")},"attention":a["kind"]});
@@ -1408,6 +1480,9 @@ async fn presence(
                         .to_string(),
                 )
             };
+            let terminal_scope = body["terminalScope"].as_str()
+                .filter(|scope| *scope == "*" || safe(scope))
+                .map(str::to_owned);
             let mut r = app.web_push.lock().unwrap();
             r.ensure(&app)?;
             let now = crate::now();
@@ -1469,6 +1544,7 @@ async fn presence(
                     seen,
                     revision,
                     until: now + 45_000,
+                    terminal_scope,
                 },
             );
             Ok(json!({"ok":true}))
@@ -1723,7 +1799,7 @@ fn encrypted(j: &Job, private: &str) -> Result<web_push::WebPushMessage> {
     let mut builder = web_push::WebPushMessageBuilder::new(&info);
     builder.set_payload(web_push::ContentEncoding::Aes128Gcm, payload.as_bytes());
     builder.set_vapid_signature(sig.build().map_err(|_| "push-payload-error")?);
-    builder.set_ttl(if j.item["kind"] == "finished" {
+    builder.set_ttl(if j.item["kind"] == "finished" || j.item.get("terminalId").is_some() {
         120
     } else {
         600
@@ -1769,13 +1845,14 @@ mod tests {
         let script=include_str!("../tests/fake_session_native.py").replace("  out({'method':'item/agentMessage/delta','params':{'threadId':thread,'turnId':turn,'delta':'Connected reply'}})","  out({'method':'item/agentMessage/delta','params':{'threadId':thread,'turnId':turn,'delta':'Connected reply'}})\n  out({'method':'item/completed','params':{'threadId':thread,'turnId':turn,'item':{'type':'agentMessage','id':'final-message','phase':'final_answer','text':'Connected reply'}}})");
         std::fs::write(&fake, script).unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let app = App::new(
+        let app = App::with_browser_cookie(
             crate::Store::open(&state.join("state.db"), t.path().to_str().unwrap()).unwrap(),
             "127.0.0.1:32123".into(),
             fake,
             None,
             "admin".into(),
             "recover".into(),
+            "fixture-browser".into(),
         );
         *app.native_role_root.lock().unwrap() = t.path().join("native-role");
         *app.scope_root.lock().unwrap() = Some(t.path().join("scopes"));
@@ -1945,6 +2022,144 @@ mod tests {
         expired["expirationTime"] = json!(99);
         assert!(subscription(&expired, 100).is_err());
     }
+    #[test]
+    fn terminal_push_payload_is_a_closed_generic_schema() {
+        for kind in ["terminal_waiting", "terminal_exited"] {
+            let item = json!({
+                "kind": kind, "terminalId": "opaque", "projectId": "project",
+                "key": "occurrence", "command": "private", "prompt": "private",
+                "output": "private", "cwd": "private",
+            });
+            assert_eq!(
+                serde_json::from_str::<Value>(&payload(&item)).unwrap(),
+                json!({"kind": kind})
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_push_checks_active_tab_presence_and_sends_only_generic_status() {
+        let (_dir, app, token, _clock) = fixture().await;
+        let router = crate::server::router(app.clone());
+        let request = |method, path, body: Value| {
+            router.clone().oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("host", &app.host)
+                    .header("origin", format!("http://{}", app.host))
+                    .header(
+                        "cookie",
+                        format!(
+                            "deck2_32123=fixture-browser; {}={token}",
+                            crate::web_identity::PAIRED_COOKIE
+                        ),
+                    )
+                    .header("content-type", "application/json")
+                    .extension(ConnectInfo(
+                        "127.0.0.1:32123".parse::<SocketAddr>().unwrap(),
+                    ))
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+        };
+        assert_eq!(
+            request("PUT", "/api/terminals/config", json!({"enabled":true}))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(
+                &app,
+                &token,
+                "POST",
+                "/api/push",
+                json!({"subscription":sub()})
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        let response = request(
+            "POST",
+            "/api/terminals/actions",
+            json!({
+                "name":"Fixture action", "command":"printf private-output; exit 0",
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let action: Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        for revision in [1, 2] {
+            let scope = if revision == 1 {
+                json!("*")
+            } else {
+                Value::Null
+            };
+            assert_eq!(
+                call(
+                    &app,
+                    &token,
+                    "POST",
+                    "/api/push/presence",
+                    json!({
+                        "tabId":"terminal-tab", "revision":revision, "terminalScope":scope,
+                    })
+                )
+                .await
+                .0,
+                StatusCode::OK
+            );
+            assert_eq!(
+                request(
+                    "POST",
+                    "/api/terminals",
+                    json!({"actionId":action["id"], "cwd": _dir.path()})
+                )
+                .await
+                .unwrap()
+                .status(),
+                StatusCode::CREATED
+            );
+            tokio::time::timeout(Duration::from_secs(4), app.terminals.drain())
+                .await
+                .unwrap();
+            let job = app
+                .web_push
+                .lock()
+                .unwrap()
+                .next(&app, crate::now())
+                .unwrap();
+            if revision == 1 {
+                assert!(job.is_none());
+                continue;
+            }
+            let job = job.expect("an inactive tab leaves the exit eligible");
+            assert_eq!(
+                serde_json::from_str::<Value>(&payload(&job.item)).unwrap(),
+                json!({"kind":"terminal_exited"})
+            );
+            let private =
+                app.web_push.lock().unwrap().storage.as_ref().unwrap().push["keys"]["privateKey"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+            app.web_push.lock().unwrap().send_override = Some(std::sync::Arc::new(|_, body| {
+                assert!(!String::from_utf8_lossy(body).contains("private-output"));
+                Ok(201)
+            }));
+            assert_eq!(transport(&app, &job, &private).await.unwrap(), 201);
+        }
+    }
+
     // Oracle: a real normal-session native final (not commentary) projects one
     // stable reply through default App/HTTP composition into library-encrypted
     // injected transport, and exact display suppresses only that occurrence.

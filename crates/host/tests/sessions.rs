@@ -401,6 +401,12 @@ fn schema_one_and_two_migrate_receipt_ownership_without_claiming_native_resume()
         s.save(&mut r).unwrap();
         drop(s);
         let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "DROP TRIGGER lead_image_shares_delete_receipt;
+             DROP TRIGGER lead_image_shares_retain_image;
+             DROP TABLE lead_image_shares;
+             DELETE FROM meta WHERE key='schema_revision';",
+        ).unwrap();
         conn.execute_batch("PRAGMA journal_mode=DELETE; DROP TABLE projects; UPDATE sessions SET body=json_remove(body,'$.project'); UPDATE receipts SET body=json_remove(body,'$.configuration.project'); DROP TABLE decision_replies; DROP TABLE decision_commands; DROP TABLE session_decisions; DROP TABLE session_events; DROP TABLE sessions; DROP TABLE tasks; DROP TABLE task_calls; DROP TABLE configurations; DROP TABLE configuration_plans; DROP TABLE management_operations; DROP TABLE definitions; DROP TABLE read_snapshots; DROP TABLE snapshot_views; DROP TABLE snapshot_accesses; DELETE FROM meta WHERE key IN ('host','queue_paused');").unwrap();
         conn.execute("UPDATE meta SET value=?1 WHERE key='schema'", [schema])
             .unwrap();
@@ -458,6 +464,12 @@ fn schema_three_task_migration_is_atomic_and_old_state_is_honest() {
     let path = root.path().join("state.db");
     drop(Store::open(&path, project_fixture.path().to_str().unwrap()).unwrap());
     let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "DROP TRIGGER lead_image_shares_delete_receipt;
+         DROP TRIGGER lead_image_shares_retain_image;
+         DROP TABLE lead_image_shares;
+         DELETE FROM meta WHERE key='schema_revision';",
+    ).unwrap();
     conn.execute_batch("PRAGMA journal_mode=DELETE; DROP TABLE projects; UPDATE sessions SET body=json_remove(body,'$.project'); UPDATE receipts SET body=json_remove(body,'$.configuration.project'); DROP TABLE decision_replies; DROP TABLE decision_commands; DROP TABLE session_decisions; DROP TABLE session_events; DROP TABLE tasks; DROP TABLE task_calls; UPDATE meta SET value='3' WHERE key='schema'; CREATE TRIGGER stop_task_migration BEFORE UPDATE ON meta BEGIN SELECT RAISE(ABORT,'owned migration fault'); END;").unwrap();
     drop(conn);
     let before = std::fs::read(&path).unwrap();

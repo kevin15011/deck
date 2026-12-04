@@ -222,6 +222,7 @@ export function usePushPresence(
   sessionId: string,
   conversationVisible: boolean,
   seenSeq: number,
+  terminalScope?: string,
 ) {
   const tabId = useRef(crypto.randomUUID()),
     revision = useRef(0),
@@ -242,6 +243,7 @@ export function usePushPresence(
           tabId: tabId.current,
           revision: ++revision.current,
           seenSeq: sequence.current,
+          terminalScope: document.visibilityState === 'visible' && document.hasFocus() ? terminalScope : undefined,
           sessionId:
             conversationVisible &&
             document.visibilityState === 'visible' &&
@@ -295,7 +297,7 @@ export function usePushPresence(
       window.removeEventListener('pagehide', release);
       release();
     };
-  }, [api, enabled, sessionId, conversationVisible]);
+  }, [api, enabled, sessionId, conversationVisible, terminalScope]);
   useEffect(() => {
     acknowledge.current?.();
   }, [seenSeq]);

@@ -1240,6 +1240,7 @@ mod tests {
         r.configuration = None;
         r.phase = deck2_shared::Phase::Completed;
         s.save(&mut r).unwrap();
+        crate::persistence_tests::remove_lead_image_extension_for_legacy_fixture(&s);
         s.conn.execute_batch("DROP TABLE projects; UPDATE sessions SET body=json_remove(body,'$.project'); UPDATE receipts SET body=json_remove(body,'$.configuration.project'); UPDATE tasks SET body=json_remove(body,'$.project'); DROP TABLE decision_replies; DROP TABLE decision_commands; DROP TABLE session_decisions; DROP TABLE session_events; DROP TABLE management_operations; DROP TABLE configuration_plans; DROP TABLE configurations; DROP TABLE definitions; UPDATE meta SET value='4' WHERE key='schema';").unwrap();
         drop(s);
         let s = Store::open(&path, "/fixture").unwrap();
@@ -1255,6 +1256,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.db");
         let s = Store::open(&path, "/fixture").unwrap();
+        crate::persistence_tests::remove_lead_image_extension_for_legacy_fixture(&s);
         s.conn.execute_batch("DROP TABLE projects; UPDATE sessions SET body=json_remove(body,'$.project'); UPDATE receipts SET body=json_remove(body,'$.configuration.project'); UPDATE tasks SET body=json_remove(body,'$.project'); DROP TABLE decision_replies; DROP TABLE decision_commands; DROP TABLE session_decisions; DROP TABLE session_events; DROP TABLE management_operations; DROP TABLE configuration_plans; DROP TABLE configurations; DROP TABLE definitions; UPDATE meta SET value='4' WHERE key='schema'; CREATE TRIGGER fail_migration BEFORE UPDATE ON meta BEGIN SELECT RAISE(ABORT,'migration fault'); END; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;").unwrap();
         drop(s);
         let before = std::fs::read(&path).unwrap();

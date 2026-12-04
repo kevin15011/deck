@@ -112,6 +112,7 @@ pub struct Inner {
     broken: AtomicBool,
     pub(crate) activity_recording_warning: AtomicBool,
     pub restart: crate::application::Restart,
+    pub(crate) terminals: crate::terminal::Manager,
     pub update: std::sync::OnceLock<Result<Arc<crate::updater::Update>, String>>,
     pub stop_request: tokio::sync::Notify,
     queue_retry_pending: AtomicBool,
@@ -238,6 +239,7 @@ impl App {
             broken: AtomicBool::new(broken),
             activity_recording_warning: AtomicBool::new(false),
             restart: crate::application::Restart::new(),
+            terminals: Default::default(),
             update: std::sync::OnceLock::new(),
             stop_request: Default::default(),
             queue_retry_pending: AtomicBool::new(false),
@@ -275,7 +277,11 @@ impl App {
     pub fn remote_engine(&self, engine: Arc<crate::remote_access::engine::Engine>) {
         assert!(self.remote_engine.set(engine).is_ok());
     }
-    pub fn browser_identity(&self, identity: crate::web_identity::Identity) { self.web_identity.lock().unwrap().identity = identity; }
+    pub fn browser_identity(&self, identity: crate::web_identity::Identity) {
+        self.terminals.load(identity.local_state.as_deref());
+        identity.remote.bind_terminals(self.terminals.weak());
+        self.web_identity.lock().unwrap().identity = identity;
+    }
     pub(crate) fn check_original_context(&self, id: &str) -> Result<(), String> {
         // Shared with workspace/notification projections: history before Store.
         let history = self.history.lock().map_err(|_| "Original history unavailable")?;
@@ -605,30 +611,35 @@ impl App {
     pub fn close_workspace_updates(&self) {
         self.workspace_updates.close();
     }
+    pub async fn close_terminals(&self) {
+        self.terminals.shutdown();
+        self.terminals.drain().await;
+    }
     pub fn shutdown(&self) {
-        {let _admission=self.active.lock().unwrap();
-        if self.restart.pending() { return; }
-        self.shutdown_requested.store(true, Ordering::SeqCst);}
+        let forced = {
+            let _admission = self.active.lock().unwrap();
+            let forced = self.restart.forces_work();
+            if !forced && self.restart.pending() { return; }
+            self.shutdown_requested.store(true, Ordering::SeqCst);
+            forced
+        };
+        self.terminals.shutdown();
         self.shutdown_native();
         {
             let mut store = self.store.lock().unwrap();
-            let roots = store.all().map(|rows| {
-                rows.into_iter()
-                    .filter(|r| r.phase.active() &&
-                        !(crate::claude::is_receipt(r) && r.dispatch_ms.is_none()))
-                    .map(|r| r.id)
-                    .collect::<Vec<_>>()
-            });
-            match roots {
-                Ok(roots) => {
-                    for root in roots {
-                        if store.request_receipt_cancel(&root).is_err() {
-                            self.mark_broken();
+            // The force request already recorded exact receipt cancellation
+            // under the admission lock, without touching queued continuations.
+            if !forced {
+                match store.all() {
+                    Ok(rows) => {
+                        for r in rows.into_iter().filter(|r| r.phase.active() &&
+                            !(crate::claude::is_receipt(r) && r.dispatch_ms.is_none())) {
+                            if store.request_receipt_cancel(&r.id).is_err() {
+                                self.mark_broken();
+                            }
                         }
                     }
-                }
-                Err(_) => {
-                    self.mark_broken();
+                    Err(_) => self.mark_broken(),
                 }
             }
             if store.cancel_tasks_for_shutdown().is_err() {
@@ -641,6 +652,7 @@ impl App {
     }
     pub async fn drain_shutdown(&self) {
         let drain = async {
+            self.terminals.drain().await;
             self.retire_native().await.ok();
             // A worker can exit while its detached native cleanup still owns
             // the child. Keep the runtime alive to reap it before exiting.
@@ -878,7 +890,7 @@ pub(crate) async fn boundary(State(app): State<App>, req: Request, next: Next) -
     h.insert("x-content-type-options", "nosniff".parse().unwrap());
     h.insert("referrer-policy", "no-referrer".parse().unwrap());
     h.insert("x-frame-options", "DENY".parse().unwrap());
-    h.entry("content-security-policy").or_insert(content_security_policy(None));
+    h.entry("content-security-policy").or_insert(content_security_policy(None, None));
     response
 }
 async fn launch(State(app): State<App>, body: String) -> Response {
@@ -2453,11 +2465,30 @@ async fn snapshot(State(app): State<App>, Path(id): Path<String>) -> Response {
     }
 }
 
-fn content_security_policy(style_nonce: Option<&str>) -> header::HeaderValue {
+fn content_security_policy(style_nonce: Option<&str>, socket_origin: Option<&str>) -> header::HeaderValue {
     let nonce = style_nonce.map(|value| format!(" 'nonce-{value}'")).unwrap_or_default();
-    format!("default-src 'self'; script-src 'self'; style-src 'self'{nonce}; style-src-attr 'unsafe-inline'; connect-src 'self'; img-src 'self' data: blob:; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+    let socket = socket_origin.map(|origin| format!(" {origin}")).unwrap_or_default();
+    format!("default-src 'self'; script-src 'self'; style-src 'self'{nonce}; style-src-attr 'unsafe-inline'; connect-src 'self'{socket}; img-src 'self' data: blob:; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
         .parse()
         .unwrap()
+}
+
+fn document_socket_origin(headers: &axum::http::HeaderMap) -> Option<String> {
+    // Some browsers require an explicit WebSocket scheme in connect-src.
+    // Only extend the policy to the document's already-admitted authority.
+    let value = crate::remote_access::single(headers, "host").ok()??;
+    if !value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':')) {
+        return None;
+    }
+    let authority = value.parse::<axum::http::uri::Authority>().ok()?;
+    let host = authority.host();
+    if matches!(host, "127.0.0.1" | "localhost") {
+        Some(format!("ws://{authority}"))
+    } else if host.ends_with(".ts.net") {
+        Some(format!("wss://{authority}"))
+    } else {
+        None
+    }
 }
 
 async fn review_replaced() -> Response {
@@ -2501,7 +2532,8 @@ async fn asset(req: Request) -> Response {
                     .expect("embedded shell is UTF-8")
                     .replace("__DECK_STYLE_NONCE__", &nonce);
                 let mut response = Response::new(Body::from(html));
-                response.headers_mut().insert("content-security-policy", content_security_policy(Some(&nonce)));
+                let socket_origin = document_socket_origin(req.headers());
+                response.headers_mut().insert("content-security-policy", content_security_policy(Some(&nonce), socket_origin.as_deref()));
                 response
             } else {
                 Response::new(Body::from(file.contents()))
@@ -2544,6 +2576,7 @@ pub fn router(app: App) -> Router {
         .route("/web-control", post(crate::web_identity::control))
         .route("/launch", post(launch))
         .route("/auth", post(auth))
+        .merge(crate::terminal::http::routes())
         .route("/api/application/restart", get(crate::application::status).post(crate::application::restart))
         .route("/api/update", get(crate::updater::status))
         .route("/api/update/check", post(crate::updater::check))

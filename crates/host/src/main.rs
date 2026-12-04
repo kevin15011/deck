@@ -271,6 +271,14 @@ fn start_background(state: Option<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
+struct DeferredRestart {
+    launcher: PathBuf,
+    candidate: std::fs::File,
+    args: Vec<std::ffi::OsString>,
+    cookie: Vec<u8>,
+    _host_lock: std::fs::File,
+}
+
 fn main() {
     let cli = Cli::parse();
     if matches!(&cli.command, Cmd::Serve { history_root: Some(_), background_child: false, restart_child: false, .. }) {
@@ -286,16 +294,24 @@ fn main() {
     {
         deck2::cbm_runtime::supervisor(store, service, verification_pause_after.as_deref())
     } else {
-        tokio::runtime::Runtime::new()
-            .expect("host runtime")
-            .block_on(run(cli))
+        let mut deferred = None;
+        let runtime = tokio::runtime::Runtime::new().expect("host runtime");
+        let result = runtime.block_on(run(cli, &mut deferred));
+        if let Some(DeferredRestart { launcher, candidate, args, cookie, _host_lock }) = deferred {
+            // A forced shutdown can outlast the drain deadline. Drop remaining
+            // worker futures so their process guards run before replacing this image.
+            runtime.shutdown_timeout(std::time::Duration::from_secs(3));
+            result.and_then(|_| update_supervisor::restart(&launcher, &candidate, &args, &cookie))
+        } else {
+            result
+        }
     };
     if let Err(e) = result {
         eprintln!("deck: {e}");
         std::process::exit(1)
     }
 }
-async fn run(cli: Cli) -> Result<(), String> {
+async fn run(cli: Cli, deferred: &mut Option<DeferredRestart>) -> Result<(), String> {
     match cli.command {
         Cmd::CbmSupervisor { .. } => unreachable!(),
         Cmd::BuildInfo => {
@@ -629,15 +645,19 @@ async fn run(cli: Cli) -> Result<(), String> {
             }
             let cloned = app.clone();
             let remote_shutdown = remote_engine.clone();
+            let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .map_err(|e| format!("Cannot register host shutdown signal: {e}"))?;
             let server =
                 axum::serve(listener, server::router(app.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>()).with_graceful_shutdown(async move {
                     tokio::select! {
                         _ = tokio::signal::ctrl_c() => {},
+                        _ = terminate.recv() => {},
                         _ = cloned.stop_request.notified() => {},
                     }
                     remote_shutdown.begin_shutdown();
                     cloned.close_workspace_updates();
-                    if !cloned.restart.pending() { cloned.shutdown(); }
+                    cloned.shutdown();
+                    cloned.close_terminals().await;
                     deck2::dictation::close(&cloned).await;
                 });
             if !no_open && !restart_child && !activation_stdio {
@@ -667,15 +687,18 @@ async fn run(cli: Cli) -> Result<(), String> {
                 }
                 poll
             }).await.map_err(|_| "Local host transport failed".to_string());
+            app.close_terminals().await;
             let remote_cleanup = remote_engine.shutdown().await;
-            if app.shutdown_requested.load(std::sync::atomic::Ordering::SeqCst) && !app.restart.pending() {
+            let plan = app.restart.take();
+            if matches!(&plan, Some(deck2::application::RestartPlan::Forced { .. }))
+                || (plan.is_none() && app.shutdown_requested.load(std::sync::atomic::Ordering::SeqCst))
+            {
                 app.drain_shutdown().await;
             }
             deck2::session_mcp::close_codebase().await;
             result?;
-            finish_shutdown(remote_cleanup, app.restart.take(), async |plan| {
+            finish_shutdown(remote_cleanup, plan, async |plan| {
                 use deck2::application::RestartPlan;
-                let retirement = app.retire_native().await;
                 let mut cookie = Vec::new();
                 app.write_restart_cookie(&mut cookie).map_err(|e| e.to_string())?;
                 let args = std::env::args_os().skip(1)
@@ -684,10 +707,18 @@ async fn run(cli: Cli) -> Result<(), String> {
                     .collect::<Vec<_>>();
                 match plan {
                     RestartPlan::Installed(candidate) => {
-                        retirement?;
+                        app.retire_native().await?;
                         update_supervisor::restart(&launcher_path, &candidate, &args, &cookie)
                     }
+                    RestartPlan::Forced { candidate, interrupted } => {
+                        if let Err(error) = app.reconcile_forced_restart(&interrupted) {
+                            eprintln!("Deck shutdown: {error}. Restart will reconcile durable state.");
+                        }
+                        *deferred = Some(DeferredRestart { launcher: launcher_path, candidate, args, cookie, _host_lock: host_lock });
+                        Ok(())
+                    }
                     RestartPlan::Update(plan) => {
+                        let retirement = app.retire_native().await;
                         let schema_revision = app.store.lock().unwrap().schema_identity()?.1;
                         let transition = update_supervisor::transition_lock(&p);
                         drop(app);

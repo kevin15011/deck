@@ -407,6 +407,7 @@ impl Live {
 struct Inner {
     live: Mutex<Live>,
     changes: watch::Sender<()>,
+    terminals: Mutex<std::sync::Weak<crate::terminal::Inner>>,
     controller: Arc<dyn Controller>,
 }
 
@@ -424,6 +425,7 @@ impl RemoteAccess {
         Self(Arc::new(Inner {
             live: Mutex::new(Live::default()),
             changes: watch::channel(()).0,
+            terminals: Default::default(),
             controller,
         }))
     }
@@ -871,6 +873,10 @@ impl RemoteAccess {
         .unwrap_or(false)
     }
 
+    pub(crate) fn bind_terminals(&self, terminals: std::sync::Weak<crate::terminal::Inner>) {
+        *self.0.terminals.lock().unwrap() = terminals;
+    }
+
     pub(crate) fn revoke(&self, path: Option<&Path>, id: &str) -> Result<()> {
         self.transact(path, |_, dir, _, mut registry| {
             let device = registry
@@ -884,7 +890,12 @@ impl RemoteAccess {
                 self.notify();
             }
             Ok(())
-        })
+        })?;
+        // Run after leaving the registry transaction. Terminal admission can
+        // safely re-check the device while holding the terminal manager lock.
+        let terminals = self.0.terminals.lock().unwrap().clone();
+        crate::terminal::Manager::revoke_remote(&terminals, id);
+        Ok(())
     }
 
     pub(crate) fn issue_management(&self, host: &str, browser_token: &str) -> String {
@@ -1093,6 +1104,7 @@ mod tests {
         identity: Identity,
         router: Router,
         launcher: String,
+        app: App,
     }
 
     fn local(method: Method, uri: &str, cookie: &str, body: impl Into<Body>) -> Request<Body> {
@@ -1194,6 +1206,7 @@ mod tests {
                 identity,
                 router,
                 launcher,
+                app,
             }
         }
 
@@ -1402,6 +1415,74 @@ mod tests {
             grids[0].decode().unwrap().1,
             pairing["url"].as_str().unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn verified_serve_terminal_access_cannot_enable_it_and_is_revoked() {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::{client_async, tungstenite::{Message, client::IntoClientRequest}};
+
+        let f = Fixture::new().await;
+        f.enable().await;
+        let pairing = f.pair().await;
+        let response = f.call(phone(Method::POST, "/pair", "", Some(json!({
+            "token": pair_token(&pairing), "name": "Terminal phone",
+        })))).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let cookie = response_cookie(&response);
+        let device = payload(response).await["device"]["id"].as_str().unwrap().to_owned();
+        let config = "/api/terminals/config";
+        let terminals = "/api/terminals";
+        let enable = Some(json!({"enabled": true}));
+        let response = f.call(phone(Method::PUT, config, &cookie, enable.clone())).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let response = f.call(phone(Method::GET, config, &cookie, None)).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let response = f.call(phone(Method::GET, terminals, &cookie, None)).await;
+        assert_eq!(payload(response).await["code"], "terminals-disabled");
+        assert_eq!(f.manage(Method::PUT, config, enable).await.status(), StatusCode::OK);
+
+        let response = f.call(phone(Method::POST, terminals, &cookie,
+            Some(json!({"cwd": f.state.path()})))).await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let metadata = payload(response).await;
+        let response = f.manage(Method::GET, terminals, None).await;
+        let listing = payload(response).await;
+        assert_eq!(listing["terminals"].as_array().unwrap().len(), 1);
+        assert_eq!(listing["terminals"][0]["id"], metadata["id"]);
+
+        // Serve supplies these headers to the backend. The test binds a real
+        // listener so managed request authority must survive the actual upgrade.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = f.router.clone();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
+                .await.unwrap();
+        });
+        let url = format!("ws://{address}{terminals}/{}/ws", metadata["id"].as_str().unwrap());
+        let mut upgrade = url.into_client_request().unwrap();
+        for (key, value) in phone(Method::GET, terminals, &cookie, None).headers() {
+            upgrade.headers_mut().insert(key, value.clone());
+        }
+        let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let (mut ws, _) = client_async(upgrade, stream).await.unwrap();
+        let status = tokio::time::timeout(Duration::from_secs(3), ws.next()).await.unwrap();
+        let Some(Ok(Message::Text(status))) = status else { panic!("missing terminal status"); };
+        assert_eq!(serde_json::from_str::<Value>(status.as_str()).unwrap()["state"], "attached");
+
+        // The underlying revoke operation must also work for callers outside
+        // the browser management endpoint.
+        f.identity.remote.revoke(Some(f.state.path()), &device).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(Ok(Message::Binary(_))) = ws.next().await {}
+        }).await.expect("revoked WebSocket disconnected");
+        let response = f.call(phone(Method::GET, terminals, &cookie, None)).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let response = f.manage(Method::GET, terminals, None).await;
+        assert_eq!(payload(response).await["terminals"], json!([]));
+        f.app.close_terminals().await;
+        server.abort();
     }
 
     #[tokio::test]

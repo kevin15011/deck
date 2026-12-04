@@ -125,18 +125,33 @@ impl Drop for Fixture {
 
 impl Fixture {
     async fn start(key: &[u8], feed: &str) -> Self {
-        use std::os::unix::fs::MetadataExt;
+        Self::start_with_codex(key, feed, None).await
+    }
+
+    async fn start_with_codex(key: &[u8], feed: &str, mode: Option<&str>) -> Self {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let root = tempfile::tempdir().unwrap();
         let executable = root.path().join("deck");
         let state = root.path().join("s");
         fs::copy(env!("CARGO_BIN_EXE_deck"), &executable).unwrap();
         let previous_inode = fs::metadata(&executable).unwrap().ino();
-        let mut host = Command::new(&executable)
-            .args(["serve", "--foreground", "--no-open", "--state-dir"])
+        let codex = root.path().join("codex");
+        if let Some(mode) = mode {
+            fs::write(&codex, include_str!("fake_native.py")).unwrap();
+            fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::write(root.path().join("mode"), mode).unwrap();
+        }
+        let mut command = Command::new(&executable);
+        command.args(["serve", "--foreground", "--no-open", "--state-dir"])
             .arg(&state)
             .arg("--codex")
-            .arg(root.path().join("missing-codex"))
-            .env("HOME", root.path())
+            .arg(codex);
+        if mode.is_some() {
+            let project = root.path().join("project");
+            fs::create_dir(&project).unwrap();
+            command.arg("--project").arg(project);
+        }
+        let mut host = command.env("HOME", root.path())
             .env("XDG_DATA_HOME", root.path())
             .env("DECK_UPDATE_FEED_URL", feed)
             .env(
@@ -344,16 +359,19 @@ fn signed(
 fn candidate(build: &str, version: &str, behavior: &str) -> Vec<u8> {
     format!(
         r#"#!/usr/bin/python3
-import json, os, pathlib, socket, sys, uuid
+import json, os, pathlib, socket, sqlite3, sys, uuid
 if {behavior:?} == "crash":
     sys.exit(42)
 channel = socket.socket(fileno=0)
 wire = channel.makefile("rw")
 challenge, cookie = wire.readline().strip(), wire.readline().strip()
 state = sys.argv[sys.argv.index("--state-dir") + 1]
+with sqlite3.connect(f"file:{{state}}/state.db?mode=ro", uri=True) as db:
+    revision = db.execute("SELECT value FROM meta WHERE key='schema_revision'").fetchone()
+schema_revision = int(revision[0]) if revision else 0
 identity = {build:?} if {behavior:?} != "bad readiness" else str(uuid.uuid4())
 proof = dict(challenge=challenge, build_id=identity, boot_id=str(uuid.uuid4()),
-    state_dir=state, version={version:?}, target={target:?}, schema={schema}, schema_revision=0,
+    state_dir=state, version={version:?}, target={target:?}, schema={schema}, schema_revision=schema_revision,
     queue_ready=True, embedded_ui=True, embedded_bridge=True)
 wire.write(json.dumps(proof) + "\n")
 wire.flush()
@@ -445,7 +463,13 @@ async fn update_download_authenticity_checksum_and_durable_later() {
 
 #[tokio::test]
 async fn supervised_activation_refuses_busy_work_and_rolls_back_crashes_and_bad_readiness() {
+    use futures_util::{SinkExt, StreamExt};
     use std::os::unix::fs::MetadataExt;
+    use tokio_tungstenite::{
+        client_async,
+        tungstenite::{Message, client::IntoClientRequest},
+    };
+
     let (origin, artifacts) = release_server().await;
     let key = PKey::generate_ed25519().unwrap();
     let build = uuid::Uuid::new_v4().to_string();
@@ -489,11 +513,71 @@ async fn supervised_activation_refuses_busy_work_and_rolls_back_crashes_and_bad_
         .unwrap();
     drop(connection);
 
-    deck.act("activate").await;
+    let config = deck
+        .client
+        .put(format!("{}/api/terminals/config", deck.origin))
+        .header("origin", &deck.origin)
+        .header("cookie", &deck.cookie)
+        .json(&json!({"enabled": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(config.status(), 200);
+    let terminal = deck
+        .client
+        .post(format!("{}/api/terminals", deck.origin))
+        .header("origin", &deck.origin)
+        .header("cookie", &deck.cookie)
+        .json(&json!({"cwd": deck.state}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(terminal.status(), 201);
+    let terminal_id: Value = terminal.json().await.unwrap();
+    let address = deck.origin.strip_prefix("http://").unwrap();
+    let url = format!(
+        "ws://{address}/api/terminals/{}/ws",
+        terminal_id["id"].as_str().unwrap()
+    );
+    let mut request = url.into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("origin", deck.origin.parse().unwrap());
+    request
+        .headers_mut()
+        .insert("cookie", deck.cookie.parse().unwrap());
+    let tcp = tokio::net::TcpStream::connect(address).await.unwrap();
+    let (mut ws, _) = client_async(request, tcp).await.unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(3), ws.next())
+        .await
+        .unwrap();
+    assert!(matches!(first, Some(Ok(Message::Text(_)))));
+    ws.send(Message::Binary(b"sleep 30\n".as_slice().into()))
+        .await
+        .unwrap();
+    deck.wait(|status| status["busyTerminals"] == 1).await;
+    let warning = deck.request(Some("activate"), true).await.unwrap();
+    assert_eq!(warning.status(), 409);
+    let warning: Value = warning.json().await.unwrap();
+    assert_eq!(warning["code"], "terminals_busy");
+    assert_eq!(warning["busyTerminals"], 1);
+    deck.act("activate?force=true").await;
     let crash = deck
         .wait(|status| status["status"] == "failed" && status["boot_id"] != staged["boot_id"])
         .await;
     assert_eq!(crash["build_id"], BUILD.build_id);
+    assert_eq!(crash["busyTerminals"], 0);
+    let listed: Value = deck
+        .client
+        .get(format!("{}/api/terminals", deck.origin))
+        .header("cookie", &deck.cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listed["terminals"], json!([]));
     assert!(crash["recovery"].as_str().unwrap().contains("restored"));
     assert_eq!(
         fs::metadata(&deck.executable).unwrap().ino(),
@@ -559,4 +643,90 @@ async fn supervised_activation_refuses_busy_work_and_rolls_back_crashes_and_bad_
     assert_eq!(fs::read_to_string(marker).unwrap(), build);
     assert_eq!(fs::read(&deck.executable).unwrap(), binary);
     assert!(no_backup(&deck.executable));
+}
+
+#[tokio::test]
+async fn forced_restart_reaps_busy_native_work_and_dispatches_only_the_waiting_input() {
+    let (feed, _) = release_server().await;
+    let deck = Fixture::start_with_codex(&[0; 32], &feed, Some("force-stuck")).await;
+    let get = |path: &str| {
+        deck.client
+            .get(format!("{}{path}", deck.origin))
+            .header("cookie", &deck.cookie)
+            .send()
+    };
+    let post = |path: &str, value: Value| {
+        deck.client
+            .post(format!("{}{path}", deck.origin))
+            .header("origin", &deck.origin)
+            .header("cookie", &deck.cookie)
+            .json(&value)
+            .send()
+    };
+    let workspace = "/api/workspace";
+    let endpoint = "/api/application/restart";
+    let api = deck2_shared::API;
+    let w: Value = get(workspace).await.unwrap().json().await.unwrap();
+    let session = &w["session"];
+    let input = |id, queue| json!({"api":api,"id":id,"session":session,"prompt":"Owned restart fixture","queue":queue,"fresh":false});
+    assert!(post("/api/commands", input("interrupted", false)).await.unwrap().status().is_success());
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let pid = loop {
+        let w: Value = get(workspace).await.unwrap().json().await.unwrap();
+        let r = &w["receipts"][0];
+        if r["phase"] == "running" && r["text"] == "Retained partial output" {
+            break r["native_pid"].as_i64().unwrap() as i32;
+        }
+        assert!(Instant::now() < deadline, "Native fixture never entered its busy turn: {r}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    let admitted = post("/api/commands", input("queued-input", true)).await.unwrap();
+    assert!(admitted.status().is_success(), "Queue admission failed: {}", admitted.text().await.unwrap());
+    assert!(post("/api/queue", json!({"api":api,"paused":false})).await.unwrap().status().is_success());
+    let status: Value = get(endpoint).await.unwrap().json().await.unwrap();
+    assert_eq!(status["busySessions"], 1);
+    assert_eq!(status["busy"], true);
+    let generation = &status["generation"];
+    let normal = post(endpoint, json!({"api":api,"generation":generation})).await.unwrap();
+    assert_eq!(normal.status(), 409);
+    let problem: Value = normal.json().await.unwrap();
+    assert_eq!(problem["code"], "restart_busy");
+    assert_eq!(problem["busySessions"], 1);
+    assert_eq!(post(endpoint, json!({"api":api,"generation":"stale","force":true})).await.unwrap().status(), 409);
+
+    fs::write(deck._root.path().join("mode"), "complete").unwrap();
+    let forced = post(endpoint, json!({"api":api,"generation":generation,"force":true})).await.unwrap();
+    assert_eq!(forced.status(), 202, "{}", forced.text().await.unwrap());
+    let deadline = Instant::now() + Duration::from_secs(25);
+    loop {
+        if let Ok(response) = get(endpoint).await
+            && response.status().is_success()
+            && let Ok(status) = response.json::<Value>().await
+            && status["generation"] != *generation
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "Deck did not reopen with a new generation");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let w: Value = get(workspace).await.unwrap().json().await.unwrap();
+    let queued = w["receipts"].as_array().unwrap().iter().find(|r| r["id"] == "queued-input").unwrap();
+    assert_eq!(queued["phase"], "queued");
+    // The legacy queue is paused on every boot. Resuming the original queue
+    // must deliver the waiting input once and leave the interrupted one alone.
+    assert!(post("/api/queue", json!({"api":api,"paused":false})).await.unwrap().status().is_success());
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let w: Value = get(workspace).await.unwrap().json().await.unwrap();
+        let receipts = w["receipts"].as_array().unwrap();
+        let interrupted = receipts.iter().find(|r| r["id"] == "interrupted").unwrap();
+        let queued = receipts.iter().find(|r| r["id"] == "queued-input").unwrap();
+        assert_eq!(interrupted["text"], "Retained partial output");
+        assert!(interrupted["detail"].as_str().unwrap().contains("outcome is uncertain"));
+        if queued["phase"] == "completed" { break; }
+        assert!(Instant::now() < deadline, "Waiting input did not complete after restart: {queued}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    assert_eq!(fs::read_to_string(deck._root.path().join("dispatches")).unwrap().lines().count(), 2);
 }

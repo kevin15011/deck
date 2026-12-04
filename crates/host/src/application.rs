@@ -18,6 +18,7 @@ use std::{
 
 pub enum RestartPlan {
     Installed(File),
+    Forced { candidate: File, interrupted: Vec<String> },
     Update(crate::updater::UpdatePlan),
 }
 
@@ -42,12 +43,16 @@ impl Restart {
     pub fn pending(&self) -> bool {
         self.candidate.lock().unwrap().is_some()
     }
+    pub(crate) fn forces_work(&self) -> bool {
+        matches!(*self.candidate.lock().unwrap(), Some(RestartPlan::Forced { .. }))
+    }
     pub(crate) fn generation(&self) -> uuid::Uuid {
         self.generation
     }
 
     pub(crate) fn request(&self, app: &App, plan: RestartPlan) {
         app.shutdown_requested.store(true, Ordering::SeqCst);
+        app.terminals.shutdown();
         *self.candidate.lock().unwrap() = Some(plan);
         app.stop_request.notify_one();
     }
@@ -57,9 +62,69 @@ impl Restart {
     }
 }
 
+impl crate::Store {
+    fn interrupt_for_restart(&mut self) -> Result<Vec<String>, String> {
+        let receipts = self.pending_receipts()?;
+        self.conn.execute_batch("SAVEPOINT forced_restart")
+            .map_err(|_| "Cannot record the interrupted attempts")?;
+        let result = (|| {
+            let mut interrupted = Vec::new();
+            for mut receipt in receipts.into_iter().filter(|r| r.phase.active()) {
+                // Keep queued continuations. Claude startup uses the durable
+                // cancellation flag to stop before dispatch without retrying.
+                receipt.cancel_requested = true;
+                crate::decisions::invalidate(&mut receipt, "Deck restart interrupted the owning attempt");
+                self.save(&mut receipt)?;
+                interrupted.push(receipt.id);
+            }
+            self.conn.execute_batch("RELEASE forced_restart")
+                .map_err(|_| "Cannot commit the interrupted attempts")?;
+            Ok(interrupted)
+        })();
+        if result.is_err() {
+            let _ = self.conn.execute_batch("ROLLBACK TO forced_restart; RELEASE forced_restart");
+        }
+        result
+    }
+}
+
+impl App {
+    pub fn reconcile_forced_restart(&self, interrupted: &[String]) -> Result<(), String> {
+        use deck2_shared::{DecisionState, Phase};
+        let active = self.active.lock().unwrap();
+        let mut store = self.store.lock().unwrap();
+        for id in interrupted {
+            let Some(mut receipt) = store.get(id)? else { continue };
+            if active.contains_key(id) || !(receipt.phase.active() || receipt.phase == Phase::Uncertain) {
+                continue;
+            }
+            let stopped = receipt.native_pid
+                .and_then(|pid| i32::try_from(pid).ok()).filter(|pid| *pid > 1)
+                .is_some_and(crate::claude::process_group_stopped);
+            if !stopped {
+                // The next host will retain unresolved ownership and reconcile
+                // it using the recorded process evidence.
+                continue;
+            }
+            receipt.phase = Phase::Failed;
+            crate::decisions::invalidate(&mut receipt, "Deck restart interrupted the owning attempt");
+            for decision in &mut receipt.decisions {
+                if matches!(decision.state, DecisionState::Dispatching | DecisionState::Delivered) {
+                    decision.state = DecisionState::Uncertain;
+                    decision.detail = "Deck stopped the process before confirming the outcome.".into();
+                }
+            }
+            receipt.detail = "Deck stopped the native process. Its outcome is uncertain. Partial output was retained and the input will not replay.".into();
+            store.save(&mut receipt)?;
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct WorkStatus {
     pub busy: bool,
     pub sessions: Vec<String>,
+    pub busy_terminals: usize,
 }
 
 pub(crate) fn work_status(app: &App, include_queued: bool) -> Result<WorkStatus, String> {
@@ -117,15 +182,23 @@ pub(crate) fn inspect_work(
     Ok(WorkStatus {
         busy,
         sessions: sessions.into_iter().collect(),
+        busy_terminals: app.terminals.busy_count(),
     })
 }
 
 pub(crate) async fn status(State(app): State<App>) -> Response {
-    let busy = match work_status(&app, true) {
-        Ok(work) => work.busy,
+    let work = match work_status(&app, true) {
+        Ok(work) => work,
         Err(e) => return problem(StatusCode::SERVICE_UNAVAILABLE, "restart_status", e),
     };
-    Json(json!({"generation":app.restart.generation.to_string(),"available":app.restart.launcher.get().is_some(),"busy":busy})).into_response()
+    Json(json!({
+        "generation": app.restart.generation.to_string(),
+        "available": app.restart.launcher.get().is_some(),
+        "restarting": app.restart.pending(),
+        "busy": work.busy,
+        "busySessions": work.sessions.len(),
+        "busyTerminals": work.busy_terminals,
+    })).into_response()
 }
 
 #[derive(serde::Deserialize)]
@@ -133,6 +206,8 @@ pub(crate) async fn status(State(app): State<App>) -> Response {
 pub(crate) struct Request {
     api: u32,
     generation: String,
+    #[serde(default)]
+    force: bool,
 }
 
 fn restartable_version(output: &[u8]) -> bool {
@@ -215,17 +290,22 @@ pub(crate) async fn restart(State(app): State<App>, Json(body): Json<Request>) -
         return r;
     }
     let active = app.active.lock().unwrap();
-    let store = app.store.lock().unwrap();
-    match inspect_work(&app, &store, &active, true) {
-        Ok(work) if !work.busy => (),
-        Ok(_) => {
-            return problem(
-                StatusCode::CONFLICT,
-                "restart_busy",
-                "Deck is working. Restart after all running and queued work finishes.",
-            );
-        }
+    let mut store = app.store.lock().unwrap();
+    let work = match inspect_work(&app, &store, &active, true) {
+        Ok(work) => work,
         Err(e) => return problem(StatusCode::SERVICE_UNAVAILABLE, "restart_status", e),
+    };
+    if work.busy && !body.force {
+        return (StatusCode::CONFLICT, Json(json!({
+            "api": API, "code": "restart_busy",
+            "message": "Deck has running or queued work. Confirm a forced restart to interrupt active work.",
+            "busy": true,
+            "busySessions": work.sessions.len(),
+            "busyTerminals": work.busy_terminals,
+        }))).into_response();
+    }
+    if let Some(response) = terminal_restart_warning(&work, body.force) {
+        return response;
     }
     if app.shutdown_requested.load(Ordering::SeqCst) {
         return problem(
@@ -234,6 +314,26 @@ pub(crate) async fn restart(State(app): State<App>, Json(body): Json<Request>) -
             "Deck is already shutting down.",
         );
     }
-    app.restart.request(&app, RestartPlan::Installed(candidate));
+    let plan = if work.busy {
+        let interrupted = match store.interrupt_for_restart() {
+            Ok(interrupted) => interrupted,
+            Err(e) => return problem(StatusCode::SERVICE_UNAVAILABLE, "restart_status", e),
+        };
+        RestartPlan::Forced { candidate, interrupted }
+    } else {
+        RestartPlan::Installed(candidate)
+    };
+    app.restart.request(&app, plan);
     (StatusCode::ACCEPTED, Json(json!({"restarting":true}))).into_response()
+}
+
+/// Update activation also uses this check after verifying that other work is idle.
+pub(crate) fn terminal_restart_warning(work: &WorkStatus, force: bool) -> Option<Response> {
+    (!force && work.busy_terminals > 0).then(|| {
+        (StatusCode::CONFLICT, Json(json!({
+            "api": API, "code": "terminals_busy",
+            "message": "Terminals have work in progress. Confirm a forced restart to end that work.",
+            "busyTerminals": work.busy_terminals,
+        }))).into_response()
+    })
 }

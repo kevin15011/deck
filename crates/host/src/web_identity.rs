@@ -510,10 +510,32 @@ impl Identity {
         })
     }
 
+    pub(crate) fn terminal_serve_access(&self, headers: &HeaderMap, method: &Method, peer: Option<SocketAddr>) -> Result<Access> {
+        if self.managed(headers) {
+            self.remote.boundary(headers, method, peer.map(|p| p.ip()))?;
+            return self.remote_access(headers, peer);
+        }
+        // A legacy paired cookie must have been bound to the verified Serve
+        // identity at issuance. A generic paired browser cannot use a terminal.
+        let host = remote_access::single(headers, "host")?.ok_or("request-forbidden")?;
+        if self.serve_identity(headers, peer).is_none()
+            || remote_access::single(headers, "x-forwarded-proto")? != Some("https")
+            || remote_access::single(headers, "x-forwarded-host")? != Some(host)
+            || remote_access::single(headers, "tailscale-user-login")?.is_none()
+        {
+            return Err("request-forbidden");
+        }
+        self.paired_access(headers, peer, true)
+    }
+
     pub(crate) fn access(&self, headers: &HeaderMap, peer: Option<SocketAddr>) -> Result<Access> {
         if self.managed(headers) {
             return self.remote_access(headers, peer);
         }
+        self.paired_access(headers, peer, false)
+    }
+
+    fn paired_access(&self, headers: &HeaderMap, peer: Option<SocketAddr>, require_serve: bool) -> Result<Access> {
         let (local, token) = credential(headers).ok_or("device-required")?;
         if !valid_token(token) {
             return Err("device-required");
@@ -529,6 +551,7 @@ impl Identity {
                 && equal(&d.hash, &hash)
                 && Self::active(d)
                 && (!local || d.expires_at.is_some())
+                && (!require_serve || (!local && d.tailscale_identity.is_some()))
                 && d.tailscale_identity.as_ref().is_none_or(|id| {
                     self.serve_identity(headers, peer).as_ref() == Some(id)
                 })
@@ -792,6 +815,7 @@ pub async fn change_browser_device(
                 CredentialSource::ManagedRemote { .. } => return Err("device-required"),
             };
             identity.revoke(&device.id)?;
+            app.terminals.revoke_device(&device.id);
             let local_name = local_cookie_name(&headers).unwrap();
             expire_cookie(response_headers, if local { &local_name } else { PAIRED_COOKIE });
         }
@@ -960,6 +984,7 @@ pub async fn control(
             Some("revoke") => {
                 let id = body["deviceId"].as_str().ok_or("device-unknown")?;
                 runtime.identity.revoke(id)?;
+                if !remote_access::device_id(id) { app.terminals.revoke_device(id); }
                 Ok(json!({"ok":true}))
             }
             _ => Err("query-unknown"),

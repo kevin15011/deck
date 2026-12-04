@@ -32,7 +32,7 @@
 .project-navigation .project-sessions::before{left:14px}
 
 .sidebar-dialog:has(.directory-field) { max-height: calc(100dvh - 2rem); overflow-y: auto; }
-.directory-field { min-height: min(20rem, 52dvh); }
+.sidebar-dialog .directory-field { min-height: min(20rem, 52dvh); }
 .directory-entry input { min-width: 0; }
 .directory-popup { border-radius: 6px; }
 .directory-options { max-height: min(12rem, 25dvh); }
