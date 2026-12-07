@@ -345,152 +345,10 @@ impl Reader {
             manifest.push((id.clone(), before.clone()));
             owner.valid()?;
             let fingerprint = crate::tasks::digest(before.as_bytes());
-            let existing: Option<(String, i64)> = db
-                .conn
-                .query_row(
-                    "SELECT fingerprint,ready FROM original_sessions WHERE id=?1",
-                    [id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()
-                .map_err(sql)?;
-            if let Some((old, ready)) = existing {
-                if old != fingerprint {
-                    if ready == 1 {
-                        return Err(error(
-                            "original source changed since adoption; preserve both stores",
-                        ));
-                    }
-                    let tx = db.conn.transaction().map_err(sql)?;
-                    for table in ["original_events", "original_messages", "original_task_views", "original_task_versions"] {
-                        tx.execute(&format!("DELETE FROM {table} WHERE session=?1"), [id])
-                            .map_err(sql)?;
-                    }
-                    tx.execute("DELETE FROM original_sessions WHERE id=?1", [id])
-                        .map_err(sql)?;
-                    tx.commit().map_err(sql)?;
-                } else if ready == 1 {
-                    let saved: Option<String> = db.conn.query_row("SELECT body FROM original_recovery WHERE session=?1",[id],|r|r.get(0)).optional().map_err(sql)?;
-                    let saved = saved.map(decode).transpose()?;
-                    if let Some(projection) = &saved {recovery::revalidate(&self.metadata(id)?.0,projection)?;}
-                    let mut recovery = recovery::Recovery::default();
-                    let mut stmt=db.conn.prepare("SELECT raw FROM original_events WHERE session=?1 ORDER BY seq").map_err(sql)?;
-                    let mut rows=stmt.query([id]).map_err(sql)?;
-                    while let Some(row)=rows.next().map_err(sql)? {
-                        let raw:Vec<u8>=row.get(0).map_err(sql)?;
-                        recovery.observe(&serde_json::from_slice(&raw).map_err(|_|error("invalid adopted event"))?)?;
-                    }
-                    let projection=recovery.finish(&self.metadata(id)?.0)?;
-                    owner.valid()?;
-                    if let Some(saved) = saved {
-                        recovery::validate_saved(&saved,&projection)?;
-                    } else {
-                        db.save_recovery(id,&projection)?;
-                    }
-                    db.ensure_task_views(id)?;
-                    continue;
-                }
+            if self.resume_adopted_session(&mut db, &owner, id, &fingerprint)? {
+                continue;
             }
-            let s = self.capture(id)?;
-            if s.issue.is_some() {
-                return Err(error(
-                    "incomplete original event tail; adoption withheld without repair",
-                ));
-            }
-            owner::settled(&s.dir)?;
-            let mut recovery = recovery::Recovery::default();
-            for seq in 1..=s.records.len() {
-                recovery.observe(&serde_json::from_slice(&s.raw_line(seq)?).map_err(|_|error("invalid task event"))?)?;
-            }
-            let projection = recovery.finish(&s.dir)?;
-            // Staging commits are bounded. ready=0 excludes partial records from every
-            // query; restart resumes exact identical rows, never inserts execution work.
-            db.conn
-                .execute(
-                    "INSERT OR IGNORE INTO original_sessions VALUES (?1,?2,?3,?4,?5,?6,?7,0)",
-                    params![
-                        id,
-                        s.summary["projectId"].as_str(),
-                        s.metadata["createdAt"].as_str(),
-                        fingerprint,
-                        s.metadata.to_string(),
-                        s.summary.to_string(),
-                        s.summary["removed"] == true
-                    ],
-                )
-                .map_err(sql)?;
-            let mut done: usize = db
-                .conn
-                .query_row(
-                    "SELECT coalesce(max(seq),0) FROM original_events WHERE session=?1",
-                    [id],
-                    |r| r.get::<_, i64>(0),
-                )
-                .map_err(sql)? as usize;
-            while done < s.records.len() {
-                owner.valid()?;
-                let tx = db.conn.transaction().map_err(sql)?;
-                let mut count = 0;
-                while done < s.records.len() && count < 4 * 1024 * 1024 {
-                    let raw = s.raw_line(done + 1)?;
-                    let event: Value =
-                        serde_json::from_slice(&raw).map_err(|_| error("malformed event"))?;
-                    count += raw.len();
-                    done += 1;
-                    tx.execute(
-                        "INSERT INTO original_events VALUES (?1,?2,?3,?4,?5,?6)",
-                        params![
-                            id,
-                            done as i64,
-                            event["source"]["taskId"].as_str(),
-                            event["source"]["attempt"]
-                                .as_i64()
-                                .or(event["data"]["attempt"].as_i64()),
-                            event["kind"].as_str(),
-                            raw
-                        ],
-                    )
-                    .map_err(sql)?;
-                }
-                tx.commit().map_err(sql)?;
-                #[cfg(test)]
-                if self.interrupt_adoption {
-                    return Err(error("injected interruption after durable batch"));
-                }
-            }
-            db.conn
-                .execute("DELETE FROM original_messages WHERE session=?1", [id])
-                .map_err(sql)?;
-            let mut tx = Some(db.conn.unchecked_transaction().map_err(sql)?);
-            let mut message_bytes = 0;
-            s.chat.visit(&s, |seq, task, lead, body| {
-                let body = body.to_string();
-                message_bytes += body.len();
-                tx.as_ref()
-                    .unwrap()
-                    .execute(
-                        "INSERT INTO original_messages VALUES (?1,?2,?3,?4,?5)",
-                        params![id, seq as i64, task, lead, body],
-                    )
-                    .map_err(sql)?;
-                if message_bytes >= 4 * 1024 * 1024 {
-                    owner.valid()?;
-                    tx.take().unwrap().commit().map_err(sql)?;
-                    tx = Some(db.conn.unchecked_transaction().map_err(sql)?);
-                    message_bytes = 0;
-                }
-                Ok(())
-            })?;
-            let tx = tx.take().unwrap();
-            owner.valid()?;
-            if self.summary_stamp(id)? != before {
-                return Err(error("original source changed during adoption"));
-            }
-            tx.execute("INSERT INTO original_recovery VALUES (?1,?2) ON CONFLICT(session) DO UPDATE SET body=excluded.body", params![id,projection.to_string()]).map_err(sql)?;
-            tx.execute("UPDATE original_sessions SET ready=1 WHERE id=?1", [id])
-                .map_err(sql)?;
-            tx.commit().map_err(sql)?;
-            db.ensure_task_views(id)?;
+            self.stage_adopted_session(&mut db, &owner, id, &before, &fingerprint)?;
         }
         // Catalog publication fences added/removed/replaced sources as well as events.
         for (id, stamp) in &manifest {
@@ -515,6 +373,197 @@ impl Reader {
         self.owner = Some(owner);
         Ok(())
     }
+    fn resume_adopted_session(
+        &self,
+        db: &mut Database,
+        owner: &owner::Owner,
+        id: &str,
+        fingerprint: &str,
+    ) -> Result<bool> {
+        let existing: Option<(String, i64)> = db
+            .conn
+            .query_row(
+                "SELECT fingerprint,ready FROM original_sessions WHERE id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(sql)?;
+        if let Some((old, ready)) = existing {
+            if old != fingerprint {
+                if ready == 1 {
+                    return Err(error(
+                        "original source changed since adoption; preserve both stores",
+                    ));
+                }
+                let tx = db.conn.transaction().map_err(sql)?;
+                for table in [
+                    "original_events",
+                    "original_messages",
+                    "original_task_views",
+                    "original_task_versions",
+                ] {
+                    tx.execute(&format!("DELETE FROM {table} WHERE session=?1"), [id])
+                        .map_err(sql)?;
+                }
+                tx.execute("DELETE FROM original_sessions WHERE id=?1", [id])
+                    .map_err(sql)?;
+                tx.commit().map_err(sql)?;
+            } else if ready == 1 {
+                let saved: Option<String> = db
+                    .conn
+                    .query_row(
+                        "SELECT body FROM original_recovery WHERE session=?1",
+                        [id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(sql)?;
+                let saved = saved.map(decode).transpose()?;
+                if let Some(projection) = &saved {
+                    recovery::revalidate(&self.metadata(id)?.0, projection)?;
+                }
+                let mut recovery = recovery::Recovery::default();
+                let mut stmt = db
+                    .conn
+                    .prepare("SELECT raw FROM original_events WHERE session=?1 ORDER BY seq")
+                    .map_err(sql)?;
+                let mut rows = stmt.query([id]).map_err(sql)?;
+                while let Some(row) = rows.next().map_err(sql)? {
+                    let raw: Vec<u8> = row.get(0).map_err(sql)?;
+                    recovery.observe(
+                        &serde_json::from_slice(&raw)
+                            .map_err(|_| error("invalid adopted event"))?,
+                    )?;
+                }
+                let projection = recovery.finish(&self.metadata(id)?.0)?;
+                owner.valid()?;
+                if let Some(saved) = saved {
+                    recovery::validate_saved(&saved, &projection)?;
+                } else {
+                    db.save_recovery(id, &projection)?;
+                }
+                db.ensure_task_views(id)?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn stage_adopted_session(
+        &self,
+        db: &mut Database,
+        owner: &owner::Owner,
+        id: &str,
+        before: &str,
+        fingerprint: &str,
+    ) -> Result<()> {
+        let s = self.capture(id)?;
+        if s.issue.is_some() {
+            return Err(error(
+                "incomplete original event tail; adoption withheld without repair",
+            ));
+        }
+        owner::settled(&s.dir)?;
+        let mut recovery = recovery::Recovery::default();
+        for seq in 1..=s.records.len() {
+            recovery.observe(
+                &serde_json::from_slice(&s.raw_line(seq)?)
+                    .map_err(|_| error("invalid task event"))?,
+            )?;
+        }
+        let projection = recovery.finish(&s.dir)?;
+        // Staging commits are bounded. ready=0 excludes partial records from every
+        // query; restart resumes exact identical rows, never inserts execution work.
+        db.conn
+            .execute(
+                "INSERT OR IGNORE INTO original_sessions VALUES (?1,?2,?3,?4,?5,?6,?7,0)",
+                params![
+                    id,
+                    s.summary["projectId"].as_str(),
+                    s.metadata["createdAt"].as_str(),
+                    fingerprint,
+                    s.metadata.to_string(),
+                    s.summary.to_string(),
+                    s.summary["removed"] == true
+                ],
+            )
+            .map_err(sql)?;
+        let mut done: usize = db
+            .conn
+            .query_row(
+                "SELECT coalesce(max(seq),0) FROM original_events WHERE session=?1",
+                [id],
+                |r| r.get::<_, i64>(0),
+            )
+            .map_err(sql)? as usize;
+        while done < s.records.len() {
+            owner.valid()?;
+            let tx = db.conn.transaction().map_err(sql)?;
+            let mut count = 0;
+            while done < s.records.len() && count < 4 * 1024 * 1024 {
+                let raw = s.raw_line(done + 1)?;
+                let event: Value =
+                    serde_json::from_slice(&raw).map_err(|_| error("malformed event"))?;
+                count += raw.len();
+                done += 1;
+                tx.execute(
+                    "INSERT INTO original_events VALUES (?1,?2,?3,?4,?5,?6)",
+                    params![
+                        id,
+                        done as i64,
+                        event["source"]["taskId"].as_str(),
+                        event["source"]["attempt"]
+                            .as_i64()
+                            .or(event["data"]["attempt"].as_i64()),
+                        event["kind"].as_str(),
+                        raw
+                    ],
+                )
+                .map_err(sql)?;
+            }
+            tx.commit().map_err(sql)?;
+            #[cfg(test)]
+            if self.interrupt_adoption {
+                return Err(error("injected interruption after durable batch"));
+            }
+        }
+        db.conn
+            .execute("DELETE FROM original_messages WHERE session=?1", [id])
+            .map_err(sql)?;
+        let mut tx = Some(db.conn.unchecked_transaction().map_err(sql)?);
+        let mut message_bytes = 0;
+        s.chat.visit(&s, |seq, task, lead, body| {
+            let body = body.to_string();
+            message_bytes += body.len();
+            tx.as_ref()
+                .unwrap()
+                .execute(
+                    "INSERT INTO original_messages VALUES (?1,?2,?3,?4,?5)",
+                    params![id, seq as i64, task, lead, body],
+                )
+                .map_err(sql)?;
+            if message_bytes >= 4 * 1024 * 1024 {
+                owner.valid()?;
+                tx.take().unwrap().commit().map_err(sql)?;
+                tx = Some(db.conn.unchecked_transaction().map_err(sql)?);
+                message_bytes = 0;
+            }
+            Ok(())
+        })?;
+        let tx = tx.take().unwrap();
+        owner.valid()?;
+        if self.summary_stamp(id)? != before {
+            return Err(error("original source changed during adoption"));
+        }
+        tx.execute("INSERT INTO original_recovery VALUES (?1,?2) ON CONFLICT(session) DO UPDATE SET body=excluded.body", params![id,projection.to_string()]).map_err(sql)?;
+        tx.execute("UPDATE original_sessions SET ready=1 WHERE id=?1", [id])
+            .map_err(sql)?;
+        tx.commit().map_err(sql)?;
+        db.ensure_task_views(id)?;
+        Ok(())
+    }
+
     pub(crate) fn track_process(&self, pid: u32) -> Result<()> {
         if let Some(owner) = &self.owner {
             owner.track(pid)?;
