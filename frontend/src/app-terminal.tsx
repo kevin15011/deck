@@ -113,13 +113,14 @@ export function useTerminalBridge({
 }
 
 type HostTerminalsProps = {
+ mobile: boolean;
  sidebarMeta: Navigation;
  w: Workspace | undefined;
  opener: React.ReactNode;
  terminalInventory: ReturnType<typeof useTerminalInventory>;
 };
 
-export function HostTerminals({ sidebarMeta, w, opener, terminalInventory }: HostTerminalsProps) {
+export function HostTerminals({ sidebarMeta, w, opener, terminalInventory, mobile }: HostTerminalsProps) {
  return (
   <div id="host-terminals" className="app-body">
    <header className="app-header">
@@ -135,6 +136,7 @@ export function HostTerminals({ sidebarMeta, w, opener, terminalInventory }: Hos
    >
     <TerminalView
      inventory={terminalInventory}
+     mobile={mobile ? {active: true} : undefined}
      projects={
       new Map(w?.projects?.map((project) => [project.id, sidebarMeta.projects[project.id]?.title ?? project.root]))
      }
@@ -186,6 +188,7 @@ export function SessionTerminalDock({
       key={selectedProject.id}
       project={selectedProject}
       inventory={terminalInventory}
+      mobile={mobile}
       selection={{
        id: terminalSelections[selectedProject.id],
        set: (id) => setTerminalSelections((current) => ({ ...current, [selectedProject.id]: id })),

@@ -33,7 +33,7 @@ import {useSessionSwitchState,createSessionNavigation,useSessionAvailability,cre
 import {useDraftSelection,useComposerDraftState,useComposerMode,useComposerElements,useComposerStorage,pendingInputCallbacks} from './app-composer-state';
 import {useTerminalDockState,useTerminalBridge,HostTerminals,SessionTerminalDock} from './app-terminal';
 import {useAppLayout,useLayoutMotion,useTranscriptTransition,useLayoutPreferences,useSidebarLayout} from './app-layout';
-import {useTranscriptPresence,SessionTranscript,ConversationFeedback} from './app-transcript';
+import {useTranscriptPresence,SessionTranscript,ConversationFeedback,JumpToLatest} from './app-transcript';
 import {useInspector,WorkspaceTabs,SessionSettings,SessionInspector} from './app-inspector';
 import {useComposerActions} from './app-composer-actions';
 import {useAppSidebar,SettingsButton,SessionSidebar} from './app-sidebar';
@@ -202,7 +202,7 @@ function App({authError='',offerRemember=false,pairingFailed=false}:{authError?:
  openLiveFromSidebar, openHistoryFromSidebar,
  terminalCount: countOpenTerminals(terminalInventory.items),
  }}/>
- {globalTerminals&&<HostTerminals {...{sidebarMeta,w,opener,terminalInventory}}/>}
+ {globalTerminals&&<HostTerminals {...{sidebarMeta,w,opener,terminalInventory,mobile:narrow}}/>}
  {original.selection&&!globalTerminals&&<OriginalConversation key={original.selection.session} name={original.pages[original.selection.project]?.sessions.find(s=>s.sessionId===original.selection?.session)?.title} selection={original.selection} continuationIssue={continuationIssue} navigationOpen={nav} navigationOpener={opener} attentionBubbles={attentionBubbles}/>}
  <div hidden={globalTerminals||!!original.selection&&!openingSession} data-live-session-opening={openingSession?true:undefined} data-mobile-workspace={narrow?'':undefined} className={'app-body'+(retainedHistory&&!historyReady?' session-opening':'')+' content-both'} style={{'--pane-split':split+'%'} as React.CSSProperties}><SessionHeader {...{
  w, connected, busy, pending, selected, mode, setUpdateSettings, updates, setTerminalPaste, terminalDock,
@@ -222,7 +222,7 @@ function App({authError='',offerRemember=false,pairingFailed=false}:{authError?:
  }}/>
  <div ref={content} inert={!!openingSession} className={'panes slice-panes '+(activeTab!=='conversation'?'activity-selected':'')}>
  <main className="chat-pane" id="panel-conversation" aria-label="Conversation" hidden={!mobileChat}><SessionTranscript {...{
- setHistoryReady, positionedHistoryTarget, setPositionedHistoryTarget, w, setError, connected, original,
+ mobile:narrow, setHistoryReady, positionedHistoryTarget, setPositionedHistoryTarget, w, setError, connected, original,
  selected, scope, setPreview, mode, transcript, following, jumpToken, followTranscript, onNewest, onGap,
  receipts, terminalInventory, runSnippet:(snippet:string)=>{if(narrow)selectMobileView('terminals');runSnippet(snippet);}, notificationVisible:mobileChat&&notificationVisible, liveChatVisible:mobileChat&&liveChatVisible, newLiveSnapshot,
  displayReplies, visibleReplyTarget, replyCommand, memberActivity, conversation, retainedHistory,
@@ -232,9 +232,12 @@ function App({authError='',offerRemember=false,pairingFailed=false}:{authError?:
  receipts, contextReceipt, leadContext, conversation,
  }}/><PermissionDock key={selected} dockRef={permissionDock} rows={permissionRows} connected={connected} storageScope={scope.current} composer={composerInput} onError={setError}/><SessionComposer {...{
  decisionSelection, selectDecision, w, setError, connected, busy, quota, original, draft, setDraft,
- statusLine:narrow?<MobileComposerStatus key={selected} quota={quota} connected={connected} observation={leadContext}
-  compactLimit={contextCompactLimit(leadContext,autoCompact.data)}
-  resetKey={String(contextReceipt ? receipts.indexOf(contextReceipt)+1 : 1)}/>:undefined,
+ statusLine:narrow?<div className="mobile-composer-status-row">
+  <MobileComposerStatus key={selected} quota={quota} connected={connected} observation={leadContext}
+   compactLimit={contextCompactLimit(leadContext,autoCompact.data)}
+   resetKey={String(contextReceipt ? receipts.indexOf(contextReceipt)+1 : 1)}/>
+  {awayFromLatest&&<JumpToLatest onClick={jumpToLatest}/>}
+ </div>:undefined,
  pending, selected, scope, selectedRef, removeImageMotion, images, setPreview, legacy, setLegacy,
  sessionDialog, mode, setDictationSettings, settingsOpen, setSettingsOpen, tab:activeTab, nav, setRetry, contentMode,
  composerDock, composerWrap, bindComposerInput, draftRef, following, dictationDrafts, store, narrow,

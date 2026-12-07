@@ -1,5 +1,7 @@
-import React, {useEffect, useRef, useState} from 'react';
+import React, {useEffect, useLayoutEffect, useRef, useState} from 'react';
 import {hostRequest} from '../api';
+import {MobileSheet} from '../app-mobile';
+import {NavigationIcon} from '../navigation-icon';
 import {DirectoryInput} from '../directory-input';
 import {terminalEndpoint,type useTerminalInventory,type TerminalExit,type TerminalInfo} from './inventory';
 import {SavedActions,type ProjectDirectory} from './terminal-actions';
@@ -19,7 +21,8 @@ function exitLabel(exit:TerminalExit){
  return exit.signal===null?'Failed':'Stopped (signal '+exit.signal+')';
 }
 
-export default function TerminalView({project,projects,inventory,pasteRequest,onPasteHandled,onOutput,selection}:{
+export default function TerminalView({project,projects,inventory,pasteRequest,onPasteHandled,onOutput,selection,mobile}:{
+ mobile?:{active:boolean};
  project?:ProjectDirectory;projects?:ReadonlyMap<string,string>;
  inventory:ReturnType<typeof useTerminalInventory>;
  selection?:{id?:string;set:(id:string|undefined)=>void};
@@ -36,15 +39,33 @@ export default function TerminalView({project,projects,inventory,pasteRequest,on
  const [error,setError]=useState('');
  const [showDirectory,setShowDirectory]=useState(false);
  const [showActions,setShowActions]=useState(false);
+ const [showMenu,setShowMenu]=useState(false);
  const [statusHost,setStatusHost]=useState<HTMLSpanElement|null>(null);
  const [pasteTarget,setPasteTarget]=useState<{id:string;request:PasteRequest}>();
  const handled=useRef<number>(0);
  const screen=useRef<TerminalScreenHandle>(null);
+ const activeTab=useRef<HTMLButtonElement>(null);
  const visible=items?.filter(item=>!project||project.id===item.projectId)??[];
  const selected=visible.find(item=>item.id===selectedId)??visible.find(item=>!item.exit)??visible[0];
  const actionName=launch?launch.actionName:selected?.actionName;
  const exit=launch?undefined:selected?.exit;
  const showDirectoryForm=!project&&!launch&&(!selected||showDirectory);
+
+ useLayoutEffect(()=>{
+  const tab=activeTab.current;
+  const list=tab?.parentElement;
+  if(!mobile?.active||!tab||!list)return;
+  function revealTab(tab:HTMLButtonElement,list:HTMLElement){
+   const item=tab.getBoundingClientRect(),view=list.getBoundingClientRect();
+   if(item.left<view.left)list.scrollLeft+=item.left-view.left;
+   else if(item.right>view.right)list.scrollLeft+=item.right-view.right;
+  }
+  revealTab(tab,list);
+  const observer=new ResizeObserver(()=>revealTab(tab,list));
+  observer.observe(list);
+  observer.observe(tab);
+  return()=>observer.disconnect();
+ },[mobile?.active,selected?.id]);
 
  async function create(actionId?:string, projectId=project?.id, actionName?:string){
   setPending(true);setError('');
@@ -106,7 +127,15 @@ export default function TerminalView({project,projects,inventory,pasteRequest,on
   else setError('This terminal has no output to copy.');
  }
 
- return <section className="terminal-view" aria-label={project?'Project terminals':'Host terminals'}>
+ const terminalCommands = selected && <>
+  {onOutput&&<button type="button" className="quiet" title="Send output to chat" aria-label="Send output to chat"
+   onClick={()=>{setShowMenu(false);sendOutput();}}>{mobile?'Send output to chat':'↗'}</button>}
+  <button type="button" className="quiet" disabled={pending} title="Clear scrollback"
+   onClick={()=>{setShowMenu(false);void manage('clear');}}>Clear</button>
+  <button type="button" className="quiet" disabled={pending} title="Close terminal"
+   onClick={()=>{setShowMenu(false);void manage('close');}}>Close</button>
+ </>;
+ return <section className="terminal-view" data-mobile-terminal={mobile ? '' : undefined} aria-label={project?'Project terminals':'Host terminals'}>
   {!items&&<p role="status" className="terminal-notice">{accessError||'Loading terminals…'}</p>}
   {items&&<>
    <div className="terminal-toolbar">
@@ -114,7 +143,8 @@ export default function TerminalView({project,projects,inventory,pasteRequest,on
      {visible.map((item,index)=>{
       const base=project?terminalLabel(item):item.actionName||item.cwd;
       const duplicate=project&&visible.slice(0,index).filter(other=>terminalLabel(other)===base).length;
-      return <button key={item.id} type="button" className="quiet" aria-pressed={selected?.id===item.id}
+      return <button key={item.id} ref={selected?.id===item.id ? activeTab : undefined}
+       type="button" className="quiet" aria-pressed={selected?.id===item.id}
        disabled={pending} onClick={()=>{setSelectedId(item.id);setClearCount(0);}} title={item.cwd}>
        <span>{base}{duplicate?' #'+(duplicate+1):''}</span>
        {item.waiting&&<small className="terminal-badge" data-state="waiting" aria-label="Waiting for input" title="Waiting for input">Input</small>}
@@ -128,16 +158,20 @@ export default function TerminalView({project,projects,inventory,pasteRequest,on
      aria-expanded={project?undefined:showDirectoryForm} onClick={()=>{if(project)void create();else setShowDirectory(open=>!open);}}>
      {project?'+':'+ New terminal'}
     </button>
-    <button type="button" className="quiet" aria-haspopup="dialog" aria-expanded={showActions} onClick={()=>setShowActions(open=>!open)}>Actions</button>
+    {!mobile&&<button type="button" className="quiet" aria-haspopup="dialog" aria-expanded={showActions} onClick={()=>setShowActions(open=>!open)}>Actions</button>}
     <div className="terminal-actions">
      <span ref={setStatusHost}/>
-     {selected&&<>
-      {onOutput&&<button type="button" className="quiet" title="Send output to chat" aria-label="Send output to chat" onClick={sendOutput}>↗</button>}
-      <button type="button" className="quiet" disabled={pending} title="Clear scrollback" onClick={()=>void manage('clear')}>Clear</button>
-      <button type="button" className="quiet" disabled={pending} title="Close terminal" onClick={()=>void manage('close')}>Close</button>
-     </>}
+     {mobile ? <button type="button" className="quiet terminal-more" aria-label="Terminal options"
+      aria-haspopup="dialog" aria-expanded={showMenu} onClick={()=>setShowMenu(true)}><NavigationIcon kind="more"/></button>
+      : terminalCommands}
     </div>
    </div>
+   {mobile?.active&&showMenu&&<MobileSheet title="Terminal options" onClose={()=>setShowMenu(false)}>
+    <div className="terminal-option-list">
+     <button type="button" className="quiet" aria-haspopup="dialog" onClick={()=>{setShowMenu(false);setShowActions(true);}}>Actions</button>
+     {terminalCommands}
+    </div>
+   </MobileSheet>}
    {showDirectoryForm&&<div className="terminal-tools">
     <form onSubmit={event=>{event.preventDefault();void create();}}>
      <DirectoryInput label="Working directory" allowTypedPath compact value={cwd} onChange={setCwd} disabled={pending}/>
@@ -154,7 +188,7 @@ export default function TerminalView({project,projects,inventory,pasteRequest,on
     </span>
    </header>}
    {launch||selected?<TerminalScreen key={launch?'launch':selected?.id} ref={screen} id={launch?undefined:selected?.id}
-     clearCount={launch?0:clearCount} statusHost={statusHost} onMeasure={launch?.measure} onExit={refresh}
+     mobileVisible={mobile?.active} clearCount={launch?0:clearCount} statusHost={statusHost} onMeasure={launch?.measure} onExit={refresh}
      pasteRequest={!launch&&pasteTarget?.id===selected?.id?pasteTarget?.request:undefined} onPasteHandled={id=>{
       setPasteTarget(target=>target?.request.id===id?undefined:target);
       onPasteHandled?.(id);

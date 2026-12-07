@@ -74,6 +74,20 @@ export function MobileSheet({ title, onClose, children }: { title: string; onClo
    event.preventDefault();
    onClose();
   }}
+  onKeyDown={event => {
+   if (event.key !== 'Tab' || !(event.target instanceof Element) ||
+       event.target.closest('dialog[open]') !== event.currentTarget) return;
+   const controls = Array.from(event.currentTarget.querySelectorAll<HTMLElement>(
+    'button, a[href], input, select, textarea, summary, [tabindex]',
+   )).filter(control => control.tabIndex >= 0 && !control.matches(':disabled') &&
+    !control.closest('[inert]') && control.getClientRects().length);
+   const first = controls[0];
+   const last = controls.at(-1);
+   if (event.shiftKey && event.target === first || !event.shiftKey && event.target === last) {
+    event.preventDefault();
+    (event.shiftKey ? last : first)?.focus();
+   }
+  }}
   onClick={event => { if (event.target === event.currentTarget) onClose(); }}
  >
   <header>

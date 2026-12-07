@@ -106,6 +106,7 @@ export function useTranscriptPresence({
 }
 
 type SessionTranscriptProps = {
+ mobile: boolean;
  setHistoryReady: React.Dispatch<React.SetStateAction<boolean>>;
  positionedHistoryTarget: string | undefined;
  setPositionedHistoryTarget: React.Dispatch<React.SetStateAction<string | undefined>>;
@@ -141,6 +142,7 @@ type SessionTranscriptProps = {
 };
 
 export function SessionTranscript({
+ mobile,
  setHistoryReady,
  positionedHistoryTarget,
  setPositionedHistoryTarget,
@@ -220,6 +222,7 @@ export function SessionTranscript({
    >
     <LiveTranscriptWindow
      jumpToken={jumpToken}
+     selectNewestOnJump={mobile}
      onNewest={onNewest}
      preferStart={
       retainedHistory && !!visibleReplyTarget && positionedHistoryTarget === selected + ':' + visibleReplyTarget
@@ -288,28 +291,7 @@ export function ConversationFeedback({
 }: ConversationFeedbackProps) {
  return (
   <div className="conversation-feedback">
-   {awayFromLatest && (
-    <button
-     type="button"
-     className="jump-latest-icon"
-     aria-label="Jump to latest message"
-     title="Jump to latest message"
-     onClick={jumpToLatest}
-    >
-     <svg
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      focusable="false"
-     >
-      <path d="M12 5v14m-6-6 6 6 6-6" />
-     </svg>
-    </button>
-   )}
+   {!mobile && awayFromLatest && <JumpToLatest onClick={jumpToLatest} />}
    <div ref={conversationFloat} className="conversation-float-stack">
     <ProcessingProgress rows={receipts} connected={connected} sending={busy} unconfirmed={!!pending && !busy}>
      {!mobile && <ContextWindowIndicator
@@ -321,5 +303,30 @@ export function ConversationFeedback({
     </ProcessingProgress>
    </div>
   </div>
+ );
+}
+
+export function JumpToLatest({ onClick }: { onClick: () => void }) {
+ return (
+  <button
+   type="button"
+   className="jump-latest-icon"
+   aria-label="Jump to latest message"
+   title="Jump to latest message"
+   onClick={onClick}
+  >
+   <svg
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+    focusable="false"
+   >
+    <path d="M12 5v14m-6-6 6 6 6-6" />
+   </svg>
+  </button>
  );
 }

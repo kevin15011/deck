@@ -18,11 +18,13 @@ const messages:Record<Connection,string>={
 };
 
 export type TerminalScreenHandle={output:()=>string};
-export function TerminalScreen({id,clearCount,statusHost,ref,pasteRequest,onPasteHandled,onExit,onMeasure}:{
+export function TerminalScreen({id,clearCount,statusHost,ref,pasteRequest,onPasteHandled,onExit,onMeasure,mobileVisible}:{
+ mobileVisible?:boolean;
  id?:string;clearCount:number;statusHost:HTMLSpanElement|null;
  ref:React.Ref<TerminalScreenHandle>;pasteRequest?:PasteRequest;onPasteHandled:(id:number)=>void;
  onExit:()=>void;onMeasure?:(size:TerminalSize|undefined)=>void;
 }){
+ const mobile=mobileVisible!==undefined;
  const screen=useRef<HTMLDivElement>(null);
  const socket=useRef<WebSocket>(null);
  const emulator=useRef<Terminal>(null);
@@ -34,6 +36,16 @@ export function TerminalScreen({id,clearCount,statusHost,ref,pasteRequest,onPast
  const [exit,setExit]=useState('');
  const pasteHandled=useRef(0);
  const notifyExit=useEffectEvent(onExit);
+ const reconnectIfDisconnected=useEffectEvent(()=>{
+  if(connection==='disconnected'&&document.visibilityState==='visible')setRetry(n=>n+1);
+ });
+ useEffect(()=>{
+  if(!mobileVisible)return;
+  reconnectIfDisconnected();
+  const onVisible=()=>reconnectIfDisconnected();
+  document.addEventListener('visibilitychange',onVisible);
+  return()=>document.removeEventListener('visibilitychange',onVisible);
+ },[mobileVisible]);
  useImperativeHandle(ref,()=>({output(){
   const term=emulator.current;
   if(!term)return '';
@@ -125,7 +137,7 @@ export function TerminalScreen({id,clearCount,statusHost,ref,pasteRequest,onPast
    if(!alive)return;
    fontsReady=true;
    resize();
-   if(id)term.focus();
+   if(id&&!mobile)term.focus();
   });
   const typed=term.onData(data=>{if(attached)input(data);});
   const binary=term.onBinary(data=>{
@@ -164,7 +176,7 @@ export function TerminalScreen({id,clearCount,statusHost,ref,pasteRequest,onPast
    attachRetries.forEach(timer=>clearTimeout(timer));
    ws?.close();observer.disconnect();themeObserver.disconnect();typed.dispose();binary.dispose();term.dispose();
   };
- },[id,retry,onMeasure]);
+ },[id,retry,onMeasure,mobile]);
  useEffect(()=>{
   if(clearCount)emulator.current?.write('\x1b[3J');
  },[clearCount]);
@@ -202,7 +214,7 @@ export function TerminalScreen({id,clearCount,statusHost,ref,pasteRequest,onPast
    emulator.current?.focus();
   }catch{setError('Clipboard access was denied. Use your device’s Paste command.');}
  }
- return <div className="terminal-screen">
+ return <div className="terminal-screen" data-connection={mobile?connection:undefined}>
   {id&&statusHost&&createPortal(<span className="terminal-connection-dot" data-connected={connection==='attached'} title={messages[connection]}>
    <span className="sr-only" role="status">{connection==='exited'?exit:messages[connection]}</span>
   </span>,statusHost)}

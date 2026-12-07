@@ -19,9 +19,9 @@ type Row = {key:string};
 type Bounds = {start:number;end:number};
 type KeyedBounds = {first:string;last:string};
 
-export function LiveTranscriptWindow<T extends Row>({rows,viewport,children,following,limit,rowCost,focusKey,preferStart,jumpToken,onNewest}:{
+export function LiveTranscriptWindow<T extends Row>({rows,viewport,children,following,limit,rowCost,focusKey,preferStart,jumpToken,selectNewestOnJump,onNewest}:{
  rows:T[];viewport:RefObject<HTMLElement|null>;children:(row:T)=>ReactNode;
- following:RefObject<boolean>;limit:number;rowCost:(row:T)=>number;focusKey?:string;preferStart:boolean;jumpToken?:number;onNewest?:(newest:boolean)=>void;
+ following:RefObject<boolean>;limit:number;rowCost:(row:T)=>number;focusKey?:string;preferStart:boolean;jumpToken?:number;selectNewestOnJump?:boolean;onNewest?:(newest:boolean)=>void;
 }){
  const root=useRef<HTMLDivElement>(null);
  const [page,setPage]=useState<KeyedBounds>();
@@ -85,10 +85,13 @@ export function LiveTranscriptWindow<T extends Row>({rows,viewport,children,foll
   jumped.current=jumpToken;
   change.current=undefined;
   following.current=true;
-  setPage(undefined);setFill(undefined);
+  // The implicit window can be behind the tail even when no page was selected.
+  const latest=selectNewestOnJump&&rows.length ? budgetedRange(rows,rows.length,'older',limit,rowCost) : undefined;
+  setPage(latest&&{first:rows[latest.start]!.key,last:rows[latest.end-1]!.key});
+  setFill(undefined);
   const node=viewport.current;
   if(node)restoreTranscriptPosition(node,node.scrollHeight-node.clientHeight);
- },[jumpToken,following,viewport]);
+ },[jumpToken,following,viewport,selectNewestOnJump,rows,limit,rowCost]);
  useLayoutEffect(()=>{
   const moved=change.current,node=viewport.current;
   if(moved&&node&&root.current){

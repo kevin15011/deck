@@ -99,7 +99,7 @@
  }
  .mobile-sheet > header h2 { margin: 0; font-size: 1rem; }
  .mobile-sheet > header button { display: grid; place-items: center; width: 44px; padding: 0; }
- .mobile-sheet button { min-height: 44px; }
+ .mobile-sheet button { min-height: 44px; min-width: 44px; }
  .mobile-sheet-body {
   min-height: 0;
   overflow: auto;
@@ -154,15 +154,15 @@
   box-shadow: none;
   background: transparent;
  }
- [data-mobile-workspace] .jump-latest-icon {
+ .mobile-composer-status-row { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
+ .mobile-composer-status-row .jump-latest-icon {
   position: static;
-  order: 1;
   flex: none;
   width: 44px;
   height: 44px;
   margin-inline-start: auto;
  }
- [data-mobile-workspace] .permission-dock { position: static; flex: none; }
+ [data-mobile-workspace] :is(.permission-dock, .workspace-notice) { position: static; flex: none; }
  [data-mobile-workspace] .composer-dock {
   padding-inline: max(.75rem, env(safe-area-inset-left)) max(.75rem, env(safe-area-inset-right));
   padding-bottom: .5rem;
@@ -186,4 +186,67 @@
  .mobile-context-details { padding-bottom: 1rem; border-bottom: 1px solid var(--border); }
  .mobile-context-details > h3, .mobile-quota-details > h3 { margin: 0 0 .5rem; font-size: .9375rem; }
  .mobile-quota-details { padding-top: 1rem; }
+}
+
+@media (max-width: 1000px) {
+ [data-mobile-terminal] {
+  padding: .5rem max(.5rem, env(safe-area-inset-right)) .5rem max(.5rem, env(safe-area-inset-left));
+  overscroll-behavior: contain;
+ }
+ [data-mobile-terminal] .terminal-toolbar .terminal-list {
+  flex: 1 1 auto;
+  gap: .375rem;
+  overscroll-behavior-inline: contain;
+  scrollbar-width: thin;
+ }
+ [data-mobile-terminal] .terminal-toolbar .terminal-list button { max-width: min(13rem, 50vw); }
+ [data-mobile-terminal] :is(.terminal-toolbar,.terminal-tools,.terminal-connection) button { min-height: 44px; min-width: 44px; }
+ [data-mobile-terminal] .terminal-toolbar .terminal-add { font-size: 1.125rem; }
+ [data-mobile-terminal] .terminal-actions > span { min-inline-size: 1rem; }
+ [data-mobile-terminal] .terminal-toolbar .terminal-more { display: grid; place-items: center; }
+ [data-mobile-terminal] .terminal-list button[aria-pressed="true"] { background: var(--tint); }
+ [data-mobile-terminal] .terminal-toolbar button:focus-visible { outline-offset: -2px; }
+ [data-mobile-terminal] .terminal-keys { display: none; }
+ [data-mobile-terminal] .terminal-screen[data-connection="attached"]:focus-within .terminal-keys {
+  display: flex;
+  flex: none;
+  gap: .375rem;
+  overflow-x: auto;
+  overscroll-behavior-inline: contain;
+  padding-inline-end: .75rem;
+  mask-image: linear-gradient(to right, #000 calc(100% - .75rem), transparent);
+ }
+ [data-mobile-terminal] .terminal-keys button {
+  flex: none;
+  min-width: 44px;
+  min-height: 44px;
+  padding: .25rem .5rem;
+  background: var(--surface);
+  color: var(--ink);
+  border-color: var(--border);
+ }
+ [data-mobile-terminal] .terminal-keys button[aria-pressed="true"] { color: var(--accent); border-color: var(--accent); }
+ .terminal-option-list { display: grid; gap: .375rem; }
+ .terminal-option-list button { text-align: start; }
+ .workspace-dialog.saved-terminal-actions { inset: auto 0 var(--mobile-viewport-bottom, 0px); width: 100%; margin: 0; border-radius: 1rem 1rem 0 0; }
+ .saved-actions-footer { padding-bottom: max(.5rem, env(safe-area-inset-bottom)); }
+
+ .mobile-previews .preview-entry-actions a {
+  padding: .375rem .875rem;
+  border-radius: var(--surface-radius);
+  background: var(--action);
+  color: var(--on-action);
+  font-weight: 600;
+  text-decoration: none;
+ }
+ .mobile-previews .preview-entry-actions a:hover { background: var(--action-hover); }
+ .mobile-previews .preview-form input:not([type="checkbox"]) { font-size: 1rem; }
+ .mobile-previews .preview-form :is(.preview-rewrite, label:has(input[name="path"])) { grid-column: 1 / -1; }
+ .mobile-inspector :is(button, summary),
+ [data-mobile-workspace] :is(.permission-dock, .attention-bubbles, .composer-dock, .workspace-notice) :is(button, summary),
+ .session-drawer :is(button, summary) {
+  min-width: 44px;
+  min-height: 44px;
+ }
+ .session-drawer :is(.project-row, .session-row) { min-height: 44px; }
 }
