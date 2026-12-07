@@ -43,6 +43,18 @@ struct TurnOutput {
     last_unphased: bool,
 }
 
+fn record_decision_delivery(receipt: &mut deck2_shared::Receipt, id: &str) {
+    if let Some(d) = receipt
+        .decisions
+        .iter_mut()
+        .find(|d| d.id == id && d.state == DecisionState::Dispatching)
+    {
+        d.state = DecisionState::Delivered;
+        d.delivered_ms = Some(crate::now());
+        d.detail = "Response sent once; effect outcome not yet observed".into();
+    }
+}
+
 impl NativeTurn<'_> {
     pub(super) async fn receive(
         &self,
@@ -123,7 +135,7 @@ impl NativeTurn<'_> {
             if value.get("id").is_some() && value.get("method").is_some() {
                 self.handle_request(
                     native,
-                    &value,
+                    value,
                     bridge,
                     &mut proposals,
                     control.cancelling,
@@ -340,11 +352,7 @@ impl NativeTurn<'_> {
                     .write(json!({"id":request_id,"result":result}))
                     .await?;
                 app.change(id, |r| {
-                    if let Some(d) = r.decisions.iter_mut().find(|d| d.id == action.id) {
-                        d.state = DecisionState::Delivered;
-                        d.delivered_ms = Some(crate::now());
-                        d.detail = "Response sent once; effect outcome not yet observed".into();
-                    }
+                    record_decision_delivery(r, &action.id);
                 })?;
             }
         }
@@ -354,7 +362,7 @@ impl NativeTurn<'_> {
     async fn handle_request(
         &self,
         native: &mut Native,
-        value: &Value,
+        value: Value,
         bridge: Option<&crate::session_mcp::Bridge>,
         proposals: &mut FileProposals,
         cancelling: bool,
@@ -385,11 +393,11 @@ impl NativeTurn<'_> {
         let method = value["method"].as_str().unwrap_or("");
         let p = &value["params"];
         if developer && method == "item/tool/call" {
-            return self.handle_developer_call(native, value, p, cancel).await;
+            return self.handle_developer_call(native, &value, p, cancel).await;
         }
         if team && method == "item/tool/call" {
             return self
-                .handle_team_call(native, value, p, cancelling, cancel)
+                .handle_team_call(native, &value, p, cancelling, cancel)
                 .await;
         }
         if connected
@@ -398,7 +406,7 @@ impl NativeTurn<'_> {
             && crate::codex_protocol::native_method(method)
         {
             return self
-                .record_connected_decision(native, value, p, method, bridge, proposals)
+                .record_connected_decision(native, value, bridge, proposals)
                 .await;
         }
         if !(editing || connected) || cancelling || app.receipt(id)?.cancel_requested {
@@ -410,9 +418,9 @@ impl NativeTurn<'_> {
         }
         match method {
             "item/fileChange/requestApproval" => {
-                self.record_file_decision(native, value, p, proposals).await
+                self.record_file_decision(native, &value, p, proposals).await
             }
-            "item/tool/requestUserInput" => self.record_question_decision(value, p),
+            "item/tool/requestUserInput" => self.record_question_decision(&value, p),
             _ => {
                 // Broad command escalation and persistent/native scope grants stay unavailable.
                 native.write(json!({"id":value["id"],"error":{"code":-32000,"message":"Only reviewed existing-file edits are admitted; other native capabilities denied"}})).await?;
@@ -570,11 +578,9 @@ impl NativeTurn<'_> {
     async fn record_connected_decision(
         &self,
         native: &mut Native,
-        value: &Value,
-        p: &Value,
-        method: &str,
+        mut value: Value,
         bridge: Option<&crate::session_mcp::Bridge>,
-        proposals: &FileProposals,
+        proposals: &mut FileProposals,
     ) -> Result<(), String> {
         let Self {
             app,
@@ -584,19 +590,27 @@ impl NativeTurn<'_> {
             turn_id,
             ..
         } = *self;
-        let mut request = (*value).clone();
-        if method == "item/fileChange/requestApproval"
-            && let Some(item) = p["itemId"].as_str().and_then(|id| proposals.items.get(id))
+        let receipt = app.receipt(id)?;
+        let draft = |request: &Value| {
+            crate::codex_protocol::native_decision(&receipt, generation, thread, turn_id, request)
+        };
+        let mut decision = if value["method"] == "item/fileChange/requestApproval"
+            && let Some(item) = value["params"]["itemId"]
+                .as_str()
+                .and_then(|id| proposals.items.get_mut(id))
         {
-            request["params"]["changes"] = item["changes"].clone();
-        }
-        let mut decision = crate::codex_protocol::native_decision(
-            &app.receipt(id)?,
-            generation,
-            thread,
-            turn_id,
-            &request,
-        )?;
+            // Move the buffered changes into the owned request for bounded
+            // serialization. Restore them even if validation rejects it.
+            let attached = &mut value["params"]["changes"];
+            std::mem::swap(attached, &mut item["changes"]);
+            let result = draft(&value);
+            std::mem::swap(&mut value["params"]["changes"], &mut item["changes"]);
+            result
+        } else {
+            draft(&value)
+        }?;
+        let method = value["method"].as_str().unwrap_or("");
+        let p = &value["params"];
         if method == "mcpServer/elicitation/request"
             && !native.verify_mcp_approval_source(thread, p).await?
         {
@@ -617,7 +631,7 @@ impl NativeTurn<'_> {
             if intrinsic
                 || native.allow_residual_yolo(
                     &mut decision,
-                    &request["params"],
+                    p,
                     Path::new(&app.project),
                 )
             {
@@ -833,16 +847,15 @@ impl NativeTurn<'_> {
             let item_id = p["item"]["id"]
                 .as_str()
                 .ok_or("File proposal identity missing")?;
+            let std::collections::hash_map::Entry::Vacant(entry) =
+                proposals.items.entry(item_id.into())
+            else {
+                return Err("Native changed an unresolved proposal".into());
+            };
             if p["threadId"] == thread && p["turnId"] == turn_id {
                 proposals.scoped.insert(item_id.into());
             }
-            if proposals
-                .items
-                .insert(item_id.into(), p["item"].clone())
-                .is_some()
-            {
-                return Err("Native changed an unresolved proposal".into());
-            }
+            entry.insert(p["item"].clone());
         }
         if connected
             && method == "item/completed"
@@ -1140,5 +1153,505 @@ pub(super) fn codex_message_kind(phase: Option<&str>) -> deck2_shared::MessageKi
 pub(super) fn promote_unphased_answer(times: &mut [deck2_shared::MessageTime]) {
     if !times.iter().any(|m| m.kind == Some(deck2_shared::MessageKind::Answer)) {
         if let Some(m) = times.last_mut() { m.kind = Some(deck2_shared::MessageKind::Answer); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deck2_shared::{API, Mode, Receipt, Resolve, Submit};
+    use std::os::unix::fs::PermissionsExt;
+
+    fn fixture(connected: bool, native_script: &str) -> (tempfile::TempDir, App, Receipt) {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().to_str().unwrap();
+        let binary = dir.path().join("codex");
+        std::fs::write(&binary, native_script).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(dir.path().join("example.txt"), "before\n").unwrap();
+        let mut store = crate::Store::open(&dir.path().join("state.db"), project).unwrap();
+        store.set_trust(project, true).unwrap();
+        let app = App::new(
+            store,
+            "127.0.0.1:32123".into(),
+            binary,
+            None,
+            "admin".into(),
+            "recover".into(),
+        );
+        let mut store = app.store.lock().unwrap();
+        let mut receipt = if connected {
+            let session = serde_json::from_value(json!({
+                "api": API, "id":"approval-session", "title":"Approvals",
+                "members":{"lead":{"runnerId":"codex","modelId":"gpt-6.1-sol"}}
+            }))
+            .unwrap();
+            store.create_session(&session).unwrap();
+            let submit = serde_json::from_value(json!({
+                "api":API, "id":"approval-root", "session":"approval-session",
+                "prompt":"Review the change", "mode":"session_v1"
+            }))
+            .unwrap();
+            store.admit(&submit).unwrap()
+        } else {
+            store
+                .accept(&Submit {
+                    api: API,
+                    id: "approval-root".into(),
+                    prompt: "Review the change".into(),
+                    attachments: vec![],
+                    mode: Mode::ReviewedEdit,
+                })
+                .unwrap()
+        };
+        receipt.phase = Phase::Running;
+        receipt.generation = "generation".into();
+        receipt.thread = Some("thread".into());
+        receipt.turn = Some("turn".into());
+        receipt.text = "Recorded partial output".into();
+        store.save(&mut receipt).unwrap();
+        drop(store);
+        (dir, app, receipt)
+    }
+
+    fn native_turn<'a>(app: &'a App, receipt: &'a Receipt) -> NativeTurn<'a> {
+        let connected = receipt.mode == Mode::SessionV1;
+        NativeTurn {
+            app,
+            receipt,
+            id: &receipt.id,
+            generation: &receipt.generation,
+            thread: receipt.thread.as_deref().unwrap(),
+            turn_id: receipt.turn.as_deref().unwrap(),
+            can_steer: false,
+            modes: NativeRunModes {
+                connected,
+                editing: !connected,
+                developer: false,
+                ordinary: false,
+                team: false,
+            },
+        }
+    }
+
+    fn proposal(id: usize, diff: &str) -> Value {
+        json!({"threadId":"thread","turnId":"turn","item":{
+            "type":"fileChange", "id":format!("file-{id}"),
+            "changes":[{"path":"example.txt","kind":{"type":"update"},"diff":diff}]
+        }})
+    }
+
+    fn file_request(id: usize, item: usize) -> Value {
+        json!({"id":id,"method":"item/fileChange/requestApproval",
+            "params":{"threadId":"thread","turnId":"turn","itemId":format!("file-{item}")}})
+    }
+
+    async fn record_reviewed_file(
+        turn: &NativeTurn<'_>,
+        native: &mut Native,
+        proposals: &mut FileProposals,
+        id: usize,
+    ) -> Result<(), String> {
+        let mut event = proposal(id, "@@ -1 +1 @@\n-before\n+after\n");
+        event["item"]["changes"][0]["path"] =
+            json!(Path::new(&turn.app.project).join("example.txt"));
+        turn.record_file_event("item/started", &event, proposals)?;
+        let request = file_request(id, id);
+        turn.record_file_decision(native, &request, &request["params"], proposals)
+            .await
+    }
+
+    fn record_response(
+        app: &App,
+        decision: &Decision,
+        response: DecisionResponse,
+    ) -> Result<Decision, crate::decisions::ResolveError> {
+        app.store.lock().unwrap().resolve(
+            &decision.id,
+            &Resolve {
+                api: API,
+                command_id: format!("response-{}", decision.request.trim_matches('"')),
+                expected_revision: decision.revision,
+                response,
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn reviewed_file_decision_limit_admits_sixteenth_and_preserves_existing_decisions() {
+        let (_dir, app, receipt) = fixture(false, "#!/bin/sh\nexit 0\n");
+        let turn = native_turn(&app, &receipt);
+        let mut proposals = FileProposals::default();
+        let mut native = Native::start(&app.binary).await.unwrap();
+        for count in 1..=16 {
+            record_reviewed_file(&turn, &mut native, &mut proposals, count)
+                .await
+                .unwrap();
+            assert_eq!(app.receipt(turn.id).unwrap().decisions.len(), count);
+        }
+        let before = app.receipt(turn.id).unwrap().decisions;
+        let err = record_reviewed_file(&turn, &mut native, &mut proposals, 17)
+            .await
+            .unwrap_err();
+        assert_eq!(err, "Decision limit exceeded");
+        assert_eq!(app.receipt(turn.id).unwrap().decisions, before);
+        native.terminate().await.unwrap();
+    }
+
+    #[test]
+    fn question_decision_limit_admits_sixteenth_and_preserves_existing_decisions() {
+        let (_dir, app, receipt) = fixture(false, "#!/bin/sh\nexit 0\n");
+        let turn = native_turn(&app, &receipt);
+        let record = |id| {
+            let value = json!({"id":id,"params":{"threadId":"thread","turnId":"turn","itemId":format!("q-{id}"),
+                "questions":[{"id":"choice","header":"Choice","question":"Which option?"}]}});
+            turn.record_question_decision(&value, &value["params"])
+        };
+        for count in 1..=16 {
+            record(count).unwrap();
+            assert_eq!(app.receipt(turn.id).unwrap().decisions.len(), count);
+        }
+        let before = app.receipt(turn.id).unwrap().decisions;
+        assert_eq!(record(17).unwrap_err(), "Decision limit exceeded");
+        assert_eq!(app.receipt(turn.id).unwrap().decisions, before);
+    }
+
+    #[test]
+    fn proposal_buffer_rejects_duplicates_and_overflow_and_frees_completed_slots() {
+        let (_dir, app, receipt) = fixture(true, "#!/bin/sh\nexit 0\n");
+        let turn = native_turn(&app, &receipt);
+        let mut proposals = FileProposals::default();
+        for count in 1..=15 {
+            turn.record_file_event("item/started", &proposal(count, "original"), &mut proposals)
+                .unwrap();
+            assert_eq!(proposals.items.len(), count);
+        }
+        assert_eq!(
+            turn.record_file_event("item/started", &proposal(1, "replacement"), &mut proposals)
+                .unwrap_err(),
+            "Native changed an unresolved proposal"
+        );
+        assert_eq!(proposals.items["file-1"]["changes"][0]["diff"], "original");
+        turn.record_file_event("item/started", &proposal(16, "sixteenth"), &mut proposals)
+            .unwrap();
+        assert_eq!(proposals.items.len(), 16);
+        assert_eq!(
+            turn.record_file_event("item/started", &proposal(17, "seventeenth"), &mut proposals)
+                .unwrap_err(),
+            "Proposal buffer exceeded"
+        );
+        assert!(!proposals.items.contains_key("file-17"));
+        turn.record_file_event("item/completed", &proposal(1, "original"), &mut proposals)
+            .unwrap();
+        assert_eq!(proposals.items.len(), 15);
+        assert!(!proposals.scoped.contains("file-1"));
+        turn.record_file_event(
+            "item/started",
+            &proposal(17, "now admitted"),
+            &mut proposals,
+        )
+        .unwrap();
+        assert_eq!(proposals.items.len(), 16);
+        assert!(proposals.scoped.contains("file-17"));
+    }
+
+    #[tokio::test]
+    async fn cancellation_cannot_release_a_pending_reply_or_retry_a_dispatching_reply() {
+        let (_dir, app, receipt) = fixture(false, "#!/bin/sh\nexit 0\n");
+        let turn = native_turn(&app, &receipt);
+        let mut native = Native::start(&app.binary).await.unwrap();
+        let mut proposals = FileProposals::default();
+        for cancel_before in [true, false] {
+            app.change(turn.id, |r| r.cancel_requested = false).unwrap();
+            record_reviewed_file(
+                &turn,
+                &mut native,
+                &mut proposals,
+                if cancel_before { 1 } else { 2 },
+            )
+            .await
+            .unwrap();
+            let decision = app.receipt(turn.id).unwrap().decisions.pop().unwrap();
+            record_response(&app, &decision, DecisionResponse::AllowOnce).unwrap();
+            let authorize = || {
+                app.store
+                    .lock()
+                    .unwrap()
+                    .authorize_response(turn.id, &decision.id, turn.generation)
+                    .unwrap()
+            };
+            if !cancel_before {
+                assert_eq!(authorize().unwrap().state, DecisionState::Dispatching);
+            }
+            app.change(turn.id, |r| {
+                r.cancel_requested = true;
+                crate::decisions::invalidate_native_attempt(r, "Cancelled");
+            })
+            .unwrap();
+            assert!(authorize().is_none());
+            let mut current = app.receipt(turn.id).unwrap();
+            let before = current.decisions.last().unwrap().clone();
+            assert_eq!(
+                before.state,
+                if cancel_before {
+                    DecisionState::Invalidated
+                } else {
+                    DecisionState::Dispatching
+                }
+            );
+            record_decision_delivery(&mut current, &decision.id);
+            let after = current.decisions.last().unwrap();
+            if cancel_before {
+                assert_eq!(after, &before);
+            } else {
+                assert_eq!(after.state, DecisionState::Delivered);
+                assert!(after.delivered_ms.is_some());
+                // A delayed acknowledgement after settlement must leave even
+                // the observed result and release timestamp intact.
+                let last = current.decisions.last_mut().unwrap();
+                last.state = DecisionState::Uncertain;
+                last.detail = "Outcome unavailable".into();
+                let uncertain = last.clone();
+                record_decision_delivery(&mut current, &decision.id);
+                assert_eq!(current.decisions.last(), Some(&uncertain));
+            }
+        }
+        native.terminate().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn completed_turn_without_file_result_preserves_uncertainty_and_queued_input_after_reopen()
+     {
+        let (dir, app, receipt) = fixture(
+            false,
+            r#"#!/bin/sh
+IFS= read -r reply || exit 1
+case "$reply" in *'"decision":"accept"'*) ;; *) exit 1 ;; esac
+printf '%s\n' '{"method":"thread/tokenUsage/updated","params":{"threadId":"thread","turnId":"turn","tokenUsage":{"last":{"totalTokens":42}}}}'
+printf '%s\n' '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"completed"}}}'
+"#,
+        );
+        let turn = native_turn(&app, &receipt);
+        let mut native = Native::start(&app.binary).await.unwrap();
+        app.store
+            .lock()
+            .unwrap()
+            .bind_native(
+                &receipt.session,
+                turn.thread,
+                receipt.mode.clone(),
+                deck2_shared::NativeRunner::Codex,
+            )
+            .unwrap();
+        record_reviewed_file(&turn, &mut native, &mut FileProposals::default(), 1)
+            .await
+            .unwrap();
+        let decision = app.receipt(turn.id).unwrap().decisions.pop().unwrap();
+        record_response(&app, &decision, DecisionResponse::AllowOnce).unwrap();
+        let input = serde_json::from_value(json!({
+            "api":API, "id":"queued-follow-up","session":receipt.session,
+            "mode":"reviewed_edit", "prompt":"Next user input", "queue":true
+        }))
+        .unwrap();
+        assert_eq!(
+            app.store.lock().unwrap().admit(&input).unwrap().phase,
+            Phase::Queued
+        );
+
+        let (_tx, mut rx) = watch::channel(false);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            turn.receive(
+                &mut native,
+                None,
+                &receipt.attempt,
+                receipt.text.len(),
+                false,
+                &mut rx,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let settled = app.receipt(turn.id).unwrap();
+        assert_eq!(settled.phase, Phase::Uncertain);
+        let reviewed = &settled.decisions[0];
+        assert_eq!(reviewed.state, DecisionState::Uncertain);
+        assert!(reviewed.delivered_ms.is_some());
+        assert!(reviewed.file.as_ref().unwrap().native_status.is_none());
+        app.clear_active(turn.id);
+        assert_eq!(
+            app.receipt("queued-follow-up").unwrap().phase,
+            Phase::Queued
+        );
+        drop(app);
+
+        let mut store =
+            crate::Store::open(&dir.path().join("state.db"), dir.path().to_str().unwrap()).unwrap();
+        let restored = store.get(&receipt.id).unwrap().unwrap();
+        assert_eq!(restored.phase, Phase::Uncertain);
+        assert_eq!(restored.decisions, settled.decisions);
+        assert_eq!(
+            settled.context.observation.as_ref().unwrap().tokens,
+            Some(42)
+        );
+        assert_eq!(restored.context, settled.context);
+        assert_eq!(
+            store
+                .session_by_id(&receipt.session)
+                .unwrap()
+                .native
+                .unwrap()
+                .thread,
+            "thread"
+        );
+        assert_eq!(
+            (&restored.thread, &restored.turn, &restored.text),
+            (&receipt.thread, &receipt.turn, &receipt.text)
+        );
+        assert!(store.claim_next().unwrap().is_none());
+        let queued = store.get("queued-follow-up").unwrap().unwrap();
+        assert_eq!(queued.phase, Phase::Queued);
+        assert!(queued.dispatch_ms.is_none());
+    }
+
+    #[tokio::test]
+    async fn compacted_file_approvals_keep_exact_identity_and_wire_request_without_reusable_scope()
+    {
+        let (_dir, app, receipt) = fixture(true, "#!/bin/sh\ncat\n");
+        let turn = native_turn(&app, &receipt);
+        let mut native = Native::start(&app.binary).await.unwrap();
+        let mut proposals = FileProposals::default();
+        let mut identities = Vec::new();
+        for (id, diff, response, expected) in [
+            (21, "A", DecisionResponse::AllowOnce, "accept"),
+            (22, "B", DecisionResponse::Deny, "decline"),
+        ] {
+            let event = proposal(1, &diff.repeat(70 * 1024));
+            turn.record_file_event("item/started", &event, &mut proposals)
+                .unwrap();
+            turn.record_connected_decision(&mut native, file_request(id, 1), None, &mut proposals)
+                .await
+                .unwrap();
+            let mut decision = app.receipt(turn.id).unwrap().decisions.pop().unwrap();
+            let approval = decision.native.as_ref().unwrap();
+            let retained: Value = serde_json::from_str(&approval.parameters).unwrap();
+            assert_eq!(retained["paths"], json!(["example.txt"]));
+            assert!(retained.get("changes").is_none());
+            let original = &proposals.items["file-1"]["changes"];
+            assert_eq!(original, &event["item"]["changes"]);
+            let mut full_request = file_request(id, 1);
+            full_request["params"]["changes"] = original.clone();
+            let expected_digest =
+                crate::tasks::digest(full_request["params"].to_string().as_bytes());
+            assert_eq!(retained["omitted_request"]["sha256"], expected_digest);
+            identities.push(approval.identity.clone().unwrap());
+            assert!(crate::native_approval::permission_material(&decision).is_none());
+            assert!(!crate::native_approval::supports_persistent(&decision));
+            assert!(
+                !app.store
+                    .lock()
+                    .unwrap()
+                    .reuse_permission(&mut decision)
+                    .unwrap()
+            );
+            assert!(record_response(&app, &decision, DecisionResponse::AllowSession).is_err());
+            record_response(&app, &decision, response).unwrap();
+            let current = app.receipt(turn.id).unwrap();
+            turn.deliver_decision_replies(&mut native, &current, &mut Default::default())
+                .await
+                .unwrap();
+            let reply = tokio::time::timeout(Duration::from_secs(5), native.read())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(reply, json!({"id":id,"result":{"decision":expected}}));
+            assert_eq!(
+                app.receipt(turn.id)
+                    .unwrap()
+                    .decisions
+                    .last()
+                    .unwrap()
+                    .state,
+                DecisionState::Delivered
+            );
+            turn.record_file_event("item/completed", &event, &mut proposals)
+                .unwrap();
+        }
+        assert_ne!(identities[0], identities[1]);
+        native.terminate().await.unwrap();
+    }
+
+    #[test]
+    fn connected_decision_capacity_counts_only_in_flight_requests() {
+        let (_dir, app, receipt) = fixture(true, "#!/bin/sh\nexit 0\n");
+        let record = |id| {
+            let current = app.receipt(&receipt.id).unwrap();
+            let decision = crate::codex_protocol::native_decision(
+                &current,
+                &receipt.generation,
+                "thread",
+                "turn",
+                &file_request(id, id),
+            )
+            .unwrap();
+            crate::codex_protocol::record_decision(&app, decision).unwrap()
+        };
+        for n in 1..=64 {
+            assert_eq!(record(n), None);
+            let current = app.receipt(&receipt.id).unwrap();
+            assert_eq!(current.decisions.len(), n);
+            assert_eq!(crate::native_approval::at_capacity(&current), n == 64);
+        }
+        let before = app.receipt(&receipt.id).unwrap().decisions;
+        assert_eq!(record(65), Some(crate::native_approval::CAPACITY_DENIAL));
+        assert_eq!(app.receipt(&receipt.id).unwrap().decisions, before);
+        app.change(&receipt.id, |r| {
+            r.decisions[0].state = DecisionState::Settled;
+            r.decisions[1].state = DecisionState::Delivered;
+            r.decisions[2].state = DecisionState::Responded;
+            r.decisions[3].state = DecisionState::Dispatching;
+        })
+        .unwrap();
+        assert_eq!(record(65), None);
+        assert_eq!(record(66), None);
+        assert_eq!(record(67), Some(crate::native_approval::CAPACITY_DENIAL));
+    }
+
+    #[test]
+    fn native_parameters_reject_serialized_overflow_at_each_method_limit() {
+        let (_dir, app, receipt) = fixture(true, "#!/bin/sh\nexit 0\n");
+        let turn = native_turn(&app, &receipt);
+        for (method, max_bytes) in [
+            ("item/commandExecution/requestApproval", 64 * 1024),
+            ("item/fileChange/requestApproval", 8 * 1024 * 1024),
+        ] {
+            let mut request = json!({"id":1,"method":method,"params":{
+                "threadId":"thread","turnId":"turn","itemId":"file-1","reason":""
+            }});
+            let overhead = request["params"].to_string().len();
+            let exact = format!(
+                "{}{}",
+                "\n".repeat((max_bytes - overhead) / 2),
+                "x".repeat((max_bytes - overhead) % 2)
+            );
+            request["params"]["reason"] = json!(exact);
+            let draft = |value: &Value| {
+                crate::codex_protocol::native_decision(
+                    &receipt,
+                    turn.generation,
+                    turn.thread,
+                    turn.turn_id,
+                    value,
+                )
+            };
+            assert!(draft(&request).is_ok());
+            request["params"]["reason"] = json!(format!("{exact}x"));
+            assert_eq!(
+                draft(&request).err().as_deref(),
+                Some("Oversized native action")
+            );
+            assert!(app.receipt(turn.id).unwrap().decisions.is_empty());
+        }
     }
 }

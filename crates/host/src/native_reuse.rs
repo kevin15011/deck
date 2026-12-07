@@ -681,20 +681,192 @@ mod tests {
 
     #[tokio::test]
     async fn hook_change_during_preparation_settles_before_one_dispatch() {
-        let (dir, app) = fixture_with_script(|script| script.replace(
-            " elif m=='hooks/list':",
-            " elif m=='hooks/list':\n  if not (root/'changed-hooks').exists():\n   (root/'changed-hooks').touch()\n   with (root/'native-home/config.toml').open('a') as f:f.write('\\n[hooks.state.example]\\nenabled = false\\n')",
-        ));
-        let home = dir.path().join("native-home");
+        let (dir, app) = fixture_with_script(|script| {
+            script.replace(
+            " elif m=='account/read':",
+            r#" elif m=='account/read':
+  if not (root/'retired-preparation').exists():
+   (root/'retired-preparation').write_text(str(os.getpid()))
+   (root/'hook-inventory.json').write_text(json.dumps([{'key':'user:stop:0','source':'user','handlerType':'command','eventName':'stop','command':'echo fixture','currentHash':'new-hook-hash'}]))"#,
+        )
+        });
+        enable_fixture_hooks(dir.path());
+        let receipt = turn(&app, "preparation-hooks-change").await;
+        assert_preparation_replaced(&app, dir.path(), &receipt, 1);
+        app.retire_native().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn role_config_change_during_preparation_settles_before_one_dispatch() {
+        let (dir, app) = fixture_with_script(|script| {
+            script.replace(
+            " elif m=='account/read':",
+            r#" elif m=='account/read':
+  if not (root/'retired-preparation').exists():
+   (root/'retired-preparation').write_text(str(os.getpid()))
+   with (root/'native-home/config.toml').open('a') as f:f.write('\n[features]\nshell_tool = false\n')"#,
+        )
+        });
+        enable_fixture_hooks(dir.path());
+        let receipt = turn(&app, "preparation-config-change").await;
+        assert_preparation_replaced(&app, dir.path(), &receipt, 1);
+        app.retire_native().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn role_config_change_after_dispatch_leaves_uncertain_without_retry() {
+        let (dir, app) = fixture_with_script(|script| {
+            script.replace(
+                "  result(v,{'turn':{'id':turn}})",
+                r#"  result(v,{'turn':{'id':turn}})
+  with (root/'native-home/config.toml').open('a') as f:f.write('\n[features]\nshell_tool = false\n')
+  continue"#,
+            )
+        });
+        enable_fixture_hooks(dir.path());
+        let receipt = turn(&app, "dispatched-config-change").await;
+        assert_eq!(receipt.phase, Phase::Uncertain, "{}", receipt.detail);
+        assert_eq!(receipt.detail, crate::session_roles::CONFIG_CHANGED);
+        assert!(receipt.acknowledgment_ms.is_some());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("dispatch-count")).unwrap(),
+            "dispatch\n"
+        );
+        app.native_reuse
+            .registry
+            .wait_retiring("reuse-session")
+            .await
+            .unwrap();
+        assert_eq!(
+            app.native_reuse.registry.session_state("reuse-session"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn busy_resume_retries_only_after_confirmed_handoff_and_dispatches_once() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let (dir, app) = fixture_with_script(|script| {
+            script
+            .replace("if '--version' in sys.argv:", r#"if sys.argv[1:]==['app-server','proxy']:
+ import select,socket
+ with socket.socket(socket.AF_UNIX) as proxy:
+  proxy.connect(str(root/'handoff.sock'))
+  while True:
+   for source in select.select([0,proxy],[],[])[0]:
+    data=os.read(source if source==0 else proxy.fileno(),65536)
+    if not data:sys.exit()
+    if source==0:proxy.sendall(data)
+    else:sys.stdout.buffer.write(data);sys.stdout.buffer.flush()
+if '--version' in sys.argv:"#)
+            .replace("  if m=='thread/resume':thread=p['threadId']", r#"  if m=='thread/resume':
+   thread=p['threadId']
+   if (root/'force-busy').exists() and not (root/'handoff-complete').exists():
+    (root/'retired-preparation').write_text(str(os.getpid()))
+    out({'id':v['id'],'error':{'code':-32600,'message':'thread '+thread+' already has an active writer'}})
+    continue"#)
+        });
+        let first = turn(&app, "handoff-first").await;
+        assert_eq!(first.phase, Phase::Completed, "{}", first.detail);
+        app.retire_native().await.unwrap();
+        std::fs::write(dir.path().join("force-busy"), "").unwrap();
+
+        let socket_dir = dir.path().to_owned();
+        let socket = tokio::net::UnixListener::bind(socket_dir.join("handoff.sock")).unwrap();
+        let session_thread = first.thread.clone().unwrap();
+        let daemon = tokio::spawn(async move {
+            let (stream, _) = socket.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            for method in [
+                "initialize",
+                "initialized",
+                "thread/loaded/list",
+                "thread/read",
+                "thread/resume",
+                "thread/unsubscribe",
+                "thread/loaded/list",
+            ] {
+                let request: Value =
+                    serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap())
+                        .unwrap();
+                assert_eq!(request["method"], method);
+                let result = match method {
+                    "initialized" => continue,
+                    "initialize" => json!({}),
+                    "thread/read" => json!({"thread":{
+                        "id":session_thread, "cwd":socket_dir, "status":{"type":"idle"}
+                    }}),
+                    "thread/resume" => json!({"thread":{"id":session_thread}}),
+                    "thread/unsubscribe" => json!({"status":"unsubscribed"}),
+                    "thread/loaded/list" if request["id"] == 2 => {
+                        json!({"data":[session_thread],"nextCursor":null})
+                    }
+                    "thread/loaded/list" => {
+                        std::fs::write(socket_dir.join("handoff-complete"), "").unwrap();
+                        json!({"data":[],"nextCursor":null})
+                    }
+                    _ => unreachable!(),
+                };
+                ws.send(Message::text(
+                    json!({"id":request["id"],"result":result}).to_string(),
+                ))
+                .await
+                .unwrap();
+            }
+        });
+        let next = turn(&app, "handoff-next").await;
+        tokio::time::timeout(Duration::from_secs(5), daemon)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.thread, first.thread);
+        assert_ne!(next.generation, first.generation);
+        assert_preparation_replaced(&app, dir.path(), &next, 2);
+        app.retire_native().await.unwrap();
+    }
+
+    fn enable_fixture_hooks(dir: &Path) {
+        let home = dir.join("native-home");
         std::fs::create_dir_all(&home).unwrap();
         std::fs::write(home.join("config.toml"), "[plugins.'context-mode@context-mode']\nenabled = true\n[marketplaces.context-mode]\nsource_type = 'git'\nsource = 'mksglu/context-mode'\n").unwrap();
-        let receipt = turn(&app, "preparation-hooks-change").await;
-        assert!(dir.path().join("changed-hooks").exists());
-        assert_eq!(receipt.phase, Phase::Completed, "{}", receipt.detail);
-        let wire = std::fs::read_to_string(dir.path().join("startup-wire")).unwrap();
-        let calls = wire.lines().map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap());
-        assert_eq!(calls.filter(|call| call["method"] == "turn/start").count(), 1);
     }
+
+    fn assert_preparation_replaced(
+        app: &App,
+        dir: &Path,
+        receipt: &deck2_shared::Receipt,
+        total_dispatches: usize,
+    ) {
+        assert_eq!(receipt.phase, Phase::Completed, "{}", receipt.detail);
+        let retired: u32 = std::fs::read_to_string(dir.join("retired-preparation"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_ne!(receipt.native_pid, Some(retired));
+        assert!(
+            !Path::new(&format!("/proc/{retired}")).exists(),
+            "aborted preparation process still owns native resources"
+        );
+        let wire = std::fs::read_to_string(dir.join("startup-wire")).unwrap();
+        let dispatches: Vec<_> = wire
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|call| call["method"] == "turn/start")
+            .collect();
+        assert_eq!(dispatches.len(), total_dispatches);
+        assert!(dispatches.iter().all(|call| call["pid"] != retired));
+        assert_eq!(
+            dispatches.last().unwrap()["pid"],
+            receipt.native_pid.unwrap()
+        );
+        assert_eq!(
+            app.native_reuse.registry.session_state("reuse-session"),
+            Some("idle")
+        );
+    }
+
     // Oracle: hooks (context-mode plugin, user hooks) must not disable warm
     // reuse. A changed hook inventory replaces the runtime once; never blocks.
     #[tokio::test]

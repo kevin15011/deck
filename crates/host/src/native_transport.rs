@@ -409,6 +409,10 @@ impl Gate {
     }
 }
 
+// Includes the newline and leaves room above the 8 MiB file approval limit
+// for its JSON-RPC envelope.
+const MAX_NATIVE_FRAME_BYTES: usize = 9 * 1024 * 1024;
+
 pub(super) async fn read_value(
     lines: &mut (impl tokio::io::AsyncBufRead + Unpin),
     partial: &mut Vec<u8>,
@@ -427,7 +431,16 @@ pub(super) async fn read_value(
             .position(|b| *b == b'\n')
             .map(|i| i + 1)
             .unwrap_or(buf.len());
-        partial.try_reserve(count).map_err(|_| "Insufficient memory to read native event")?;
+        if count > MAX_NATIVE_FRAME_BYTES.saturating_sub(partial.len()) {
+            return Err("Native frame exceeds byte limit".into());
+        }
+        let needed = partial.len() + count;
+        if needed > partial.capacity() {
+            let capacity = needed.max((partial.capacity() * 2).min(MAX_NATIVE_FRAME_BYTES));
+            partial
+                .try_reserve_exact(capacity - partial.len())
+                .map_err(|_| "Insufficient memory to read native event")?;
+        }
         let done = buf[count - 1] == b'\n';
         partial.extend_from_slice(&buf[..count]);
         lines.consume(count);
@@ -443,12 +456,34 @@ pub(super) async fn read_value(
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn oversized_frame_is_rejected_before_buffering_the_overflow() {
+        let limit = 9 * 1024 * 1024;
+        let prefix = b"{\"result\":\"";
+        let mut input = prefix.to_vec();
+        input.resize(limit, b'x');
+        input.extend_from_slice(b"\"}\n");
+        let mut reader = tokio::io::BufReader::with_capacity(4096, input.as_slice());
+        let mut partial = Vec::new();
+        assert_eq!(
+            read_value(&mut reader, &mut partial).await.err().as_deref(),
+            Some("Native frame exceeds byte limit")
+        );
+        assert_eq!(partial.len(), limit);
+        assert!(partial.capacity() <= limit);
+        assert_eq!(reader.buffer(), b"\"}\n");
+    }
+
+    #[tokio::test]
     async fn large_event_preserves_contents_and_next_event() {
-        let payload = "x".repeat(3 * 1024 * 1024);
-        let input = format!("{{\"result\":\"{payload}\"}}\n{{\"id\":2}}\n");
+        let mut params = json!({"threadId":"thread","turnId":"turn","itemId":"item","reason":""});
+        let payload = "x".repeat(8 * 1024 * 1024 - params.to_string().len());
+        params["reason"] = json!(&payload);
+        let input = format!("{}\n{{\"id\":2}}\n", json!({
+            "jsonrpc":"2.0", "id":1, "method":"item/fileChange/requestApproval", "params":params
+        }));
         let mut reader = tokio::io::BufReader::with_capacity(4096, input.as_bytes());
         let mut partial = Vec::new();
-        assert_eq!(read_value(&mut reader, &mut partial).await.unwrap()["result"], payload);
+        assert_eq!(read_value(&mut reader, &mut partial).await.unwrap()["params"]["reason"], payload);
         assert_eq!(read_value(&mut reader, &mut partial).await.unwrap(), json!({"id":2}));
     }
     fn event(turn: &str) -> Value {

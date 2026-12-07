@@ -304,10 +304,16 @@ async fn command_approvals_release_only_current_explicit_permission() {
     }
 }
 fn boundary_fixture() -> (tempfile::TempDir, deck2::server::App, std::path::PathBuf) {
+    boundary_fixture_with_script(include_str!("fake_session_native.py"))
+}
+
+fn boundary_fixture_with_script(
+    script: &str,
+) -> (tempfile::TempDir, deck2::server::App, std::path::PathBuf) {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let binary = dir.path().join("codex");
-    std::fs::write(&binary, include_str!("fake_session_native.py")).unwrap();
+    std::fs::write(&binary, script).unwrap();
     std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
     let app = deck2::server::App::new(
         Store::open_memory(dir.path().to_str().unwrap()).unwrap(),
@@ -330,12 +336,19 @@ async fn boundary_send(app: &deck2::server::App, binary: &std::path::Path, id: &
 }
 #[tokio::test]
 async fn confirmed_missing_history_reseeds_before_one_new_input_dispatch() {
-    let (dir, app, binary) = boundary_fixture();
-    boundary_send(&app, &binary, "history-command-01").await;
-    assert_eq!(
-        app.receipt("history-command-01").unwrap().phase,
-        deck2_shared::Phase::Completed
+    let script = include_str!("fake_session_native.py").replace(
+        "  result(v,{'turn':{'id':turn}})",
+        r#"  result(v,{'turn':{'id':turn}})
+  if thread=='reseed-thread':
+   # Use the replacement turn ID, so the retired thread ID itself must fence
+   # both the stray output and the premature terminal event.
+   out({'method':'item/agentMessage/delta','params':{'threadId':'normal-thread','turnId':turn,'delta':'Late retired output'}})
+   out({'method':'turn/completed','params':{'threadId':'normal-thread','turn':{'id':turn,'status':'failed'}}})"#,
     );
+    let (dir, app, binary) = boundary_fixture_with_script(&script);
+    boundary_send(&app, &binary, "history-command-01").await;
+    let predecessor = app.receipt("history-command-01").unwrap();
+    assert_eq!(predecessor.phase, deck2_shared::Phase::Completed);
     std::fs::write(dir.path().join("missing-history"), "").unwrap();
     boundary_send(&app, &binary, "history-command-02").await;
     let receipt = app.receipt("history-command-02").unwrap();
@@ -351,12 +364,23 @@ async fn confirmed_missing_history_reseeds_before_one_new_input_dispatch() {
             .contains("Confirmed missing native history")
     );
     assert_eq!(receipt.thread.as_deref(), Some("reseed-thread"));
+    assert_ne!(receipt.thread, predecessor.thread);
+    assert_ne!(receipt.generation, predecessor.generation);
+    assert_ne!(receipt.native_pid, predecessor.native_pid);
+    assert!(receipt.text.contains("Connected reply"));
+    assert!(!receipt.text.contains("Late retired output"));
     let mut admitted = receipt.configuration.unwrap().session_contract.unwrap();
-    let previous = app.receipt("history-command-01").unwrap().configuration.unwrap().session_contract.unwrap();
+    let previous = predecessor.configuration.unwrap().session_contract.unwrap();
     assert_eq!(admitted.generation, 2);
-    assert_eq!(previous.generation, 1, "older receipts must not inherit reseed authority");
+    assert_eq!(
+        previous.generation, 1,
+        "older receipts must not inherit reseed authority"
+    );
     admitted.generation = previous.generation;
-    assert_eq!(admitted, previous, "reseed must preserve the admitted assignment and permission policy");
+    assert_eq!(
+        admitted, previous,
+        "reseed must preserve the admitted assignment and permission policy"
+    );
     assert_eq!(
         app.store
             .lock()
@@ -376,6 +400,7 @@ async fn confirmed_missing_history_reseeds_before_one_new_input_dispatch() {
         2
     );
 }
+
 // A confirmed missing thread cannot renew revoked or stale caller authority.
 #[tokio::test]
 async fn missing_history_reseed_cannot_refresh_revoked_or_stale_authority() {
