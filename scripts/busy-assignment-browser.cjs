@@ -104,8 +104,11 @@ async function run() {
         const editBody = await edit.json();
         console.log('Apply Fast HTTP write:', edit.status(), editBody.message || 'saved');
         await page.reload();
-        await page.getByRole('button', {name: 'Session', exact: true}).press('Enter');
-        await page.getByRole('button', {name: 'Session assignments', exact: true}).click();
+        const openAssignments = async () => {
+            await page.getByRole('button', {name: 'Session', exact: true}).press('Enter');
+            await page.getByRole('button', {name: 'Session assignments', exact: true}).click();
+        };
+        await openAssignments();
         const modal = page.getByRole('dialog', {name: 'Session assignments'});
         const runner = modal.getByLabel('Runner for apply-fast', {exact: true});
         await runner.waitFor();
@@ -122,7 +125,7 @@ async function run() {
         const browserResponse = await browserWrite;
         const browserBody = await browserResponse.json();
         assert.deepEqual([edit.status(), browserResponse.status()], [200, 200], JSON.stringify([editBody.message, browserBody.message]));
-        await save.and(modal.locator('button:disabled')).waitFor();
+        await modal.waitFor({state: 'hidden'});
         assert.deepEqual(browserBody.contract.members['apply-fast'], {runnerId: 'claude', modelId: 'sonnet', thinking: 'high'});
         assert.deepEqual(browserBody.contract, {...current(before).contract, revision: revision + 2,
             members: {...current(before).contract.members, 'apply-fast': browserBody.contract.members['apply-fast']}});
@@ -131,6 +134,7 @@ async function run() {
         const stale = await assign('apply-fast', codexAssignment, revision);
         assert.equal(stale.status(), 409);
         assert.equal((await stale.json()).message, 'assignment-revision-stale');
+        await openAssignments();
         await modal.getByLabel('Model for Lead', {exact: true}).selectOption('recorded-worker');
         const leadWrite = page.waitForResponse(response => response.url() === endpoint && response.request().method() === 'POST');
         await save.click();

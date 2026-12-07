@@ -5,12 +5,11 @@ type Runner = {runnerId: string; available: boolean; models: {modelId: string; t
 export const lastAssignmentsKey = 'session.last-assignments';
 
 // The most recent member assignments, kept only where the current inventory
-// still offers that runner, model and reasoning level. Without a usable Lead
-// the caller falls back to its default.
-export function restoreAssignments(saved: string, runners: Runner[]): Record<string, MemberAssignment> | undefined {
+// still offers that runner, model and reasoning level.
+export function restoreAssignments(saved: string, runners: Runner[]): Record<string, MemberAssignment> {
   let parsed: unknown;
-  try { parsed = JSON.parse(saved); } catch { return undefined; }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+  try { parsed = JSON.parse(saved); } catch { return {}; }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
   const members: Record<string, MemberAssignment> = {};
   for (const [member, value] of Object.entries(parsed as Record<string, unknown>)) {
     const v = value as Partial<MemberAssignment> | null;
@@ -20,11 +19,5 @@ export function restoreAssignments(saved: string, runners: Runner[]): Record<str
     members[member] = {runnerId: v.runnerId, modelId: v.modelId,
       ...(typeof v.thinking === 'string' && model.thinkingLevels.includes(v.thinking) ? {thinking: v.thinking} : {})};
   }
-  return members.lead ? members : undefined;
-}
-
-export function mergeAssignments(saved: string, member: string, value: MemberAssignment): string {
-  let current: Record<string, unknown> = {};
-  try { const parsed = JSON.parse(saved); if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) current = parsed; } catch { /* start fresh */ }
-  return JSON.stringify({...current, [member]: value});
+  return members;
 }
