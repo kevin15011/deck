@@ -836,48 +836,85 @@ impl Store {
 /// Validate recorded configuration before opening it writable. Missing historical snapshots
 /// remain unknown; definitions present in a snapshot must retain their bytes.
 pub(crate) fn inspect(conn: &rusqlite::Connection, project: &str) -> Result<(), String> {
-    let invalid = "Unsupported or corrupt configuration state; preserve it for inspection";
-    let schema: String = conn.query_row("SELECT value FROM meta WHERE key='schema'", [], |r|r.get(0)).map_err(|_|invalid)?;
-    let helper_identity = |h: &deck2_shared::HelperSelection| {
-        !h.version.is_empty()
-            && h.version.len() <= 40
-            && [&h.executable, &h.catalog].iter().all(|s| {
-                s.len() == 64
-                    && s.bytes()
-                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-            })
-    };
+    let schema: String = conn
+        .query_row("SELECT value FROM meta WHERE key='schema'", [], |r| {
+            r.get(0)
+        })
+        .map_err(|_| INVALID_RECORDED_CONFIGURATION)?;
+    let definitions = inspect_definitions(conn)?;
+    let host: String = conn
+        .query_row("SELECT value FROM meta WHERE key='host'", [], |r| r.get(0))
+        .map_err(|_| INVALID_RECORDED_CONFIGURATION)?;
+    let revisions = inspect_revisions(conn, project, &host, &definitions)?;
+    let plans = inspect_plans(conn, &revisions)?;
+    inspect_management_operations(conn, &host, &revisions, &plans)?;
+    inspect_receipt_snapshots(conn, &schema, &revisions)?;
+    Ok(())
+}
+
+const INVALID_RECORDED_CONFIGURATION: &str =
+    "Unsupported or corrupt configuration state; preserve it for inspection";
+
+fn valid_helper_identity(h: &deck2_shared::HelperSelection) -> bool {
+    !h.version.is_empty()
+        && h.version.len() <= 40
+        && [&h.executable, &h.catalog].iter().all(|s| {
+            s.len() == 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        })
+}
+
+fn inspect_definitions(
+    conn: &rusqlite::Connection,
+) -> Result<std::collections::HashMap<String, Definition>, String> {
     let mut definitions = std::collections::HashMap::new();
     let mut stmt = conn
         .prepare("SELECT digest,body FROM definitions")
-        .map_err(|_| invalid)?;
+        .map_err(|_| INVALID_RECORDED_CONFIGURATION)?;
     for row in stmt
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-        .map_err(|_| invalid)?
+        .map_err(|_| INVALID_RECORDED_CONFIGURATION)?
     {
-        let (id, body) = row.map_err(|_| invalid)?;
-        let d: Definition = serde_json::from_str(&body).map_err(|_| invalid)?;
+        let (id, body) = row.map_err(|_| INVALID_RECORDED_CONFIGURATION)?;
+        let d: Definition =
+            serde_json::from_str(&body).map_err(|_| INVALID_RECORDED_CONFIGURATION)?;
         if id != d.digest || digest(d.body.as_bytes()) != id {
-            return Err(invalid.into());
+            return Err(INVALID_RECORDED_CONFIGURATION.into());
         }
         definitions.insert(id, d);
     }
-    let host: String = conn
-        .query_row("SELECT value FROM meta WHERE key='host'", [], |r| r.get(0))
-        .map_err(|_| invalid)?;
+    Ok(definitions)
+}
+
+fn inspect_revisions(
+    conn: &rusqlite::Connection,
+    project: &str,
+    host: &str,
+    definitions: &std::collections::HashMap<String, Definition>,
+) -> Result<std::collections::HashMap<u64, Configuration>, String> {
     let mut revisions = std::collections::HashMap::new();
     let mut stmt = conn
         .prepare("SELECT revision,body FROM configurations")
-        .map_err(|_| invalid)?;
+        .map_err(|_| INVALID_RECORDED_CONFIGURATION)?;
     for row in stmt
         .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
-        .map_err(|_| invalid)?
+        .map_err(|_| INVALID_RECORDED_CONFIGURATION)?
     {
-        let (id, body) = row.map_err(|_| invalid)?;
-        let c: Configuration = serde_json::from_str(&body).map_err(|_| invalid)?;
+        let (id, body) = row.map_err(|_| INVALID_RECORDED_CONFIGURATION)?;
+        let c: Configuration =
+            serde_json::from_str(&body).map_err(|_| INVALID_RECORDED_CONFIGURATION)?;
         if id < 1
             || c.revision != id as u64
-            || (c.project != project && conn.query_row("SELECT count(*) FROM projects WHERE json_extract(body,'$.root')=?1", [&c.project], |r|r.get::<_,u64>(0)).unwrap_or(0) != 1)
+            || (c.project != project
+                && conn
+                    .query_row(
+                        "SELECT count(*) FROM projects WHERE json_extract(body,'$.root')=?1",
+                        [&c.project],
+                        |r| r.get::<_, u64>(0),
+                    )
+                    .unwrap_or(0)
+                    != 1)
             || c.host_id != host
             || c.runner.as_ref().is_some_and(|b| {
                 crate::runner_management::validate_binding(b).is_err()
@@ -886,49 +923,67 @@ pub(crate) fn inspect(conn: &rusqlite::Connection, project: &str) -> Result<(), 
             || c.cbm
                 .as_ref()
                 .is_some_and(|b| !crate::cbm_management::valid_binding(b))
-            || c.helper.as_ref().is_some_and(|h| !helper_identity(h))
+            || c.helper.as_ref().is_some_and(|h| !valid_helper_identity(h))
             || c.definitions.iter().any(|d| !definitions.contains_key(d))
             || c.modes
                 .values()
                 .flatten()
                 .any(|d| !c.definitions.contains(d))
         {
-            return Err(invalid.into());
+            return Err(INVALID_RECORDED_CONFIGURATION.into());
         }
         revisions.insert(c.revision, c);
     }
     if revisions.is_empty() {
-        return Err(invalid.into());
+        return Err(INVALID_RECORDED_CONFIGURATION.into());
     }
+    Ok(revisions)
+}
+
+fn inspect_plans(
+    conn: &rusqlite::Connection,
+    revisions: &std::collections::HashMap<u64, Configuration>,
+) -> Result<std::collections::HashMap<String, Plan>, String> {
     let mut plans = std::collections::HashMap::new();
     let mut stmt = conn
         .prepare("SELECT id,body FROM configuration_plans")
-        .map_err(|_| invalid)?;
+        .map_err(|_| INVALID_RECORDED_CONFIGURATION)?;
     for row in stmt
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-        .map_err(|_| invalid)?
+        .map_err(|_| INVALID_RECORDED_CONFIGURATION)?
     {
-        let (id, body) = row.map_err(|_| invalid)?;
-        let p: Plan = serde_json::from_str(&body).map_err(|_| invalid)?;
+        let (id, body) = row.map_err(|_| INVALID_RECORDED_CONFIGURATION)?;
+        let p: Plan = serde_json::from_str(&body).map_err(|_| INVALID_RECORDED_CONFIGURATION)?;
         if p.id != id
             || revisions.get(&p.before.revision) != Some(&p.before)
             || p.qualification != p.before.qualification()
             || p.helper.as_ref().is_some_and(|h| {
-                !helper_identity(h)
+                !valid_helper_identity(h)
                     || !p.trusted
                     || p.artifact_store
                         .as_ref()
                         .is_none_or(|s| s.is_empty() || s.len() > 200)
             })
-            || p.artifact_store.as_ref().is_some_and(|s| s.is_empty() || s.len() > 200)
+            || p.artifact_store
+                .as_ref()
+                .is_some_and(|s| s.is_empty() || s.len() > 200)
         {
-            return Err(invalid.into());
+            return Err(INVALID_RECORDED_CONFIGURATION.into());
         }
         plans.insert(id, p);
     }
+    Ok(plans)
+}
+
+fn inspect_management_operations(
+    conn: &rusqlite::Connection,
+    host: &String,
+    revisions: &std::collections::HashMap<u64, Configuration>,
+    plans: &std::collections::HashMap<String, Plan>,
+) -> Result<(), String> {
     let mut stmt = conn
         .prepare("SELECT id,plan,body FROM management_operations")
-        .map_err(|_| invalid)?;
+        .map_err(|_| INVALID_RECORDED_CONFIGURATION)?;
     for row in stmt
         .query_map([], |r| {
             Ok((
@@ -937,16 +992,17 @@ pub(crate) fn inspect(conn: &rusqlite::Connection, project: &str) -> Result<(), 
                 r.get::<_, String>(2)?,
             ))
         })
-        .map_err(|_| invalid)?
+        .map_err(|_| INVALID_RECORDED_CONFIGURATION)?
     {
-        let (id, plan, body) = row.map_err(|_| invalid)?;
-        let o: ManagementOperation = serde_json::from_str(&body).map_err(|_| invalid)?;
+        let (id, plan, body) = row.map_err(|_| INVALID_RECORDED_CONFIGURATION)?;
+        let o: ManagementOperation =
+            serde_json::from_str(&body).map_err(|_| INVALID_RECORDED_CONFIGURATION)?;
         if o.id != id
             || o.plan != plan
             || !plans.contains_key(&plan)
             || !revisions.contains_key(&o.revision)
             || if let Some(p) = plans.get(&plan).filter(|p| p.helper.is_some()) {
-                o.owner.as_ref() != Some(&host)
+                o.owner.as_ref() != Some(host)
                     || if o.allow {
                         !matches!(
                             o.phase.as_str(),
@@ -963,28 +1019,43 @@ pub(crate) fn inspect(conn: &rusqlite::Connection, project: &str) -> Result<(), 
                             && !o.published
                             || o.phase == "applied"
                                 && revisions.get(&o.revision).is_none_or(|c| {
-                                    c.helper != p.helper || c.project != p.before.project || o.revision <= p.before.revision
+                                    c.helper != p.helper
+                                        || c.project != p.before.project
+                                        || o.revision <= p.before.revision
                                 })
                     } else {
                         o.phase != "denied"
                     }
             } else {
-                if o.allow { !matches!(o.phase.as_str(), "applied" | "cancelled") } else { o.phase != "denied" }
+                if o.allow {
+                    !matches!(o.phase.as_str(), "applied" | "cancelled")
+                } else {
+                    o.phase != "denied"
+                }
             }
         {
-            return Err(invalid.into());
+            return Err(INVALID_RECORDED_CONFIGURATION.into());
         }
     }
+    Ok(())
+}
+
+fn inspect_receipt_snapshots(
+    conn: &rusqlite::Connection,
+    schema: &str,
+    revisions: &std::collections::HashMap<u64, Configuration>,
+) -> Result<(), String> {
     let mut prior = Vec::<deck2_shared::Receipt>::new();
     let mut stmt = conn
         .prepare("SELECT body FROM receipts ORDER BY rowid")
-        .map_err(|_| invalid)?;
+        .map_err(|_| INVALID_RECORDED_CONFIGURATION)?;
     for row in stmt
         .query_map([], |r| r.get::<_, String>(0))
-        .map_err(|_| invalid)?
+        .map_err(|_| INVALID_RECORDED_CONFIGURATION)?
     {
         let r: deck2_shared::Receipt =
-            serde_json::from_str(&row.map_err(|_| invalid)?).map_err(|_| invalid)?;
+            serde_json::from_str(&row.map_err(|_| INVALID_RECORDED_CONFIGURATION)?)
+                .map_err(|_| INVALID_RECORDED_CONFIGURATION)?;
         if let Some(s) = &r.configuration {
             if (r.mode == deck2_shared::Mode::SessionV1) != s.session_contract.is_some()
                 || s.session_contract
@@ -993,10 +1064,15 @@ pub(crate) fn inspect(conn: &rusqlite::Connection, project: &str) -> Result<(), 
                 || r.decisions.iter().any(|d| {
                     d.native.is_some()
                         && (r.mode != deck2_shared::Mode::SessionV1
-                            || (if schema == "18" { crate::session_contract::validate_native(d) } else { crate::session_contract::validate_legacy_native(d) }).is_err())
+                            || (if schema == "18" {
+                                crate::session_contract::validate_native(d)
+                            } else {
+                                crate::session_contract::validate_legacy_native(d)
+                            })
+                            .is_err())
                 })
             {
-                return Err(invalid.into());
+                return Err(INVALID_RECORDED_CONFIGURATION.into());
             }
 
             if r.mode.ordinary() {
@@ -1005,9 +1081,11 @@ pub(crate) fn inspect(conn: &rusqlite::Connection, project: &str) -> Result<(), 
                 continue;
             }
             if s.selection.is_some() {
-                return Err(invalid.into());
+                return Err(INVALID_RECORDED_CONFIGURATION.into());
             }
-            let c = revisions.get(&s.revision).ok_or(invalid)?;
+            let c = revisions
+                .get(&s.revision)
+                .ok_or(INVALID_RECORDED_CONFIGURATION)?;
             let mode = match r.mode {
                 deck2_shared::Mode::ReadOnly => "read_only",
                 deck2_shared::Mode::SessionV1 => "session_v1",
@@ -1018,67 +1096,76 @@ pub(crate) fn inspect(conn: &rusqlite::Connection, project: &str) -> Result<(), 
                     "ordinary_v1"
                 }
             };
-            // The former continuation admission copied the preceding native
-            // snapshot even when a different mode was requested. Preparation
-            // rejected it before delivery/dispatch. Retain that failed evidence
-            // verbatim, only with an earlier valid completed receipt as witness.
-            let legacy_failed = matches!(
-                r.mode,
-                deck2_shared::Mode::ReadOnly | deck2_shared::Mode::ReviewedEdit
-            ) && !r.fresh
-                && r.phase == deck2_shared::Phase::Failed
-                && r.detail == "Admitted native content is unavailable in this build; no fallback"
-                && r.policy
-                    == if mode == "read_only" {
-                        "deck2-readonly-v1"
-                    } else {
-                        "deck2-reviewed-v1"
-                    }
-                && !r.cancel_requested
-                && r.native_pid.is_some()
-                && r.handshake_ms.is_none()
-                && r.dispatch_ms.is_none()
-                && r.acknowledgment_ms.is_none()
-                && r.first_output_ms.is_none()
-                && r.thread.is_none()
-                && r.turn.is_none()
-                && r.model.is_none()
-                && r.generation.is_empty()
-                && r.text.is_empty()
-                && r.decisions.is_empty()
-                && r.attachments.is_empty()
-                && r.local_tool_calls == 0
-                && s.delivery_observed
-                && prior
-                    .iter()
-                    .rev()
-                    .find(|p| p.session == r.session && p.thread.is_some())
-                    .is_some_and(|p| {
-                        p.mode != r.mode
-                            && matches!(
-                                p.mode,
-                                deck2_shared::Mode::ReadOnly | deck2_shared::Mode::ReviewedEdit
-                            )
-                            && p.phase == deck2_shared::Phase::Completed
-                            && p.handshake_ms.is_some()
-                            && p.dispatch_ms.is_some()
-                            && p.acknowledgment_ms.is_some()
-                            && p.turn.is_some()
-                            && !p.generation.is_empty()
-                            && p.configuration.as_ref() == Some(s)
-                    });
+            let legacy_failed = legacy_failed_continuation(&r, s, mode, &prior);
             if (c.modes.get(mode) != Some(&s.definitions) && !legacy_failed)
                 || !crate::member_integration::snapshot_runner_matches(s, c)
                 || s.cbm.is_some() && s.cbm != c.cbm
-                    || (mode == "team" && (s.investigator != c.investigator || s.helper != c.helper))
+                || (mode == "team" && (s.investigator != c.investigator || s.helper != c.helper))
                 || (mode != "team" && (s.investigator.is_some() || s.helper.is_some()))
             {
-                return Err(invalid.into());
+                return Err(INVALID_RECORDED_CONFIGURATION.into());
             }
         }
         prior.push(r);
     }
     Ok(())
+}
+
+// The former continuation admission copied the preceding native
+// snapshot even when a different mode was requested. Preparation
+// rejected it before delivery/dispatch. Retain that failed evidence
+// verbatim, only with an earlier valid completed receipt as witness.
+fn legacy_failed_continuation(
+    r: &deck2_shared::Receipt,
+    s: &deck2_shared::AdmissionSnapshot,
+    mode: &str,
+    prior: &[deck2_shared::Receipt],
+) -> bool {
+    matches!(
+        r.mode,
+        deck2_shared::Mode::ReadOnly | deck2_shared::Mode::ReviewedEdit
+    ) && !r.fresh
+        && r.phase == deck2_shared::Phase::Failed
+        && r.detail == "Admitted native content is unavailable in this build; no fallback"
+        && r.policy
+            == if mode == "read_only" {
+                "deck2-readonly-v1"
+            } else {
+                "deck2-reviewed-v1"
+            }
+        && !r.cancel_requested
+        && r.native_pid.is_some()
+        && r.handshake_ms.is_none()
+        && r.dispatch_ms.is_none()
+        && r.acknowledgment_ms.is_none()
+        && r.first_output_ms.is_none()
+        && r.thread.is_none()
+        && r.turn.is_none()
+        && r.model.is_none()
+        && r.generation.is_empty()
+        && r.text.is_empty()
+        && r.decisions.is_empty()
+        && r.attachments.is_empty()
+        && r.local_tool_calls == 0
+        && s.delivery_observed
+        && prior
+            .iter()
+            .rev()
+            .find(|p| p.session == r.session && p.thread.is_some())
+            .is_some_and(|p| {
+                p.mode != r.mode
+                    && matches!(
+                        p.mode,
+                        deck2_shared::Mode::ReadOnly | deck2_shared::Mode::ReviewedEdit
+                    )
+                    && p.phase == deck2_shared::Phase::Completed
+                    && p.handshake_ms.is_some()
+                    && p.dispatch_ms.is_some()
+                    && p.acknowledgment_ms.is_some()
+                    && p.turn.is_some()
+                    && !p.generation.is_empty()
+                    && p.configuration.as_ref() == Some(s)
+            })
 }
 
 #[cfg(test)]
