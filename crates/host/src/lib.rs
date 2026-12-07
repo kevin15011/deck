@@ -1026,77 +1026,9 @@ impl Store {
                     .into(),
             );
         }
-        if self.runner_busy().map_err(storage_error)? {
-            return Err("Native sign-in is active; settle it before admitting work".into());
-        }
-        if !queued && self.member_blocks_root(&c.mode, session).map_err(storage_error)? {
-            return Err("Unsettled specialist ownership blocks project dispatch".into());
-        }
-        if (c.mode == deck2_shared::Mode::Team || c.mode.ordinary()) && !fresh {
-            return Err("Team mode requires explicit Start new execution; dynamic-tool resume is unqualified".into());
-        }
-        if !queued && !self.root_available(&c.mode, session, &std::collections::HashSet::new(), self.lead_limit().map_err(storage_error)?).map_err(storage_error)? {
-            return Err("An active or uncertain task must settle before new dispatch".into());
-        }
-        if !queued && c.mode.editing() && !self.trusted_project(&project.root).map_err(storage_error)? {
-            return Err("Trust this project for reviewed editing before submitting. Trust grants no file effect.".into());
-        }
-        if c.mode == deck2_shared::Mode::Developer {
-            let mut change = self.change_for(session)?;
-            if change.completion == "completed" || !fresh {
-                return Err("Developer work requires an incomplete scoped change and fresh native authority".into());
-            }
-            change.roots.push(c.id.clone());
-            self.save_change(&change).map_err(storage_error)?;
-        }
-        let mut snapshot = if c.mode.ordinary() {
-            let selected = self
-                .ordinary_selection(session)?
-                .ok_or("Configure this developer session before submitting")?;
-            if selected.mode != c.mode {
-                return Err("Permission differs from saved session selection".into());
-            }
-            selected.snapshot
-        } else {
-            self.admission_snapshot_for(&project.root, &c.mode)
-                .map_err(AdmissionError::from)?
-        };
-        if c.mode == deck2_shared::Mode::SessionV1 {
-            let contract = self
-                .session_by_id(session)?
-                .contract
-                .ok_or("Historical restricted sessions cannot use connected authority")?;
-            crate::session_contract::validate(&contract)?;
-            let assignment=contract.members.get("lead").ok_or("Lead assignment missing")?.clone();
-            snapshot.session_contract = Some(contract);
-            match assignment.runner_id.as_str() {
-                "codex" | "opencode" => crate::connected_opencode::source::bind(&mut snapshot,&assignment,"lead",self.trusted_project(&project.root)?)?,
-                #[cfg(test)]
-                crate::claude_fixture::RUNNER if std::env::var_os("DECK2_CLAUDE_FIXTURE_CHILD").is_some() => crate::claude_fixture::bind(&mut snapshot),
-                crate::agy::RUNNER => crate::agy::bind(&mut snapshot)?,
-                crate::claude::RUNNER => {
-                    crate::claude::bind(&mut snapshot)?;
-                }
-                _ => return Err("Selected Lead runner is unavailable".into()),
-            }
-        }
-        let mut continued_model = None;
-        if !fresh
-            && let Some(context) = self.session_by_id(session)?.native
-            && let Some(previous) = self.last_in_thread(session, &context.thread).map_err(storage_error)?
-        {
-            if previous.mode != c.mode {
-                return Err("Historical context mode differs; choose Start new execution".into());
-            }
-            // Continuation retains policy and the last acknowledged native model.
-            continued_model = previous.model.clone();
-            if c.mode != deck2_shared::Mode::SessionV1 {
-                snapshot = previous
-                    .configuration
-                    .clone()
-                    .ok_or("Historical binding missing; choose fresh execution")?;
-            }
-        }
+        self.check_admission_capacity(c, session, queued, fresh, &project.root)?;
+        let mut snapshot = self.select_admission_snapshot(c, session, &project.root)?;
+        let continued_model = self.continue_admission_snapshot(c, session, fresh, &mut snapshot)?;
         let requested_model = if c.mode == deck2_shared::Mode::SessionV1 {
             snapshot
                 .session_contract
@@ -1117,6 +1049,156 @@ impl Store {
                 .and_then(|b| b.model.clone())
                 .or(continued_model)
         };
+        self.reserve_admitted_graph(c, &mut snapshot);
+        let mut r = Self::admitted_receipt(
+            c,
+            session,
+            queued,
+            fresh,
+            snapshot,
+            attachments,
+            requested_model,
+        );
+        self.save(&mut r).map_err(storage_error)?;
+        if !queued {
+            self.record_root_overlaps(&r).map_err(storage_error)?;
+        }
+        Ok(r)
+    }
+
+    fn check_admission_capacity(
+        &mut self,
+        c: &Submit,
+        session: &str,
+        queued: bool,
+        fresh: bool,
+        project_root: &str,
+    ) -> Result<(), AdmissionError> {
+        if self.runner_busy().map_err(storage_error)? {
+            return Err("Native sign-in is active; settle it before admitting work".into());
+        }
+        if !queued
+            && self
+                .member_blocks_root(&c.mode, session)
+                .map_err(storage_error)?
+        {
+            return Err("Unsettled specialist ownership blocks project dispatch".into());
+        }
+        if (c.mode == deck2_shared::Mode::Team || c.mode.ordinary()) && !fresh {
+            return Err("Team mode requires explicit Start new execution; dynamic-tool resume is unqualified".into());
+        }
+        if !queued
+            && !self
+                .root_available(
+                    &c.mode,
+                    session,
+                    &std::collections::HashSet::new(),
+                    self.lead_limit().map_err(storage_error)?,
+                )
+                .map_err(storage_error)?
+        {
+            return Err("An active or uncertain task must settle before new dispatch".into());
+        }
+        if !queued
+            && c.mode.editing()
+            && !self.trusted_project(project_root).map_err(storage_error)?
+        {
+            return Err("Trust this project for reviewed editing before submitting. Trust grants no file effect.".into());
+        }
+        if c.mode == deck2_shared::Mode::Developer {
+            let mut change = self.change_for(session)?;
+            if change.completion == "completed" || !fresh {
+                return Err("Developer work requires an incomplete scoped change and fresh native authority".into());
+            }
+            change.roots.push(c.id.clone());
+            self.save_change(&change).map_err(storage_error)?;
+        }
+        Ok(())
+    }
+
+    fn select_admission_snapshot(
+        &self,
+        c: &Submit,
+        session: &str,
+        project_root: &str,
+    ) -> Result<deck2_shared::AdmissionSnapshot, AdmissionError> {
+        let mut snapshot = if c.mode.ordinary() {
+            let selected = self
+                .ordinary_selection(session)?
+                .ok_or("Configure this developer session before submitting")?;
+            if selected.mode != c.mode {
+                return Err("Permission differs from saved session selection".into());
+            }
+            selected.snapshot
+        } else {
+            self.admission_snapshot_for(project_root, &c.mode)
+                .map_err(AdmissionError::from)?
+        };
+        if c.mode == deck2_shared::Mode::SessionV1 {
+            let contract = self
+                .session_by_id(session)?
+                .contract
+                .ok_or("Historical restricted sessions cannot use connected authority")?;
+            crate::session_contract::validate(&contract)?;
+            let assignment = contract
+                .members
+                .get("lead")
+                .ok_or("Lead assignment missing")?
+                .clone();
+            snapshot.session_contract = Some(contract);
+            match assignment.runner_id.as_str() {
+                "codex" | "opencode" => crate::connected_opencode::source::bind(
+                    &mut snapshot,
+                    &assignment,
+                    "lead",
+                    self.trusted_project(project_root)?,
+                )?,
+                #[cfg(test)]
+                crate::claude_fixture::RUNNER
+                    if std::env::var_os("DECK2_CLAUDE_FIXTURE_CHILD").is_some() =>
+                {
+                    crate::claude_fixture::bind(&mut snapshot)
+                }
+                crate::agy::RUNNER => crate::agy::bind(&mut snapshot)?,
+                crate::claude::RUNNER => {
+                    crate::claude::bind(&mut snapshot)?;
+                }
+                _ => return Err("Selected Lead runner is unavailable".into()),
+            }
+        }
+        Ok(snapshot)
+    }
+
+    fn continue_admission_snapshot(
+        &self,
+        c: &Submit,
+        session: &str,
+        fresh: bool,
+        snapshot: &mut deck2_shared::AdmissionSnapshot,
+    ) -> Result<Option<String>, AdmissionError> {
+        let mut continued_model = None;
+        if !fresh
+            && let Some(context) = self.session_by_id(session)?.native
+            && let Some(previous) = self
+                .last_in_thread(session, &context.thread)
+                .map_err(storage_error)?
+        {
+            if previous.mode != c.mode {
+                return Err("Historical context mode differs; choose Start new execution".into());
+            }
+            // Continuation retains policy and the last acknowledged native model.
+            continued_model = previous.model.clone();
+            if c.mode != deck2_shared::Mode::SessionV1 {
+                *snapshot = previous
+                    .configuration
+                    .clone()
+                    .ok_or("Historical binding missing; choose fresh execution")?;
+            }
+        }
+        Ok(continued_model)
+    }
+
+    fn reserve_admitted_graph(&self, c: &Submit, snapshot: &mut deck2_shared::AdmissionSnapshot) {
         if let Some(binding) = &snapshot.cbm {
             let reservation = (|| -> Result<(), String> {
                 let service =
@@ -1145,10 +1227,6 @@ impl Store {
                 ));
             }
         }
-        let mut r = Self::admitted_receipt(c, session, queued, fresh, snapshot, attachments, requested_model);
-        self.save(&mut r).map_err(storage_error)?;
-        if !queued { self.record_root_overlaps(&r).map_err(storage_error)?; }
-        Ok(r)
     }
 
     fn admitted_receipt(
