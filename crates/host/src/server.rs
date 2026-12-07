@@ -1013,6 +1013,7 @@ pub(crate) fn project_workspace(app: &App) -> Result<serde_json::Value, Response
         })
         .collect();
     let process_active = active.keys().any(|key| key != crate::quota::AGY_REFRESH_KEY);
+    let active_receipts: std::collections::HashSet<_> = active.keys().cloned().collect();
     let default_session = if store.session.is_empty() {
         sessions
             .first()
@@ -1168,6 +1169,13 @@ pub(crate) fn project_workspace(app: &App) -> Result<serde_json::Value, Response
         .zip(value["receipts"].as_array_mut().unwrap())
     {
         crate::execution_view::project_receipt(receipt, value);
+        if receipt.phase == deck2_shared::Phase::Uncertain
+            && (active_receipts.contains(&receipt.id)
+                || receipt.native_pid.and_then(|pid| i32::try_from(pid).ok())
+                    .is_some_and(|pid| pid > 1 && !crate::claude::process_group_stopped(pid)))
+        {
+            value["settling"] = json!(true);
+        }
         skill_deliveries.attach(&receipt.session, &receipt.id, &receipt.attempt, value);
         if receipt.lead_images.is_empty() {
             value["leadImages"] = json!([]);

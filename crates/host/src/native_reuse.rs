@@ -28,14 +28,14 @@ impl Slot {
     pub(crate) fn settle_waiting_roots(
         &self, store: &mut crate::Store, live: &std::collections::HashSet<String>,
     ) -> Result<bool, String> {
-        let rows = store.pending_receipts()?;
         let mut retry = false;
-        for mut r in rows.iter().filter(|r| r.phase == Phase::Uncertain && r.mode == Mode::SessionV1).cloned() {
+        for mut r in store.pending_receipts()?.into_iter()
+            .filter(|r| r.phase == Phase::Uncertain && r.mode == Mode::SessionV1)
+        {
             // The intent names the process and thread before turn/start. A
             // missing reply leaves the result unknown but cannot keep owning
             // the queue once the recorded process group is gone.
             if live.contains(&r.id)
-                || !rows.iter().any(|q| q.phase == Phase::Queued && q.session == r.session)
                 || r.dispatch_ms.is_none()
                 || !r.decisions.iter().all(|d| matches!(d.state,
                     deck2_shared::DecisionState::Settled | deck2_shared::DecisionState::Invalidated))
@@ -48,9 +48,9 @@ impl Slot {
                 || context.mode != r.mode || context.thread.is_empty()
                 || r.thread.as_ref() != Some(&context.thread)
             { continue; }
-            let absent = |id| unsafe { libc::kill(id, 0) } == -1
-                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
-            if !absent(pid) || !absent(-pid) || !self.registry.release_stopped(&r.session, pid) {
+            if !crate::claude::process_group_stopped(pid)
+                || !self.registry.release_stopped(&r.session, pid)
+            {
                 retry = true;
                 continue;
             }
@@ -807,11 +807,13 @@ mod tests {
     #[test]
     fn stopped_queued_root_keeps_its_thread_and_claims_only_the_next_input() {
         for turn in [Some("previous-turn"), None] {
-            assert_stopped_queued_root(turn);
+            for queued_before_stop in [true, false] {
+                assert_stopped_queued_root(turn, queued_before_stop);
+            }
         }
     }
 
-    fn assert_stopped_queued_root(turn: Option<&str>) {
+    fn assert_stopped_queued_root(turn: Option<&str>, queued_before_stop: bool) {
         use std::os::unix::process::CommandExt;
         let (_dir, app) = fixture();
         let mut store = app.store.lock().unwrap();
@@ -833,7 +835,9 @@ mod tests {
             thread: old.thread.clone().unwrap(), provenance: None,
         });
         store.save_session(&session).unwrap();
-        store.admit(&command("next-message", true)).unwrap();
+        if queued_before_stop {
+            store.admit(&command("next-message", true)).unwrap();
+        }
         let slot = Slot::default();
         slot.recover(&store).unwrap();
         assert!(slot.settle_waiting_roots(&mut store, &Default::default()).unwrap());
@@ -846,6 +850,9 @@ mod tests {
         assert_eq!(previous.phase, Phase::Failed);
         assert_eq!(previous.text, old.text);
         assert_eq!(store.session_by_id("reuse-session").unwrap().native, session.native);
+        if !queued_before_stop {
+            store.admit(&command("next-message", true)).unwrap();
+        }
         assert_eq!(store.claim_next().unwrap().unwrap().id, "next-message");
         assert!(store.claim_next().unwrap().is_none());
     }
@@ -1486,6 +1493,10 @@ mod tests {
         use tower::ServiceExt;
         let (_dir, app) = fixture();
         assert_eq!(turn(&app, "reuse-first").await.phase, Phase::Completed);
+        app.change("reuse-first", |r| {
+            r.phase = Phase::Uncertain;
+            r.native_pid = None;
+        }).unwrap();
         let router = crate::server::router(app.clone());
         let auth = router
             .clone()
@@ -1527,6 +1538,10 @@ mod tests {
                 serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
                     .unwrap();
             assert_eq!(body["process_active"], owned);
+            let receipt = body["receipts"].as_array().unwrap().iter()
+                .find(|receipt| receipt["id"] == "reuse-first").unwrap();
+            assert_eq!(receipt["phase"], "uncertain");
+            assert_eq!(receipt["settling"].as_bool().unwrap_or(false), owned);
         }
         app.retire_native().await.unwrap();
     }

@@ -684,6 +684,55 @@ mod grant_scope_tests {
 mod general_permission_tests {
     use super::*;
     #[tokio::test]
+    async fn codex_large_file_approval_is_bounded_and_bound_to_the_full_request() {
+        let (_dir, app, _bridge) = crate::session_mcp::tests::fixture().await;
+        let r = app.receipt("coordination-root").unwrap();
+        let mut request = json!({
+            "id": 7001,
+            "method": "item/fileChange/requestApproval",
+            "params": {"threadId": r.thread, "turnId": r.turn, "itemId": "file-edit",
+                "changes": [{"path": "diagram.svg", "kind": {"type": "update"}, "diff": "x".repeat(96 * 1024)}]}
+        });
+        let decide = |request: &Value| {
+            native_decision(&r, &r.generation, r.thread.as_deref().unwrap(),
+                r.turn.as_deref().unwrap(), request).unwrap()
+        };
+        let mut decision = decide(&request);
+        let native = decision.native.as_ref().unwrap();
+        assert!(native.parameters.len() < 4096);
+        let identity = native.identity.as_ref().unwrap();
+        assert!(identity.len() < 1024);
+        assert_eq!(decide(&request).native.unwrap().identity.as_ref(), Some(identity));
+        request["params"]["changes"][0]["diff"] = json!("y".repeat(96 * 1024));
+        assert_ne!(decide(&request).native.unwrap().identity.as_ref(), Some(identity));
+        let view = crate::execution_view::decision(&decision);
+        assert_eq!(view["details"]["paths"], json!(["diagram.svg"]));
+        assert_eq!(view["responses"], json!(["allow_once", "deny"]));
+        app.store.lock().unwrap().bind_permission(&mut decision).unwrap();
+        assert!(decision.native.as_ref().unwrap().permission.is_none());
+        let decision_id = decision.id.clone();
+        let response = deck2_shared::Resolve {
+            api: deck2_shared::API,
+            command_id: "allow-file-edit".into(),
+            expected_revision: decision.revision,
+            response: deck2_shared::DecisionResponse::AllowOnce,
+        };
+        assert_eq!(crate::codex_protocol::record_decision(&app, decision).unwrap(), None);
+        let mut store = app.store.lock().unwrap();
+        let session_grant = deck2_shared::Resolve {
+            command_id: "grant-large-file-edits".into(),
+            response: deck2_shared::DecisionResponse::AllowSession,
+            ..response.clone()
+        };
+        assert!(store.resolve(&decision_id, &session_grant).is_err());
+        store.resolve(&decision_id, &response).unwrap();
+        let released = store.authorize_response(&r.id, &decision_id, &r.generation).unwrap().unwrap();
+        assert_eq!(crate::codex_protocol::native_reply(&released).unwrap(), json!({"decision": "accept"}));
+        request["params"]["changes"][0]["diff"] = json!("z".repeat(8 * 1024 * 1024));
+        assert!(native_decision(&r, &r.generation, "thread", "turn", &request).is_err());
+    }
+
+    #[tokio::test]
     async fn session_consent_cannot_ignore_material_command_permissions() {
         let (_dir, app, _bridge) = crate::session_mcp::tests::fixture().await;
         let mut s=app.store.lock().unwrap();
