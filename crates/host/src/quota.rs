@@ -190,14 +190,42 @@ fn parse_rfc3339_utc_ms(text: &str) -> Option<u64> {
         .then_some(total)
 }
 
-// Allowlist only Antigravity's Gemini 5-hour and weekly quota windows; account
-// identifiers (email), paths, third-party buckets and raw payloads never leave the host.
+const AGY_GEMINI_WINDOWS: [(&str, &str); 2] =
+    [("gemini-5h", "five-hour"), ("gemini-weekly", "seven-day")];
+const AGY_SHARED_CLAUDE_GPT_WINDOWS: [(&str, &str); 2] =
+    [("3p-5h", "five-hour"), ("3p-weekly", "seven-day")];
+
+pub(crate) fn agy_has_quota_buckets(quota: &serde_json::Map<String, Value>) -> bool {
+    AGY_GEMINI_WINDOWS
+        .iter()
+        .chain(&AGY_SHARED_CLAUDE_GPT_WINDOWS)
+        .any(|(key, _)| quota.contains_key(*key))
+}
+
+// Only the known quota windows are forwarded. Account metadata and raw payloads stay host-side.
 fn agy_snapshot(data: &Value, at: u64) -> Result<Value, String> {
     let source = data["quota"]
         .as_object()
         .ok_or("Antigravity did not report subscription quota.")?;
+    let windows = agy_quota_windows(source, AGY_GEMINI_WINDOWS, at);
+    let shared = agy_quota_windows(source, AGY_SHARED_CLAUDE_GPT_WINDOWS, at);
+    if windows.is_empty() && shared.is_empty() {
+        return Err("Antigravity did not report subscription quota.".into());
+    }
+    let mut snapshot = json!({"runnerId":AGY,"updatedAt":at,"windows":windows});
+    if !shared.is_empty() {
+        snapshot["sharedClaudeGptWindows"] = json!(shared);
+    }
+    Ok(snapshot)
+}
+
+fn agy_quota_windows(
+    source: &serde_json::Map<String, Value>,
+    buckets: [(&str, &str); 2],
+    at: u64,
+) -> Vec<Value> {
     let mut windows = Vec::new();
-    for (key, id) in [("gemini-5h", "five-hour"), ("gemini-weekly", "seven-day")] {
+    for (key, id) in buckets {
         let Some(entry) = source.get(key) else {
             continue;
         };
@@ -229,10 +257,7 @@ fn agy_snapshot(data: &Value, at: u64) -> Result<Value, String> {
         }
         windows.push(window);
     }
-    if windows.is_empty() {
-        return Err("Antigravity did not report subscription quota.".into());
-    }
-    Ok(json!({"runnerId":AGY,"updatedAt":at,"windows":windows}))
+    windows
 }
 
 impl Store {
@@ -536,7 +561,7 @@ mod tests {
     }
 
     #[test]
-    fn agy_quota_allowlist_only_five_hour_and_weekly() {
+    fn agy_quota_extracts_gemini_and_shared_claude_gpt_windows() {
         let s = Store::open_memory("/fixture").unwrap();
         let value = agy_snapshot(
             &json!({
@@ -576,6 +601,13 @@ mod tests {
         assert_eq!(windows[1]["id"], "seven-day");
         assert_eq!(windows[1]["usedPercent"], 16.7);
         assert_eq!(windows[1]["resetsAt"], 1_700_512_491_000u64);
+        assert_eq!(
+            value["sharedClaudeGptWindows"],
+            json!([
+                {"id":"five-hour","usedPercent":75.0,"resetsAt":1_700_003_600_000u64},
+                {"id":"seven-day","usedPercent":50.0,"resetsAt":1_700_086_400_000u64}
+            ])
+        );
         let serialized = value.to_string();
         assert!(!serialized.contains("private@example.com"));
         assert!(!serialized.contains("/secret/path"));
@@ -585,11 +617,30 @@ mod tests {
     }
 
     #[test]
-    fn agy_quota_rejects_empty_or_only_third_party() {
+    fn agy_quota_preserves_a_valid_shared_window_with_no_gemini_data() {
+        let value = agy_snapshot(
+            &json!({"quota": {
+                "3p-5h": {"remaining_fraction": 1.0},
+                "3p-weekly": {"remaining_fraction": 1.5},
+                "gemini-5h": {"remaining_fraction": 0.5, "disabled": true},
+                "unknown-window": {"remaining_fraction": 0.0}
+            }}),
+            1_700_000_000_000,
+        )
+        .unwrap();
+        assert_eq!(value["windows"], json!([]));
+        assert_eq!(
+            value["sharedClaudeGptWindows"],
+            json!([{"id":"five-hour","usedPercent":0.0}])
+        );
+    }
+
+    #[test]
+    fn agy_quota_rejects_empty_or_disabled_windows() {
         let err = agy_snapshot(
             &json!({
                 "quota": {
-                    "3p-5h": {"remaining_fraction": 1.0},
+                    "3p-5h": {"remaining_fraction": 1.0, "disabled": true},
                     "gemini-5h": {"remaining_fraction": 0.5, "disabled": true}
                 }
             }),
@@ -875,8 +926,8 @@ for line in sys.stdin:
     }
 
     // Protects Antigravity quota refresh: uses documented --settings statusLine
-    // on a PTY, persists only allowlisted 5h/weekly windows, strips PII and 3p
-    // buckets, enforces cooldown and reaps the child group cleanly.
+    // on a PTY, persists allowlisted Gemini and shared Claude/GPT windows,
+    // strips PII, enforces cooldown and reaps the child group cleanly.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn agy_refresh_persists_five_hour_and_weekly_and_settles_process() {
         let dir = tempfile::tempdir().unwrap();
@@ -942,6 +993,13 @@ time.sleep(30)
         assert_eq!(windows[0]["usedPercent"], 8.0);
         assert_eq!(windows[1]["id"], "seven-day");
         assert_eq!(windows[1]["usedPercent"], 18.5);
+        assert_eq!(
+            saved["sharedClaudeGptWindows"],
+            json!([
+                {"id":"five-hour","usedPercent":50.0},
+                {"id":"seven-day","usedPercent":60.0}
+            ])
+        );
         assert!(!saved.to_string().contains("private-agy@example.com"));
         assert!(!saved.to_string().contains("3p-"));
 

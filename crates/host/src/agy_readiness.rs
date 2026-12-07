@@ -289,7 +289,7 @@ fn read_quota_payload(path: &Path) -> Option<Value> {
     }
     let parsed: Value = serde_json::from_slice(&bytes).ok()?;
     let quota = parsed.get("quota")?.as_object()?;
-    if quota.contains_key("gemini-5h") || quota.contains_key("gemini-weekly") {
+    if crate::quota::agy_has_quota_buckets(quota) {
         Some(parsed)
     } else {
         None

@@ -38,31 +38,50 @@ const elapsed = (at: number, now: number) => {
     const seconds = Math.max(0, Math.floor((now - at) / 1000));
     return seconds < 60 ? 'just now' : seconds < 3600 ? `${Math.floor(seconds / 60)}m ago` : seconds < 86400 ? `${Math.floor(seconds / 3600)}h ago` : `${Math.floor(seconds / 86400)}d ago`;
 };
+function QuotaMeter({ window, label, runnerName, now }: { window: QuotaWindow; label: string; runnerName: string; now: number }) {
+    const remaining = remainingPercent(window.usedPercent);
+    const valueText = `${remaining}% remaining`;
+    const resetAt = window.resetsAt;
+    const resetDate = resetAt == null ? null : new Date(resetAt);
+    const resetIn = resetDate && Number.isFinite(resetDate.getTime()) ? resetDate.getTime() - now : null;
+    return <div className="quota-window" data-quota-tone={quotaTone(remaining)}>
+        <div className="quota-window-label"><span>{label}</span><span className="quota-value">{valueText}</span></div>
+        <div className="quota-track" role="progressbar" aria-label={`${runnerName} ${label} subscription quota`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={remaining} aria-valuetext={valueText}><span style={{ width: `${remaining}%` }}/></div>
+        <p className="muted">{resetDate && resetIn !== null ? <>
+            {resetIn > 0 && 'Resets in '}
+            <time dateTime={resetDate.toISOString()} title={resetDate.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'long' })}>
+                {resetIn > 0 ? resetDuration(resetIn) : 'Scheduled reset time passed'}
+            </time>
+        </> : 'Reset time not reported'}</p>
+    </div>;
+}
+
+function AntigravityQuotaDetails({ windows, now }: { windows: QuotaWindow[]; now: number }) {
+    const [expanded, setExpanded] = useState(false);
+    const id = useId();
+    return <>
+        <button type="button" className="quiet" aria-expanded={expanded} aria-controls={id} onClick={() => setExpanded(!expanded)}>
+            Details
+        </button>
+        <div id={id} hidden={!expanded}>
+            {windows.map(window => <QuotaMeter key={window.id} window={window} now={now} runnerName={names.agy}
+                label={`Claude and GPT shared · ${windowLabel(window.id)}`}/>)}
+        </div>
+    </>;
+}
+
 export function QuotaContents({ state, now, onRefresh, loading = false }: { state: QuotaState; now: number; onRefresh(runner: QuotaRunner): void; loading?: boolean }) {
     return <div className="quota-runners">{runners.map(runner => {
         const view = state.runners[runner], snapshot = view.snapshot;
+        const sharedWindows = runner === 'agy' ? snapshot?.sharedClaudeGptWindows : undefined;
         const wait = Math.max(0, Math.ceil((view.refreshAfter - now) / 1000));
         return <section key={runner} className={`quota-runner quota-${runner}`} aria-label={`${names[runner]} quota`}>
             <div className="quota-heading"><h3>{names[runner]}</h3><span className="quota-actions"><button type="button" className="quiet" aria-label={`Refresh ${names[runner]} quota`} disabled={view.supported===false || loading || view.refreshing || wait > 0} onClick={() => onRefresh(runner)}>{view.refreshing ? 'Refreshing…' : wait ? `Refresh in ${wait}s` : 'Refresh'}</button></span></div>
             {view.supported===false ? <p className="muted">Quota refresh is not yet available for this runner.</p> : snapshot ? <p className="muted">Updated {elapsed(snapshot.updatedAt, now)}{snapshot.plan ? ` · Plan: ${snapshot.plan}` : ''}</p> : <p className="muted">No quota snapshot yet</p>}
-            {view.supported===false ? null : snapshot?.windows.length ? snapshot.windows.map(window => {
-                const label = windowLabel(window.id);
-                const remaining = remainingPercent(window.usedPercent);
-                const valueText = `${remaining}% remaining`;
-                const resetAt = window.resetsAt;
-                const resetDate = resetAt == null ? null : new Date(resetAt);
-                const resetIn = resetDate && Number.isFinite(resetDate.getTime()) ? resetDate.getTime() - now : null;
-                return <div key={window.id} className="quota-window" data-quota-tone={quotaTone(remaining)}>
-                    <div className="quota-window-label"><span>{label}</span><span className="quota-value">{valueText}</span></div>
-                    <div className="quota-track" role="progressbar" aria-label={`${names[runner]} ${label} subscription quota`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={remaining} aria-valuetext={valueText}><span style={{ width: `${remaining}%` }}/></div>
-                    <p className="muted">{resetDate && resetIn !== null ? <>
-                        {resetIn > 0 && 'Resets in '}
-                        <time dateTime={resetDate.toISOString()} title={resetDate.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'long' })}>
-                            {resetIn > 0 ? resetDuration(resetIn) : 'Scheduled reset time passed'}
-                        </time>
-                    </> : 'Reset time not reported'}</p>
-                </div>;
-            }) : <p className="quota-empty">{snapshot ? 'No subscription quota data' : 'Refresh to check subscription quota.'}</p>}
+            {view.supported===false ? null : snapshot?.windows.length ? snapshot.windows.map(window => (
+                <QuotaMeter key={window.id} window={window} label={windowLabel(window.id)} runnerName={names[runner]} now={now}/>
+            )) : <p className="quota-empty">{sharedWindows?.length ? 'No Gemini quota data' : snapshot ? 'No subscription quota data' : 'Refresh to check subscription quota.'}</p>}
+            {view.supported !== false && !!sharedWindows?.length && <AntigravityQuotaDetails windows={sharedWindows} now={now}/>}
             {view.error && <p className="quota-note">{view.error}{snapshot ? ' Showing the last reported quota.' : ''}</p>}
             {snapshot?.overageStatus?.startsWith('allowed') && <p className="muted">Extra usage enabled: billed beyond plan limits</p>}
         </section>;
