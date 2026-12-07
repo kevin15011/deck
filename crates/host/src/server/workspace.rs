@@ -277,6 +277,9 @@ pub(crate) fn project_workspace(app: &App) -> Result<serde_json::Value, Response
     value["session_availability"] = json!(session_availability);
     value["project_team_availability"] = json!(project_team_availability);
     value["decision_revisions"] = json!(decision_revisions);
+    if let Some(engine) = app.remote_engine.get() {
+        value["preview_revision"] = json!(engine.preview_revision());
+    }
     Ok(value)
 }
 

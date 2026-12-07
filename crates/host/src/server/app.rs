@@ -274,6 +274,7 @@ impl App {
         crate::remote_access::unique_cookie(headers, &self.cookie_name) == Some(self.cookie.as_str())
     }
     pub fn remote_engine(&self, engine: Arc<crate::remote_access::engine::Engine>) {
+        engine.bind_preview_updates(self.workspace_updates.clone());
         assert!(self.remote_engine.set(engine).is_ok());
     }
     pub fn browser_identity(&self, identity: crate::web_identity::Identity) {
@@ -684,6 +685,7 @@ pub(super) fn routes() -> Router<App> {
     Router::new()
         .merge(crate::storage::routes())
         .merge(crate::terminal::http::routes())
+        .merge(crate::previews::http::routes())
         .route(
             "/api/application/restart",
             get(crate::application::status).post(crate::application::restart),

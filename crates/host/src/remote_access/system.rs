@@ -127,6 +127,7 @@ pub(super) struct Tailnet {
     pub magic_dns_suffix: String,
 }
 
+#[derive(Clone)]
 pub(super) struct ServeConfig(pub Value);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -152,6 +153,10 @@ impl OwnedServeLease {
 
     pub fn state(&self) -> LeaseState {
         *self.state.borrow()
+    }
+
+    pub fn running(&self) -> bool {
+        self.state.has_changed().is_ok() && self.state() == LeaseState::Running
     }
 
     fn request_stop(&mut self) {

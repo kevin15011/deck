@@ -16,11 +16,13 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 use tokio::sync::{Notify, watch};
+
+mod preview;
 
 pub(crate) const PROBE_PREFIX: &str = "/_deck2/remote-probe/";
 const MINIMUM_VERSION: (u64, u64, u64) = (1, 92, 0);
@@ -34,6 +36,7 @@ const DNS_SETTINGS: &str = "https://login.tailscale.com/admin/dns";
 struct Report {
     status: TransportStatus,
     info: Observation,
+    preview_route: Option<(Candidate, ServeConfig)>,
 }
 
 impl Report {
@@ -46,6 +49,7 @@ impl Report {
                 verified: None,
             },
             info: Observation::default(),
+            preview_route: None,
         }
     }
 
@@ -638,6 +642,8 @@ struct State {
     last_check: Option<Instant>,
     revision: Option<u64>,
     ready: bool,
+    preview_route: Option<Candidate>,
+    previews: Vec<preview::Entry>,
 }
 
 #[derive(PartialEq)]
@@ -778,6 +784,7 @@ impl ObservedRoute {
         let mut ready = Report::phase("ready", "HTTPS was verified through Tailscale Serve.")
             .candidate(candidate);
         ready.status.verified = Some(candidate.proxy(peer, system.now()));
+        ready.preview_route = Some((candidate.clone(), final_config));
         ready
     }
 }
@@ -925,6 +932,9 @@ pub struct Engine {
     checked: watch::Sender<()>,
     closing: AtomicBool,
     started: AtomicBool,
+    preview_revision: AtomicU64,
+    preview_available: AtomicBool,
+    preview_updates: std::sync::OnceLock<crate::workspace_events::Updates>,
 }
 
 impl Engine {
@@ -949,6 +959,9 @@ impl Engine {
             checked: watch::channel(()).0,
             closing: AtomicBool::new(false),
             started: AtomicBool::new(false),
+            preview_revision: AtomicU64::new(0),
+            preview_available: AtomicBool::new(false),
+            preview_updates: Default::default(),
         })
     }
 
@@ -1020,9 +1033,20 @@ impl Engine {
             .is_ok_and(|(_, desired)| desired.desired_enabled)
             .then(|| self.system.monotonic());
         let mut lease: Option<watch::Receiver<LeaseState>> = None;
+        let mut remote_changes = self.remote.subscribe();
         loop {
             let force = tokio::select! {
                 _ = self.wake.notified() => false,
+                _ = remote_changes.changed() => {
+                    if self.closing.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let mut state = self.state.lock().await;
+                    if !self.sync_previews(&mut state, None).await && next_check.is_none() {
+                        next_check = Some(self.system.monotonic() + NORMAL_POLL);
+                    }
+                    continue;
+                },
                 _ = async {
                     if let Some(at) = next_check {
                         self.system.sleep(at.saturating_duration_since(self.system.monotonic())).await
@@ -1075,11 +1099,15 @@ impl Engine {
     pub async fn shutdown(&self) -> Result<(), &'static str> {
         self.begin_shutdown();
         let mut state = self.state.lock().await;
+        let previews_settled = self.sync_previews(&mut state, None).await;
         if let Some(owned) = state.owned.as_mut() {
             self.system.stop_owned(&mut owned.lease).await.map_err(
                 |_| "Deck remote access could not confirm that its foreground Serve listener stopped.",
             )?;
             state.owned = None;
+        }
+        if !previews_settled {
+            return Err("Deck could not confirm that all foreground preview listeners stopped.");
         }
         Ok(())
     }
@@ -1104,7 +1132,8 @@ impl Engine {
 
     async fn reconcile(&self, state: &mut State) -> Option<Duration> {
         let Ok((revision, desired)) = self.remote.desired(Some(&self.path)) else {
-            return self.cleanup(state).await.err().map(|_| NORMAL_POLL);
+            let previews_settled = self.sync_previews(state, None).await;
+            return (self.cleanup(state).await.is_err() || !previews_settled).then_some(NORMAL_POLL);
         };
         state.last_check = Some(self.system.monotonic());
         if state.revision != Some(revision) {
@@ -1114,7 +1143,11 @@ impl Engine {
             state.ready = false;
         }
         let enabled = desired.desired_enabled;
+        if self.remote.preview_gate().is_none() {
+            self.sync_previews(state, None).await;
+        }
         let mut report = self.observe(state, revision, &desired).await;
+        let preview_route = report.preview_route.take();
         let ready = report.status.verified.is_some();
         if !ready {
             if enabled
@@ -1142,8 +1175,15 @@ impl Engine {
             .flatten();
         self.publish(revision, enabled, report.clone(), lease);
         state.ready = ready;
+        let (candidate, config) = preview_route
+            .map_or((None, None), |(candidate, config)| (Some(candidate), Some(config)));
+        state.preview_route = candidate;
+        let previews_settled = self.sync_previews(state, config.as_ref()).await;
 
         let phase = report.status.phase.as_str();
+        if !previews_settled {
+            return Some(NORMAL_POLL);
+        }
         if !enabled && phase != "cleanupPending" {
             return None;
         }
@@ -1577,7 +1617,7 @@ mod tests {
         os::unix::fs::PermissionsExt,
         sync::{
             Weak,
-            atomic::{AtomicU64, Ordering},
+            atomic::Ordering,
         },
     };
     use tower::ServiceExt;
@@ -1622,6 +1662,13 @@ mod tests {
         MissingPeer,
     }
 
+    struct PreviewLease {
+        owner: String,
+        config: Value,
+        local: u16,
+        state: watch::Sender<LeaseState>,
+    }
+
     struct Model {
         local: Option<Outcome<Value>>,
         windows: Option<Outcome<Value>>,
@@ -1631,6 +1678,7 @@ mod tests {
         config: Outcome<Value>,
         owned: Option<Value>,
         lease_state: Option<watch::Sender<LeaseState>>,
+        previews: std::collections::HashMap<u16, PreviewLease>,
         launch: Launch,
         cleanup_fails: bool,
         probes: Vec<(ClientOs, String)>,
@@ -1650,6 +1698,7 @@ mod tests {
                 config: Ok(json!({})),
                 owned: None,
                 lease_state: None,
+                previews: Default::default(),
                 launch: Launch::Success,
                 cleanup_fails: false,
                 probes: Vec::new(),
@@ -1738,6 +1787,9 @@ mod tests {
                     }
                     config["Foreground"]["owned"] = own;
                 }
+                for preview in model.previews.values() {
+                    config["Foreground"][&preview.owner] = preview.config.clone();
+                }
                 Ok(ServeConfig(config))
             })
         }
@@ -1751,6 +1803,15 @@ mod tests {
             Box::pin(async move {
                 let mut model = self.model.lock().unwrap();
                 model.starts += 1;
+                if local != HOST.parse::<SocketAddr>().unwrap().port() {
+                    let (state, receiver) = watch::channel(LeaseState::Running);
+                    let owner = format!("preview-{}", model.starts);
+                    model.previews.insert(port, PreviewLease {
+                        owner, config: mapping(port, &format!("http://127.0.0.1:{local}")), local, state,
+                    });
+                    let (stop, _) = tokio::sync::oneshot::channel();
+                    return Ok(OwnedServeLease::new(stop, receiver));
+                }
                 let state = match model.launch {
                     Launch::Success | Launch::ColdWindows => {
                         model.owned = Some(mapping(port, &format!("http://127.0.0.1:{local}")));
@@ -1780,12 +1841,20 @@ mod tests {
             })
         }
 
-        fn stop_owned<'a>(&'a self, _: &'a mut OwnedServeLease) -> Effect<'a, Outcome<()>> {
+        fn stop_owned<'a>(&'a self, lease: &'a mut OwnedServeLease) -> Effect<'a, Outcome<()>> {
             Box::pin(async move {
                 let mut model = self.model.lock().unwrap();
                 model.stops += 1;
                 if model.cleanup_fails {
                     return Err(Fault::Unreaped);
+                }
+                let preview_port = model.previews.iter().find_map(|(&port, preview)| {
+                    preview.state.subscribe().same_channel(&lease.state).then_some(port)
+                });
+                if let Some(port) = preview_port {
+                    let preview = model.previews.remove(&port).unwrap();
+                    preview.state.send_replace(LeaseState::Exited(Ok(())));
+                    return Ok(());
                 }
                 model.owned = None;
                 if let Some(sender) = model.lease_state.take() {
@@ -1934,6 +2003,432 @@ mod tests {
         fn foreign(&self) -> Value {
             self.system.model.lock().unwrap().config.clone().unwrap()
         }
+    }
+
+    fn preview_options(port: u16) -> crate::previews::Options {
+        crate::previews::Options {
+            target_port: port,
+            path: Some("/docs?mode=mobile".into()),
+            label: Some("Dev server".into()),
+            rewrite_host: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn previews_allocate_only_free_ports_and_enforce_host_wide_limits() {
+        use crate::previews::{Actor, Error, MAX_PREVIEWS};
+        let fixture = Fixture::new(Model {
+            config: Ok(json!({
+                "TCP": {"10443": {"TCPForward": "127.0.0.1:5555"}},
+                "Web": {"other.tailnet.ts.net:10444": {"Handlers": {"/": {"Text": "external"}}}},
+                "AllowFunnel": {"box.tailnet.ts.net:10445": false},
+                "Foreground": {"external": mapping(10446, "http://127.0.0.1:5556")},
+            })),
+            ..Model::default()
+        });
+        let (revision, _) = fixture.remote.desired(Some(&fixture.path)).unwrap();
+        fixture
+            .remote
+            .update(
+                Some(&fixture.path),
+                revision,
+                true,
+                Some(Mode::Managed),
+                Some(10447),
+            )
+            .unwrap();
+        assert_eq!(fixture.tick().await["phase"], "ready");
+        let engine = &fixture.engine;
+        for port in [80, 3333] {
+            assert!(matches!(
+                engine
+                    .expose_preview(None, preview_options(port), Actor::Local, || true)
+                    .await,
+                Err(Error::Invalid)
+            ));
+        }
+        let mut invalid_path = preview_options(5000);
+        invalid_path.path = Some("//outside.example".into());
+        assert!(matches!(
+            engine
+                .expose_preview(None, invalid_path, Actor::Local, || true)
+                .await,
+            Err(Error::Invalid)
+        ));
+        assert!(matches!(
+            engine
+                .expose_preview(None, preview_options(5000), Actor::Local, || false)
+                .await,
+            Err(Error::Denied)
+        ));
+
+        for index in 0..MAX_PREVIEWS as u16 {
+            let record = engine
+                .expose_preview(
+                    Some(format!("project-{index}")),
+                    preview_options(5000 + index),
+                    Actor::Local,
+                    || true,
+                )
+                .await
+                .unwrap();
+            assert_eq!(record.public_port, 10448 + index);
+            assert_eq!(
+                record.url,
+                format!(
+                    "https://box.tailnet.ts.net:{}/docs?mode=mobile",
+                    10448 + index
+                )
+            );
+            assert!(record.rewrite_host);
+            assert!(
+                record
+                    .qr_svg_data_url
+                    .starts_with("data:image/svg+xml;base64,")
+            );
+        }
+        assert!(matches!(
+            engine
+                .expose_preview(None, preview_options(7000), Actor::Local, || true)
+                .await,
+            Err(Error::Capacity)
+        ));
+        let (_, all) = engine.list_previews(None, || true).await.unwrap();
+        assert_eq!(all.len(), MAX_PREVIEWS);
+        assert!(matches!(
+            engine
+                .stop_preview(
+                    all[0].id.clone(),
+                    Some("different-project".into()),
+                    Actor::Local,
+                    || true
+                )
+                .await,
+            Err(Error::Missing)
+        ));
+        assert_eq!(
+            engine
+                .list_previews(Some("project-0"), || true)
+                .await
+                .unwrap()
+                .1
+                .len(),
+            1
+        );
+        engine.shutdown().await.unwrap();
+        assert!(fixture.system.model.lock().unwrap().previews.is_empty());
+    }
+
+    #[tokio::test]
+    async fn previews_disable_on_drift_and_keep_the_failed_cleanup_route_closed() {
+        use crate::previews::{Actor, Error};
+        let fixture = Fixture::new(Model::default());
+        assert!(matches!(
+            fixture
+                .engine
+                .expose_preview(None, preview_options(5173), Actor::Local, || true)
+                .await,
+            Err(Error::Transport)
+        ));
+        fixture.set(true, Mode::Managed);
+        assert_eq!(fixture.tick().await["phase"], "ready");
+        let entry = fixture
+            .engine
+            .expose_preview(None, preview_options(5173), Actor::Local, || true)
+            .await
+            .unwrap();
+        let local = fixture.system.model.lock().unwrap().previews[&entry.public_port].local;
+        fixture.system.change(|model| model.cleanup_fails = true);
+        fixture.set(false, Mode::Managed);
+        fixture.tick().await;
+        let reply = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://127.0.0.1:{local}/"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let (ready, records) = fixture.engine.list_previews(None, || true).await.unwrap();
+        assert!(!ready);
+        assert_eq!(records[0].status, "error");
+        assert!(fixture.engine.shutdown().await.is_err());
+        fixture.system.change(|model| model.cleanup_fails = false);
+        fixture.engine.shutdown().await.unwrap();
+        assert!(fixture.system.model.lock().unwrap().previews.is_empty());
+    }
+
+    #[tokio::test]
+    async fn previews_stop_forwarding_when_deck_lease_exits_before_recheck() {
+        use crate::previews::Actor;
+        let fixture = Fixture::new(Model::default());
+        fixture.set(true, Mode::Managed);
+        assert_eq!(fixture.tick().await["phase"], "ready");
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = upstream.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                upstream,
+                axum::Router::new().fallback(|| async { StatusCode::NO_CONTENT }),
+            )
+            .await
+            .unwrap();
+        });
+        let entry = fixture
+            .engine
+            .expose_preview(None, preview_options(port), Actor::Local, || true)
+            .await
+            .unwrap();
+        let local = fixture.system.model.lock().unwrap().previews[&entry.public_port].local;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .pool_max_idle_per_host(0)
+            .build()
+            .unwrap();
+        let url = format!("http://127.0.0.1:{local}/");
+        assert_eq!(
+            client.get(&url).send().await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+
+        fixture.system.change(|model| {
+            model
+                .lease_state
+                .as_ref()
+                .unwrap()
+                .send_replace(LeaseState::Exited(Err(Fault::Daemon)));
+        });
+        // The fixture only reconciles when explicitly ticked.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if client
+                    .get(&url)
+                    .send()
+                    .await
+                    .is_ok_and(|reply| reply.status() == StatusCode::SERVICE_UNAVAILABLE)
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the shim must close even while the engine is busy");
+        fixture.engine.shutdown().await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn previews_http_routes_allow_host_and_paired_device_and_deny_revoked_device() {
+        let fixture = Fixture::new(Model::default());
+        let app = App::with_browser_cookie(
+            Store::open_memory(fixture.path.to_str().unwrap()).unwrap(),
+            HOST.into(),
+            "/missing".into(),
+            None,
+            "admin".into(),
+            "recover".into(),
+            "local-preview-fixture".into(),
+        );
+        app.browser_identity(Identity {
+            remote: fixture.remote.clone(),
+            local_state: Some(fixture.path.clone()),
+            ..Identity::default()
+        });
+        app.remote_engine(fixture.engine.clone());
+        let router = crate::server::router(app);
+        let route = "/api/previews";
+        let request = |method: Method, path: &str, device: Option<&str>, body: Option<Value>| {
+            let peer = if device.is_some() {
+                "127.0.0.2:46310"
+            } else {
+                "127.0.0.1:46310"
+            };
+            let mut req = Request::builder()
+                .method(method)
+                .uri(path)
+                .extension(ConnectInfo(peer.parse::<SocketAddr>().unwrap()))
+                .header("content-type", "application/json");
+            if let Some(cookie) = device {
+                req = req
+                    .header("host", "box.tailnet.ts.net")
+                    .header("origin", ORIGIN)
+                    .header("x-forwarded-host", "box.tailnet.ts.net")
+                    .header("x-forwarded-proto", "https")
+                    .header("tailscale-user-login", "phone@example.com")
+                    .header("cookie", cookie);
+            } else {
+                req = req
+                    .header("host", HOST)
+                    .header("origin", format!("http://{HOST}"))
+                    .header("cookie", "deck2_3333=local-preview-fixture");
+            }
+            req.body(body.map_or_else(Body::empty, |body| Body::from(body.to_string())))
+                .unwrap()
+        };
+        let call = |req| router.clone().oneshot(req);
+        async fn payload(reply: axum::response::Response) -> Value {
+            serde_json::from_slice(&to_bytes(reply.into_body(), 256 * 1024).await.unwrap()).unwrap()
+        }
+        let body = json!({"targetPort": 5173});
+        let before = call(request(Method::POST, route, None, Some(body.clone())))
+            .await
+            .unwrap();
+        let status = before.status();
+        assert_eq!(before.headers()["cache-control"], "no-store");
+        let denied = payload(before).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{denied}");
+        assert_eq!(denied["code"], "preview-transport-unavailable");
+        fixture.set(true, Mode::Managed);
+        assert_eq!(fixture.tick().await["phase"], "ready");
+        let denied = call(request(Method::GET, route, Some(""), None))
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        assert_eq!(denied.headers()["cache-control"], "no-store");
+
+        let pairing = fixture.remote.create_pairing(Some(&fixture.path)).unwrap();
+        let (device, cookie) = fixture
+            .remote
+            .redeem(
+                Some(&fixture.path),
+                request(Method::POST, "/pair", Some(""), None).headers(),
+                Some("127.0.0.2".parse().unwrap()),
+                super::super::PairSecret::Token(pairing.url.split_once("#pair=").unwrap().1),
+                "Phone",
+            )
+            .unwrap();
+        let cookie = cookie.split(';').next().unwrap();
+        let local = call(request(Method::POST, route, None, Some(body.clone())))
+            .await
+            .unwrap();
+        assert_eq!(local.status(), StatusCode::CREATED);
+        let local_record = payload(local).await;
+        assert_eq!(local_record["createdBy"], "local");
+        let phone = call(request(
+            Method::POST,
+            route,
+            Some(cookie),
+            Some(body.clone()),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(phone.status(), StatusCode::CREATED);
+        let phone_record = payload(phone).await;
+        assert_eq!(phone_record["createdBy"], device.id);
+        assert_ne!(local_record["publicPort"], phone_record["publicPort"]);
+        let list = call(request(Method::GET, route, Some(cookie), None))
+            .await
+            .unwrap();
+        assert_eq!(list.status(), StatusCode::OK);
+        assert_eq!(payload(list).await["previews"].as_array().unwrap().len(), 2);
+
+        let phone_route = format!("{route}/{}", phone_record["id"].as_str().unwrap());
+        let stop = call(request(Method::DELETE, &phone_route, Some(cookie), None))
+            .await
+            .unwrap();
+        assert_eq!(stop.status(), StatusCode::OK);
+        fixture
+            .remote
+            .revoke(Some(&fixture.path), &device.id)
+            .unwrap();
+        let local_route = format!("{route}/{}", local_record["id"].as_str().unwrap());
+        for (method, path, body) in [
+            (Method::GET, route, None),
+            (Method::POST, route, Some(body)),
+            (Method::DELETE, &local_route, None),
+        ] {
+            assert_eq!(
+                call(request(method, path, Some(cookie), body))
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        assert_eq!(
+            call(request(Method::DELETE, &local_route, None, None))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        fixture.engine.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn previews_mcp_dispatch_enforces_session_project_and_attempt_authority() {
+        let fixture = Fixture::new(Model::default());
+        let (_temp, app, bridge) = crate::session_mcp::tests::fixture().await;
+        app.remote_engine(fixture.engine.clone());
+        fixture.set(true, Mode::Managed);
+        assert_eq!(fixture.tick().await["phase"], "ready");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let call = |name, args| {
+            client.post(bridge.config["url"].as_str().unwrap())
+                .header("authorization", bridge.config["http_headers"]["Authorization"].as_str().unwrap())
+                .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}}))
+                .send()
+        };
+        let text = |value: &Value| {
+            value["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let post = call(
+            "deck_preview_expose",
+            json!({"targetPort": 5173, "path": "/demo", "rewriteHost": false}),
+        )
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+        assert_eq!(post["result"]["isError"], false, "{post}");
+        let record: Value = serde_json::from_str(&text(&post)).unwrap();
+        assert_eq!(record["url"], "https://box.tailnet.ts.net:10443/demo");
+        assert_eq!(record["rewriteHost"], false);
+        let other = fixture
+            .engine
+            .expose_preview(
+                Some("other-project".into()),
+                preview_options(6006),
+                crate::previews::Actor::Local,
+                || true,
+            )
+            .await
+            .unwrap();
+        let list = call("deck_preview_list", json!({}))
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        let list: Value = serde_json::from_str(&text(&list)).unwrap();
+        assert_eq!(list["previews"].as_array().unwrap().len(), 1);
+        assert_eq!(list["previews"][0]["id"], record["id"]);
+        let foreign = call("deck_preview_stop", json!({"id": other.id}))
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(foreign["result"]["isError"], true);
+        assert!(text(&foreign).starts_with("preview-missing"));
+        let stop = call("deck_preview_stop", json!({"id": record["id"]}))
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(stop["result"]["isError"], false);
+        app.session_credentials.lock().unwrap().clear();
+        let revoked = call("deck_preview_expose", json!({"targetPort": 5173}))
+            .await
+            .unwrap();
+        assert_eq!(revoked.status(), StatusCode::FORBIDDEN);
+        fixture.engine.shutdown().await.unwrap();
     }
 
     #[tokio::test]

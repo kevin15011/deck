@@ -297,6 +297,7 @@ pub(crate) fn tools(member: bool) -> Value {
 
     }
     tools.as_array_mut().unwrap().extend(crate::session_skills::tools());
+    tools.as_array_mut().unwrap().extend(preview_tools());
     for tool in tools.as_array_mut().unwrap() {
         if matches!(tool["name"].as_str(),Some("deck_session_history"|"deck_task_result"|"deck_skill_search"|"deck_skill_load")) {
             tool["annotations"]=json!({"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false});
@@ -580,6 +581,8 @@ async fn handle(
                     share_image(&s, &app, args).await
                 } else if name == "deck_git_inspect" {
                     inspect_git(&s, &app, args).await
+                } else if matches!(name, "deck_preview_expose" | "deck_preview_list" | "deck_preview_stop") {
+                    preview_call(s.clone(), &app, name, args).await
                 } else if name == "deck_task_guide" {
                     let admission = (|| {
                         let history = app.history.lock().map_err(|_| "Original history unavailable")?;
@@ -694,6 +697,113 @@ async fn handle(
         Err(e) => json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":e}}),
     };
     (StatusCode::OK, Json(body))
+}
+
+fn preview_tools() -> [Value; 3] {
+    [
+        json!({
+            "name": "deck_preview_expose",
+            "description": "Share a loopback HTTP port with devices on the tailnet over HTTPS. Use when requested by the user. The preview belongs to this session's project.",
+            "inputSchema": {"type": "object", "additionalProperties": false, "required": ["targetPort"], "properties": {
+                "targetPort": {"type": "integer", "minimum": 1024, "maximum": 65535},
+                "label": {"type": "string", "maxLength": 64},
+                "path": {"type": "string", "maxLength": 512},
+                "rewriteHost": {"type": "boolean", "default": true}
+            }},
+            "annotations": {"destructiveHint": false, "openWorldHint": true}
+        }),
+        json!({
+            "name": "deck_preview_list",
+            "description": "List active local URL previews for this session's project.",
+            "inputSchema": {"type": "object", "additionalProperties": false, "properties": {}},
+            "annotations": {"readOnlyHint": true, "destructiveHint": false, "openWorldHint": false}
+        }),
+        json!({
+            "name": "deck_preview_stop",
+            "description": "Stop a local URL preview from this session's project.",
+            "inputSchema": {"type": "object", "additionalProperties": false, "required": ["id"], "properties": {"id": {"type": "string"}}},
+            "annotations": {"destructiveHint": false, "openWorldHint": true}
+        }),
+    ]
+}
+
+async fn preview_call(
+    scope: Arc<Scope>,
+    app: &App,
+    name: &str,
+    args: &Value,
+) -> Result<Value, String> {
+    use crate::previews::{Actor, Error, Options};
+    use std::sync::atomic::Ordering;
+    let scoped_project = |app: &App, scope: &Scope| {
+        let store = app.store.lock().unwrap();
+        if !app.persistence_available()
+            || app.shutdown_requested.load(Ordering::Acquire)
+            || !live(scope, &store)
+        {
+            return Err("Attempt authority revoked".to_owned());
+        }
+        Ok(store.execution_project(&scope.session)?.id)
+    };
+    let project = scoped_project(app, &scope)?;
+    let actor = Actor::AgentTask(scope.member_task.as_ref().unwrap_or(&scope.root).clone());
+    let app = app.clone();
+    let engine = app.remote_engine.get().cloned();
+    let authorize = {
+        let project = project.clone();
+        move || scoped_project(&app, &scope).is_ok_and(|current| current == project)
+    };
+    let error = |error: Error| format!("{}: {}", error.code(), error.message());
+    let summary = |record: crate::previews::Record| {
+        json!({
+            "id": record.id, "url": record.url, "status": record.status,
+            "label": record.label, "targetPort": record.target_port, "rewriteHost": record.rewrite_host
+        })
+    };
+    match name {
+        "deck_preview_list" => {
+            if !args.is_null() && !args.as_object().is_some_and(|obj| obj.is_empty()) {
+                return Err("Preview list takes no arguments".into());
+            }
+            let (ready, records) = if let Some(engine) = engine {
+                engine
+                    .list_previews(Some(&project), authorize)
+                    .await
+                    .map_err(error)?
+            } else {
+                (false, vec![])
+            };
+            Ok(
+                json!({"transportReady": ready, "previews": records.into_iter().map(summary).collect::<Vec<_>>()}),
+            )
+        }
+        "deck_preview_expose" => {
+            let options: Options =
+                serde_json::from_value(args.clone()).map_err(|_| error(Error::Invalid))?;
+            let record = engine
+                .ok_or_else(|| error(Error::Transport))?
+                .expose_preview(Some(project), options, actor, authorize)
+                .await
+                .map_err(error)?;
+            Ok(summary(record))
+        }
+        "deck_preview_stop" => {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Stop {
+                id: String,
+            }
+            let Stop { id } =
+                serde_json::from_value(args.clone()).map_err(|_| error(Error::Invalid))?;
+            engine
+                .ok_or_else(|| error(Error::Missing))?
+                .stop_preview(id, Some(project), actor, authorize)
+                .await
+                .map_err(error)?;
+            Ok(json!({"ok": true}))
+        }
+        _ => Err("Unknown preview tool".into()),
+    }
 }
 
 fn history(store: &crate::Store, session: &str, args: &Value) -> Result<Value, String> {

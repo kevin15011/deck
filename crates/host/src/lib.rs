@@ -66,6 +66,7 @@ mod member_guidance;
 pub mod web_identity;
 pub mod remote_access;
 mod terminal;
+mod previews;
 pub mod web_push;
 pub mod host_team_defaults;
 pub mod notification_store;
