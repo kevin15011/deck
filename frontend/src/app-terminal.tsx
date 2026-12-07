@@ -77,7 +77,7 @@ export function useTerminalBridge({
  narrow,
 }: UseTerminalBridgeOptions) {
  const terminalProject = w?.sessions.find((session) => session.id === selected)?.project;
- const terminalInventory = useTerminalInventory(connected && !!terminalProject, w?.host_id);
+ const terminalInventory = useTerminalInventory(connected, w?.host_id);
  const terminalScope = globalTerminals ? '*' : terminalProject?.id;
  useEffect(() => {
   if (globalTerminals || original.selection) setTerminalPaste(undefined);
@@ -116,9 +116,10 @@ type HostTerminalsProps = {
  sidebarMeta: Navigation;
  w: Workspace | undefined;
  opener: React.ReactNode;
+ terminalInventory: ReturnType<typeof useTerminalInventory>;
 };
 
-export function HostTerminals({ sidebarMeta, w, opener }: HostTerminalsProps) {
+export function HostTerminals({ sidebarMeta, w, opener, terminalInventory }: HostTerminalsProps) {
  return (
   <div id="host-terminals" className="app-body">
    <header className="app-header">
@@ -133,6 +134,7 @@ export function HostTerminals({ sidebarMeta, w, opener }: HostTerminalsProps) {
     }
    >
     <TerminalView
+     inventory={terminalInventory}
      projects={
       new Map(w?.projects?.map((project) => [project.id, sidebarMeta.projects[project.id]?.title ?? project.root]))
      }

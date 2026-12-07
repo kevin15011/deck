@@ -1,7 +1,7 @@
 import React, {useEffect, useRef, useState} from 'react';
 import {hostRequest} from '../api';
 import {DirectoryInput} from '../directory-input';
-import {terminalEndpoint,useTerminalInventory,type TerminalExit,type TerminalInfo} from './inventory';
+import {terminalEndpoint,type useTerminalInventory,type TerminalExit,type TerminalInfo} from './inventory';
 import {SavedActions,type ProjectDirectory} from './terminal-actions';
 import {TerminalScreen,type TerminalScreenHandle} from './terminal-screen';
 import {terminalPasteTarget,type PasteRequest} from './bridges';
@@ -21,12 +21,11 @@ function exitLabel(exit:TerminalExit){
 
 export default function TerminalView({project,projects,inventory,pasteRequest,onPasteHandled,onOutput,selection}:{
  project?:ProjectDirectory;projects?:ReadonlyMap<string,string>;
- inventory?:ReturnType<typeof useTerminalInventory>;
+ inventory:ReturnType<typeof useTerminalInventory>;
  selection?:{id?:string;set:(id:string|undefined)=>void};
  pasteRequest?:PasteRequest;onPasteHandled?:(id:number)=>void;onOutput?:(output:string)=>void;
 }){
- const globalInventory=useTerminalInventory(!inventory);
- const {items,setItems,refresh,accessError}=inventory??globalInventory;
+ const {items,setItems,refresh,accessError}=inventory;
  const [cwd,setCwd]=useState('');
  const [localSelection,setLocalSelection]=useState<string>();
  const selectedId=selection?selection.id:localSelection;

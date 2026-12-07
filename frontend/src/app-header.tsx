@@ -1,4 +1,4 @@
-import type { useTerminalInventory } from './terminal/inventory';
+import { countOpenTerminals, type useTerminalInventory } from './terminal/inventory';
 import type { PasteRequest } from './terminal/bridges';
 import { UpdateIndicator, useUpdates } from './updates';
 import { ApprovalChip } from './session-approvals';
@@ -70,6 +70,7 @@ export function SessionHeader({
  opener,
 }: SessionHeaderProps) {
  const projectTerminals = terminalInventory.items?.filter((item) => item.projectId === selectedProject?.id);
+ const terminalCount = countOpenTerminals(projectTerminals);
  const projectTerminalStatuses = [
   {
    active: projectTerminals?.some((item) => item.waiting),
@@ -131,7 +132,7 @@ export function SessionHeader({
     <button
      type="button"
      className="quiet session-terminal-toggle"
-     aria-label={projectTerminalStatus ? 'Project terminals · ' + projectTerminalStatus : 'Project terminals'}
+     aria-label={`Project terminals · ${terminalCount} open ${terminalCount === 1 ? 'terminal' : 'terminals'}${projectTerminalStatus ? ' · ' + projectTerminalStatus : ''}`}
      title={projectTerminalStatus}
      aria-expanded={terminalDock}
      aria-controls="session-terminal-dock"
@@ -154,6 +155,7 @@ export function SessionHeader({
       <rect x="1.5" y="2.5" width="13" height="11" rx="2" />
       <path d="m4 6 2 2-2 2m4 0h3" />
      </svg>
+     <small aria-hidden="true">{terminalCount}</small>
      {projectTerminalStatuses.map((status) => (
       <span key={status.state} aria-hidden="true" className="terminal-badge" data-state={status.state}>
        {status.mark}

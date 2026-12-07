@@ -1,4 +1,5 @@
 import './terminal/terminal.css';
+import {countOpenTerminals} from './terminal/inventory';
 // Preserve the existing stylesheet cascade across component modules.
 import './activity.css';
 import './indicators.css';
@@ -184,8 +185,9 @@ function App({authError='',offerRemember=false,pairingFailed=false}:{authError?:
  setGlobalTerminals, nav, setNav, drawer, backdropPressed, narrow, sidebarDocked, toggleSidebarPin,
  sidebarChanged, createConversation, settingsButton, attention, hoverSidebar, sidebarHidden,
  openLiveFromSidebar, openHistoryFromSidebar,
+ terminalCount: countOpenTerminals(terminalInventory.items),
  }}/>
- {globalTerminals&&<HostTerminals {...{sidebarMeta,w,opener}}/>}
+ {globalTerminals&&<HostTerminals {...{sidebarMeta,w,opener,terminalInventory}}/>}
  {original.selection&&!globalTerminals&&<OriginalConversation key={original.selection.session} name={original.pages[original.selection.project]?.sessions.find(s=>s.sessionId===original.selection?.session)?.title} selection={original.selection} continuationIssue={continuationIssue} navigationOpen={nav} navigationOpener={opener} attentionBubbles={attentionBubbles}/>}
  <div hidden={globalTerminals||!!original.selection&&!openingSession} data-live-session-opening={openingSession?true:undefined} className={'app-body'+(retainedHistory&&!historyReady?' session-opening':'')+' content-both'} style={{'--pane-split':split+'%'} as React.CSSProperties}><SessionHeader {...{
  w, connected, busy, pending, selected, mode, setUpdateSettings, updates, setTerminalPaste, terminalDock,
