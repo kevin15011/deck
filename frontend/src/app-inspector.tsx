@@ -369,7 +369,7 @@ type SessionInspectorProps = {
  cancel: (id: string) => Promise<boolean>;
  sessionAction: (action: 'release' | 'remove') => Promise<void>;
  tabs: React.ReactNode;
- sessionSettings: import('/home/kevin15011/deck-next/node_modules/@types/react/jsx-runtime').JSX.Element;
+ sessionSettings: React.JSX.Element;
 };
 
 export function SessionInspector({

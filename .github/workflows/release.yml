@@ -43,7 +43,38 @@ jobs:
             git merge-base --is-ancestor HEAD origin/main
             printf 'should_release=true\nrelease_tag=%s\ncreate_tag=false\n' "$expected_tag" >> "$GITHUB_OUTPUT"
           else
-            if git rev-parse -q --verify "refs/tags/${expected_tag}" >/dev/null; then
+            # A rerun uses the original push boundary even if main has moved.
+            version_increased="$(python3 - "$version" <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import tomllib
+
+          with open(os.environ["GITHUB_EVENT_PATH"]) as event:
+              before = json.load(event)["before"]
+          if not re.fullmatch(r"[0-9a-f]{40}", before):
+              sys.exit("Invalid before SHA in main push event.")
+          if before == "0" * 40:
+              print("false")
+              sys.exit(0)
+
+          manifest = subprocess.check_output(
+              ["git", "show", f"{before}:crates/host/Cargo.toml"], text=True
+          )
+          previous = tomllib.loads(manifest)["package"]["version"]
+          if not re.fullmatch(r"(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}", previous):
+              sys.exit(f"Previous package version {previous} is not stable.")
+          old_version = tuple(map(int, previous.split(".")))
+          new_version = tuple(map(int, sys.argv[1].split(".")))
+          print("true" if new_version > old_version else "false")
+          PY
+            )"
+            if [[ "$version_increased" != "true" ]]; then
+              printf 'Package version %s did not increase in this push to main; skipping release.\n' "$version"
+              printf 'should_release=false\nrelease_tag=%s\ncreate_tag=false\n' "$expected_tag" >> "$GITHUB_OUTPUT"
+            elif git rev-parse -q --verify "refs/tags/${expected_tag}" >/dev/null; then
               printf 'Tag %s already exists; skipping release for merge to main.\n' "$expected_tag"
               printf 'should_release=false\nrelease_tag=%s\ncreate_tag=false\n' "$expected_tag" >> "$GITHUB_OUTPUT"
             else
