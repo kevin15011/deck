@@ -1,3 +1,4 @@
+import { PreviewControl } from './previews';
 import { countOpenTerminals, type useTerminalInventory } from './terminal/inventory';
 import type { PasteRequest } from './terminal/bridges';
 import { UpdateIndicator, useUpdates } from './updates';
@@ -129,39 +130,48 @@ export function SessionHeader({
     </div>
    </div>
    {selectedProject && (
-    <button
-     type="button"
-     className="quiet session-terminal-toggle"
-     aria-label={`Project terminals · ${terminalCount} open ${terminalCount === 1 ? 'terminal' : 'terminals'}${projectTerminalStatus ? ' · ' + projectTerminalStatus : ''}`}
-     title={projectTerminalStatus}
-     aria-expanded={terminalDock}
-     aria-controls="session-terminal-dock"
-     onClick={() => {
-      if (terminalDock) setTerminalPaste(undefined);
-      setTerminalDock((open) => !open);
-     }}
-    >
-     <svg
-      aria-hidden="true"
-      width="18"
-      height="18"
-      viewBox="0 0 16 16"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.3"
-      strokeLinecap="round"
-      strokeLinejoin="round"
+    <div className="session-local-tools">
+     <button
+      type="button"
+      className="quiet session-terminal-toggle"
+      aria-label={`Project terminals · ${terminalCount} open ${terminalCount === 1 ? 'terminal' : 'terminals'}${projectTerminalStatus ? ' · ' + projectTerminalStatus : ''}`}
+      title={projectTerminalStatus}
+      aria-expanded={terminalDock}
+      aria-controls="session-terminal-dock"
+      onClick={() => {
+       if (terminalDock) setTerminalPaste(undefined);
+       setTerminalDock((open) => !open);
+      }}
      >
-      <rect x="1.5" y="2.5" width="13" height="11" rx="2" />
-      <path d="m4 6 2 2-2 2m4 0h3" />
-     </svg>
-     <small aria-hidden="true">{terminalCount}</small>
-     {projectTerminalStatuses.map((status) => (
-      <span key={status.state} aria-hidden="true" className="terminal-badge" data-state={status.state}>
-       {status.mark}
-      </span>
-     ))}
-    </button>
+      <svg
+       aria-hidden="true"
+       width="18"
+       height="18"
+       viewBox="0 0 16 16"
+       fill="none"
+       stroke="currentColor"
+       strokeWidth="1.3"
+       strokeLinecap="round"
+       strokeLinejoin="round"
+      >
+       <rect x="1.5" y="2.5" width="13" height="11" rx="2" />
+       <path d="m4 6 2 2-2 2m4 0h3" />
+      </svg>
+      <small aria-hidden="true">{terminalCount}</small>
+      {projectTerminalStatuses.map((status) => (
+       <span key={status.state} aria-hidden="true" className="terminal-badge" data-state={status.state}>
+        {status.mark}
+       </span>
+      ))}
+     </button>
+     <PreviewControl
+      key={selectedProject.id}
+      projectId={selectedProject.id}
+      connected={connected}
+      previewRevision={w?.preview_revision}
+      onOpenSettings={() => setSettingsOpen(true)}
+     />
+    </div>
    )}
    <UpdateIndicator
     status={updates.status}
