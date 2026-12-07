@@ -145,154 +145,9 @@ pub(crate) fn tool_with_original(
         value
     } else {match name {
         "deck_delegate" => {
-            let member = args["agent"]
-                .as_str()
-                .ok_or("agent required")?
-                .trim_start_matches("deck-");
-            if member == "lead" || !crate::session_contract::MEMBERS.contains(&member) {
-                return Err(member_choice_error(contract));
-            }
-            let prompt = args["task"]
-                .as_str()
-                .filter(|s| !s.trim().is_empty() && s.len() <= 16384)
-                .ok_or("Bounded task required")?;
-            let mut task = if let Some(id) = args["continueTaskId"].as_str() {
-                let t = match store.logical_task(&r.session,id) {
-                    Ok(t)=>t,
-                    Err(e) if e=="Unknown task" => {
-                        let (binding,owner)=original.clone().ok_or(e)?;
-                        if binding.task_id!=id || binding.lead!=contract.lead_task {return Err("Original task identity mismatch".into());}
-                        let key=format!("original-{}",digest(&serde_json::to_vec(&(&binding.source,&r.session,id)).unwrap()));
-                        if store.tasks()?.iter().any(|t|t.id==key || (t.session==r.session && t.logical_id()==id)) {return Err("Original task binding collision".into());}
-                        Task { id:key, session:r.session.clone(),root:r.id.clone(),parent_attempt:r.attempt.clone(),owner,
-                            structured:Some(binding.claims.to_string()),scope:vec![],acceptance:"Original delegated task".into(),revision:1,attempts:vec![],original:Some(binding) }
-                    }
-                    Err(e)=>return Err(e),
-                };
-                check_owner(store, &r, &t)?;
-                if t.owner != member { return Err("Continuation cannot transfer the recorded owner".into()); }
-                if let Some(last)=t.attempts.last() && (last.phase.active() || last.phase==Phase::Uncertain) {return Err("Task ownership is not settled".into());}
-                if let Some(binding)=&t.original {
-                    let (current,owner)=original.as_ref().ok_or("Original source validation required")?;
-                    if binding!=current || owner!=&t.owner {return Err("Original task source or binding changed".into());}
-                }
-                t
-            } else {
-                if !contract.members.contains_key(member) {
-                    return Err(member_choice_error(contract));
-                }
-                Task {
-                    original: None,
-                    structured: None,
-                    id: uuid::Uuid::new_v4().to_string(),
-                    session: r.session.clone(),
-                    root: r.id.clone(),
-                    parent_attempt: r.attempt.clone(),
-                    owner: member.into(),
-                    scope: vec![],
-                    acceptance: args
-                        .get("acceptance")
-                        .map(Value::to_string)
-                        .unwrap_or_else(|| "Task as delegated".into()),
-                    revision: 1,
-                    attempts: vec![],
-                }
-            };
-            let dependency_state =
-                crate::session_decisions::delegation(store, &r, task.structured.as_deref(), args)?;
-            let structured = crate::session_structured::merge_with_history(
-                store,
-                &r.session,
-                Some(&dependency_state.to_string()),
-                args, records,
-            )?;
-            if let Some(acceptance) = structured.get("acceptance") {
-                task.acceptance = acceptance.to_string();
-            }
-            task.structured = Some(structured.to_string());
-            let continuity = args["continuity"].as_str().unwrap_or("auto");
-            if !["auto", "fresh", "native"].contains(&continuity) {
-                return Err("Invalid native continuity selection".into());
-            }
-            if args.get("continuityJustification").is_some_and(|v|!v.as_str().is_some_and(|s|!s.trim().is_empty()&&s.len()<=512)) {return Err("Invalid native justification".into());}
-            if continuity=="native" && task.owner=="quality" {return Err("review-native-forbidden".into());}
-            if task.acceptance.len() > 8192 {
-                return Err("Structured acceptance exceeds the supported bound".into());
-            }
-            if task.attempts.len() >= 32 {
-                return Err("Task attempt limit reached".into());
-            }
-            // Refresh executable/capability admission from the current Lead while
-            // preserving the task's immutable recorded member assignment.
-            let mut snapshot = store.admission_snapshot_for(&store.session_by_id(&r.session)?.project.root,&Mode::SessionV1)?;
-            snapshot.session_contract=Some(contract.clone());
-            if snapshot.runner.is_none() {snapshot.runner=r.configuration.as_ref().and_then(|s|s.runner.clone());}
-            let recorded=task.original.as_ref().map(|o|o.assignment.clone()).or_else(||task.attempts.first().and_then(|a|a.configuration.as_ref()).and_then(|s|s.session_contract.as_ref()).and_then(|c|c.members.get(member)).cloned());
-            if let Some(assignment)=recorded {
-                snapshot.session_contract.as_mut().ok_or("Current contract missing")?.members.insert(member.into(),assignment);
-            }
-            // Provisional while waiting; launch admission below refreshes only the mode.
-            if let Some(c) = snapshot.session_contract.as_mut() {
-                c.approvals = store
-                    .session_by_id(&r.session)?
-                    .contract
-                    .ok_or("Session contract missing")?
-                    .approvals;
-            }
-            let assignment = snapshot
-                .session_contract
-                .as_ref()
-                .and_then(|c| c.members.get(member))
-                .ok_or("Recorded member assignment missing")?;
-            let model = assignment.model_id.clone();
-            let runner_id=assignment.runner_id.clone();
-            let integration=crate::member_integration::Integration::select(&runner_id)?;
-            let assignment=assignment.clone();
-            let trusted=store.trusted_project(&snapshot.project.root)?;
-            let provenance=integration.provenance(&mut snapshot,&assignment,member,trusted)?;
-            let attempt = TaskAttempt {
-                failure_dismissal: None,
-                number: task.attempts.last().map(|_|task.number(task.attempts.len()-1)+1).unwrap_or_else(||task.original.as_ref().map(|o|o.maximum+1).unwrap_or(1)),
-                authority: Some(deck2_shared::AttemptAuthority {root:r.id.clone(),attempt:r.attempt.clone()}),
-                context: Default::default(),
-                text: String::new(),
-                native_pid: None,
-                structured: Some(json!({"state":structured,"continuity":continuity,"continuityJustification":args["continuityJustification"]}).to_string()),
-                configuration: Some(snapshot),
-                preparation_ms: None,
-                tool_connection_ms: None,
-                id: uuid::Uuid::new_v4().to_string(),
-                prompt: prompt.into(),
-                source_report: task
-                    .attempts
-                    .last()
-                    .and_then(|a| a.report.as_ref())
-                    .map(|r| r.digest.clone()).or_else(||task.original.as_ref().and_then(|o|o.predecessor["reportDigest"].as_str()).map(str::to_string)),
-                phase: Phase::Accepted,
-                detail: if runner_id=="opencode" {"Durably accepted; waiting for the exclusive OpenCode delegated lane"}else{"Durably accepted; waiting for delegated capacity before native preparation"}.into(),
-                requested_model: model,
-                observed_model: None,
-                provenance,
-                native_session: None,
-                native_message: None,
-                guidance_open: false,
-                guidance: vec![],
-                generation: uuid::Uuid::new_v4().to_string(),
-                accepted_ms: crate::now(),
-                dispatch_ms: None,
-                acknowledgment_ms: None,
-                first_output_ms: None,
-                settled_ms: None,
-                cancel_requested: false,
-                report: None,
-                treatments: vec![],
-            };
-            task.attempts.push(attempt);
-            task.revision += 1;
-            let result =
-                json!({"taskId":task.logical_id(),"internalTaskId":task.id,"attempt":task.number(task.attempts.len()-1),"memberId":task.owner});
+            let (task, value) = prepare_delegation(store, &r, contract, args, original, records)?;
             changed = Some(task);
-            result
+            value
         }
         "deck_task_list" => {
             json!({"tasks":store.tasks()?.into_iter().filter(|t|t.session==r.session).collect::<Vec<_>>()})
@@ -319,69 +174,9 @@ pub(crate) fn tool_with_original(
                     v
                 }
                 _ => {
-                    let state = args["state"].as_str().ok_or("Integration state required")?;
-                    if !["integrated", "blocked", "discarded"].contains(&state) {
-                        return Err("Invalid integration state".into());
-                    }
-                    let note = args["note"]
-                        .as_str()
-                        .filter(|s| !s.trim().is_empty() && s.len() <= 512)
-                        .ok_or("Bounded integration note required")?;
-                    if !matches!(attempt.phase, Phase::Completed | Phase::Failed | Phase::Cancelled) {
-                        return Err("Task process ownership is not settled".into());
-                    }
-                    let report_digest = attempt.report.as_ref().map(|report| report.digest.as_str());
-                    if state == "integrated" && (attempt.phase != Phase::Completed
-                        || attempt.report.as_ref().is_none_or(|report| report.attempt != attempt.id))
-                    {
-                        return Err("Adoption requires a completed final report".into());
-                    }
-                    if state != "blocked" && report_digest.is_none() {
-                        return Err("Terminal report missing".into());
-                    }
-                    let seq = terminal_seq(store, &task.id, &attempt.id)?;
-                    if !args["evidenceSeqs"]
-                        .as_array()
-                        .is_some_and(|v| v.len() == 1 && v[0] == seq)
-                    {
-                        return Err("Integration needs exact retrieved terminal evidence".into());
-                    }
-                    let mut stmt=store.conn.prepare("SELECT task_calls.result FROM task_calls JOIN receipts ON receipts.id=task_calls.root WHERE task_calls.root=?1").map_err(|_|"Cannot inspect retrieval evidence")?;
-                    let results = stmt
-                        .query_map([root], |r| r.get::<_, String>(0))
-                        .map_err(|_| "Cannot inspect retrieval evidence")?;
-                    let mut retrieved = false;
-                    for result in results {
-                        let value: Value = serde_json::from_str(
-                            &result.map_err(|_| "Cannot read retrieval evidence")?,
-                        )
-                        .map_err(|_| "Corrupt retrieval receipt")?;
-                        if value["taskId"] == logical
-                            && value["attempt"] == number
-                            && value["resultSeq"] == seq
-                            && match report_digest {
-                                Some(digest) => value["result"]["digest"] == digest,
-                                None => value.get("result").is_some_and(Value::is_null),
-                            }
-                        {
-                            retrieved = true;
-                        }
-                    }
-                    if !retrieved {
-                        return Err("Retrieve this exact terminal result before integration".into());
-                    }
-                    attempt.treatments.push(Treatment {
-                        report: report_digest.map(str::to_owned),
-                        lead_attempt: r.attempt.clone(),
-                        disposition: match state {
-                            "integrated" => "adopted",
-                            "discarded" => "rejected",
-                            _ => "followup_required",
-                        }
-                        .into(),
-                        reason: note.into(),
-                    });
-                    let v = json!({"taskId":logical,"attempt":number,"state":state,"independentlyVerified":false});
+                    let v = record_integration(
+                        store, root, &r.attempt, args, &task.id, &logical, number, attempt,
+                    )?;
                     resolution_changes =
                         crate::session_structured::resolutions(store, &r.session, &mut task, args)?;
                     changed = Some(task);
@@ -448,6 +243,328 @@ pub(crate) fn tool_with_original(
     tx.commit().map_err(|_| "Cannot commit task operation")?;
     Ok(result)
 }
+fn prepare_delegation(
+    store: &Store,
+    r: &Receipt,
+    contract: &deck2_shared::SessionContract,
+    args: &Value,
+    original: Option<(deck2_shared::OriginalTaskBinding, String)>,
+    records: &[Value],
+) -> Result<(Task, Value), String> {
+    let member = args["agent"]
+        .as_str()
+        .ok_or("agent required")?
+        .trim_start_matches("deck-");
+    if member == "lead" || !crate::session_contract::MEMBERS.contains(&member) {
+        return Err(member_choice_error(contract));
+    }
+    let prompt = args["task"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty() && s.len() <= 16384)
+        .ok_or("Bounded task required")?;
+    let mut task = if let Some(id) = args["continueTaskId"].as_str() {
+        continuation_task(store, r, contract, original, member, id)?
+    } else {
+        if !contract.members.contains_key(member) {
+            return Err(member_choice_error(contract));
+        }
+        Task {
+            original: None,
+            structured: None,
+            id: uuid::Uuid::new_v4().to_string(),
+            session: r.session.clone(),
+            root: r.id.clone(),
+            parent_attempt: r.attempt.clone(),
+            owner: member.into(),
+            scope: vec![],
+            acceptance: args
+                .get("acceptance")
+                .map(Value::to_string)
+                .unwrap_or_else(|| "Task as delegated".into()),
+            revision: 1,
+            attempts: vec![],
+        }
+    };
+    let dependency_state =
+        crate::session_decisions::delegation(store, r, task.structured.as_deref(), args)?;
+    let structured = crate::session_structured::merge_with_history(
+        store,
+        &r.session,
+        Some(&dependency_state.to_string()),
+        args,
+        records,
+    )?;
+    if let Some(acceptance) = structured.get("acceptance") {
+        task.acceptance = acceptance.to_string();
+    }
+    task.structured = Some(structured.to_string());
+    let continuity = args["continuity"].as_str().unwrap_or("auto");
+    if !["auto", "fresh", "native"].contains(&continuity) {
+        return Err("Invalid native continuity selection".into());
+    }
+    if args.get("continuityJustification").is_some_and(|v| {
+        !v.as_str()
+            .is_some_and(|s| !s.trim().is_empty() && s.len() <= 512)
+    }) {
+        return Err("Invalid native justification".into());
+    }
+    if continuity == "native" && task.owner == "quality" {
+        return Err("review-native-forbidden".into());
+    }
+    if task.acceptance.len() > 8192 {
+        return Err("Structured acceptance exceeds the supported bound".into());
+    }
+    if task.attempts.len() >= 32 {
+        return Err("Task attempt limit reached".into());
+    }
+    // Refresh executable/capability admission from the current Lead while
+    // preserving the task's immutable recorded member assignment.
+    let mut snapshot = store.admission_snapshot_for(
+        &store.session_by_id(&r.session)?.project.root,
+        &Mode::SessionV1,
+    )?;
+    snapshot.session_contract = Some(contract.clone());
+    if snapshot.runner.is_none() {
+        snapshot.runner = r.configuration.as_ref().and_then(|s| s.runner.clone());
+    }
+    let recorded = task
+        .original
+        .as_ref()
+        .map(|o| o.assignment.clone())
+        .or_else(|| {
+            task.attempts
+                .first()
+                .and_then(|a| a.configuration.as_ref())
+                .and_then(|s| s.session_contract.as_ref())
+                .and_then(|c| c.members.get(member))
+                .cloned()
+        });
+    if let Some(assignment) = recorded {
+        snapshot
+            .session_contract
+            .as_mut()
+            .ok_or("Current contract missing")?
+            .members
+            .insert(member.into(), assignment);
+    }
+    // Provisional while waiting; launch admission below refreshes only the mode.
+    if let Some(c) = snapshot.session_contract.as_mut() {
+        c.approvals = store
+            .session_by_id(&r.session)?
+            .contract
+            .ok_or("Session contract missing")?
+            .approvals;
+    }
+    let assignment = snapshot
+        .session_contract
+        .as_ref()
+        .and_then(|c| c.members.get(member))
+        .ok_or("Recorded member assignment missing")?;
+    let model = assignment.model_id.clone();
+    let runner_id = assignment.runner_id.clone();
+    let integration = crate::member_integration::Integration::select(&runner_id)?;
+    let assignment = assignment.clone();
+    let trusted = store.trusted_project(&snapshot.project.root)?;
+    let provenance = integration.provenance(&mut snapshot, &assignment, member, trusted)?;
+    let attempt = TaskAttempt {
+        failure_dismissal: None,
+        number: task.attempts.last().map(|_|task.number(task.attempts.len()-1)+1).unwrap_or_else(||task.original.as_ref().map(|o|o.maximum+1).unwrap_or(1)),
+        authority: Some(deck2_shared::AttemptAuthority {root:r.id.clone(),attempt:r.attempt.clone()}),
+        context: Default::default(),
+        text: String::new(),
+        native_pid: None,
+        structured: Some(json!({"state":structured,"continuity":continuity,"continuityJustification":args["continuityJustification"]}).to_string()),
+        configuration: Some(snapshot),
+        preparation_ms: None,
+        tool_connection_ms: None,
+        id: uuid::Uuid::new_v4().to_string(),
+        prompt: prompt.into(),
+        source_report: task
+            .attempts
+            .last()
+            .and_then(|a| a.report.as_ref())
+            .map(|r| r.digest.clone()).or_else(||task.original.as_ref().and_then(|o|o.predecessor["reportDigest"].as_str()).map(str::to_string)),
+        phase: Phase::Accepted,
+        detail: if runner_id=="opencode" {"Durably accepted; waiting for the exclusive OpenCode delegated lane"}else{"Durably accepted; waiting for delegated capacity before native preparation"}.into(),
+        requested_model: model,
+        observed_model: None,
+        provenance,
+        native_session: None,
+        native_message: None,
+        guidance_open: false,
+        guidance: vec![],
+        generation: uuid::Uuid::new_v4().to_string(),
+        accepted_ms: crate::now(),
+        dispatch_ms: None,
+        acknowledgment_ms: None,
+        first_output_ms: None,
+        settled_ms: None,
+        cancel_requested: false,
+        report: None,
+        treatments: vec![],
+    };
+    task.attempts.push(attempt);
+    task.revision += 1;
+    let result = json!({"taskId":task.logical_id(),"internalTaskId":task.id,"attempt":task.number(task.attempts.len()-1),"memberId":task.owner});
+    Ok((task, result))
+}
+
+fn continuation_task(
+    store: &Store,
+    r: &Receipt,
+    contract: &deck2_shared::SessionContract,
+    original: Option<(deck2_shared::OriginalTaskBinding, String)>,
+    member: &str,
+    id: &str,
+) -> Result<Task, String> {
+    let t = match store.logical_task(&r.session, id) {
+        Ok(t) => t,
+        Err(e) if e == "Unknown task" => {
+            let (binding, owner) = original.clone().ok_or(e)?;
+            if binding.task_id != id || binding.lead != contract.lead_task {
+                return Err("Original task identity mismatch".into());
+            }
+            let key = format!(
+                "original-{}",
+                digest(&serde_json::to_vec(&(&binding.source, &r.session, id)).unwrap())
+            );
+            if store
+                .tasks()?
+                .iter()
+                .any(|t| t.id == key || (t.session == r.session && t.logical_id() == id))
+            {
+                return Err("Original task binding collision".into());
+            }
+            Task {
+                id: key,
+                session: r.session.clone(),
+                root: r.id.clone(),
+                parent_attempt: r.attempt.clone(),
+                owner,
+                structured: Some(binding.claims.to_string()),
+                scope: vec![],
+                acceptance: "Original delegated task".into(),
+                revision: 1,
+                attempts: vec![],
+                original: Some(binding),
+            }
+        }
+        Err(e) => return Err(e),
+    };
+    check_owner(store, r, &t)?;
+    if t.owner != member {
+        return Err("Continuation cannot transfer the recorded owner".into());
+    }
+    if let Some(last) = t.attempts.last()
+        && (last.phase.active() || last.phase == Phase::Uncertain)
+    {
+        return Err("Task ownership is not settled".into());
+    }
+    if let Some(binding) = &t.original {
+        let (current, owner) = original
+            .as_ref()
+            .ok_or("Original source validation required")?;
+        if binding != current || owner != &t.owner {
+            return Err("Original task source or binding changed".into());
+        }
+    }
+    Ok(t)
+}
+
+fn record_integration(
+    store: &Store,
+    root: &str,
+    lead_attempt: &str,
+    args: &Value,
+    task_id: &str,
+    logical: &str,
+    number: u64,
+    attempt: &mut TaskAttempt,
+) -> Result<Value, String> {
+    let state = args["state"].as_str().ok_or("Integration state required")?;
+    if !["integrated", "blocked", "discarded"].contains(&state) {
+        return Err("Invalid integration state".into());
+    }
+    let note = args["note"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty() && s.len() <= 512)
+        .ok_or("Bounded integration note required")?;
+    if !matches!(
+        attempt.phase,
+        Phase::Completed | Phase::Failed | Phase::Cancelled
+    ) {
+        return Err("Task process ownership is not settled".into());
+    }
+    let report_digest = attempt.report.as_ref().map(|report| report.digest.as_str());
+    if state == "integrated"
+        && (attempt.phase != Phase::Completed
+            || attempt
+                .report
+                .as_ref()
+                .is_none_or(|report| report.attempt != attempt.id))
+    {
+        return Err("Adoption requires a completed final report".into());
+    }
+    if state != "blocked" && report_digest.is_none() {
+        return Err("Terminal report missing".into());
+    }
+    let seq = terminal_seq(store, task_id, &attempt.id)?;
+    if !args["evidenceSeqs"]
+        .as_array()
+        .is_some_and(|v| v.len() == 1 && v[0] == seq)
+    {
+        return Err("Integration needs exact retrieved terminal evidence".into());
+    }
+    require_retrieval(store, root, logical, number, seq, report_digest)?;
+    attempt.treatments.push(Treatment {
+        report: report_digest.map(str::to_owned),
+        lead_attempt: lead_attempt.to_owned(),
+        disposition: match state {
+            "integrated" => "adopted",
+            "discarded" => "rejected",
+            _ => "followup_required",
+        }
+        .into(),
+        reason: note.into(),
+    });
+    Ok(json!({"taskId":logical,"attempt":number,"state":state,"independentlyVerified":false}))
+}
+
+fn require_retrieval(
+    store: &Store,
+    root: &str,
+    logical: &str,
+    number: u64,
+    seq: u64,
+    report_digest: Option<&str>,
+) -> Result<(), String> {
+    let mut stmt=store.conn.prepare("SELECT task_calls.result FROM task_calls JOIN receipts ON receipts.id=task_calls.root WHERE task_calls.root=?1").map_err(|_|"Cannot inspect retrieval evidence")?;
+    let results = stmt
+        .query_map([root], |r| r.get::<_, String>(0))
+        .map_err(|_| "Cannot inspect retrieval evidence")?;
+    let mut retrieved = false;
+    for result in results {
+        let value: Value =
+            serde_json::from_str(&result.map_err(|_| "Cannot read retrieval evidence")?)
+                .map_err(|_| "Corrupt retrieval receipt")?;
+        if value["taskId"] == logical
+            && value["attempt"] == number
+            && value["resultSeq"] == seq
+            && match report_digest {
+                Some(digest) => value["result"]["digest"] == digest,
+                None => value.get("result").is_some_and(Value::is_null),
+            }
+        {
+            retrieved = true;
+        }
+    }
+    if retrieved {
+        Ok(())
+    } else {
+        Err("Retrieve this exact terminal result before integration".into())
+    }
+}
+
 fn concurrency(a:&TaskAttempt)->Value {
     let state=a.structured.as_deref().and_then(|v|serde_json::from_str::<Value>(v).ok()).unwrap_or(json!({}));
     let all=state["overlaps"].as_array().cloned().unwrap_or_default();let total=all.len();
