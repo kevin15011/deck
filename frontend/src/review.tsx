@@ -90,7 +90,7 @@ export async function submitReviewResponse(d:Decision,response:DecisionResponse,
 export function Review({d,onError,connected,storageScope='',conversation=false,onResize,dockOrigin,dockDisclosure,onDockSubmission}:{dockOrigin?:string;dockDisclosure?:(node:HTMLButtonElement|null)=>void;onDockSubmission?:(state:'sent'|'failed')=>void;conversation?:boolean;onResize?:()=>void;storageScope?:string;d:Decision;onError:(s:string)=>void;connected:boolean}){
  const disclosureId=useId();
  const [selection,setSelection]=useState<{binding:string;id:string}|null>(null);
- const [submission,setSubmission]=useState<{binding:string;acknowledged:boolean}>(),[view,setView]=useState<'proposed'|'observed'>('proposed'),[answers,setAnswers]=useState<Record<string,string>>({}),[choices,setChoices]=useState<Record<string,string[]>>({});
+ const [submission,setSubmission]=useState<{binding:string;acknowledged:boolean}>(),[view,setView]=useState<ReviewView>('proposed'),[answers,setAnswers]=useState<Record<string,string>>({}),[choices,setChoices]=useState<Record<string,string[]>>({});
  const responseFocus=useRef(false),focusedInside=useRef(false),section=useRef<HTMLElement>(null);
  const comparisonUnavailable=!!d.file&&(!!d.file.snapshot_error||d.state==='settled'&&d.file.after===null);
  const visible=!conversation||d.state==='pending'||d.state==='uncertain'||d.state==='invalidated'||comparisonUnavailable;
@@ -141,14 +141,69 @@ export function Review({d,onError,connected,storageScope='',conversation=false,o
  const response=d.resolution?.response.type;
  const outcome=provenance?.kind==='reused_grant'?'Session permission reused':provenance?.kind==='intrinsic'?'Coordination allowed':provenance?.kind==='admitted_yolo'?'Allowed by YOLO':response?({deny:'Denied',allow_once:'Allowed once',allow_session:'Allowed for this session',allow_always:'Persistent permission allowed',answers:'Answers sent'}[response]):d.state;
  const excerpt=available&&permission?actionExcerpt(display.details):d.file?.path;
+ const toggle=()=>setExpanded(value=>!value);
+ const changeScope=(id:string)=>setSelection({binding,id});
+ const controls={allowed,disabled,hasPolicy,hasSessionScope,policy,scope,roleGrant,persistentConsent,changeScope,respond};
 
- if(dockOrigin){
+ if(dockOrigin)return <DockedReview
+  d={d} origin={dockOrigin} disclosure={dockDisclosure} disclosureId={disclosureId}
+  section={section} expanded={expanded} toggle={toggle} excerpt={excerpt} controls={controls}
+ />;
+
+ return <section ref={section} hidden={!visible} inert={!visible} aria-hidden={!visible} onFocusCapture={()=>{focusedInside.current=true;}} onBlurCapture={event=>{if(event.relatedTarget&&event.relatedTarget!==document.body&&!event.currentTarget.contains(event.relatedTarget as Node))focusedInside.current=false;}} className={'review task'+(pending?' review--pending':' review--settled')} aria-label={!available?'Action unavailable':permission?'Permission request':d.file?'Review file change':'Answer questions'}>
+ <header>{pending?<><strong>{title}</strong><span className="review-state" role="status">{submissionState?(submissionState.acknowledged?'Response recorded':'Sending response…'):(display?.kind==='question'?'Needs an answer':'Needs approval')}</span></>:<button ref={summary} type="button" className="quiet review-summary" aria-expanded={show} onClick={()=>setExpanded(v=>!v)}><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.25"><path d={show?'m4 10 4-4 4 4':'m4 6 4 4 4-4'}/></svg><span><strong>{outcome}</strong>{excerpt&&<span className="review-excerpt">{excerpt}</span>}</span><span className="review-state">{d.state}</span></button>}</header>
+ <div ref={reviewBody} className="review-body" hidden={!show}>
+
+ {!available
+  ? <p role="status">Validated action presentation unavailable. Reconnect to inspect the current decision.</p>
+  : permission
+   ? <PermissionReview display={display} pending={pending} actions={actions} controls={controls}/>
+   : d.file
+    ? <FileReview file={d.file} state={d.state} comparisonUnavailable={comparisonUnavailable}
+       view={view} setView={setView} content={content} pending={pending} actions={actions} controls={controls}/>
+    : <QuestionReview questions={d.questions} answers={answers} setAnswers={setAnswers}
+       choices={choices} setChoices={setChoices} pending={pending} actions={actions} controls={controls}/>}
+ <ReviewReceipt d={d} showAction={permission} controls={controls}/></div></section>;
+}
+
+type ReviewControls={
+ allowed:(response:string)=>boolean;
+ disabled:boolean;
+ hasPolicy:boolean;
+ hasSessionScope:boolean;
+ policy:PermissionPolicy|null|undefined;
+ scope:ReturnType<typeof selectedScope>;
+ roleGrant:ReturnType<typeof sessionGrant>;
+ persistentConsent:string|undefined;
+ changeScope:(id:string)=>void;
+ respond:(response:DecisionResponse)=>Promise<void>;
+};
+
+type ReviewBodyProps={
+ pending:boolean;
+ actions:React.RefObject<HTMLDivElement|null>;
+ controls:ReviewControls;
+};
+
+function DockedReview({d,origin,disclosure,disclosureId,section,expanded,toggle,excerpt,controls}:{
+ d:Decision;
+ origin:string;
+ disclosure?:(node:HTMLButtonElement|null)=>void;
+ disclosureId:string;
+ section:React.RefObject<HTMLElement|null>;
+ expanded:boolean;
+ toggle:()=>void;
+ excerpt:string|undefined;
+ controls:ReviewControls;
+}){
+ const {allowed,disabled,hasPolicy,policy,scope,roleGrant,persistentConsent,changeScope,respond}=controls;
+ const display=d.presentation,available=display?.validated===true;
   const details=display?.details as {tool?:unknown;server?:unknown;operation?:unknown}|undefined;
   const tool=available?(typeof details?.tool==='string'?displayValue(details.tool):d.file?'File change':display.kind==='command'?'Command':display.kind==='permissions'?'Capabilities':display.kind==='files'?'File change':'Permission'):'Permission';
-  return <section ref={section} className="docked-permission" aria-label={dockOrigin+' '+tool+' permission'}>
-   <button ref={dockDisclosure} type="button" className="quiet dock-permission-summary" aria-expanded={expanded} aria-controls={disclosureId} onClick={()=>setExpanded(value=>!value)}>
+  return <section ref={section} className="docked-permission" aria-label={origin+' '+tool+' permission'}>
+   <button ref={disclosure} type="button" className="quiet dock-permission-summary" aria-expanded={expanded} aria-controls={disclosureId} onClick={toggle}>
     <svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.25"><path d={expanded?'m4 10 4-4 4 4':'m4 6 4 4 4-4'}/></svg>
-    <strong>{tool} · {dockOrigin}</strong>{excerpt&&excerpt!==tool&&<span>{excerpt}</span>}
+    <strong>{tool} · {origin}</strong>{excerpt&&excerpt!==tool&&<span>{excerpt}</span>}
    </button>
    <div className="dock-permission-details" id={disclosureId} hidden={!expanded}>
     {!available?<p role="status">Validated action details are unavailable. Reconnect to inspect this request.</p>
@@ -159,7 +214,7 @@ export function Review({d,onError,connected,storageScope='',conversation=false,o
     {persistentConsent&&<p className="review-scope">{persistentConsent}</p>}
    </div>
    <div className="dock-permission-controls">
-    {policy&&scope&&<ScopeSelect compact policy={policy} scope={scope} disabled={disabled} onChange={id=>setSelection({binding,id})}/>}
+    {policy&&scope&&<ScopeSelect compact policy={policy} scope={scope} disabled={disabled} onChange={changeScope}/>}
     {/* Hierarchy: one filled primary allow, an outlined secondary, quiet text actions. */}
     {allowed('deny')&&<button type="button" className="dock-action-tertiary dock-action-deny" disabled={disabled} onClick={()=>void respond({type:'deny'})}>Deny</button>}
     {allowed('allow_always')&&<button type="button" className="dock-action-tertiary" disabled={disabled} aria-label="Always allow this permission" onClick={()=>{if(persistentConsent&&confirm(persistentConsent+'\n\nAllow this persistent grant?'))void respond({type:'allow_always'});}}>Always</button>}
@@ -167,14 +222,99 @@ export function Review({d,onError,connected,storageScope='',conversation=false,o
     {allowed('allow_session')&&<button type="button" className="dock-action-primary" disabled={disabled} aria-label="Allow for this session" onClick={()=>void respond({type:'allow_session'})}>Allow session</button>}
    </div>
   </section>;
+}
+
+function PermissionReview({display,pending,actions,controls}:ReviewBodyProps&{display:NonNullable<Decision['presentation']>}){
+ const {allowed,disabled,hasPolicy,hasSessionScope,policy,scope,roleGrant,persistentConsent,changeScope,respond}=controls;
+ return <>
+  <ActionDetails details={display.details} bash={display.kind==='bash'}/>
+  {pending&&!roleGrant&&!hasPolicy&&<p className="review-scope">Review the action and choose a permission duration.</p>}
+  {roleGrant&&!hasPolicy&&<p className="review-scope">Allow new tasks for <strong>{roleGrant.role}</strong> in this session. Permission survives restarting the app; it ends if the team or session permissions change. Revoke it from session permissions. Other roles and tools need separate permission.</p>}
+  {pending&&allowed('allow_session')&&!hasSessionScope&&!hasPolicy&&<p className="review-scope">Session permission covers this exact action only.</p>}
+  {hasPolicy&&pending&&(policy&&scope?<PermissionScopeChoice policy={policy} scope={scope} disabled={disabled} onChange={changeScope}/>
+    :<p className="activity-meta" role="status">Session scope unavailable or unsupported. Reconnect to inspect the current offer; allow once or deny remain available.</p>)}
+  {hasSessionScope&&!roleGrant&&<p className="activity-meta" role="status">Session scope unavailable or unsupported. Session consent is withheld; inspect the recorded request or reconnect.</p>}
+  {persistentConsent&&(!pending||allowed('allow_always'))&&<p className="activity-meta">{persistentConsent}</p>}
+  <div ref={actions} hidden={!pending} className="review-actions">
+   {allowed('deny')&&<button type="button" disabled={disabled||!(allowed('deny')||allowed('dismiss'))} onClick={()=>void respond({type:'deny'})}>Deny</button>}
+   {allowed('allow_once')&&<button type="button" disabled={disabled||!allowed('allow_once')} onClick={()=>void respond({type:'allow_once'})}>Allow once</button>}
+   {allowed('allow_session')&&<button type="button" disabled={disabled} onClick={()=>void respond({type:'allow_session'})}>{roleGrant&&!hasPolicy?'Allow this role for this session':'Allow for this session'}</button>}
+   {allowed('allow_always')&&<button type="button" disabled={disabled} onClick={()=>{if(persistentConsent&&confirm(persistentConsent+'\n\nAllow this persistent grant?'))void respond({type:'allow_always'});}}>Always allow this permission</button>}
+  </div>
+ </>;
+}
+
+type ReviewView='proposed'|'observed';
+function FileReview({file,state,comparisonUnavailable,view,setView,content,pending,actions,controls}:ReviewBodyProps&{
+ file:NonNullable<Decision['file']>;
+ state:Decision['state'];
+ comparisonUnavailable:boolean;
+ view:ReviewView;
+ setView:(view:ReviewView)=>void;
+ content:React.RefObject<HTMLDivElement|null>;
+}){
+ const {allowed,disabled,respond}=controls;
+ return <>
+  <p className="review-path">{file.path}</p>
+  {comparisonUnavailable&&<p className="activity-meta" role="status">Comparison unavailable. {file.snapshot_error||'No file result was retained. Inspect the target before requesting a fresh proposal.'}</p>}
+  <div className="review-views" role="group" aria-label="File change view">
+   <button type="button" className="quiet" aria-pressed={view==='proposed'} onClick={()=>setView('proposed')}>Proposed change</button>
+   <button type="button" className="quiet" aria-pressed={view==='observed'} onClick={()=>setView('observed')}>Observed change</button>
+  </div>
+  <div ref={content} className="review-diff" tabIndex={0} aria-label={view==='proposed'?'Proposed diff':'Observed diff'}><pre>{view==='proposed'?file.diff:file.after===null?(file.snapshot_error||state==='settled'?'Comparison unavailable. '+(file.snapshot_error||'No snapshot was retained.')+' Inspect the target and its accessibility manually before requesting a fresh proposal. No change is reapplied or rolled back.':'No file result observed yet. Approval alone does not prove a change.'):observedDiff(file.before,file.after)}</pre></div>
+  {file.native_status&&<p className="activity-meta">Native result: {file.native_status}. Observed content may include concurrent changes.</p>}
+  <div ref={actions} hidden={!pending} className="review-actions">
+   <button type="button" disabled={disabled||!(allowed('deny')||allowed('dismiss'))} onClick={()=>void respond({type:'deny'})}>Deny</button>
+   <button type="button" disabled={disabled||!allowed('allow_once')} onClick={()=>void respond({type:'allow_once'})}>Allow once</button>
+  </div>
+ </>;
+}
+
+function QuestionReview({questions,answers,setAnswers,choices,setChoices,pending,actions,controls}:ReviewBodyProps&{
+ questions:Decision['questions'];
+ answers:Record<string,string>;
+ setAnswers:React.Dispatch<React.SetStateAction<Record<string,string>>>;
+ choices:Record<string,string[]>;
+ setChoices:React.Dispatch<React.SetStateAction<Record<string,string[]>>>;
+}){
+ const {allowed,disabled,respond}=controls;
+ function submit(event:React.FormEvent<HTMLFormElement>){
+  event.preventDefault();
+  const response=Object.fromEntries(questions.map(question=>{
+   const answer=answers[question.id];
+   const values=question.multiple
+    ? [...(choices[question.id]??[]),...(answer?.trim()?[answer]:[])]
+    : [answer||''];
+   return [question.id,values];
+  }));
+  void respond({type:'answers',answers:response});
  }
+ return <form onSubmit={submit}>
+  {questions.map(q=><fieldset key={q.id} className="review-question">
+   <legend>{q.question}</legend>
+   {q.multiple&&q.options.map(o=><label key={o.label}><input type="checkbox" checked={(choices[q.id]??[]).includes(o.label)} disabled={disabled} onChange={e=>setChoices(v=>({...v,[q.id]:e.target.checked?[...(v[q.id]??[]),o.label]:(v[q.id]??[]).filter(s=>s!==o.label)}))}/>{o.label} — {o.description}</label>)}
+   {!q.multiple&&q.options.length>0&&<select aria-label={q.header+' options'} value={q.options.some(o=>o.label===answers[q.id])?answers[q.id]:''} onChange={e=>setAnswers(v=>({...v,[q.id]:e.target.value}))} disabled={disabled}><option value="">Choose an answer or enter your own</option>{q.options.map(o=><option key={o.label} value={o.label}>{o.label} — {o.description}</option>)}</select>}
+   <input maxLength={4096} value={answers[q.id]||''} onChange={e=>setAnswers(v=>({...v,[q.id]:e.target.value}))} disabled={disabled} aria-label={q.header+' answer'}/>
+  </fieldset>)}
+  <div ref={actions} hidden={!pending} className="review-actions">
+   <button type="button" disabled={disabled||!(allowed('deny')||allowed('dismiss'))} onClick={()=>void respond({type:'deny'})}>Dismiss</button>
+   <button disabled={disabled||!allowed('answers')||questions.some(q=>!answers[q.id]?.trim()&&!(q.multiple&&choices[q.id]?.length))}>Send answers</button>
+  </div>
+  <p className="activity-meta">Answers provide information and grant no file permission.</p>
+ </form>;
+}
 
- return <section ref={section} hidden={!visible} inert={!visible} aria-hidden={!visible} onFocusCapture={()=>{focusedInside.current=true;}} onBlurCapture={event=>{if(event.relatedTarget&&event.relatedTarget!==document.body&&!event.currentTarget.contains(event.relatedTarget as Node))focusedInside.current=false;}} className={'review task'+(pending?' review--pending':' review--settled')} aria-label={!available?'Action unavailable':permission?'Permission request':d.file?'Review file change':'Answer questions'}>
- <header>{pending?<><strong>{title}</strong><span className="review-state" role="status">{submissionState?(submissionState.acknowledged?'Response recorded':'Sending response…'):(display?.kind==='question'?'Needs an answer':'Needs approval')}</span></>:<button ref={summary} type="button" className="quiet review-summary" aria-expanded={show} onClick={()=>setExpanded(v=>!v)}><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.25"><path d={show?'m4 10 4-4 4 4':'m4 6 4 4 4-4'}/></svg><span><strong>{outcome}</strong>{excerpt&&<span className="review-excerpt">{excerpt}</span>}</span><span className="review-state">{d.state}</span></button>}</header>
- <div ref={reviewBody} className="review-body" hidden={!show}>
-
- {!available?<p role="status">Validated action presentation unavailable. Reconnect to inspect the current decision.</p>:permission?<><ActionDetails details={display.details} bash={display.kind==='bash'}/>{pending&&!roleGrant&&!hasPolicy&&<p className="review-scope">Review the action and choose a permission duration.</p>}{roleGrant&&!hasPolicy&&<p className="review-scope">Allow new tasks for <strong>{roleGrant.role}</strong> in this session. Permission survives restarting the app; it ends if the team or session permissions change. Revoke it from session permissions. Other roles and tools need separate permission.</p>}{pending&&allowed('allow_session')&&!hasSessionScope&&!hasPolicy&&<p className="review-scope">Session permission covers this exact action only.</p>}{hasPolicy&&pending&&(policy&&scope?<PermissionScopeChoice policy={policy} scope={scope} disabled={disabled} onChange={id=>setSelection({binding,id})}/>:<p className="activity-meta" role="status">Session scope unavailable or unsupported. Reconnect to inspect the current offer; allow once or deny remain available.</p>)}{hasSessionScope&&!roleGrant&&<p className="activity-meta" role="status">Session scope unavailable or unsupported. Session consent is withheld; inspect the recorded request or reconnect.</p>}{grant&&(!pending||allowed('allow_always'))&&<p className="activity-meta">{persistentConsent}</p>}<div ref={actions} hidden={!pending} className="review-actions">{allowed('deny')&&<button type="button" disabled={disabled||!(allowed('deny')||allowed('dismiss'))} onClick={()=>void respond({type:'deny'})}>Deny</button>}{allowed('allow_once')&&<button type="button" disabled={disabled||!allowed('allow_once')} onClick={()=>void respond({type:'allow_once'})}>Allow once</button>}{allowed('allow_session')&&<button type="button" disabled={disabled} onClick={()=>void respond({type:'allow_session'})}>{roleGrant&&!hasPolicy?'Allow this role for this session':'Allow for this session'}</button>}{allowed('allow_always')&&<button type="button" disabled={disabled} onClick={()=>{if(persistentConsent&&confirm(persistentConsent+'\n\nAllow this persistent grant?'))void respond({type:'allow_always'});}}>Always allow this permission</button>}</div></>:d.file?<><p className="review-path">{d.file.path}</p>{comparisonUnavailable&&<p className="activity-meta" role="status">Comparison unavailable. {d.file.snapshot_error||'No file result was retained. Inspect the target before requesting a fresh proposal.'}</p>}<div className="review-views" role="group" aria-label="File change view"><button type="button" className="quiet" aria-pressed={view==='proposed'} onClick={()=>setView('proposed')}>Proposed change</button><button type="button" className="quiet" aria-pressed={view==='observed'} onClick={()=>setView('observed')}>Observed change</button></div><div ref={content} className="review-diff" tabIndex={0} aria-label={view==='proposed'?'Proposed diff':'Observed diff'}><pre>{view==='proposed'?d.file.diff:d.file.after===null?(d.file.snapshot_error||d.state==='settled'?'Comparison unavailable. '+(d.file.snapshot_error||'No snapshot was retained.')+' Inspect the target and its accessibility manually before requesting a fresh proposal. No change is reapplied or rolled back.':'No file result observed yet. Approval alone does not prove a change.'):observedDiff(d.file.before,d.file.after)}</pre></div>{d.file.native_status&&<p className="activity-meta">Native result: {d.file.native_status}. Observed content may include concurrent changes.</p>}
- <div ref={actions} hidden={!pending} className="review-actions"><button type="button" disabled={disabled||!(allowed('deny')||allowed('dismiss'))} onClick={()=>void respond({type:'deny'})}>Deny</button><button type="button" disabled={disabled||!allowed('allow_once')} onClick={()=>void respond({type:'allow_once'})}>Allow once</button></div></>
- :<form onSubmit={e=>{e.preventDefault();void respond({type:'answers',answers:Object.fromEntries(d.questions.map(q=>[q.id,q.multiple?[...(choices[q.id]??[]),...(answers[q.id]?.trim()?[answers[q.id]]:[])]:[answers[q.id]||'']]))});}}>{d.questions.map(q=><fieldset key={q.id} className="review-question"><legend>{q.question}</legend>{q.multiple&&q.options.map(o=><label key={o.label}><input type="checkbox" checked={(choices[q.id]??[]).includes(o.label)} disabled={disabled} onChange={e=>setChoices(v=>({...v,[q.id]:e.target.checked?[...(v[q.id]??[]),o.label]:(v[q.id]??[]).filter(s=>s!==o.label)}))}/>{o.label} — {o.description}</label>)}{!q.multiple&&q.options.length>0&&<select aria-label={q.header+' options'} value={q.options.some(o=>o.label===answers[q.id])?answers[q.id]:''} onChange={e=>setAnswers(v=>({...v,[q.id]:e.target.value}))} disabled={disabled}><option value="">Choose an answer or enter your own</option>{q.options.map(o=><option key={o.label} value={o.label}>{o.label} — {o.description}</option>)}</select>}<input maxLength={4096} value={answers[q.id]||''} onChange={e=>setAnswers(v=>({...v,[q.id]:e.target.value}))} disabled={disabled} aria-label={q.header+' answer'}/></fieldset>)}<div ref={actions} hidden={!pending} className="review-actions"><button type="button" disabled={disabled||!(allowed('deny')||allowed('dismiss'))} onClick={()=>void respond({type:'deny'})}>Dismiss</button><button disabled={disabled||!allowed('answers')||d.questions.some(q=>!answers[q.id]?.trim()&&!(q.multiple&&choices[q.id]?.length))}>Send answers</button></div><p className="activity-meta">Answers provide information and grant no file permission.</p></form>}
- <ReceiptDetails>{hasPolicy&&<pre aria-label="Recorded permission scopes">{redactText(JSON.stringify(policy??{unavailable:true},null,2),65536)}</pre>}{provenance&&<p className="activity-meta">{provenance.kind==='reused_grant'?`Reused session permission from decision ${provenance.source_decision}. No new user consent.`:provenance.kind==='intrinsic'?'Allowed by authenticated coordination policy; no user consent requested.':provenance.kind==='admitted_yolo'?'Allowed once by the admitted YOLO policy.':'User response recorded.'}</p>}{roleGrant&&<pre aria-label="Recorded session permission scope">{redactText(JSON.stringify(roleGrant,null,2),65536)}</pre>}{permission&&available&&<pre>{nativeActionDetails(display.details)}</pre>}<p className="activity-meta">Decision {d.id}<br/>Attempt {d.attempt}<br/>Revision {d.revision}<br/>State {d.state}<br/>Request {d.request}<br/>Dispatch {d.dispatch_ms??'not observed'}<br/>Delivered {d.delivered_ms??'not observed'}<br/>Grant consumed {String(d.grant_consumed)}</p>{d.resolution&&<pre aria-label="Recorded response">{redactText(JSON.stringify(d.resolution,null,2),65536)}</pre>}<p className="activity-meta" role="status">{d.detail}</p></ReceiptDetails></div></section>;
+function ReviewReceipt({d,showAction,controls}:{d:Decision;showAction:boolean;controls:ReviewControls}){
+ const {hasPolicy,policy,roleGrant}=controls;
+ const display=d.presentation;
+ const provenance=display?.resolution_provenance??policy?.provenance;
+ return <ReceiptDetails>
+  {hasPolicy&&<pre aria-label="Recorded permission scopes">{redactText(JSON.stringify(policy??{unavailable:true},null,2),65536)}</pre>}
+  {provenance&&<p className="activity-meta">{provenance.kind==='reused_grant'?`Reused session permission from decision ${provenance.source_decision}. No new user consent.`:provenance.kind==='intrinsic'?'Allowed by authenticated coordination policy; no user consent requested.':provenance.kind==='admitted_yolo'?'Allowed once by the admitted YOLO policy.':'User response recorded.'}</p>}
+  {roleGrant&&<pre aria-label="Recorded session permission scope">{redactText(JSON.stringify(roleGrant,null,2),65536)}</pre>}
+  {showAction&&display?.validated===true&&<pre>{nativeActionDetails(display.details)}</pre>}
+  <p className="activity-meta">Decision {d.id}<br/>Attempt {d.attempt}<br/>Revision {d.revision}<br/>State {d.state}<br/>Request {d.request}<br/>Dispatch {d.dispatch_ms??'not observed'}<br/>Delivered {d.delivered_ms??'not observed'}<br/>Grant consumed {String(d.grant_consumed)}</p>
+  {d.resolution&&<pre aria-label="Recorded response">{redactText(JSON.stringify(d.resolution,null,2),65536)}</pre>}
+  <p className="activity-meta" role="status">{d.detail}</p>
+ </ReceiptDetails>;
 }

@@ -1643,5 +1643,5 @@ pub(crate) fn confirm_context(
 }
 
 #[cfg(test)]
-#[path = "claude_tests.rs"]
+#[path = "claude_test.rs"]
 mod tests;
