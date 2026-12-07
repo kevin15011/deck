@@ -1588,8 +1588,7 @@ async fn session_replies(
             crate::web_identity::admit().map_err(String::from)?;
             if values.len() > 120
                 || values.iter().any(|(k, v)| {
-                    !(k == "messageSeq"
-                        && v.parse::<u64>().is_ok_and(|n| n > 0 && n <= MAX_SAFE)
+                    !(k == "messageSeq" && v.parse::<u64>().is_ok_and(|n| n > 0 && n <= MAX_SAFE)
                         || k == "commandId" && safe(v))
                 })
             {
@@ -1609,86 +1608,8 @@ async fn session_replies(
         };
         let worker_app = app.clone();
         let worker_session = session.clone();
-        let outcome = tokio::task::spawn_blocking(move || -> Result<Value> {
-            let mut requested = vec![];
-            {
-                let mut trace = crate::latency::Trace::new("web_push_replies");
-                let history = trace.lock(&worker_app.history, crate::latency::Lock::History);
-                let store = trace.lock(&worker_app.store, crate::latency::Lock::Store);
-                let offset = history.notification_boundary(&worker_session)?;
-                let mut q = store
-                    .conn
-                    .prepare_cached(
-                        "SELECT seq,body FROM session_events e \
-                         WHERE session=?1 \
-                           AND kind>='notification:message:' AND kind<'notification:message;' \
-                           AND json_extract(body,'$.receiptId')=?2 \
-                           AND json_extract(body,'$.final')=1 \
-                           AND seq>COALESCE((SELECT MAX(seq) FROM session_events \
-                             WHERE session=?1 \
-                               AND kind>='notification:message:' AND kind<'notification:message;' \
-                               AND json_extract(body,'$.receiptId')=?2 \
-                               AND json_extract(body,'$.final')=0),0) \
-                         ORDER BY seq LIMIT 1",
-                    )
-                    .map_err(failure)?;
-                for (k, v) in &owned_values {
-                    if k == "messageSeq" {
-                        requested.push((v.parse::<u64>().unwrap(), None, None));
-                    } else {
-                        let event: Option<(u64, String)> = q
-                            .query_row(params![worker_session, v.as_str()], |r| {
-                                Ok((r.get(0)?, r.get(1)?))
-                            })
-                            .optional()
-                            .map_err(failure)?;
-                        if let Some((seq, body)) = event {
-                            let body: Value = serde_json::from_str(&body).map_err(failure)?;
-                            requested.push((
-                                seq + offset,
-                                Some(v.clone()),
-                                body["displayStart"].as_u64(),
-                            ));
-                        }
-                    }
-                }
-                trace.release();
-            }
-            let mut runtime = worker_app.web_push.lock().unwrap();
-            runtime.ensure(&worker_app)?;
-            let s = runtime.storage.as_ref().unwrap();
-            s.enroll(&device, crate::now())?;
-            let mut replies = vec![];
-            let mut q = s
-                .replies
-                .prepare_cached(
-                    "SELECT r.replyId FROM reply_messages m \
-                     JOIN replies r ON r.id=m.reply \
-                     JOIN pending p ON p.reply=r.id AND p.deviceId=?1 \
-                     WHERE m.sessionId=?2 AND m.seq=?3 \
-                       AND NOT EXISTS(SELECT 1 FROM retired_sessions t WHERE t.sessionId=r.sessionId)",
-                )
-                .map_err(failure)?;
-            for (seq, command, display_start) in requested {
-                let ids = q
-                    .query_map(params![device, worker_session, seq], |r| {
-                        r.get::<_, String>(0)
-                    })
-                    .map_err(failure)?
-                    .collect::<std::result::Result<Vec<_>, _>>()
-                    .map_err(failure)?;
-                for id in ids {
-                    if let Some(mut reply) = s.reply(&worker_session, &id)? {
-                        reply["displayMessageSeq"] = json!(seq);
-                        if let Some(command) = &command {
-                            reply["commandId"] = json!(command);
-                            reply["displayStart"] = json!(display_start);
-                        }
-                        replies.push(reply);
-                    }
-                }
-            }
-            Ok(json!({"ok":true,"replies":replies,"syncing":false}))
+        let outcome = tokio::task::spawn_blocking(move || {
+            replies_for_messages(&worker_app, &worker_session, &device, owned_values)
         })
         .await
         .map_err(|_| "notification-storage-unavailable".to_string())
@@ -1710,6 +1631,110 @@ async fn session_replies(
         .and_then(|(_, v)| v.parse().ok())
         .unwrap_or(0);
     reply_list(&app, &headers, peer.map(|p| p.0.0), Some(&session), cursor)
+}
+struct ReplyMessage {
+    seq: u64,
+    command: Option<String>,
+    display_start: Option<u64>,
+}
+
+fn resolve_reply_messages(
+    app: &App,
+    session: &str,
+    values: &[(String, String)],
+) -> Result<Vec<ReplyMessage>> {
+    let mut requested = vec![];
+    let mut trace = crate::latency::Trace::new("web_push_replies");
+    let history = trace.lock(&app.history, crate::latency::Lock::History);
+    let store = trace.lock(&app.store, crate::latency::Lock::Store);
+    let offset = history.notification_boundary(session)?;
+    let mut q = store
+        .conn
+        .prepare_cached(
+            "SELECT seq,body FROM session_events e \
+             WHERE session=?1 \
+               AND kind>='notification:message:' AND kind<'notification:message;' \
+               AND json_extract(body,'$.receiptId')=?2 \
+               AND json_extract(body,'$.final')=1 \
+               AND seq>COALESCE((SELECT MAX(seq) FROM session_events \
+                 WHERE session=?1 \
+                   AND kind>='notification:message:' AND kind<'notification:message;' \
+                   AND json_extract(body,'$.receiptId')=?2 \
+                   AND json_extract(body,'$.final')=0),0) \
+             ORDER BY seq LIMIT 1",
+        )
+        .map_err(failure)?;
+    for (k, v) in values {
+        if k == "messageSeq" {
+            requested.push(ReplyMessage {
+                seq: v.parse::<u64>().unwrap(),
+                command: None,
+                display_start: None,
+            });
+        } else {
+            let event: Option<(u64, String)> = q
+                .query_row(params![session, v.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()
+                .map_err(failure)?;
+            if let Some((seq, body)) = event {
+                let body: Value = serde_json::from_str(&body).map_err(failure)?;
+                requested.push(ReplyMessage {
+                    seq: seq + offset,
+                    command: Some(v.clone()),
+                    display_start: body["displayStart"].as_u64(),
+                });
+            }
+        }
+    }
+    trace.release();
+    Ok(requested)
+}
+
+fn replies_for_messages(
+    app: &App,
+    session: &str,
+    device: &str,
+    values: Vec<(String, String)>,
+) -> Result<Value> {
+    let requested = resolve_reply_messages(app, session, &values)?;
+    let mut runtime = app.web_push.lock().unwrap();
+    runtime.ensure(app)?;
+    let s = runtime.storage.as_ref().unwrap();
+    s.enroll(device, crate::now())?;
+    let mut replies = vec![];
+    let mut q = s
+        .replies
+        .prepare_cached(
+            "SELECT r.replyId FROM reply_messages m \
+             JOIN replies r ON r.id=m.reply \
+             JOIN pending p ON p.reply=r.id AND p.deviceId=?1 \
+             WHERE m.sessionId=?2 AND m.seq=?3 \
+               AND NOT EXISTS(SELECT 1 FROM retired_sessions t WHERE t.sessionId=r.sessionId)",
+        )
+        .map_err(failure)?;
+    for ReplyMessage {
+        seq,
+        command,
+        display_start,
+    } in requested
+    {
+        let ids = q
+            .query_map(params![device, session, seq], |r| r.get::<_, String>(0))
+            .map_err(failure)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(failure)?;
+        for id in ids {
+            if let Some(mut reply) = s.reply(session, &id)? {
+                reply["displayMessageSeq"] = json!(seq);
+                if let Some(command) = &command {
+                    reply["commandId"] = json!(command);
+                    reply["displayStart"] = json!(display_start);
+                }
+                replies.push(reply);
+            }
+        }
+    }
+    Ok(json!({"ok":true,"replies":replies,"syncing":false}))
 }
 fn reply_list(
     app: &App,
