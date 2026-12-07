@@ -665,13 +665,262 @@ impl Drop for ProbeScope<'_> {
     }
 }
 
+struct ObservedRoute {
+    candidate: Candidate,
+    config: ServeConfig,
+    public_port: u16,
+    systemd: bool,
+}
+
+enum RouteDiscoveryError {
+    Observation(Report),
+    Version(Report),
+}
+
+impl ObservedRoute {
+    async fn discover(
+        system: &dyn RemoteSystem,
+        desired: &Desired,
+    ) -> Result<Self, RouteDiscoveryError> {
+        let platform = system.discover().await;
+        let (client, node) = match select_client(system, &platform).await {
+            Ok(selected) => selected,
+            Err(report) => return Err(RouteDiscoveryError::Observation(report)),
+        };
+        let public_port = desired
+            .public_port
+            .or_else(|| desired.origin.as_deref().and_then(remote_port))
+            .unwrap_or(443);
+        let candidate = match evaluate_node(client, node, public_port, platform.systemd) {
+            Ok(candidate) => candidate,
+            Err(report) => return Err(RouteDiscoveryError::Observation(report)),
+        };
+        match system.client_version(&candidate.client).await {
+            Ok(version) if supported(&version) => {}
+            Ok(_) => {
+                return Err(RouteDiscoveryError::Version(fault(
+                    Fault::Unsupported,
+                    candidate.client.os,
+                    platform.systemd,
+                )));
+            }
+            Err(err) => {
+                return Err(RouteDiscoveryError::Version(fault(
+                    err,
+                    candidate.client.os,
+                    platform.systemd,
+                )));
+            }
+        }
+        let config = match system.serve_status(&candidate.client).await {
+            Ok(config) => config,
+            Err(err) => {
+                return Err(RouteDiscoveryError::Observation(fault(
+                    err,
+                    candidate.client.os,
+                    platform.systemd,
+                )));
+            }
+        };
+        Ok(Self {
+            candidate,
+            config,
+            public_port,
+            systemd: platform.systemd,
+        })
+    }
+
+    async fn confirm(
+        &self,
+        system: &dyn RemoteSystem,
+        target: &str,
+        owner: Owner,
+        owned: Option<&Owned>,
+        peer: IpAddr,
+    ) -> Report {
+        let candidate = &self.candidate;
+        let final_node = match system.status(&candidate.client).await {
+            Ok(node) => node,
+            Err(err) => return fault(err, candidate.client.os, self.systemd),
+        };
+        match evaluate_node(
+            candidate.client.clone(),
+            final_node,
+            self.public_port,
+            self.systemd,
+        ) {
+            Ok(observed) if observed == *candidate => {}
+            Ok(_) => {
+                return Report::issue(
+                    "drifted",
+                    "identityChanged",
+                    "The Tailscale identity changed during verification. Re-check.",
+                )
+                .candidate(candidate);
+            }
+            Err(report) => return report,
+        }
+        // Verify the route remains the one just probed, even in manual mode.
+        let final_config = match system.serve_status(&candidate.client).await {
+            Ok(config) => config,
+            Err(err) => return fault(err, candidate.client.os, self.systemd),
+        };
+        if final_config.mapping(candidate, target) != Mapping::Exact(owner)
+            || owned.is_some_and(|owned| owned.lease.state() != LeaseState::Running)
+        {
+            return Report::issue(
+                "drifted",
+                "mappingChanged",
+                "The Serve mapping changed during the HTTPS check. Re-check.",
+            )
+            .candidate(candidate);
+        }
+        let mut ready = Report::phase("ready", "HTTPS was verified through Tailscale Serve.")
+            .candidate(candidate);
+        ready.status.verified = Some(candidate.proxy(peer, system.now()));
+        ready
+    }
+}
+
+#[derive(Default)]
+struct RouteProbe {
+    pending: Mutex<Option<PendingProbe>>,
+}
+
+impl RouteProbe {
+    async fn verify(
+        &self,
+        system: &dyn RemoteSystem,
+        host: SocketAddr,
+        remote: &RemoteAccess,
+        current: impl Fn(u64) -> bool,
+        revision: u64,
+        candidate: &Candidate,
+        owned: Option<&Owned>,
+    ) -> Result<IpAddr, Report> {
+        if !current(revision) {
+            return Err(Report::phase(
+                "disabled",
+                "Remote settings changed. Re-check.",
+            ));
+        }
+        let id = system.secret();
+        let proof = system.secret();
+        let _scope = ProbeScope(&self.pending);
+        *self.pending.lock().unwrap() = Some(PendingProbe {
+            revision,
+            id: id.clone(),
+            proof: proof.clone(),
+            deadline: system.monotonic() + PROBE_TTL,
+            proxy: candidate.proxy(Ipv4Addr::LOCALHOST.into(), 0),
+            hop: Hop::Local,
+            peer: None,
+            relay_seen: false,
+        });
+        let path = format!("{PROBE_PREFIX}{id}");
+        let loopback = format!("http://{}{path}", host);
+        let https = format!("{}{path}", candidate.origin);
+        let probe = async {
+            let os = candidate.client.os;
+            if system.probe(os, &loopback, &proof).await != ProbeResult::Proof {
+                let guide = if os == ClientOs::Windows {
+                    "Windows could not reach Deck's WSL loopback listener. Check WSL localhost forwarding."
+                } else {
+                    "The local client could not reach Deck's loopback listener."
+                };
+                return Err(Report::issue("unreachable", "loopbackHop", guide).candidate(candidate));
+            }
+            {
+                let mut pending = self.pending.lock().unwrap();
+                let Some(current) = pending.as_mut() else {
+                    return Err(probe_cancelled());
+                };
+                current.hop = Hop::Https;
+            }
+            let result = system.probe(os, &https, &proof).await;
+            let pending = self.pending.lock().unwrap();
+            let Some(pending) = pending.as_ref() else {
+                return Err(probe_cancelled());
+            };
+            if pending.relay_seen {
+                return Err(Report::issue("unreachable", "nonLoopbackRelay",
+                    "The HTTPS request reached Deck through a non-loopback relay. Configure WSL localhost forwarding so Serve reaches Deck from loopback.").candidate(candidate));
+            }
+            if result == ProbeResult::Proof
+                && let Some(peer) = pending.peer
+            {
+                return Ok(peer);
+            }
+            Err(Report::issue("unreachable", "httpsHop",
+                "Tailscale's HTTPS endpoint did not return Deck's verification proof. Check MagicDNS, certificates and the Serve route.").candidate(candidate))
+        };
+        let stopped = async {
+            if let Some(owned) = owned {
+                let mut lease = owned.lease.state.clone();
+                let _ = lease.wait_for(|state| *state != LeaseState::Running).await;
+            } else {
+                std::future::pending().await
+            }
+        };
+        let settings_changed = async {
+            let mut changes = remote.subscribe();
+            while current(revision) && changes.changed().await.is_ok() {}
+        };
+        tokio::select! {
+            result = probe => result,
+            _ = settings_changed => Err(probe_cancelled()),
+            _ = stopped => Err(Report::issue("drifted", "leaseEnded", "The foreground listener stopped during verification.").candidate(candidate)),
+        }
+    }
+
+    fn response(
+        &self,
+        system: &dyn RemoteSystem,
+        host: SocketAddr,
+        id: &str,
+        headers: &HeaderMap,
+        peer: Option<SocketAddr>,
+        current: impl FnOnce(u64) -> bool,
+    ) -> Option<String> {
+        let mut pending = self.pending.lock().unwrap();
+        let probe = pending.as_mut()?;
+        if !crate::web_identity::equal(id, &probe.id)
+            || system.monotonic() >= probe.deadline
+            || !current(probe.revision)
+        {
+            return None;
+        }
+        let peer = peer?.ip();
+        if probe.hop == Hop::Local {
+            // Windows localhost forwarding can reach the loopback listener
+            // through a non-loopback peer. The HTTPS leg independently checks it.
+            direct_local(
+                headers,
+                &Method::GET,
+                &host.to_string(),
+                Some(Ipv4Addr::LOCALHOST.into()),
+            )?;
+        } else {
+            let mut proxy = probe.proxy.clone();
+            proxy.peer = peer;
+            validate_proxy(&proxy, headers, Some(&Method::GET), Some(peer)).ok()?;
+            if !peer.is_loopback() {
+                probe.relay_seen = true;
+                return None;
+            }
+            probe.peer = Some(peer);
+        }
+        Some(probe.proof.clone())
+    }
+}
+
 pub struct Engine {
     system: Arc<dyn RemoteSystem>,
     remote: RemoteAccess,
     path: PathBuf,
     host: SocketAddr,
     state: tokio::sync::Mutex<State>,
-    pending: Mutex<Option<PendingProbe>>,
+    probe: RouteProbe,
     wake: Notify,
     checked: watch::Sender<()>,
     closing: AtomicBool,
@@ -695,7 +944,7 @@ impl Engine {
             path,
             host,
             state: tokio::sync::Mutex::new(State::default()),
-            pending: Mutex::new(None),
+            probe: RouteProbe::default(),
             wake: Notify::new(),
             checked: watch::channel(()).0,
             closing: AtomicBool::new(false),
@@ -817,7 +1066,7 @@ impl Engine {
     pub fn begin_shutdown(&self) {
         if !self.closing.swap(true, Ordering::AcqRel) {
             self.remote.suspend();
-            *self.pending.lock().unwrap() = None;
+            *self.probe.pending.lock().unwrap() = None;
             self.refresh();
             self.checked.send_replace(());
         }
@@ -942,51 +1191,32 @@ impl Engine {
         if self.closing.load(Ordering::Acquire) {
             return Report::phase("disabled", "Deck is stopping.");
         }
-        let platform = self.system.discover().await;
-        let (client, node) = match select_client(&*self.system, &platform).await {
-            Ok(selected) => selected,
-            Err(report) => return disabled_manual(state, desired, report),
-        };
-        let public_port = desired
-            .public_port
-            .or_else(|| desired.origin.as_deref().and_then(remote_port))
-            .unwrap_or(443);
-        let candidate = match evaluate_node(client, node, public_port, platform.systemd) {
-            Ok(candidate) => candidate,
-            Err(report) => return disabled_manual(state, desired, report),
-        };
-        match self.system.client_version(&candidate.client).await {
-            Ok(version) if supported(&version) => {}
-            Ok(_) => return fault(Fault::Unsupported, candidate.client.os, platform.systemd),
-            Err(err) => return fault(err, candidate.client.os, platform.systemd),
-        }
-        let config = match self.system.serve_status(&candidate.client).await {
-            Ok(config) => config,
-            Err(err) => {
-                return disabled_manual(
-                    state,
-                    desired,
-                    fault(err, candidate.client.os, platform.systemd),
-                );
+        let route = match ObservedRoute::discover(&*self.system, desired).await {
+            Ok(route) => route,
+            Err(RouteDiscoveryError::Observation(report)) => {
+                return disabled_manual(state, desired, report);
             }
+            Err(RouteDiscoveryError::Version(report)) => return report,
         };
+        let candidate = &route.candidate;
+        let config = &route.config;
         if !self.current(revision, enabled) {
             return Report::phase("disabled", "Remote settings changed. Re-check.");
         }
         let target = format!("http://{}", self.host);
-        let mapping = config.mapping(&candidate, &target);
+        let mapping = config.mapping(candidate, &target);
         if !enabled {
             return disabled_manual(
                 state,
                 desired,
-                available(&config, &candidate, &target, &mapping, desired.mode),
+                available(config, candidate, &target, &mapping, desired.mode),
             );
         }
         state.manual_disabled = desired.mode == Mode::Manual;
         if !candidate.matches_binding(desired) {
             let mut report = Report::issue("drifted", "identityChanged",
                 "Tailscale reported a different node or HTTPS origin. Confirm the observed origin on this computer to continue.")
-                .candidate(&candidate);
+                .candidate(candidate);
             report.info.reconfirm = true;
             return report;
         }
@@ -1005,100 +1235,89 @@ impl Engine {
                     "verifying",
                     "Checking the foreground listener and HTTPS route.",
                 )
-                .candidate(&candidate),
+                .candidate(candidate),
                 None,
             );
         }
 
-        let owner = if desired.mode == Mode::Managed {
-            if let Some(owned) = &state.owned {
-                let valid = owned.candidate == candidate
-                    && owned.lease.state() == LeaseState::Running
-                    && matches!(&mapping, Mapping::Exact(Owner::Foreground(key)) if owned.owner.as_ref() == Some(key));
-                if !valid {
-                    return match mapping {
-                        Mapping::Funnel(_) => {
-                            available(&config, &candidate, &target, &mapping, desired.mode)
-                        }
-                        Mapping::Unknown => unknown_mapping(&candidate),
-                        _ => Report::issue(
-                            "drifted",
-                            "leaseEnded",
-                            "Deck's foreground Serve listener changed. Re-check.",
-                        )
-                        .candidate(&candidate),
-                    };
-                }
-                owned.owner.clone().map(Owner::Foreground).unwrap()
-            } else {
-                if mapping != Mapping::Free {
-                    return available(&config, &candidate, &target, &mapping, desired.mode);
-                }
-                match self
-                    .acquire(state, revision, &candidate, &config, &target)
-                    .await
-                {
-                    Ok(owner) => owner,
-                    Err(report) => return report,
-                }
-            }
-        } else {
-            match mapping {
-                Mapping::Exact(owner) => owner,
-                _ => return available(&config, &candidate, &target, &mapping, desired.mode),
-            }
+        let owner = match self
+            .route_owner(state, revision, desired.mode, &route, &target, mapping)
+            .await
+        {
+            Ok(owner) => owner,
+            Err(report) => return report,
         };
 
         let peer = match self
-            .verify(revision, &candidate, state.owned.as_ref())
+            .probe
+            .verify(
+                &*self.system,
+                self.host,
+                &self.remote,
+                |revision| self.current(revision, true),
+                revision,
+                candidate,
+                state.owned.as_ref(),
+            )
             .await
         {
             Ok(peer) => peer,
             Err(report) => return report,
         };
-        let final_node = match self.system.status(&candidate.client).await {
-            Ok(node) => node,
-            Err(err) => return fault(err, candidate.client.os, platform.systemd),
-        };
-        match evaluate_node(
-            candidate.client.clone(),
-            final_node,
-            public_port,
-            platform.systemd,
-        ) {
-            Ok(observed) if observed == candidate => {}
-            Ok(_) => {
-                return Report::issue(
-                    "drifted",
-                    "identityChanged",
-                    "The Tailscale identity changed during verification. Re-check.",
-                )
-                .candidate(&candidate);
+        route
+            .confirm(&*self.system, &target, owner, state.owned.as_ref(), peer)
+            .await
+    }
+
+    async fn route_owner(
+        &self,
+        state: &mut State,
+        revision: u64,
+        mode: Mode,
+        route: &ObservedRoute,
+        target: &str,
+        mapping: Mapping,
+    ) -> Result<Owner, Report> {
+        let candidate = &route.candidate;
+        let config = &route.config;
+        let owner = if mode == Mode::Managed {
+            if let Some(owned) = &state.owned {
+                let valid = &owned.candidate == candidate
+                    && owned.lease.state() == LeaseState::Running
+                    && matches!(&mapping, Mapping::Exact(Owner::Foreground(key)) if owned.owner.as_ref() == Some(key));
+                if !valid {
+                    return Err(match mapping {
+                        Mapping::Funnel(_) => available(config, candidate, target, &mapping, mode),
+                        Mapping::Unknown => unknown_mapping(candidate),
+                        _ => Report::issue(
+                            "drifted",
+                            "leaseEnded",
+                            "Deck's foreground Serve listener changed. Re-check.",
+                        )
+                        .candidate(candidate),
+                    });
+                }
+                owned.owner.clone().map(Owner::Foreground).unwrap()
+            } else {
+                if mapping != Mapping::Free {
+                    return Err(available(config, candidate, target, &mapping, mode));
+                }
+                match self
+                    .acquire(state, revision, candidate, config, target)
+                    .await
+                {
+                    Ok(owner) => owner,
+                    Err(report) => return Err(report),
+                }
             }
-            Err(report) => return report,
-        }
-        // Verify the route remains the one just probed, even in manual mode.
-        let final_config = match self.system.serve_status(&candidate.client).await {
-            Ok(config) => config,
-            Err(err) => return fault(err, candidate.client.os, platform.systemd),
+        } else {
+            match mapping {
+                Mapping::Exact(owner) => owner,
+                _ => return Err(available(config, candidate, target, &mapping, mode)),
+            }
         };
-        if final_config.mapping(&candidate, &target) != Mapping::Exact(owner)
-            || state
-                .owned
-                .as_ref()
-                .is_some_and(|owned| owned.lease.state() != LeaseState::Running)
-        {
-            return Report::issue(
-                "drifted",
-                "mappingChanged",
-                "The Serve mapping changed during the HTTPS check. Re-check.",
-            )
-            .candidate(&candidate);
-        }
-        let mut ready = Report::phase("ready", "HTTPS was verified through Tailscale Serve.")
-            .candidate(&candidate);
-        ready.status.verified = Some(candidate.proxy(peer, self.system.now()));
-        ready
+
+        Ok(owner)
     }
 
     async fn acquire(
@@ -1198,87 +1417,6 @@ impl Engine {
         .candidate(candidate))
     }
 
-    async fn verify(
-        &self,
-        revision: u64,
-        candidate: &Candidate,
-        owned: Option<&Owned>,
-    ) -> Result<IpAddr, Report> {
-        if !self.current(revision, true) {
-            return Err(Report::phase(
-                "disabled",
-                "Remote settings changed. Re-check.",
-            ));
-        }
-        let id = self.system.secret();
-        let proof = self.system.secret();
-        let _scope = ProbeScope(&self.pending);
-        *self.pending.lock().unwrap() = Some(PendingProbe {
-            revision,
-            id: id.clone(),
-            proof: proof.clone(),
-            deadline: self.system.monotonic() + PROBE_TTL,
-            proxy: candidate.proxy(Ipv4Addr::LOCALHOST.into(), 0),
-            hop: Hop::Local,
-            peer: None,
-            relay_seen: false,
-        });
-        let path = format!("{PROBE_PREFIX}{id}");
-        let loopback = format!("http://{}{path}", self.host);
-        let https = format!("{}{path}", candidate.origin);
-        let probe = async {
-            let os = candidate.client.os;
-            if self.system.probe(os, &loopback, &proof).await != ProbeResult::Proof {
-                let guide = if os == ClientOs::Windows {
-                    "Windows could not reach Deck's WSL loopback listener. Check WSL localhost forwarding."
-                } else {
-                    "The local client could not reach Deck's loopback listener."
-                };
-                return Err(Report::issue("unreachable", "loopbackHop", guide).candidate(candidate));
-            }
-            {
-                let mut pending = self.pending.lock().unwrap();
-                let Some(current) = pending.as_mut() else {
-                    return Err(probe_cancelled());
-                };
-                current.hop = Hop::Https;
-            }
-            let result = self.system.probe(os, &https, &proof).await;
-            let pending = self.pending.lock().unwrap();
-            let Some(pending) = pending.as_ref() else {
-                return Err(probe_cancelled());
-            };
-            if pending.relay_seen {
-                return Err(Report::issue("unreachable", "nonLoopbackRelay",
-                    "The HTTPS request reached Deck through a non-loopback relay. Configure WSL localhost forwarding so Serve reaches Deck from loopback.").candidate(candidate));
-            }
-            if result == ProbeResult::Proof
-                && let Some(peer) = pending.peer
-            {
-                return Ok(peer);
-            }
-            Err(Report::issue("unreachable", "httpsHop",
-                "Tailscale's HTTPS endpoint did not return Deck's verification proof. Check MagicDNS, certificates and the Serve route.").candidate(candidate))
-        };
-        let stopped = async {
-            if let Some(owned) = owned {
-                let mut lease = owned.lease.state.clone();
-                let _ = lease.wait_for(|state| *state != LeaseState::Running).await;
-            } else {
-                std::future::pending().await
-            }
-        };
-        let settings_changed = async {
-            let mut changes = self.remote.subscribe();
-            while self.current(revision, true) && changes.changed().await.is_ok() {}
-        };
-        tokio::select! {
-            result = probe => result,
-            _ = settings_changed => Err(probe_cancelled()),
-            _ = stopped => Err(Report::issue("drifted", "leaseEnded", "The foreground listener stopped during verification.").candidate(candidate)),
-        }
-    }
-
     pub(crate) fn probe_response(
         &self,
         id: &str,
@@ -1288,37 +1426,13 @@ impl Engine {
         if self.closing.load(Ordering::Acquire) {
             return None;
         }
-        let mut pending = self.pending.lock().unwrap();
-        let probe = pending.as_mut()?;
-        if !crate::web_identity::equal(id, &probe.id)
-            || self.system.monotonic() >= probe.deadline
-            || !self.current(probe.revision, true)
-        {
-            return None;
-        }
-        let peer = peer?.ip();
-        if probe.hop == Hop::Local {
-            // Windows localhost forwarding can reach the loopback listener
-            // through a non-loopback peer. The HTTPS leg independently checks it.
-            direct_local(
-                headers,
-                &Method::GET,
-                &self.host.to_string(),
-                Some(Ipv4Addr::LOCALHOST.into()),
-            )?;
-        } else {
-            let mut proxy = probe.proxy.clone();
-            proxy.peer = peer;
-            validate_proxy(&proxy, headers, Some(&Method::GET), Some(peer)).ok()?;
-            if !peer.is_loopback() {
-                probe.relay_seen = true;
-                return None;
-            }
-            probe.peer = Some(peer);
-        }
-        Some(probe.proof.clone())
+        self.probe
+            .response(&*self.system, self.host, id, headers, peer, |revision| {
+                self.current(revision, true)
+            })
     }
 }
+
 
 fn check_alternate(report: &mut Report, config: &ServeConfig, candidate: &Candidate, target: &str) {
     let mut alternate = candidate.clone();
@@ -2292,7 +2406,7 @@ mod tests {
             StatusCode::NOT_FOUND
         );
         let proof = "P".repeat(43);
-        *fixture.engine.pending.lock().unwrap() = Some(PendingProbe {
+        *fixture.engine.probe.pending.lock().unwrap() = Some(PendingProbe {
             revision,
             id: id.clone(),
             proof: proof.clone(),
@@ -2327,6 +2441,7 @@ mod tests {
         assert_eq!(
             fixture
                 .engine
+                .probe
                 .pending
                 .lock()
                 .unwrap()
