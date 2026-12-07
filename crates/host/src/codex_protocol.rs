@@ -3,10 +3,46 @@
 use crate::native_approval::validate_native;
 use deck2_shared::{Decision, DecisionResponse, DecisionState, NativeApproval, Phase, Receipt};
 use serde_json::{Value, json};
+use std::io::{self, Write};
 use std::path::Path;
 
 const MAX_RETAINED_PARAMETERS: usize = 64 * 1024;
 const MAX_FILE_APPROVAL_PARAMETERS: usize = 8 * 1024 * 1024;
+
+fn serialize_parameters(value: &Value, limit: usize) -> Result<String, String> {
+    struct BoundedWriter {
+        bytes: Vec<u8>,
+        limit: usize,
+    }
+
+    impl Write for BoundedWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if bytes.len() > self.limit - self.bytes.len() {
+                return Err(io::Error::other("Oversized native action"));
+            }
+            let needed = self.bytes.len() + bytes.len();
+            if needed > self.bytes.capacity() {
+                let capacity = needed.max((self.bytes.capacity() * 2).min(self.limit));
+                self.bytes
+                    .try_reserve_exact(capacity - self.bytes.len())
+                    .map_err(io::Error::other)?;
+            }
+            self.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut writer = BoundedWriter {
+        bytes: Vec::new(),
+        limit,
+    };
+    serde_json::to_writer(&mut writer, value).map_err(|err| err.to_string())?;
+    String::from_utf8(writer.bytes).map_err(|_| "Malformed native action encoding".into())
+}
 
 pub(crate) fn record_decision(
     app: &crate::server::App,
@@ -145,7 +181,6 @@ pub fn native_decision(
     {
         return Err("Stale native approval".into());
     }
-    let item = p["itemId"].as_str().unwrap_or("").to_string();
     let mcp = method == "mcpServer/elicitation/request";
     if mcp
         && (!p["serverName"].is_string()
@@ -161,17 +196,19 @@ pub fn native_decision(
     {
         return Err("General elicitation is not a tool approval".into());
     }
-    let parameters = p.to_string();
+    let limit = if method == "item/fileChange/requestApproval" {
+        MAX_FILE_APPROVAL_PARAMETERS
+    } else {
+        MAX_RETAINED_PARAMETERS
+    };
+    let parameters = serialize_parameters(p, limit)?;
     let (parameters, identity) = if parameters.len() <= MAX_RETAINED_PARAMETERS {
         (parameters, action_identity(r, method, p))
-    } else if method == "item/fileChange/requestApproval"
-        && parameters.len() <= MAX_FILE_APPROVAL_PARAMETERS
-    {
+    } else {
         let (compacted, identity) = compact_file_approval(p, &parameters);
         (compacted, Some(identity))
-    } else {
-        return Err("Oversized native action".into());
     };
+    let item = p["itemId"].as_str().unwrap_or("").to_string();
     let amendment = command_prefix(method, p);
     let native=NativeApproval{file_proposal:None,resolution_provenance:None,permission:None,transport:Some(deck2_shared::NativeTransport::CodexJsonRpc),method:method.into(),parameters,summary:if let Some(command)=p["command"].as_str(){command.chars().take(4096).collect()}else{p["message"].as_str().or_else(||p["reason"].as_str()).unwrap_or(method).chars().take(4096).collect()},identity,always_note:amendment.as_ref().map(|a|format!("Codex stores this command prefix on this machine for future sessions. Deck cannot revoke it: {}",json!(a)))};
     let d = Decision {
