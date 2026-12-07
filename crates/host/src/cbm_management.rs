@@ -368,8 +368,14 @@ pub async fn inspect(crate::server::ProjectState(app): crate::server::ProjectSta
     };
     match services(){Ok(services)=>Json(json!({"api":API,"selected":selected,"services":services,"releases":[release("0.12.0").unwrap(),release("0.12.1").unwrap()],"instructions":definitions(),"limits":"Linux namespaces; 128 explicit UTF-8 source files, 64 KiB each and 4 MiB total. Optional scoped-read fallback is admitted. Retained bindings require explicit release after settlement."})).into_response(),Err(e)=>problem(StatusCode::CONFLICT,"cbm_inspection",e)}
 }
-pub async fn plan(crate::server::ProjectState(app): crate::server::ProjectState<App>, axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String,String>>, Json(mut r): Json<PlanRequest>) -> Response {
-    if let Some(r) = crate::web_identity::effect_denied() { return r; }
+pub async fn plan(
+    crate::server::ProjectState(app): crate::server::ProjectState<App>,
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
+    Json(mut r): Json<PlanRequest>,
+) -> Response {
+    if let Some(r) = crate::web_identity::effect_denied() {
+        return r;
+    }
 
     // Automatic project capture is new; it must never inherit a legacy
     // no-target plan's compatibility exemption from project authority checks.
@@ -379,29 +385,51 @@ pub async fn plan(crate::server::ProjectState(app): crate::server::ProjectState<
             Ok(p) => p,
             Err(e) => return problem(StatusCode::CONFLICT, "project_unavailable", e),
         };
-        if let Err(e) = crate::projects::validate(&target) { return problem(StatusCode::CONFLICT, "project_unavailable", e); }
+        if let Err(e) = crate::projects::validate(&target) {
+            return problem(StatusCode::CONFLICT, "project_unavailable", e);
+        }
         match s.trusted_project(&app.project) {
-            Ok(true) => {},
-            Ok(false) => return problem(StatusCode::FORBIDDEN, "project_untrusted", "Trust this project before preparing its code map"),
+            Ok(true) => {}
+            Ok(false) => {
+                return problem(
+                    StatusCode::FORBIDDEN,
+                    "project_untrusted",
+                    "Trust this project before preparing its code map",
+                );
+            }
             Err(e) => return problem(StatusCode::CONFLICT, "project_unavailable", e),
         }
     }
     let Ok(permit) = app.git_review.gate.clone().try_acquire_owned() else {
-        return problem(StatusCode::TOO_MANY_REQUESTS, "cbm_busy", "Another code scan is running. Try again shortly.");
+        return problem(
+            StatusCode::TOO_MANY_REQUESTS,
+            "cbm_busy",
+            "Another code scan is running. Try again shortly.",
+        );
     };
     // The blocking worker and every child cleanup owner retain admission even
     // when HTTP delivery is cancelled. Snapshot capture is blocking too.
     let result = tokio::task::spawn_blocking(move || -> Result<Plan, String> {
         let permit = std::sync::Arc::new(permit);
-        let deadline=Instant::now()+Duration::from_secs(120);
-        let check=|| -> Result<(),String> {
-            if Instant::now()>deadline {return Err("Code scan deadline".into());}
-            if r.action=="prepare_project" && crate::cbm_automatic::authority(&app)!=Ok(true){return Err("Project trust changed".into());}
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let check = || -> Result<(), String> {
+            if Instant::now() > deadline {
+                return Err("Code scan deadline".into());
+            }
+            if r.action == "prepare_project" && crate::cbm_automatic::authority(&app) != Ok(true) {
+                return Err("Project trust changed".into());
+            }
             Ok(())
         };
         if r.api != API
             || ![
-                "prepare_project", "prepare", "select", "disable", "update", "recover", "release",
+                "prepare_project",
+                "prepare",
+                "select",
+                "disable",
+                "update",
+                "recover",
+                "release",
             ]
             .contains(&r.action.as_str())
         {
@@ -411,10 +439,20 @@ pub async fn plan(crate::server::ProjectState(app): crate::server::ProjectState<
             return Err("Host persistence unavailable".into());
         }
         if r.action == "prepare_project" {
-            if !r.paths.is_empty() || r.service.is_some() || r.operation.is_some() || r.root.is_some() {
-                return Err("Whole-project preparation does not accept client paths or services".into());
+            if !r.paths.is_empty()
+                || r.service.is_some()
+                || r.operation.is_some()
+                || r.root.is_some()
+            {
+                return Err(
+                    "Whole-project preparation does not accept client paths or services".into(),
+                );
             }
-            r.paths = crate::git_review::project_source_paths_checked(std::path::Path::new(&app.project), permit.clone(), &check)?;
+            r.paths = crate::git_review::project_source_paths_checked(
+                std::path::Path::new(&app.project),
+                permit.clone(),
+                &check,
+            )?;
         }
         let root = app.artifact_root()?;
         let a = Artifacts::open(&root)?;
@@ -422,81 +460,32 @@ pub async fn plan(crate::server::ProjectState(app): crate::server::ProjectState<
             .map_err(|_| "Cannot resolve owned store")?
             .to_string_lossy()
             .into_owned();
-        #[cfg(test)] let capture_checks=std::cell::Cell::new(0);
-        let snapshot = if ["prepare", "prepare_project"].contains(&r.action.as_str()) {
-            Some(Snapshot::capture_checked(
-                std::path::Path::new(&app.project),
-                &r.paths, &|| {
-                    check()?;
-                    #[cfg(test)] {
-                        capture_checks.set(capture_checks.get()+1);
-                        if capture_checks.get()==3 {
-                            if let Some((reached,resume))=app.git_review.scan_pause.lock().unwrap().take(){
-                                let _=reached.send(());let _=resume.recv_timeout(Duration::from_secs(3));check()?;
-                            }
-                        }
-                    }
-                    Ok(())
-                },
-            )?)
-        } else {
-            None
-        };
-        let binding = if let Some(id) = &r.service {
-            let s = Service::open(&root, id)?;
-            let snap = s.snapshot()?;
-            if snap.project != app.project {
-                return Err("Service belongs to another project".into());
-            }
-            if r.action == "recover" {
-                let operation = r
-                    .operation
-                    .as_deref()
-                    .filter(|op| self::id(op))
-                    .ok_or("Select an exact native recovery operation")?;
-                let record = s.record()?;
-                let journal = record.maintenance.filter(|j| j.id == operation);
-                if journal.is_none() {
-                    let journal: Value = serde_json::from_slice(
-                        &s.directory
-                            .bytes(&format!("maintenance-{operation}.json"), 1024 * 1024)?,
-                    )
-                    .map_err(|_| "Native recovery journal unavailable")?;
-                    if journal["id"] != operation {
-                        return Err("Native recovery identity mismatch".into());
-                    }
-                }
-            }
-            let record = s.record()?;
-            if r.action == "update" && record.version != "0.12.0" {
-                return Err("Only qualified 0.12.0 to 0.12.1 maintenance is available".into());
-            }
-            Some(GraphBinding {
-                store: store_path.clone(),
-                service: id.clone(),
-                snapshot: record.snapshot,
-                generation: record.generation,
-                version: record.version,
-            })
-        } else {
-            None
-        };
-        if !["prepare", "prepare_project", "disable"].contains(&r.action.as_str()) && binding.is_none() {
+        let snapshot = capture_plan_snapshot(&app, &r, &check)?;
+        let binding = plan_service_binding(&root, &app.project, &store_path, &r)?;
+        if !["prepare", "prepare_project", "disable"].contains(&r.action.as_str())
+            && binding.is_none()
+        {
             return Err("Select an owned prepared service".into());
         }
         check()?;
         let s = app.store.lock().unwrap();
-        if r.action=="prepare_project" {
-            let target=s.project_by_id(&crate::projects::id(&app.project))?;
+        if r.action == "prepare_project" {
+            let target = s.project_by_id(&crate::projects::id(&app.project))?;
             crate::projects::validate(&target)?;
-            if !s.trusted_project(&app.project)? {return Err("Project trust changed".into());}
+            if !s.trusted_project(&app.project)? {
+                return Err("Project trust changed".into());
+            }
         }
         let c = s.configuration_for(&app.project)?;
         if c.revision != r.expected_revision {
             return Err("Configuration changed; refresh before reviewing".into());
         }
         let p = Plan {
-            target: if query.contains_key("projectId") || r.action == "prepare_project" { Some(s.project_by_id(&crate::projects::id(&app.project))?) } else { None },
+            target: if query.contains_key("projectId") || r.action == "prepare_project" {
+                Some(s.project_by_id(&crate::projects::id(&app.project))?)
+            } else {
+                None
+            },
             id: uuid::Uuid::new_v4().to_string(),
             host: c.host_id,
             revision: c.revision,
@@ -506,28 +495,11 @@ pub async fn plan(crate::server::ProjectState(app): crate::server::ProjectState<
             binding,
             instruction: digest(INSTRUCTIONS.as_bytes()),
         };
-        if p.request.action=="prepare_project" { s.prune_automatic_plans(&app.project)?; }
-        let count: i64 = s
-            .conn
-            .query_row("SELECT count(*) FROM cbm_plans p JOIN configurations c ON c.revision=json_extract(p.body,'$.revision') WHERE json_extract(c.body,'$.project')=?1", [&app.project], |r| r.get(0))
-            .map_err(|_| "Cannot inspect CBM history")?;
-        if count >= 256 {
-            return Err("CBM plan history full".into());
-        }
-        let mut retained=p.clone();
-        s.conn.execute_batch("SAVEPOINT cbm_capture").map_err(|_|"Cannot retain captured code")?;
-        let persisted=(||->Result<(),String>{
-            if p.request.action=="prepare_project" {
-                if let Some(snapshot)=retained.snapshot.take(){s.conn.execute("INSERT INTO cbm_plan_sources VALUES(?1,?2)",params![p.id,serde_json::to_string(&snapshot).unwrap()]).map_err(|_|"Cannot retain captured code")?;}
-                retained.request.paths.clear();
-            }
-            s.conn.execute("INSERT INTO cbm_plans VALUES(?1,?2)",params![p.id,serde_json::to_string(&retained).unwrap()]).map_err(|_|"Cannot persist CBM review")?;
-            Ok(())
-        })();
-        if let Err(e)=persisted {let _=s.conn.execute_batch("ROLLBACK TO cbm_capture; RELEASE cbm_capture;");return Err(e);}
-        s.conn.execute_batch("RELEASE cbm_capture").map_err(|_|"Cannot persist CBM review")?;
+        persist_plan(&s, &app.project, &p)?;
         Ok(p)
-    }).await.unwrap_or_else(|_| Err("Code scan was interrupted. Try again.".into()));
+    })
+    .await
+    .unwrap_or_else(|_| Err("Code scan was interrupted. Try again.".into()));
     match result {
         Ok(p) => Json(
             json!({"plan":p,"releases":[release("0.12.0").unwrap(),release("0.12.1").unwrap()]}),
@@ -536,6 +508,136 @@ pub async fn plan(crate::server::ProjectState(app): crate::server::ProjectState<
         Err(e) => problem(StatusCode::CONFLICT, "cbm_plan", e),
     }
 }
+fn capture_plan_snapshot(
+    app: &App,
+    request: &PlanRequest,
+    check: &dyn Fn() -> Result<(), String>,
+) -> Result<Option<Snapshot>, String> {
+    #[cfg(test)]
+    let capture_checks = std::cell::Cell::new(0);
+    let snapshot = if ["prepare", "prepare_project"].contains(&request.action.as_str()) {
+        Some(Snapshot::capture_checked(
+            std::path::Path::new(&app.project),
+            &request.paths,
+            &|| {
+                check()?;
+                #[cfg(test)]
+                {
+                    capture_checks.set(capture_checks.get() + 1);
+                    if capture_checks.get() == 3 {
+                        if let Some((reached, resume)) =
+                            app.git_review.scan_pause.lock().unwrap().take()
+                        {
+                            let _ = reached.send(());
+                            let _ = resume.recv_timeout(Duration::from_secs(3));
+                            check()?;
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )?)
+    } else {
+        None
+    };
+    Ok(snapshot)
+}
+
+fn plan_service_binding(
+    root: &std::path::Path,
+    project: &str,
+    store_path: &str,
+    request: &PlanRequest,
+) -> Result<Option<GraphBinding>, String> {
+    let binding = if let Some(id) = &request.service {
+        let s = Service::open(root, id)?;
+        let snap = s.snapshot()?;
+        if snap.project != project {
+            return Err("Service belongs to another project".into());
+        }
+        if request.action == "recover" {
+            let operation = request
+                .operation
+                .as_deref()
+                .filter(|op| self::id(op))
+                .ok_or("Select an exact native recovery operation")?;
+            let record = s.record()?;
+            let journal = record.maintenance.filter(|j| j.id == operation);
+            if journal.is_none() {
+                let journal: Value = serde_json::from_slice(
+                    &s.directory
+                        .bytes(&format!("maintenance-{operation}.json"), 1024 * 1024)?,
+                )
+                .map_err(|_| "Native recovery journal unavailable")?;
+                if journal["id"] != operation {
+                    return Err("Native recovery identity mismatch".into());
+                }
+            }
+        }
+        let record = s.record()?;
+        if request.action == "update" && record.version != "0.12.0" {
+            return Err("Only qualified 0.12.0 to 0.12.1 maintenance is available".into());
+        }
+        Some(GraphBinding {
+            store: store_path.to_owned(),
+            service: id.clone(),
+            snapshot: record.snapshot,
+            generation: record.generation,
+            version: record.version,
+        })
+    } else {
+        None
+    };
+    Ok(binding)
+}
+
+fn persist_plan(s: &Store, project: &str, p: &Plan) -> Result<(), String> {
+    if p.request.action == "prepare_project" {
+        s.prune_automatic_plans(project)?;
+    }
+    let count: i64 = s
+        .conn
+        .query_row("SELECT count(*) FROM cbm_plans p JOIN configurations c ON c.revision=json_extract(p.body,'$.revision') WHERE json_extract(c.body,'$.project')=?1", [project], |r| r.get(0))
+        .map_err(|_| "Cannot inspect CBM history")?;
+    if count >= 256 {
+        return Err("CBM plan history full".into());
+    }
+    let mut retained = p.clone();
+    s.conn
+        .execute_batch("SAVEPOINT cbm_capture")
+        .map_err(|_| "Cannot retain captured code")?;
+    let persisted = (|| -> Result<(), String> {
+        if p.request.action == "prepare_project" {
+            if let Some(snapshot) = retained.snapshot.take() {
+                s.conn
+                    .execute(
+                        "INSERT INTO cbm_plan_sources VALUES(?1,?2)",
+                        params![p.id, serde_json::to_string(&snapshot).unwrap()],
+                    )
+                    .map_err(|_| "Cannot retain captured code")?;
+            }
+            retained.request.paths.clear();
+        }
+        s.conn
+            .execute(
+                "INSERT INTO cbm_plans VALUES(?1,?2)",
+                params![p.id, serde_json::to_string(&retained).unwrap()],
+            )
+            .map_err(|_| "Cannot persist CBM review")?;
+        Ok(())
+    })();
+    if let Err(e) = persisted {
+        let _ = s
+            .conn
+            .execute_batch("ROLLBACK TO cbm_capture; RELEASE cbm_capture;");
+        return Err(e);
+    }
+    s.conn
+        .execute_batch("RELEASE cbm_capture")
+        .map_err(|_| "Cannot persist CBM review")?;
+    Ok(())
+}
+
 pub async fn operation(crate::server::ProjectState(app): crate::server::ProjectState<App>, Path(id): Path<String>) -> Response {
     let s = app.store.lock().unwrap();
     match s.cbm_operation(&id) {
