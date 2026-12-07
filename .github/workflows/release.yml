@@ -2,6 +2,7 @@ name: Release
 
 on:
   push:
+    branches: [main]
     tags: ['v*']
 
 permissions:
@@ -13,28 +14,52 @@ concurrency:
 
 jobs:
   validate:
-    if: github.repository == 'kevin15011/deck' && startsWith(github.ref, 'refs/tags/v2.')
+    if: github.repository == 'kevin15011/deck' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v2.'))
     runs-on: ubuntu-24.04
+    outputs:
+      should_release: ${{ steps.plan.outputs.should_release }}
+      release_tag: ${{ steps.plan.outputs.release_tag }}
+      create_tag: ${{ steps.plan.outputs.create_tag }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Validate stable tag and main ancestry
+      - name: Validate stable version and determine release
+        id: plan
         run: |
-          expected_tag="v$(python3 -c 'import tomllib; print(tomllib.load(open("crates/host/Cargo.toml", "rb"))["package"]["version"])')"
-          if [[ ! "$GITHUB_REF_NAME" =~ ^v2\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ || "$GITHUB_REF_NAME" != "$expected_tag" ]]; then
-            printf 'Tag %s must match the stable Deck 2 package version (%s).\n' "$GITHUB_REF_NAME" "$expected_tag" >&2
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("crates/host/Cargo.toml", "rb"))["package"]["version"])')"
+          expected_tag="v${version}"
+          if [[ ! "$expected_tag" =~ ^v2\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            printf 'Package version %s is not a stable Deck 2 version.\n' "$version" >&2
             exit 1
           fi
-          git merge-base --is-ancestor HEAD origin/main
+
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            if [[ "$GITHUB_REF_NAME" != "$expected_tag" ]]; then
+              printf 'Tag %s must match the stable Deck 2 package version (%s).\n' "$GITHUB_REF_NAME" "$expected_tag" >&2
+              exit 1
+            fi
+            git merge-base --is-ancestor HEAD origin/main
+            printf 'should_release=true\nrelease_tag=%s\ncreate_tag=false\n' "$expected_tag" >> "$GITHUB_OUTPUT"
+          else
+            if git rev-parse -q --verify "refs/tags/${expected_tag}" >/dev/null; then
+              printf 'Tag %s already exists; skipping release for merge to main.\n' "$expected_tag"
+              printf 'should_release=false\nrelease_tag=%s\ncreate_tag=false\n' "$expected_tag" >> "$GITHUB_OUTPUT"
+            else
+              printf 'New stable version %s detected on main; scheduling release.\n' "$expected_tag"
+              printf 'should_release=true\nrelease_tag=%s\ncreate_tag=true\n' "$expected_tag" >> "$GITHUB_OUTPUT"
+            fi
+          fi
 
   verify:
     needs: validate
+    if: needs.validate.outputs.should_release == 'true'
     uses: ./.github/workflows/ci.yml
 
   build:
-    needs: verify
+    needs: [validate, verify]
+    if: needs.validate.outputs.should_release == 'true'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -48,6 +73,7 @@ jobs:
       - name: Build and probe the Linux x86-64 binary
         env:
           DECK_UPDATE_PUBLIC_KEY: ${{ vars.DECK_UPDATE_PUBLIC_KEY }}
+          RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
         run: |
           if [[ ! "$DECK_UPDATE_PUBLIC_KEY" =~ ^[0-9a-fA-F]{64}$ ]]; then
             printf 'Set the DECK_UPDATE_PUBLIC_KEY repository variable to the 64-character Ed25519 public key.\n' >&2
@@ -55,7 +81,7 @@ jobs:
           fi
           cargo build --locked -p deck2 --release --bin deck --target x86_64-unknown-linux-gnu
           mkdir -p release-assets
-          binary="release-assets/deck_${GITHUB_REF_NAME}_linux-x64"
+          binary="release-assets/deck_${RELEASE_TAG}_linux-x64"
           cp target/x86_64-unknown-linux-gnu/release/deck "$binary"
           "$binary" build-info > release-assets/build-info.json
           printf '%s\n' "$DECK_UPDATE_PUBLIC_KEY" > release-assets/build-public-key.txt
@@ -66,7 +92,8 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: build
+    needs: [validate, build]
+    if: needs.validate.outputs.should_release == 'true'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -81,16 +108,23 @@ jobs:
       - name: Sign release metadata and write checksums
         env:
           DECK_RELEASE_SIGNING_KEY: ${{ secrets.DECK_RELEASE_SIGNING_KEY }}
+          RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
         run: |
           export DECK_UPDATE_PUBLIC_KEY="$(cat release-assets/build-public-key.txt)"
-          python3 scripts/release-manifest.py package "$GITHUB_REF_NAME" "$(git rev-parse HEAD)" \
+          python3 scripts/release-manifest.py package "$RELEASE_TAG" "$(git rev-parse HEAD)" \
             release-assets/build-info.json release-assets
       - name: Publish Deck
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
+          CREATE_TAG: ${{ needs.validate.outputs.create_tag }}
         run: |
-          gh release create "$GITHUB_REF_NAME" \
-            "release-assets/deck_${GITHUB_REF_NAME}_linux-x64" \
+          extra_args=(--verify-tag)
+          if [[ "$CREATE_TAG" == "true" ]]; then
+            extra_args=(--target "$GITHUB_SHA")
+          fi
+          gh release create "$RELEASE_TAG" \
+            "release-assets/deck_${RELEASE_TAG}_linux-x64" \
             release-assets/deck-update-x86_64-unknown-linux-gnu.json{,.sig} \
             release-assets/checksums.txt \
-            --verify-tag --title "Deck $GITHUB_REF_NAME" --generate-notes --latest
+            "${extra_args[@]}" --title "Deck $RELEASE_TAG" --generate-notes --latest
