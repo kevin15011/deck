@@ -126,3 +126,64 @@
  .mobile-sheet[open] { animation: mobile-sheet-open 160ms ease-out; }
  @keyframes mobile-sheet-open { from { opacity: 0; transform: translateY(.75rem); } }
 }
+
+@media (max-width: 1000px) {
+ [data-mobile-workspace] .chat-pane > .conversation {
+  padding-bottom: 1rem;
+  padding-inline: max(1rem, env(safe-area-inset-left)) max(1rem, env(safe-area-inset-right));
+ }
+ [data-mobile-workspace] .conversation-feedback {
+  position: static;
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: .5rem;
+  height: auto;
+  padding-inline: max(.75rem, env(safe-area-inset-left)) max(.75rem, env(safe-area-inset-right));
+ }
+ [data-mobile-workspace] .conversation-float-stack {
+  position: static;
+  flex: 1;
+  width: auto;
+  min-width: 0;
+  margin: 0;
+ }
+ [data-mobile-workspace] .conversation-float-stack:has(.lead-progress[data-phase="idle"]) { display: none; }
+ [data-mobile-workspace] .conversation-float-stack .lead-progress-status {
+  border: 0;
+  box-shadow: none;
+  background: transparent;
+ }
+ [data-mobile-workspace] .jump-latest-icon {
+  position: static;
+  order: 1;
+  flex: none;
+  width: 44px;
+  height: 44px;
+  margin-inline-start: auto;
+ }
+ [data-mobile-workspace] .permission-dock { position: static; flex: none; }
+ [data-mobile-workspace] .composer-dock {
+  padding-inline: max(.75rem, env(safe-area-inset-left)) max(.75rem, env(safe-area-inset-right));
+  padding-bottom: .5rem;
+  scrollbar-gutter: auto;
+ }
+ [data-mobile-workspace] .composer-wrap { padding-top: 0; }
+ [data-mobile-workspace] .composer-footer { justify-content: flex-end; }
+ .mobile-composer-status.quiet {
+  display: flex;
+  align-items: center;
+  gap: .375rem;
+  min-height: 44px;
+  padding: 0 .375rem;
+  border-color: transparent;
+  color: var(--muted);
+  text-align: start;
+  font-size: .75rem;
+ }
+ .mobile-composer-status[data-tone="warning"] { color: var(--warning); }
+ .mobile-composer-status .navigation-icon { width: .75rem; height: .75rem; }
+ .mobile-context-details { padding-bottom: 1rem; border-bottom: 1px solid var(--border); }
+ .mobile-context-details > h3, .mobile-quota-details > h3 { margin: 0 0 .5rem; font-size: .9375rem; }
+ .mobile-quota-details { padding-top: 1rem; }
+}

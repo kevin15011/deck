@@ -20,7 +20,8 @@ import {SessionLoading} from './session-loading';
 import {useConversationScroll} from './use-conversation-scroll';
 import {useAutoCompact} from './auto-compact';
 import {SecondaryInfoProvider} from './secondary-info';
-import {useQuota} from './quota';
+import {MobileComposerStatus,useQuota} from './quota';
+import {contextCompactLimit} from './context-window';
 import {useInstallDeck} from './install-settings';
 import {BrowserDeviceOffer} from './browser-device';
 import {readPreference,resolveChatWidth} from './preferences';
@@ -227,10 +228,13 @@ function App({authError='',offerRemember=false,pairingFailed=false}:{authError?:
  displayReplies, visibleReplyTarget, replyCommand, memberActivity, conversation, retainedHistory,
  selectedProject, previousFolder, claudeLead,
  }}/><ConversationFeedback {...{
- connected, busy, autoCompact, pending, selected, conversationFloat, awayFromLatest, jumpToLatest,
+ connected, mobile:narrow, busy, autoCompact, pending, selected, conversationFloat, awayFromLatest, jumpToLatest,
  receipts, contextReceipt, leadContext, conversation,
  }}/><PermissionDock key={selected} dockRef={permissionDock} rows={permissionRows} connected={connected} storageScope={scope.current} composer={composerInput} onError={setError}/><SessionComposer {...{
  decisionSelection, selectDecision, w, setError, connected, busy, quota, original, draft, setDraft,
+ statusLine:narrow?<MobileComposerStatus key={selected} quota={quota} connected={connected} observation={leadContext}
+  compactLimit={contextCompactLimit(leadContext,autoCompact.data)}
+  resetKey={String(contextReceipt ? receipts.indexOf(contextReceipt)+1 : 1)}/>:undefined,
  pending, selected, scope, selectedRef, removeImageMotion, images, setPreview, legacy, setLegacy,
  sessionDialog, mode, setDictationSettings, settingsOpen, setSettingsOpen, tab:activeTab, nav, setRetry, contentMode,
  composerDock, composerWrap, bindComposerInput, draftRef, following, dictationDrafts, store, narrow,

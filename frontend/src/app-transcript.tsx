@@ -257,6 +257,7 @@ export function SessionTranscript({
 
 type ConversationFeedbackProps = {
  connected: boolean;
+ mobile: boolean;
  busy: boolean;
  autoCompact: ReturnType<typeof useAutoCompact>;
  pending: string;
@@ -272,6 +273,7 @@ type ConversationFeedbackProps = {
 
 export function ConversationFeedback({
  connected,
+ mobile,
  busy,
  autoCompact,
  pending,
@@ -310,12 +312,12 @@ export function ConversationFeedback({
    )}
    <div ref={conversationFloat} className="conversation-float-stack">
     <ProcessingProgress rows={receipts} connected={connected} sending={busy} unconfirmed={!!pending && !busy}>
-     <ContextWindowIndicator
+     {!mobile && <ContextWindowIndicator
       owner="Lead"
       resetKey={`${selected}:${conversation?.contract?.generation ?? ''}:${conversation?.native?.thread ?? ''}:${contextReceipt?.attempt ?? ''}:${contextReceipt ? receipts.indexOf(contextReceipt) + 1 : 0}`}
       observation={leadContext}
       compactLimit={contextCompactLimit(leadContext, autoCompact.data)}
-     />
+     />}
     </ProcessingProgress>
    </div>
   </div>

@@ -3,6 +3,8 @@ import React, { useEffect, useId, useRef, useState } from 'react';
 import type { QuotaRunner, QuotaState, QuotaWindow } from './quota-types';
 import { NavigationIcon } from './navigation-icon';
 import { RunnerMark } from './runner-mark';
+import { MobileSheet } from './app-mobile';
+import { ContextWindowDetails, contextEstimate, type ContextReading } from './context-window';
 
 const empty: QuotaState = { runners: { claude: { refreshAfter: 0, refreshing: false }, codex: { refreshAfter: 0, refreshing: false }, agy: { refreshAfter: 0, refreshing: false } } };
 const names = { claude: 'Claude', codex: 'Codex', agy: 'Antigravity' };
@@ -194,6 +196,56 @@ function useQuotaClock(visible: boolean) {
         return () => clearInterval(timer);
     }, [visible]);
     return now;
+}
+
+function reportedQuotaWindows(state: QuotaState) {
+    return runners.flatMap(runner => {
+        const {supported, snapshot} = state.runners[runner];
+        return supported === false || !snapshot ? [] : [...snapshot.windows, ...(snapshot.sharedClaudeGptWindows ?? [])];
+    });
+}
+
+export function composerStatusTone(contextPercent: number | null, state: QuotaState) {
+    if ((contextPercent ?? 0) > 80 || reportedQuotaWindows(state).some(window => quotaTone(remainingPercent(window.usedPercent)))) {
+        return 'warning';
+    }
+}
+
+export function MobileComposerStatus({quota, connected, observation, compactLimit, resetKey}: {
+    quota: QuotaModel;
+    connected: boolean;
+    observation?: ContextReading;
+    compactLimit?: number;
+    resetKey: string;
+}) {
+    const [open, setOpen] = useState(false);
+    const now = useQuotaClock(open);
+    const {percent} = contextEstimate(observation, compactLimit);
+    const quotaWarning = composerStatusTone(null, quota.state);
+    const tone = composerStatusTone(percent, quota.state);
+    const windows = reportedQuotaWindows(quota.state);
+    const stale = !connected || runners.some(runner => quota.state.runners[runner].error) || windows.some(window => isStale(window, open ? now : Date.now()));
+    const quotaLabel = !windows.length ? 'Quotas —' : stale ? 'Quotas · Last reported' : quotaWarning ? 'Quotas low' : 'Quotas ✓';
+    return <>
+        <button type="button" className="quiet mobile-composer-status" data-tone={tone} aria-haspopup="dialog"
+            aria-expanded={open} onClick={() => setOpen(true)}>
+            <span>{percent === null ? 'Context —' : `Context ${percent}%`}</span>
+            <span aria-hidden="true">·</span>
+            <span>{quotaLabel}</span>
+            <NavigationIcon kind="chevron" />
+        </button>
+        {open && <MobileSheet title="Context and quotas" onClose={() => setOpen(false)}>
+            <section className="mobile-context-details" aria-label="Lead context">
+                <h3>Lead context</h3>
+                <ContextWindowDetails observation={observation} compactLimit={compactLimit} resetKey={resetKey}/>
+            </section>
+            <section className="mobile-quota-details" aria-label="Subscription usage">
+                <h3>Subscription usage</h3>
+                <QuotaContents state={quota.state} now={now} loading={!connected || quota.loading} onRefresh={quota.onRefresh}/>
+                <p className="quota-status muted" role="status">{quota.loading ? 'Reading latest quota…' : quota.message}</p>
+            </section>
+        </MobileSheet>}
+    </>;
 }
 
 export function ComposerQuota({quota, connected}: {quota: QuotaModel; connected: boolean}) {

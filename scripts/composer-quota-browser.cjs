@@ -67,9 +67,10 @@ async function main() {
     async function routeAssets(context) {
         const assets = process.env.DECK2_COMPOSER_ASSETS;
         if (!assets) return;
-        for (const file of ['app.js','app.css']) {
-            await context.route(base+'/'+file, route => route.fulfill({path:path.join(assets,file)}));
-        }
+        await context.route(url => url.origin === base &&
+            (url.pathname === '/app.js' || url.pathname === '/app.css' || url.pathname.startsWith('/chunks/')),
+            route => route.fulfill({path:path.join(assets,new URL(route.request().url()).pathname)}));
+
     }
     const context = await browser.newContext({viewport:{width:1440,height:900}});
     await routeAssets(context);
@@ -159,30 +160,46 @@ async function main() {
     }
 
     async function checkLayout(target, triggerAction, width) {
-        const launcher = target.getByRole('button',{name:/Subscription usage, remaining quota/});
-        const bounds = await target.locator('.composer').evaluate(composer => {
-            const rect = node => ({left:node.getBoundingClientRect().left,right:node.getBoundingClientRect().right,top:node.getBoundingClientRect().top,bottom:node.getBoundingClientRect().bottom});
-            return {form:rect(composer), textarea:rect(composer.querySelector('textarea')), quota:rect(composer.querySelector('.composer-quota')), runners:[...composer.querySelectorAll('.composer-quota-runner')].map(rect), actions:rect(composer.querySelector('.composer-actions'))};
-        });
-        assert(bounds.form.left <= bounds.quota.left && bounds.quota.right <= bounds.actions.left);
-        for (const runner of bounds.runners) assert(runner.right <= bounds.actions.left,'provider labels stay clear of the action hit targets');
-        assert(bounds.actions.right <= bounds.form.right && bounds.textarea.bottom <= bounds.quota.top);
-        assert(bounds.form.right <= width);
-        await launcher.getByText('10.1%',{exact:true}).waitFor();
-        await launcher.getByText('88%',{exact:true}).waitFor();
-        await launcher.getByText('76.5%',{exact:true}).waitFor();
-        assert.equal(await launcher.getByText('4.9%',{exact:true}).filter({visible:true}).count(),0,'the footer always uses the Codex weekly value');
+        const compact = width <= 1000;
+        const launcher = target.getByRole('button',{name:compact ? /^Context.*Quotas/ : /Subscription usage, remaining quota/});
+        await launcher.waitFor();
+        if (compact) {
+            const [summary, form] = await Promise.all([launcher.boundingBox(),target.locator('.composer').boundingBox()]);
+            assert(summary.height >= 44 && summary.y+summary.height <= form.y && form.x+form.width <= width);
+            assert.equal(await launcher.getAttribute('data-tone'),'warning','any low provider window warns on the status line');
+            assert.equal(await target.locator('.composer-quota').count(),0);
+        } else {
+            const bounds = await target.locator('.composer').evaluate(composer => {
+                const rect = node => ({left:node.getBoundingClientRect().left,right:node.getBoundingClientRect().right,top:node.getBoundingClientRect().top,bottom:node.getBoundingClientRect().bottom});
+                return {form:rect(composer), textarea:rect(composer.querySelector('textarea')), quota:rect(composer.querySelector('.composer-quota')), runners:[...composer.querySelectorAll('.composer-quota-runner')].map(rect), actions:rect(composer.querySelector('.composer-actions'))};
+            });
+            assert(bounds.form.left <= bounds.quota.left && bounds.quota.right <= bounds.actions.left);
+            for (const runner of bounds.runners) assert(runner.right <= bounds.actions.left,'provider labels stay clear of the action hit targets');
+            assert(bounds.actions.right <= bounds.form.right && bounds.textarea.bottom <= bounds.quota.top);
+            assert(bounds.form.right <= width);
+            await launcher.getByText('10.1%',{exact:true}).waitFor();
+            await launcher.getByText('88%',{exact:true}).waitFor();
+            await launcher.getByText('76.5%',{exact:true}).waitFor();
+            assert.equal(await launcher.getByText('4.9%',{exact:true}).filter({visible:true}).count(),0,'the footer always uses the Codex weekly value');
+        }
         await launcher[triggerAction]();
         await checkDetails(target);
         const details = target.getByRole('region',{name:'Subscription usage',exact:true});
-        const popup = await details.boundingBox();
+        const surface = compact ? target.getByRole('dialog',{name:'Context and quotas',exact:true}) : details;
+        const popup = await surface.boundingBox();
         assert(popup.x >= 0 && popup.x+popup.width <= width+1 && popup.y >= 0);
+        if (compact) {
+            const antigravity = details.getByRole('region',{name:'Antigravity quota'});
+            const shared = antigravity.getByRole('progressbar',{name:/Claude and GPT shared/});
+            await antigravity.getByRole('button',{name:'Details',exact:true}).click();
+            assert.equal(await shared.count(),2);
+        }
         const evidence = process.env.DECK2_EVIDENCE_DIR;
         if (evidence) {
             fs.mkdirSync(evidence,{recursive:true});
             await target.screenshot({path:path.join(evidence,`composer-quota-${width}-details.png`)});
         }
-        if(triggerAction==='tap') await details.getByRole('button',{name:'Close subscription usage'}).tap();
+        if(triggerAction==='tap') await target.getByRole('button',{name:'Close Context and quotas',exact:true}).tap();
         else await target.keyboard.press('Escape');
         await details.waitFor({state:'hidden'});
         if(evidence) await target.screenshot({path:path.join(evidence,`composer-quota-${width}.png`)});
@@ -202,7 +219,7 @@ async function main() {
     await routeAssets(mobile);
     const touch = await mobile.newPage();
     await touch.goto(base);
-    await touch.getByRole('button',{name:/Subscription usage, remaining quota/}).getByText('10%',{exact:true}).waitFor();
+    await touch.getByRole('button',{name:/^Context.*Quotas low/}).waitFor();
     const touchNavigation = touch.getByRole('dialog',{name:'Projects and sessions'});
     await touch.touchscreen.tap(5,300);
     await touch.waitForTimeout(250);
@@ -211,13 +228,14 @@ async function main() {
     assert(await touchNavigation.evaluate(el=>el.matches(':modal')));
     await touchNavigation.getByRole('button',{name:'Close project navigation'}).tap();
     await touchNavigation.waitFor({state:'hidden'});
-    for (const button of await touch.locator('.composer-actions button:not([hidden]), .composer-quota').all()) {
+    for (const button of await touch.locator('.composer-actions button:not([hidden]), .mobile-composer-status').all()) {
         const target = await button.boundingBox();
         if (target) assert(target.width >= 44 && target.height >= 44);
     }
     await checkLayout(touch,'tap',390);
     await touch.setViewportSize({width:320,height:710});
     await checkLayout(touch,'tap',320);
+    await page.setViewportSize({width:1440,height:900});
     await page.clock.setFixedTime(new Date(1900000001000));
     await trigger.click();
     const stale = panel.getByRole('region',{name:'Claude quota'});
