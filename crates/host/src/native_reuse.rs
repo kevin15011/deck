@@ -515,6 +515,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retained_codex_reloads_after_same_metadata_agents_edit() {
+        use std::fs::{self, FileTimes, OpenOptions};
+        use std::os::unix::fs::MetadataExt;
+
+        let (dir, app) = fixture();
+        let agents = dir.path().join("AGENTS.md");
+        fs::write(&agents, "Use alpha.\n").unwrap();
+        let first = turn(&app, "agents-cold").await;
+        let resume = turn(&app, "agents-load").await;
+        let retained = turn(&app, "agents-unchanged").await;
+
+        let before = fs::metadata(&agents).unwrap();
+        fs::write(&agents, "Use bravo.\n").unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(&agents)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(before.modified().unwrap()))
+            .unwrap();
+        let after = fs::metadata(&agents).unwrap();
+        assert_eq!(before.ino(), after.ino());
+        assert_eq!(before.len(), after.len());
+        assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+
+        let changed = turn(&app, "agents-changed").await;
+        let retained_again = turn(&app, "agents-unchanged-again").await;
+        app.retire_native().await.unwrap();
+
+        for receipt in [&first, &resume, &retained, &changed, &retained_again] {
+            assert_eq!(receipt.phase, Phase::Completed, "{}", receipt.detail);
+            assert_eq!(receipt.thread, first.thread);
+            assert_eq!(receipt.native_pid, first.native_pid);
+        }
+        assert_eq!(resume.startup_timing.unwrap().thread_method, "thread/resume");
+        assert_eq!(retained.startup_timing.unwrap().thread_method, "retained");
+        assert_eq!(changed.startup_timing.unwrap().thread_method, "thread/resume");
+        assert_eq!(retained_again.startup_timing.unwrap().thread_method, "retained");
+    }
+
+    #[tokio::test]
+    async fn retained_codex_bypasses_instruction_cache_over_aggregate_budget() {
+        let (dir, app) = fixture();
+        let project = dir.path().join("nested-project");
+        let session = "oversized-agents";
+        let nested = add_project(&app, &project, session);
+        let first = turn_for(&nested, "oversized-agents-cold", session).await;
+        let loaded = turn_for(&nested, "oversized-agents-load", session).await;
+        let retained = turn_for(&nested, "oversized-agents-retained", session).await;
+
+        for path in [project.join("AGENTS.md"), dir.path().join("AGENTS.md")] {
+            std::fs::File::create(path)
+                .unwrap()
+                .set_len(40 * 1024)
+                .unwrap();
+        }
+        let oversized = turn_for(&nested, "oversized-agents-change", session).await;
+        let still_oversized = turn_for(&nested, "oversized-agents-repeat", session).await;
+        app.retire_native().await.unwrap();
+
+        for receipt in [&first, &loaded, &retained, &oversized, &still_oversized] {
+            assert_eq!(receipt.phase, Phase::Completed, "{}", receipt.detail);
+            assert_eq!(receipt.thread, first.thread);
+            assert_eq!(receipt.native_pid, first.native_pid);
+        }
+        assert_eq!(retained.startup_timing.unwrap().thread_method, "retained");
+        for receipt in [oversized, still_oversized] {
+            assert_eq!(
+                receipt.startup_timing.unwrap().thread_method,
+                "thread/resume"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn remove_session_rechecks_input_during_native_retirement() {
         use axum::{
             body::Body,

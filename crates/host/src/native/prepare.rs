@@ -1,6 +1,10 @@
 use super::{DISABLED, EDIT_INSTRUCTIONS, INSTRUCTIONS, Native, scoped_instructions, team_tools};
 use deck2_shared::Decision;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::fs::OpenOptions;
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -324,9 +328,13 @@ impl Native {
         // already loaded on this connection. A retained thread whose exact
         // resume parameters and instruction files are unchanged keeps its
         // acknowledged load instead of restarting all MCP servers per turn.
-        let resume_digest = (method == "thread/resume" && self.shared.is_some()).then(|| {
-            crate::tasks::digest(format!("{params}|{}", instruction_files(project)).as_bytes())
-        });
+        let resume_digest = if method == "thread/resume" && self.shared.is_some() {
+            instruction_files(project)
+                .ok()
+                .map(|files| crate::tasks::digest(format!("{params}|{files}").as_bytes()))
+        } else {
+            None
+        };
         let retained = resume_digest
             .as_ref()
             .zip(self.loaded_resume.as_ref())
@@ -490,8 +498,8 @@ pub(super) fn acknowledged_reasoning(
 /// Identity of the instruction files native reads when loading a thread
 /// (project AGENTS files up the tree and the native home's AGENTS.md). Any
 /// change forces a real thread/resume on a retained thread.
-fn instruction_files(project: &str) -> String {
-    use std::os::unix::fs::MetadataExt;
+fn instruction_files(project: &str) -> io::Result<String> {
+    const HASH_BUDGET: u64 = 64 * 1024;
     let mut paths: Vec<PathBuf> = Path::new(project)
         .ancestors()
         .flat_map(|dir| ["AGENTS.md", "AGENTS.override.md"].map(|name| dir.join(name)))
@@ -503,18 +511,39 @@ fn instruction_files(project: &str) -> String {
         paths.push(home.join("AGENTS.md"));
         paths.push(home.join("AGENTS.override.md"));
     }
+    let mut remaining = HASH_BUDGET;
+    let over_budget = || io::Error::other("Instruction files exceed fingerprint budget");
     paths
         .iter()
-        .map(|p| match std::fs::metadata(p) {
-            Ok(m) => format!(
-                "{}:{}:{}:{}:{};",
-                p.display(),
-                m.ino(),
-                m.len(),
-                m.mtime(),
-                m.mtime_nsec()
-            ),
-            Err(_) => format!("{}:absent;", p.display()),
+        .map(|path| {
+            // A special file or an I/O error leaves the instructions unknown.
+            // Resume through native in that case without caching its reply.
+            let mut file = match OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(path)
+            {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Ok(format!("{}:absent;", path.display()));
+                }
+                Err(error) => return Err(error),
+            };
+            let metadata = file.metadata()?;
+            if !metadata.is_file() {
+                return Err(io::Error::other("Instruction path is not a regular file"));
+            }
+            if metadata.len() > remaining {
+                return Err(over_budget());
+            }
+            let mut digest = Sha256::new();
+            remaining -= io::copy(&mut (&mut file).take(remaining), &mut digest)?;
+            // The file can grow after metadata was read. At the boundary,
+            // require EOF before accepting the digest.
+            if remaining == 0 && file.read(&mut [0])? != 0 {
+                return Err(over_budget());
+            }
+            Ok(format!("{}:{:x};", path.display(), digest.finalize()))
         })
         .collect()
 }
