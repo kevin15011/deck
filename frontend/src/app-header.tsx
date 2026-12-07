@@ -4,14 +4,41 @@ import type { PasteRequest } from './terminal/bridges';
 import { UpdateIndicator, useUpdates } from './updates';
 import { ApprovalChip } from './session-approvals';
 import { SessionMenu } from './session-menu';
-import { Subagents } from './subagents';
 import { SessionBranch } from './session-branch';
-import React from 'react';
-import { active, type Workspace, type Mode, type Receipt } from './api';
+import React, { useState } from 'react';
+import { MobileSheet } from './app-mobile';
+import { type Workspace, type Mode, type Receipt } from './api';
+
+export function projectTerminalSummary(items: ReturnType<typeof useTerminalInventory>['items'], projectId?: string) {
+ const projectTerminals = items?.filter((item) => item.projectId === projectId);
+ const terminalCount = countOpenTerminals(projectTerminals);
+ const projectTerminalStatuses = [
+  {
+   active: projectTerminals?.some((item) => item.waiting),
+   state: 'waiting',
+   label: 'Waiting for input',
+   mark: '!',
+  },
+  {
+   active: projectTerminals?.some((item) => item.exit && item.exit.code !== 0),
+   state: 'failure',
+   label: 'Terminal exited with an error',
+   mark: '×',
+  },
+  {
+   active: projectTerminals?.some((item) => item.exit?.code === 0),
+   state: 'success',
+   label: 'Terminal exited successfully',
+   mark: '✓',
+  },
+ ].filter((status) => status.active);
+ const projectTerminalStatus = projectTerminalStatuses.map((status) => status.label).join(' · ');
+ return { terminalCount, projectTerminalStatus, projectTerminalStatuses };
+}
 
 type SessionHeaderProps = {
  receipts: Receipt[];
- terminalInventory: ReturnType<typeof useTerminalInventory>;
+ terminalSummary: ReturnType<typeof projectTerminalSummary>;
  w: Workspace | undefined;
  connected: boolean;
  busy: boolean;
@@ -38,6 +65,7 @@ type SessionHeaderProps = {
  selectedWorking: boolean;
  openSessionDialog: (value: 'new' | 'assignments' | 'transition') => void;
  opener: React.ReactNode;
+ mobile?: { switchSession: () => void; openActivity: () => void };
 };
 
 export function SessionHeader({
@@ -63,36 +91,15 @@ export function SessionHeader({
  permissionRows,
  conversation,
  selectedProject,
- terminalInventory,
+ terminalSummary,
  receipts,
  changedFiles,
  selectedWorking,
  openSessionDialog,
  opener,
+ mobile,
 }: SessionHeaderProps) {
- const projectTerminals = terminalInventory.items?.filter((item) => item.projectId === selectedProject?.id);
- const terminalCount = countOpenTerminals(projectTerminals);
- const projectTerminalStatuses = [
-  {
-   active: projectTerminals?.some((item) => item.waiting),
-   state: 'waiting',
-   label: 'Waiting for input',
-   mark: '!',
-  },
-  {
-   active: projectTerminals?.some((item) => item.exit && item.exit.code !== 0),
-   state: 'failure',
-   label: 'Terminal exited with an error',
-   mark: '×',
-  },
-  {
-   active: projectTerminals?.some((item) => item.exit?.code === 0),
-   state: 'success',
-   label: 'Terminal exited successfully',
-   mark: '✓',
-  },
- ].filter((status) => status.active);
- const projectTerminalStatus = projectTerminalStatuses.map((status) => status.label).join(' · ');
+ const { terminalCount, projectTerminalStatus, projectTerminalStatuses } = terminalSummary;
  const headerReceipt = receipts.filter((r) => r.model && r.recalled_ms === undefined).at(-1);
  const headerRunner = headerReceipt
   ? headerReceipt.presentation?.recorded_runner
@@ -103,14 +110,14 @@ export function SessionHeader({
     ? headerReceipt.configuration?.session_contract?.members.lead?.thinking
     : headerReceipt.presentation?.reasoning?.effort
   : conversation?.contract?.members.lead?.thinking;
- return (
-  <header className="app-header">
-   {opener}
+ const [details, setDetails] = useState(false);
+ const title = conversation?.title || 'Workspace';
+ const identity = (
    <div className="session-identity">
     <img className="agent-avatar" src="/avatars/lead.png" width="32" height="32" alt="" />
     <div className="session-identity-text">
      <div className="session-title-line">
-      <h1>{conversation?.title || 'Workspace'}</h1>
+      {mobile ? <strong>{title}</strong> : <h1>{title}</h1>}
       <SessionBranch session={selected} />
      </div>
      <div className="session-subtitle">
@@ -129,6 +136,65 @@ export function SessionHeader({
      </div>
     </div>
    </div>
+ );
+ const sessionActions = <>
+   {conversation && !conversation.contract && (
+    <button
+     type="button"
+     className="quiet"
+     disabled={!connected || busy || !!pending}
+     onClick={() => { setDetails(false); openSessionDialog('transition'); }}
+    >
+     Start canonical session
+    </button>
+   )}
+   {mode === 'session_v1' && conversation && (
+    <SessionMenu
+     key={selected}
+     session={conversation}
+     connected={connected}
+     blocked={busy || !!pending}
+     working={selectedWorking}
+     inline={!!mobile}
+     onAssignments={() => { setDetails(false); openSessionDialog('assignments'); }}
+     onChanged={async () => {
+      await refreshWorkspace();
+     }}
+    />
+   )}
+ </>;
+ const openUpdates = () => {
+  setDetails(false);
+  setUpdateSettings(true);
+  setSettingsOpen(true);
+ };
+ if (mobile) return <header className="app-header mobile-session-header">
+  {opener}
+  <h1 className="session-title-line">
+   <button type="button" className="quiet mobile-session-title" aria-haspopup="dialog" aria-expanded={details}
+    aria-label="Session details" aria-description={title} onClick={() => setDetails(true)}>
+    <span className="mobile-session-dot" data-connected={connected} data-working={selectedWorking}
+     title={selectedWorking ? 'Working' : connected ? 'Connected' : 'Disconnected'} />
+    <span>{title}</span>
+    <svg aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4"><path d="m4 6 4 4 4-4" /></svg>
+   </button>
+  </h1>
+  {details && <MobileSheet title="Session details" onClose={() => setDetails(false)}>
+   {identity}
+   <div className="mobile-detail-actions">
+    <button type="button" className="quiet" onClick={() => { setDetails(false); mobile.switchSession(); }}>Switch session</button>
+    <button type="button" className="quiet" onClick={() => { setDetails(false); mobile.openActivity(); }}>
+     Activity{permissionRows.length > 0 ? ` · ${permissionRows.length} pending approvals` : ''}
+    </button>
+    <UpdateIndicator status={updates.status} onOpen={openUpdates} />
+   </div>
+   {sessionActions}
+  </MobileSheet>}
+ </header>;
+ return (
+  <header className="app-header">
+   {opener}
+   {identity}
    {selectedProject && (
     <div className="session-local-tools">
      <button
@@ -173,13 +239,7 @@ export function SessionHeader({
      />
     </div>
    )}
-   <UpdateIndicator
-    status={updates.status}
-    onOpen={() => {
-     setUpdateSettings(true);
-     setSettingsOpen(true);
-    }}
-   />
+   <UpdateIndicator status={updates.status} onOpen={openUpdates} />
    <div className="inspector-actions" role="group" aria-label="Session inspector">
     {(['activity', 'subagents', 'review'] as const).map((item, i) => (
      <button
@@ -235,29 +295,7 @@ export function SessionHeader({
      </button>
     ))}
    </div>
-   {conversation && !conversation.contract && (
-    <button
-     type="button"
-     className="quiet"
-     disabled={!connected || busy || !!pending}
-     onClick={() => openSessionDialog('transition')}
-    >
-     Start canonical session
-    </button>
-   )}
-   {mode === 'session_v1' && conversation && (
-    <SessionMenu
-     key={selected}
-     session={conversation}
-     connected={connected}
-     blocked={busy || !!pending}
-     working={selectedWorking}
-     onAssignments={() => openSessionDialog('assignments')}
-     onChanged={async () => {
-      await refreshWorkspace();
-     }}
-    />
-   )}
+   {sessionActions}
    {mode === 'session_v1' && (
     <ApprovalChip mode={conversation?.contract?.approvals === 'yolo' ? 'yolo' : 'relay'} />
    )}

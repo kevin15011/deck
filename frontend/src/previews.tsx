@@ -36,11 +36,13 @@ const statusLabels: Record<PreviewStatus, string> = {
  error: 'Cleanup pending',
 };
 
-export function PreviewControl({projectId, connected, previewRevision, onOpenSettings}: {
+export function PreviewControl({projectId, connected, previewRevision, onOpenSettings, embedded, onCount}: {
  projectId: string;
  connected: boolean;
  previewRevision?: number;
  onOpenSettings: () => void;
+ embedded?: { active: boolean };
+ onCount?: (value: { projectId: string; count: number }) => void;
 }) {
  const [open, setOpen] = useState(false);
  const [all, setAll] = useState(false);
@@ -56,6 +58,7 @@ export function PreviewControl({projectId, connected, previewRevision, onOpenSet
  const heading = useRef<HTMLHeadingElement>(null);
  const operation = useRef(false);
  const dialogId = useId();
+ const visible = embedded ? embedded.active : open;
  const scope = all ? '' : projectId;
  const data = inventory?.scope === scope ? inventory.data : undefined;
  const count = inventory?.data.previews.filter(item => item.projectId === projectId && item.status === 'ready').length ?? 0;
@@ -66,7 +69,8 @@ export function PreviewControl({projectId, connected, previewRevision, onOpenSet
   if (restore) trigger.current?.focus({preventScroll: true});
  }
 
- useDismissLayer({open, roots: [root], onDismiss: reason => close(reason === 'escape')});
+ useEffect(() => { onCount?.({projectId, count}); }, [onCount, projectId, count]);
+ useDismissLayer({open: !embedded && open, roots: [root], onDismiss: reason => close(reason === 'escape')});
  useEffect(() => {
   if (open) heading.current?.focus({preventScroll: true});
  }, [open]);
@@ -87,7 +91,7 @@ export function PreviewControl({projectId, connected, previewRevision, onOpenSet
    } catch (err) {
     if (!controller.signal.aborted) setLoadError(err instanceof Error ? err.message : String(err));
    } finally {
-    if (open && previewRevision === undefined && !controller.signal.aborted) timer = setTimeout(load, 3000);
+    if (visible && previewRevision === undefined && !controller.signal.aborted) timer = setTimeout(load, 3000);
    }
   }
   void load();
@@ -95,7 +99,7 @@ export function PreviewControl({projectId, connected, previewRevision, onOpenSet
    controller.abort();
    clearTimeout(timer);
   };
- }, [connected, scope, open, pending, refresh, previewRevision]);
+ }, [connected, scope, visible, pending, refresh, previewRevision]);
 
  async function perform(action: string, work: () => Promise<unknown>, success?: string) {
   if (!connected || operation.current) return;
@@ -123,8 +127,8 @@ export function PreviewControl({projectId, connected, previewRevision, onOpenSet
   }, 'Preview ready.');
  }
 
- return <div className="preview-control" ref={root}>
-  <button
+ return <div className={embedded ? "preview-control mobile-previews" : "preview-control"} hidden={!!embedded && !visible} ref={root}>
+  {!embedded && <button
    className="quiet session-terminal-toggle preview-trigger" type="button" ref={trigger}
    aria-label={`Previews · ${count} active`} title="Previews"
    aria-haspopup="dialog" aria-expanded={open} aria-controls={open ? dialogId : undefined}
@@ -136,11 +140,11 @@ export function PreviewControl({projectId, connected, previewRevision, onOpenSet
     <path d="M2 8h12"/>
    </svg>
    <small aria-hidden="true">{count}</small>
-  </button>
-  {open && <section className="preview-panel" id={dialogId} role="dialog" aria-labelledby={dialogId + '-title'}>
+  </button>}
+  {(embedded || open) && <section className="preview-panel" id={dialogId} role={embedded ? 'region' : 'dialog'} aria-labelledby={dialogId + '-title'}>
    <header className="preview-panel-header">
     <h2 id={dialogId + '-title'} ref={heading} tabIndex={-1}>Previews</h2>
-    <button type="button" className="quiet" onClick={() => close(true)}>Close</button>
+    {!embedded && <button type="button" className="quiet" onClick={() => close(true)}>Close</button>}
    </header>
 
    {!connected ? <p role="status">Reconnect to Deck to manage previews.</p>

@@ -30,9 +30,10 @@ type UseInspectorOptions = {
  tab: string;
  content: React.RefObject<HTMLDivElement | null>;
  receipts: Receipt[];
+ openOverride?: boolean;
 };
 
-export function useInspector({ w, connected, selected, tab, content, receipts }: UseInspectorOptions) {
+export function useInspector({ w, connected, selected, tab, content, receipts, openOverride }: UseInspectorOptions) {
  const contextReceipt = leadContextReceipt(
   w?.sessions.find((s) => s.id === selected),
   receipts,
@@ -46,7 +47,8 @@ export function useInspector({ w, connected, selected, tab, content, receipts }:
  const subagentErrors = w ? subagentErrorCount(w, selected) : 0;
  const activeSubagents = w ? workerCounts(w, selected).active : 0;
 
- const [inspectorOpen, setInspectorOpen] = useState(false);
+ const [floatingOpen, setInspectorOpen] = useState(false);
+ const inspectorOpen = openOverride ?? floatingOpen;
  const activityVisible = inspectorOpen && tab === 'activity';
  const memberRunning = w?.tasks.some((t) => t.session === selected && t.attempts.at(-1)?.phase === 'running');
  const activity = useActivity(
@@ -351,6 +353,7 @@ type SessionInspectorProps = {
  nav: boolean;
  setRetry: React.Dispatch<React.SetStateAction<number>>;
  narrow: boolean;
+ mobile: boolean;
  receipts: Receipt[];
  memberDecisions: import('./api').Decision[];
  inspectorOpen: boolean;
@@ -390,6 +393,7 @@ export function SessionInspector({
  nav,
  setRetry,
  narrow,
+ mobile,
  receipts,
  memberDecisions,
  inspectorOpen,
@@ -410,17 +414,16 @@ export function SessionInspector({
  tabs,
  sessionSettings,
 }: SessionInspectorProps) {
- return (
-  <Inspector key={selected} session={selected} open={inspectorOpen} narrow={narrow} returnFocus={inspectorTrigger}>
-   {tabs}
+ const panels = (
    <div className="workspace-stack">
     {' '}
     <section
      className="workspace-panel"
      hidden={tab !== 'activity'}
      id="panel-activity"
-     role="tabpanel"
-     aria-labelledby="tab-activity"
+     role={mobile ? undefined : "tabpanel"}
+     aria-label={mobile ? "Activity" : undefined}
+     aria-labelledby={mobile ? undefined : "tab-activity"}
     >
      <div className="activity-view">
       <section className="activity-content" tabIndex={0}>
@@ -475,8 +478,9 @@ export function SessionInspector({
      className="workspace-panel"
      hidden={tab !== 'subagents'}
      id="panel-subagents"
-     role="tabpanel"
-     aria-labelledby="tab-subagents"
+     role={mobile ? undefined : "tabpanel"}
+     aria-label={mobile ? "Team" : undefined}
+     aria-labelledby={mobile ? undefined : "tab-subagents"}
     >
      <Subagents
       autoCompact={autoCompact.data}
@@ -500,8 +504,9 @@ export function SessionInspector({
      className="workspace-panel review-pane"
      hidden={tab !== 'review'}
      id="panel-review"
-     role="tabpanel"
-     aria-labelledby="tab-review"
+     role={mobile ? undefined : "tabpanel"}
+     aria-label={mobile ? "Files" : undefined}
+     aria-labelledby={mobile ? undefined : "tab-review"}
     >
      {reviewLoaded && reviewScope ? (
       <React.Suspense
@@ -524,6 +529,13 @@ export function SessionInspector({
      )}
     </section>
    </div>
-  </Inspector>
  );
+ if (mobile) return <section id="session-inspector" className="workspace-pane mobile-inspector"
+  aria-label="Session inspector" hidden={!inspectorOpen}>
+  {panels}
+ </section>;
+ return <Inspector key={selected} session={selected} open={inspectorOpen} narrow={narrow} returnFocus={inspectorTrigger}>
+  {tabs}
+  {panels}
+ </Inspector>;
 }

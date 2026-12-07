@@ -150,6 +150,7 @@ type SessionTerminalDockProps = {
  setTerminalPaste: React.Dispatch<React.SetStateAction<(PasteRequest & { session: string }) | undefined>>;
  terminalSelections: Record<string, string | undefined>;
  setTerminalSelections: React.Dispatch<React.SetStateAction<Record<string, string | undefined>>>;
+ mobile?: { active: boolean };
  terminalHeight: number;
  setTerminalHeight: React.Dispatch<React.SetStateAction<number>>;
  terminalInventory: ReturnType<typeof useTerminalInventory>;
@@ -164,6 +165,7 @@ export function SessionTerminalDock({
  terminalSelections,
  setTerminalSelections,
  terminalHeight,
+ mobile,
  setTerminalHeight,
  terminalInventory,
  copyTerminalOutput,
@@ -171,8 +173,8 @@ export function SessionTerminalDock({
 }: SessionTerminalDockProps) {
  return (
   <>
-   <PaneDivider horizontal hidden={false} value={terminalHeight} onChange={setTerminalHeight} />
-   <div id="session-terminal-dock" className="terminal-dock" style={{ height: terminalHeight + '%' }}>
+   {!mobile && <PaneDivider horizontal hidden={false} value={terminalHeight} onChange={setTerminalHeight} />}
+   <div id="session-terminal-dock" className="terminal-dock" hidden={!!mobile && !mobile.active} style={mobile ? undefined : { height: terminalHeight + '%' }}>
     <React.Suspense
      fallback={
       <p className="terminal-notice" role="status">

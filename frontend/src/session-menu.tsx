@@ -9,17 +9,18 @@ import './session-menu.css';
 import {runtimeState as mcpState,type RuntimeState as McpState} from './presentation';
 
 /** The header owns session controls; the composer keeps its draft and keyboard state. */
-export function SessionMenu({session, connected, blocked, working, onAssignments, onChanged}: {session:Session; connected:boolean; blocked:boolean; working:boolean; onAssignments:()=>void; onChanged:()=>Promise<void>}) {
-    const [open,setOpen]=useState(false), [data,setData]=useState<McpState>(), [loading,setLoading]=useState(false), [error,setError]=useState(''), [pending,setPending]=useState(''), [notice,setNotice]=useState(''), [refresh,setRefresh]=useState(0);
+export function SessionMenu({session, connected, blocked, working, onAssignments, onChanged, inline=false}: {session:Session; connected:boolean; blocked:boolean; working:boolean; onAssignments:()=>void; onChanged:()=>Promise<void>;inline?:boolean}) {
+    const [expanded,setOpen]=useState(false), [data,setData]=useState<McpState>(), [loading,setLoading]=useState(false), [error,setError]=useState(''), [pending,setPending]=useState(''), [notice,setNotice]=useState(''), [refresh,setRefresh]=useState(0);
     const root=useRef<HTMLDivElement>(null), trigger=useRef<HTMLButtonElement>(null), panel=useRef<HTMLElement>(null), chevron=useRef<SVGSVGElement>(null), alive=useRef(true), operation=useRef(false);
+    const open=inline||expanded;
     const present=useSurfacePresence(panel,open), id=useId();
     const close=(restore=false)=>{setOpen(false);if(restore)trigger.current?.focus({preventScroll:true});};
     useEffect(()=>{alive.current=true;return()=>{alive.current=false;};},[]);
     useEffect(()=>listenForDismissal(document, {
-        isOpen:()=>open && !root.current?.querySelector('dialog[open]'),
+        isOpen:()=>!inline && open && !root.current?.querySelector('dialog[open]'),
         contains:target=>target instanceof Element && (!!root.current?.contains(target) || !!target.closest('.secondary-info-panel')),
         dismiss:reason=>close(reason==='escape'), node:()=>root.current,
-    }),[open]);
+    }),[inline,open]);
     useLayoutEffect(()=>{
         const node=chevron.current;if(!node)return;
         const media=matchMedia('(prefers-reduced-motion: reduce)');
@@ -62,8 +63,8 @@ export function SessionMenu({session, connected, blocked, working, onAssignments
     }
     const disabled=!connected || blocked || !!pending;
     return <div className="session-compact session-menu" ref={root} onBlur={event=>{if(event.relatedTarget instanceof Element && !event.currentTarget.contains(event.relatedTarget) && !event.relatedTarget.closest('.secondary-info-panel'))close();}}>
-        <button ref={trigger} type="button" className={'quiet session-compact-toggle'+(connected?' ready':'')} aria-expanded={open} aria-controls={id} onClick={()=>setOpen(v=>!v)} onKeyDown={event=>{if(event.key==='ArrowDown'){event.preventDefault();setOpen(true);requestAnimationFrame(()=>panel.current?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus());}}}><span className="session-compact-dot" aria-hidden="true"/><span>Session</span><svg ref={chevron} className="session-compact-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.25" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg></button>
-        {present&&<section ref={panel} id={id} className="session-controls-panel session-menu-panel" aria-label="Session controls" inert={!open} aria-hidden={!open}>
+        {!inline&&<button ref={trigger} type="button" className={'quiet session-compact-toggle'+(connected?' ready':'')} aria-expanded={open} aria-controls={id} onClick={()=>setOpen(v=>!v)} onKeyDown={event=>{if(event.key==='ArrowDown'){event.preventDefault();setOpen(true);requestAnimationFrame(()=>panel.current?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus());}}}><span className="session-compact-dot" aria-hidden="true"/><span>Session</span><svg ref={chevron} className="session-compact-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.25" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg></button>}
+        {(inline||present)&&<section ref={panel} id={id} className="session-controls-panel session-menu-panel" aria-label="Session controls" inert={!open} aria-hidden={!open}>
             <div className="session-control-status"><p role="status">{pending==='restart'?'Restarting session…':working?'Working':connected?'Connected':'Disconnected'}</p><small>MCP is checked on each message; native plugins may refresh between messages.</small></div>
             <div className="session-menu-secondary">{data&&<p role="status">{data.capabilities.retained_runtime?`Retained runtime: ${data.resources?.state??'not started'} · ${data.resources?.threads}/${data.resources?.thread_limit} threads · ${data.resources?.processes}/${data.resources?.process_limit} processes`:'Retained runtime unavailable for this session.'}</p>}<SecondaryInfo title="MCP servers" label="MCP servers" resetKey={session.id}>
                 {loading?<p role="status">Loading session MCP servers…</p>:data?<><p>{data.catalog_verified?`${data.catalog_scoped?'Last observed Deck session MCP':'Last observed MCP inventory'}${data.catalog_observed_ms ? ' · '+new Date(data.catalog_observed_ms).toLocaleString() : ''}`:'MCP inventory will be verified on the next message'}</p>{data.catalog.length?<ul className="session-mcp-list">{data.catalog.map((server,index)=><li key={`${server.name}:${index}`}><strong>{server.name}</strong>{server.status&&<small>{server.status}</small>}{server.tools?.length? <small>{server.tools.join(' · ')}</small>:null}</li>)}</ul>:<p>No verified MCP servers to display.</p>}<small>{data.capabilities.retained_runtime?data.message:'Current integration does not expose a retained runtime. MCP inventory is an observation, not launch authority.'}</small></>:<p role="status">Session MCP state is unavailable.</p>}
