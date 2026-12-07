@@ -1309,6 +1309,44 @@ mod tests {
         r.turn = Some("turn".into());
         s.save(&mut r).unwrap();
     }
+    #[test]
+    fn claude_failed_cleanup_retains_partial_report_after_settlement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let mut store = prepare(Store::open(&path, "/fixture").unwrap());
+        root(&mut store, "report-root", "normal-owner-test");
+        let admitted = tool(&mut store, "report-root", "deck_delegate", &json!({"agent":"investigate","task":"Collect evidence"}), "report-delegate").unwrap();
+        let id = admitted["taskId"].as_str().unwrap().to_owned();
+        let mut task = store.task(&id).unwrap();
+        task.attempts[0].phase = Phase::Running;
+        let attempt = task.attempts[0].id.clone();
+        store.save_normal_task(&task).unwrap();
+        let app = App::new(store, "127.0.0.1:32123".into(), "/missing".into(), None, "admin".into(), "recover".into());
+        crate::claude::member::retain_report(&app, &id, &attempt, "observed evidence").unwrap();
+        {
+            let mut store = app.store.lock().unwrap();
+            let saved = store.task(&id).unwrap();
+            assert_eq!(saved.attempts[0].report.as_ref().unwrap().text, "observed evidence");
+            assert_eq!(tool(&mut store, "report-root", "deck_task_result", &json!({"taskId":id,"attempt":1}), "active-read").unwrap_err(), "Task has no terminal settled result");
+            let mut uncertain = saved;
+            uncertain.attempts[0].phase = Phase::Uncertain;
+            store.save_normal_task(&uncertain).unwrap();
+            assert_eq!(tool(&mut store, "report-root", "deck_task_result", &json!({"taskId":id,"attempt":1}), "uncertain-read").unwrap_err(), "Task has no terminal settled result");
+        }
+        crate::claude::member::settle(&app, &id, &attempt, Err("bridge exited unsuccessfully".into())).unwrap();
+        drop(app);
+        let mut store = Store::open(&path, "/fixture").unwrap();
+        let mut caller = store.get("report-root").unwrap().unwrap();
+        caller.phase = Phase::Running;
+        caller.cancel_requested = false;
+        store.save(&mut caller).unwrap();
+        let result = tool(&mut store, "report-root", "deck_task_result", &json!({"taskId":id,"attempt":1}), "settled-read").unwrap();
+        assert_eq!(result["phase"], "failed");
+        assert_eq!(result["result"]["text"], "observed evidence");
+        assert_eq!(result["partial"], true);
+        assert_eq!(result["finalReport"], false);
+        assert_eq!(result["detail"], "bridge exited unsuccessfully");
+    }
     fn parallel_fixture(keys:&[&str])->(tempfile::TempDir,App,Vec<(String,String)>) {
         use std::os::unix::fs::PermissionsExt;
         let dir=tempfile::tempdir().unwrap();let project=dir.path().to_str().unwrap();

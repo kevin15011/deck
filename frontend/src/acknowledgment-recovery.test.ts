@@ -1,5 +1,6 @@
 import {test,expect} from 'bun:test';
 import {readFileSync} from 'node:fs';
+import ts from 'typescript';
 import {pendingCommands,retainCommand,forgetCommand,matchesCommand,type PendingCommand} from './command-pending';
 import {admitCommand,acknowledgedDraft} from './command-admission';
 import {readDraft,writeDraft} from './draft-storage';
@@ -17,9 +18,12 @@ function fixture(){
  const images={consume:(owner:string,ids:string[])=>imagesByOwner.set(owner,(imagesByOwner.get(owner)||[]).filter(a=>!ids.includes(a.id)))};
  const setDraft=(v:string)=>{draftRef.current=v;};
  const clearPending=(p:PendingCommand,owner=scope.current)=>forgetCommand(localStorage,owner,p);
- const source=readFileSync(new URL('./app.tsx',import.meta.url),'utf8');
- const callback=source.slice(source.indexOf(' function acknowledge('),source.indexOf(' useLayoutEffect(()=>{savePreference',source.indexOf(' function acknowledge(')));
- const js=new Bun.Transpiler({loader:'ts'}).transformSync(callback+'\nreturn acknowledge;');
+ const source=readFileSync(new URL('./app-composer-state.ts',import.meta.url),'utf8');
+ const module=ts.createSourceFile('app-composer-state.ts',source,ts.ScriptTarget.Latest,true);
+ const factory=module.statements.find(node=>ts.isFunctionDeclaration(node)&&node.name?.text==='pendingInputCallbacks');
+ const callback=factory&&ts.isFunctionDeclaration(factory)&&factory.body?.statements.find(node=>ts.isFunctionDeclaration(node)&&node.name?.text==='acknowledge');
+ if(!callback)throw Error('The production acknowledgment callback could not be found.');
+ const js=new Bun.Transpiler({loader:'ts'}).transformSync(callback.getText(module)+'\nreturn acknowledge;');
  const acknowledge=new Function('localStorage','scope','draftRef','selectionRef','submissionSelection','load','save','images','setDraft','clearPending','selectDecision','matchesCommand','pendingCommands','acknowledgedDraft','volatileDrafts',js)(localStorage,scope,draftRef,selectionRef,submissionSelection,load,save,images,setDraft,clearPending,()=>{},matchesCommand,pendingCommands,acknowledgedDraft,volatileDrafts) as (p:PendingCommand,r:Receipt,owner?:string)=>void;
  const p:PendingCommand={id:'input',session:'session',prompt:'Next message',mode:'session_v1',fresh:false,attachments:['image'],queue:true,target:null};
  const attachment={id:'image',size:12,mime:'image/png'} as unknown as ImageAttachment;

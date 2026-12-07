@@ -1,0 +1,1144 @@
+use crate::server::App;
+use deck2_shared::{Decision, DecisionResponse, DecisionState, FileEffect, Phase};
+use serde_json::{Value, json};
+use std::path::Path;
+use std::time::Duration;
+use tokio::sync::watch;
+use super::Native;
+use super::lifecycle::lifecycle_call;
+use super::startup::NativeRunModes;
+
+pub(super) struct NativeTurn<'a> {
+    pub(super) app: &'a App,
+    pub(super) id: &'a str,
+    pub(super) receipt: &'a deck2_shared::Receipt,
+    pub(super) modes: NativeRunModes,
+    pub(super) generation: &'a str,
+    pub(super) thread: &'a str,
+    pub(super) turn_id: &'a str,
+    pub(super) can_steer: bool,
+}
+
+type PendingSteering = (String, deck2_shared::SteeringCommand, tokio::time::Instant);
+
+#[derive(Default)]
+struct TurnControls {
+    cancelling: bool,
+    steering: Option<PendingSteering>,
+    revoked_replies: std::collections::HashSet<String>,
+}
+
+#[derive(Default)]
+struct FileProposals {
+    items: std::collections::HashMap<String, Value>,
+    scoped: std::collections::HashSet<String>,
+}
+
+struct TurnOutput {
+    deferred: Option<Result<Value, String>>,
+    written: usize,
+    first_delta: bool,
+    new_message: bool,
+    message_kind: deck2_shared::MessageKind,
+    last_unphased: bool,
+}
+
+impl NativeTurn<'_> {
+    pub(super) async fn receive(
+        &self,
+        native: &mut Native,
+        bridge: Option<&crate::session_mcp::Bridge>,
+        attempt: &str,
+        written: usize,
+        retain: bool,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> Result<bool, String> {
+        let Self {
+            app,
+            id,
+            thread,
+            turn_id,
+            ..
+        } = *self;
+        let cancellation_timeout = tokio::time::sleep(Duration::from_secs(10));
+        tokio::pin!(cancellation_timeout);
+        let mut controls = tokio::time::interval(Duration::from_millis(100));
+        controls.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut control = TurnControls::default();
+        let mut proposals = FileProposals::default();
+        let mut output = TurnOutput {
+            deferred: None,
+            written,
+            first_delta: true,
+            new_message: true,
+            message_kind: deck2_shared::MessageKind::Progress,
+            last_unphased: false,
+        };
+        loop {
+            let mut value = tokio::select! {
+                result = async {
+                    match output.deferred.take() {
+                        Some(event) => event,
+                        None => native.read().await,
+                    }
+                } => result?,
+                _ = controls.tick() => {
+                    self.poll_controls(native, cancel, &mut control, cancellation_timeout.as_mut()).await?;
+                    continue;
+                },
+                _ = cancel.changed(), if !control.cancelling => {
+                    app.store.lock().unwrap().cancel_tasks(id)?;
+                    control.cancelling = true;
+                    cancellation_timeout.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(10));
+                    app.change(id, |r| {
+                        r.cancel_requested = true;
+                        crate::decisions::invalidate(r, "Attempt cancelled");
+                        r.phase = Phase::Cancelling;
+                        r.detail = "Cancellation requested; awaiting native settlement".into();
+                    })?;
+                    // Do not consume notifications in request(): cancellation can race completion.
+                    native.next += 1;
+                    native.write(json!({
+                        "id":native.next,"method":"turn/interrupt","params":{"threadId":thread,"turnId":turn_id}
+                    })).await?;
+                    continue;
+                },
+                _ = &mut cancellation_timeout, if control.cancelling => {
+                    return Err("Native cancellation timed out. Process group terminated; outcome remains uncertain. Inspect before recovery.".into());
+                },
+            };
+            if value.get("method").is_none()
+                && control
+                    .steering
+                    .as_ref()
+                    .is_some_and(|(rpc, _, _)| value["id"].as_str() == Some(rpc.as_str()))
+            {
+                let (_, command, _) = control.steering.take().unwrap();
+                crate::steering::resolve(app, id, &command, Some(&value))?;
+                continue;
+            }
+            output
+                .batch_delta(native, thread, turn_id, &mut value)
+                .await;
+            if value.get("id").is_some() && value.get("method").is_some() {
+                self.handle_request(
+                    native,
+                    &value,
+                    bridge,
+                    &mut proposals,
+                    control.cancelling,
+                    cancel,
+                )
+                .await?;
+                continue;
+            }
+            app.observe_quota(&value)?;
+            if crate::observations::handles(&value) {
+                if !control.cancelling {
+                    app.change(id, |r| {
+                        crate::observations::observe(
+                            &mut r.context,
+                            &value,
+                            thread,
+                            turn_id,
+                            &r.attempt,
+                            r.model.as_deref(),
+                        )
+                    })?;
+                }
+                continue;
+            }
+            if value["method"] != "item/agentMessage/delta" && crate::observations::advances(&value)
+            {
+                app.change(id, |r| {
+                    crate::observations::observe(
+                        &mut r.context,
+                        &value,
+                        thread,
+                        turn_id,
+                        &r.attempt,
+                        r.model.as_deref(),
+                    )
+                })?;
+            }
+            let method = value["method"].as_str().unwrap_or("");
+            let p = &value["params"];
+            if p.get("threadId").is_some_and(|v| v != &json!(thread)) {
+                continue;
+            }
+            if method.starts_with("item/") && p.get("turnId").is_some_and(|v| v != &json!(turn_id))
+            {
+                return Err(
+                    "Native event has a conflicting turn identity; outcome remains uncertain"
+                        .into(),
+                );
+            }
+            if matches!(method, "item/started" | "item/completed") {
+                app.record_activity(id, "", attempt, thread, turn_id, &value);
+            }
+            self.record_file_event(method, p, &mut proposals)?;
+            if method == "item/started" && p["item"]["type"] == "agentMessage" {
+                output.start_message(self, p)?;
+            }
+            self.record_tool_event(method, p)?;
+            if method == "item/completed" && p["item"]["type"] == "agentMessage" {
+                output.finish_message(self, p)?;
+            }
+            if method == "item/agentMessage/delta" {
+                output.append_delta(self, &value, p)?;
+            }
+            if method == "turn/completed" {
+                return self
+                    .settle(native, p, &output, control.cancelling, retain)
+                    .await;
+            }
+        }
+    }
+
+    async fn poll_controls(
+        &self,
+        native: &mut Native,
+        cancel: &watch::Receiver<bool>,
+        control: &mut TurnControls,
+        mut cancellation_timeout: std::pin::Pin<&mut tokio::time::Sleep>,
+    ) -> Result<(), String> {
+        let Self {
+            app,
+            id,
+            thread,
+            turn_id,
+            can_steer,
+            ..
+        } = *self;
+        if let Some(role) = &native.role {
+            role.verify()?;
+        }
+        let receipt = app.receipt(id)?;
+        if (receipt.cancel_requested || *cancel.borrow()) && !control.cancelling {
+            app.store.lock().unwrap().cancel_tasks(id)?;
+            control.cancelling = true;
+            cancellation_timeout
+                .as_mut()
+                .reset(tokio::time::Instant::now() + Duration::from_secs(10));
+            app.change(id, |r| {
+                r.phase = Phase::Cancelling;
+                crate::decisions::invalidate(r, "Attempt interrupted before response release");
+            })?;
+            native.next += 1;
+            native.write(json!({"id":native.next,"method":"turn/interrupt","params":{"threadId":thread,"turnId":turn_id}})).await?;
+        }
+        if control
+            .steering
+            .as_ref()
+            .is_some_and(|(_, _, deadline)| tokio::time::Instant::now() >= *deadline)
+        {
+            let (rpc, command, _) = control.steering.take().unwrap();
+            if let Some(process) = &native.shared {
+                process.forget_steering(&native.route, &rpc);
+            }
+            crate::steering::resolve(app, id, &command, None)?;
+        }
+        if !control.cancelling {
+            if can_steer
+                && control.steering.is_none()
+                && receipt
+                    .steering
+                    .iter()
+                    .any(|input| input.state == deck2_shared::SteeringState::Pending)
+            {
+                app.check_original_context(&receipt.session)?;
+                if let Some(command) = crate::steering::claim(app, id, thread, turn_id)? {
+                    let rpc = format!("deck-steer-{}", uuid::Uuid::new_v4());
+                    if let Some(process) = &native.shared {
+                        process.register_steering(&native.route, &rpc)?;
+                    }
+                    native.write(crate::steering::wire(&rpc, &command)).await?;
+                    control.steering = Some((
+                        rpc,
+                        command,
+                        tokio::time::Instant::now() + Duration::from_secs(10),
+                    ));
+                }
+            }
+            self.deliver_decision_replies(native, &receipt, &mut control.revoked_replies)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn deliver_decision_replies(
+        &self,
+        native: &mut Native,
+        receipt: &deck2_shared::Receipt,
+        revoked_replies: &mut std::collections::HashSet<String>,
+    ) -> Result<(), String> {
+        let Self {
+            app,
+            id,
+            generation,
+            thread,
+            turn_id,
+            ..
+        } = *self;
+        for d in receipt.decisions.iter().filter(|d| {
+            d.task.is_none()
+                && d.attempt == receipt.attempt
+                && d.generation == generation
+                && d.thread == thread
+                && d.turn == turn_id
+        }) {
+            if let Some(reply) = crate::codex_protocol::revoked_reply(d)?
+                && revoked_replies.insert(d.id.clone())
+            {
+                let request_id: Value =
+                    serde_json::from_str(&d.request).map_err(|_| "Corrupt revoked request")?;
+                native
+                    .write(json!({"id":request_id,"result":reply}))
+                    .await?;
+            }
+        }
+        for d in receipt.decisions.iter().filter(|d| {
+            d.task.is_none()
+                && matches!(d.state, DecisionState::Pending | DecisionState::Responded)
+                && d.native.as_ref().is_none_or(|n| n.method != "deck/approve")
+        }) {
+            if !native.check_mcp_response(app, id, d).await? {
+                continue;
+            }
+            app.check_original_context(&receipt.session)?;
+            let authorized = app
+                .store
+                .lock()
+                .map_err(|_| "State lock failed")?
+                .authorize_response(id, &d.id, generation)?;
+            if let Some(action) = authorized {
+                let result = if action.native.is_some() {
+                    crate::codex_protocol::native_reply(&action)?
+                } else {
+                    match &action
+                        .resolution
+                        .as_ref()
+                        .ok_or("Missing response")?
+                        .response
+                    {
+                        DecisionResponse::AllowOnce => json!({"decision":"accept"}),
+                        DecisionResponse::AllowSession | DecisionResponse::AllowAlways => {
+                            return Err("Legacy persistent grant rejected".into());
+                        }
+                        DecisionResponse::Deny if action.file.is_some() => {
+                            json!({"decision":"decline"})
+                        }
+                        DecisionResponse::Deny => json!({"answers":{}}),
+                        DecisionResponse::Answers(answers) => {
+                            json!({"answers":answers.iter().map(|(k,v)|(k.clone(),json!({"answers":v}))).collect::<serde_json::Map<String,Value>>()})
+                        }
+                    }
+                };
+                let request_id: Value =
+                    serde_json::from_str(&action.request).map_err(|_| "Corrupt native request")?;
+                native
+                    .write(json!({"id":request_id,"result":result}))
+                    .await?;
+                app.change(id, |r| {
+                    if let Some(d) = r.decisions.iter_mut().find(|d| d.id == action.id) {
+                        d.state = DecisionState::Delivered;
+                        d.delivered_ms = Some(crate::now());
+                        d.detail = "Response sent once; effect outcome not yet observed".into();
+                    }
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn handle_request(
+        &self,
+        native: &mut Native,
+        value: &Value,
+        bridge: Option<&crate::session_mcp::Bridge>,
+        proposals: &mut FileProposals,
+        cancelling: bool,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> Result<(), String> {
+        let Self {
+            app,
+            id,
+            modes,
+            thread,
+            turn_id,
+            ..
+        } = *self;
+        let NativeRunModes {
+            connected,
+            editing,
+            developer,
+            team,
+            ..
+        } = modes;
+        if !(value["id"].as_u64().is_some()
+            || value["id"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty() && s.len() <= 256))
+        {
+            return Err("Malformed native request identity; no response released".into());
+        }
+        let method = value["method"].as_str().unwrap_or("");
+        let p = &value["params"];
+        if developer && method == "item/tool/call" {
+            return self.handle_developer_call(native, value, p, cancel).await;
+        }
+        if team && method == "item/tool/call" {
+            return self
+                .handle_team_call(native, value, p, cancelling, cancel)
+                .await;
+        }
+        if connected
+            && !cancelling
+            && !app.receipt(id)?.cancel_requested
+            && crate::codex_protocol::native_method(method)
+        {
+            return self
+                .record_connected_decision(native, value, p, method, bridge, proposals)
+                .await;
+        }
+        if !(editing || connected) || cancelling || app.receipt(id)?.cancel_requested {
+            native.write(json!({"id":value["id"],"error":{"code":-32000,"message":"No permission released by Deck"}})).await?;
+            return Err("Native requested a capability outside the current mode; stopped without granting it".into());
+        }
+        if p["threadId"] != thread || p["turnId"] != turn_id {
+            return Err("Native approval identity mismatch; release blocked".into());
+        }
+        match method {
+            "item/fileChange/requestApproval" => {
+                self.record_file_decision(native, value, p, proposals).await
+            }
+            "item/tool/requestUserInput" => self.record_question_decision(value, p),
+            _ => {
+                // Broad command escalation and persistent/native scope grants stay unavailable.
+                native.write(json!({"id":value["id"],"error":{"code":-32000,"message":"Only reviewed existing-file edits are admitted; other native capabilities denied"}})).await?;
+                Err("Unsupported native capability was denied; no broad grant was released".into())
+            }
+        }
+    }
+
+    async fn handle_developer_call(
+        &self,
+        native: &mut Native,
+        value: &Value,
+        p: &Value,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> Result<(), String> {
+        let Self {
+            app,
+            id,
+            generation,
+            thread,
+            turn_id,
+            ..
+        } = *self;
+        if p["threadId"] != thread
+            || p["turnId"] != turn_id
+            || !p["namespace"].is_null()
+            || p["tool"] != "deck_change"
+        {
+            return Err("Foreign developer tool identity".into());
+        }
+        let call = p["callId"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() < 256)
+            .ok_or("Invalid lifecycle call identity")?;
+        let result =
+            match serde_json::from_value::<crate::lifecycle::Operation>(p["arguments"].clone()) {
+                Ok(op) => lifecycle_call(app, id, call, &op, generation, cancel).await,
+                Err(_) => Err("Invalid lifecycle operation".into()),
+            };
+        if !app.persistence_available() {
+            return Err("Lifecycle persistence failed; all native dispatch stopped".into());
+        }
+        let success = result.is_ok();
+        let text = match result {
+            Ok(v) => v.to_string(),
+            Err(e) => e,
+        };
+        native.write(json!({"id":value["id"],"result":{"success":success,"contentItems":[{"type":"inputText","text":text}]}})).await?;
+        Ok(())
+    }
+
+    async fn handle_team_call(
+        &self,
+        native: &mut Native,
+        value: &Value,
+        p: &Value,
+        cancelling: bool,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> Result<(), String> {
+        let Self {
+            app,
+            id,
+            receipt,
+            generation,
+            thread,
+            turn_id,
+            ..
+        } = *self;
+        if p["threadId"] != thread || p["turnId"] != turn_id || !p["namespace"].is_null() {
+            return Err("Foreign team tool connection identity".into());
+        }
+        let tool = p["tool"].as_str().ok_or("Tool name missing")?;
+        let call = p["callId"].as_str().ok_or("Call identity missing")?;
+        let operation = serde_json::from_value::<crate::tasks::Operation>(p["arguments"].clone());
+        let authority = crate::tasks::Authority {
+            root: id.into(),
+            attempt: receipt.attempt.clone(),
+            generation: generation.to_owned(),
+            thread: thread.to_owned(),
+            turn: turn_id.to_owned(),
+        };
+        let selected = receipt
+            .configuration
+            .as_ref()
+            .and_then(|c| c.investigator.as_ref())
+            .ok_or("Admitted investigator assignment unavailable")?;
+        let assignment = deck2_shared::NativeProvenance {
+            runner: selected.runner.clone(),
+            integration: "http-sse/scoped-mcp-v1".into(),
+            executable: selected.executable.clone(),
+            content: selected.content.clone(),
+            storage: "Prepared resource storage is recorded at dispatch".into(),
+        };
+        if tool == "deck_task_result"
+            && let Ok(ref o) = operation
+        {
+            let deadline = std::time::Instant::now() + Duration::from_secs(1);
+            while std::time::Instant::now() < deadline
+                && !*cancel.borrow()
+                && !app.receipt(id)?.cancel_requested
+            {
+                let pending = app
+                    .store
+                    .lock()
+                    .unwrap()
+                    .task(&o.task)
+                    .ok()
+                    .and_then(|t| t.attempts.into_iter().find(|a| a.id == o.attempt))
+                    .is_some_and(|a| a.phase.active());
+                if !pending {
+                    break;
+                }
+                tokio::select! {_=tokio::time::sleep(Duration::from_millis(100))=>{},_=cancel.changed()=>break}
+            }
+        }
+        let result = if cancelling || app.receipt(id)?.cancel_requested {
+            Err("Root cancellation prevents team operation".into())
+        } else {
+            match operation {
+                Ok(o) => app.store.lock().unwrap().task_operation(
+                    &authority,
+                    call,
+                    tool,
+                    &o,
+                    &assignment,
+                    &selected.model,
+                ),
+                Err(_) => Err("Invalid team tool arguments".into()),
+            }
+        };
+        if let Ok(ref v) = result
+            && matches!(tool, "deck_delegate" | "deck_task_followup")
+        {
+            app.start_task(
+                v["task"].as_str().ok_or("Missing task result")?,
+                v["attempt"].as_str().ok_or("Missing attempt result")?,
+            )?;
+        }
+        if result
+            .as_ref()
+            .is_err_and(|e| e.starts_with("task_storage:"))
+        {
+            app.storage_failed();
+            return Err("Task persistence failed; all dispatch stopped".into());
+        }
+        let success = result.is_ok();
+        let text = match result {
+            Ok(v) => v.to_string(),
+            Err(e) => e,
+        };
+        native.write(json!({"id":value["id"],"result":{"success":success,"contentItems":[{"type":"inputText","text":text}]}})).await?;
+        Ok(())
+    }
+
+    async fn record_connected_decision(
+        &self,
+        native: &mut Native,
+        value: &Value,
+        p: &Value,
+        method: &str,
+        bridge: Option<&crate::session_mcp::Bridge>,
+        proposals: &FileProposals,
+    ) -> Result<(), String> {
+        let Self {
+            app,
+            id,
+            generation,
+            thread,
+            turn_id,
+            ..
+        } = *self;
+        let mut request = (*value).clone();
+        if method == "item/fileChange/requestApproval"
+            && let Some(item) = p["itemId"].as_str().and_then(|id| proposals.items.get(id))
+        {
+            request["params"]["changes"] = item["changes"].clone();
+        }
+        let mut decision = crate::codex_protocol::native_decision(
+            &app.receipt(id)?,
+            generation,
+            thread,
+            turn_id,
+            &request,
+        )?;
+        if method == "mcpServer/elicitation/request"
+            && !native.verify_mcp_approval_source(thread, p).await?
+        {
+            return Err("Unknown native MCP approval source".into());
+        }
+        if method == "item/fileChange/requestApproval"
+            && p["itemId"]
+                .as_str()
+                .is_some_and(|id| proposals.scoped.contains(id))
+        {
+            crate::permission_bounds::correlate_files(&mut decision);
+        }
+        let intrinsic = method == "mcpServer/elicitation/request"
+            && bridge.is_some_and(|b| native.coordination_mcp_permitted(p, b));
+        let grant = {
+            let store = app.store.lock().unwrap();
+            store.bind_permission(&mut decision)?;
+            if intrinsic
+                || native.allow_residual_yolo(
+                    &mut decision,
+                    &request["params"],
+                    Path::new(&app.project),
+                )
+            {
+                false
+            } else {
+                store.reuse_permission(&mut decision)?
+            }
+        };
+        if intrinsic || grant {
+            if intrinsic {
+                crate::permission_policy::intrinsic(&mut decision);
+                decision.detail =
+                    "Intrinsic configured-team coordination; host authorization remains enforced"
+                        .into();
+            }
+            decision.resolution = Some(deck2_shared::Resolve {
+                api: deck2_shared::API,
+                command_id: uuid::Uuid::new_v4().to_string(),
+                expected_revision: decision.revision,
+                response: DecisionResponse::AllowOnce,
+            });
+            decision.state = DecisionState::Responded;
+        }
+        if let Some(reason) = crate::codex_protocol::record_decision(app, decision)? {
+            native
+                .write(json!({"id":value["id"],"error":{"code":-32000,"message":reason}}))
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn record_file_decision(
+        &self,
+        native: &mut Native,
+        value: &Value,
+        p: &Value,
+        proposals: &mut FileProposals,
+    ) -> Result<(), String> {
+        let Self {
+            app,
+            id,
+            modes,
+            generation,
+            thread,
+            turn_id,
+            ..
+        } = *self;
+        let item_id = p["itemId"].as_str().ok_or("Approval lacks item identity")?;
+        let item = proposals
+            .items
+            .remove(item_id)
+            .ok_or("Complete proposal missing before approval; release blocked")?;
+        let changes = item["changes"]
+            .as_array()
+            .ok_or("Proposal changes missing")?;
+        if changes.len() != 1
+            || changes[0]["kind"]["type"] != "update"
+            || !changes[0]["kind"]["move_path"].is_null()
+            || !p["grantRoot"].is_null()
+        {
+            native
+                .write(json!({"id":value["id"],"result":{"decision":"decline"}}))
+                .await?;
+            return Ok(());
+        }
+        let path = changes[0]["path"].as_str().ok_or("Target missing")?;
+        let diff = changes[0]["diff"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 131072)
+            .ok_or("Diff unavailable or oversized")?;
+        if modes.developer {
+            let r = app.receipt(id)?;
+            app.store.lock().unwrap().developer_edit_allowed(&r, path)?;
+        }
+        let identity = crate::decisions::file_identity(&app.project, path)?;
+        let before = crate::decisions::text_file(&app.project, path)?;
+        if identity != crate::decisions::file_identity(&app.project, path)? {
+            return Err("Target changed while capturing proposal".into());
+        }
+        let r = app.receipt(id)?;
+        if r.decisions.len() >= 16 {
+            return Err("Decision limit exceeded".into());
+        }
+        let session = r.session.clone();
+        let d = Decision {
+            task: None,
+            native: None,
+            id: uuid::Uuid::new_v4().to_string(),
+            session,
+            command: id.into(),
+            attempt: r.attempt,
+            generation: generation.to_owned(),
+            thread: thread.to_owned(),
+            turn: turn_id.to_owned(),
+            item: item_id.into(),
+            request: value["id"].to_string(),
+            revision: 1,
+            state: DecisionState::Pending,
+            file: Some(FileEffect {
+                identity: Some(identity),
+                path: path.into(),
+                diff: diff.into(),
+                before,
+                after: None,
+                native_status: None,
+                snapshot_error: None,
+            }),
+            questions: Vec::new(),
+            resolution: None,
+            dispatch_ms: None,
+            delivered_ms: None,
+            grant_consumed: false,
+            detail: "Review this proposed effect. Project trust grants no effect permission."
+                .into(),
+        };
+        app.change(id, |r| {
+            if !r.cancel_requested {
+                r.decisions.push(d);
+                r.detail = "Waiting for a reviewed file decision".into();
+            }
+        })?;
+        Ok(())
+    }
+
+    fn record_question_decision(&self, value: &Value, p: &Value) -> Result<(), String> {
+        let Self {
+            app,
+            id,
+            generation,
+            thread,
+            turn_id,
+            ..
+        } = *self;
+        let questions = p["questions"]
+            .as_array()
+            .filter(|q| !q.is_empty() && q.len() <= 3)
+            .ok_or("Question request is malformed")?;
+        let mut parsed = Vec::new();
+        for q in questions {
+            if q["isSecret"] == true || q.to_string().len() > 16384 {
+                return Err("Secret or oversized question unavailable; use the native CLI".into());
+            }
+            let mut q = q.clone();
+            if q["options"].is_null() {
+                q["options"] = json!([]);
+            }
+            let q: deck2_shared::Question =
+                serde_json::from_value(q).map_err(|_| "Malformed question")?;
+            if q.id.is_empty() || parsed.iter().any(|v: &deck2_shared::Question| v.id == q.id) {
+                return Err("Duplicate question identity".into());
+            }
+            parsed.push(q);
+        }
+        let r = app.receipt(id)?;
+        if r.decisions.len() >= 16 {
+            return Err("Decision limit exceeded".into());
+        }
+        let session = r.session.clone();
+        let d = Decision {
+            task: None,
+            native: None,
+            id: uuid::Uuid::new_v4().to_string(),
+            session,
+            command: id.into(),
+            attempt: r.attempt,
+            generation: generation.to_owned(),
+            thread: thread.to_owned(),
+            turn: turn_id.to_owned(),
+            item: p["itemId"]
+                .as_str()
+                .ok_or("Question identity missing")?
+                .into(),
+            request: value["id"].to_string(),
+            revision: 1,
+            state: DecisionState::Pending,
+            file: None,
+            questions: parsed,
+            resolution: None,
+            dispatch_ms: None,
+            delivered_ms: None,
+            grant_consumed: false,
+            detail: "Information request; answers grant no file or tool permission".into(),
+        };
+        app.change(id, |r| {
+            if !r.cancel_requested {
+                r.decisions.push(d);
+            }
+        })?;
+        Ok(())
+    }
+
+    fn record_file_event(
+        &self,
+        method: &str,
+        p: &Value,
+        proposals: &mut FileProposals,
+    ) -> Result<(), String> {
+        let Self {
+            app,
+            id,
+            modes,
+            thread,
+            turn_id,
+            ..
+        } = *self;
+        let NativeRunModes {
+            editing, connected, ..
+        } = modes;
+        if (editing || connected) && method == "item/started" && p["item"]["type"] == "fileChange" {
+            if proposals.items.len() >= 16 {
+                return Err("Proposal buffer exceeded".into());
+            }
+            let item_id = p["item"]["id"]
+                .as_str()
+                .ok_or("File proposal identity missing")?;
+            if p["threadId"] == thread && p["turnId"] == turn_id {
+                proposals.scoped.insert(item_id.into());
+            }
+            if proposals
+                .items
+                .insert(item_id.into(), p["item"].clone())
+                .is_some()
+            {
+                return Err("Native changed an unresolved proposal".into());
+            }
+        }
+        if connected
+            && method == "item/completed"
+            && p["item"]["type"] == "fileChange"
+            && let Some(item) = p["item"]["id"].as_str()
+        {
+            proposals.items.remove(item);
+            proposals.scoped.remove(item);
+        }
+        if editing && method == "item/completed" && p["item"]["type"] == "fileChange" {
+            let r = app.receipt(id)?;
+            if let Some(d) = r.decisions.iter().find(|d| p["item"]["id"] == d.item) {
+                let status = p["item"]["status"]
+                    .as_str()
+                    .unwrap_or("unknown")
+                    .to_string();
+                let snapshot = d
+                    .file
+                    .as_ref()
+                    .map(|f| crate::decisions::text_file(&app.project, &f.path));
+                app.change(id, |r| {
+                    if let Some(d) = r.decisions.iter_mut().find(|v| v.id == d.id) {
+                        d.state = DecisionState::Settled;
+                        if let Some(f) = d.file.as_mut() {
+                            f.native_status = Some(status);
+                            match snapshot {
+                                Some(Ok(after)) => {
+                                    f.after = Some(after);
+                                    f.snapshot_error = None;
+                                    d.detail = "Native file result and current file snapshot observed; concurrent changes may be included".into();
+                                }
+                                Some(Err(reason)) => {
+                                    f.after = None;
+                                    f.snapshot_error = Some(reason);
+                                    d.detail = "Native file result received; comparison unavailable. Inspect the target and its accessibility manually before requesting a fresh proposal. No change was reapplied or rolled back.".into();
+                                }
+                                None => {}
+                            }
+                        }
+                    }
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn record_tool_event(&self, method: &str, p: &Value) -> Result<(), String> {
+        let Self { app, id, modes, .. } = *self;
+        let connected = modes.connected;
+        if !connected && method == "item/started" && p["item"]["type"] == "mcpToolCall" {
+            return Err(
+                "Unexpected external MCP tool call observed; native process stopped".into(),
+            );
+        }
+        if connected && method == "item/completed" && p["item"]["type"] == "mcpToolCall" {
+            let server = p["item"]["server"].as_str().unwrap_or("unknown");
+            let tool = p["item"]["tool"].as_str().unwrap_or("unknown");
+            let observation = format!(
+                " Observed native MCP: {}.{}.",
+                server.chars().take(128).collect::<String>(),
+                tool.chars().take(128).collect::<String>()
+            );
+            app.change(id, |r| {
+                r.local_tool_calls += 1;
+                if r.delivery.len() < 16384 {
+                    r.delivery.push_str(&observation);
+                }
+            })?;
+        }
+        if method == "item/completed" && p["item"]["type"] == "commandExecution" {
+            app.change(id, |r| {
+                r.local_tool_calls += 1;
+            })?;
+        }
+        if method == "item/started"
+            && ["mcpToolCall", "commandExecution", "fileChange"]
+                .iter()
+                .any(|t| p["item"]["type"] == *t)
+        {
+            let s = app.store.lock().unwrap();
+            let r = s.get(id)?.ok_or("Reply receipt missing")?;
+            let mut barrier = p["item"].clone();
+            barrier["id"] = json!(format!(
+                "barrier:{}",
+                p["item"]["id"].as_str().unwrap_or("unknown")
+            ));
+            barrier["phase"] = json!("commentary");
+            s.notification_message(&r, &barrier)?;
+        }
+        Ok(())
+    }
+
+    async fn settle(
+        &self,
+        native: &mut Native,
+        p: &Value,
+        output: &TurnOutput,
+        cancelling: bool,
+        retain: bool,
+    ) -> Result<bool, String> {
+        let Self {
+            app, id, turn_id, ..
+        } = *self;
+        if p["turn"]["id"] != turn_id {
+            return Err(
+                "Native terminal event has a conflicting turn identity; outcome remains uncertain"
+                    .into(),
+            );
+        }
+        let phase = match p["turn"]["status"].as_str() {
+            Some("completed") => Phase::Completed,
+            Some("interrupted") => Phase::Cancelled,
+            Some("failed") => Phase::Failed,
+            _ => return Err("Native returned an unknown terminal status".into()),
+        };
+        if phase == Phase::Completed && output.last_unphased && !output.new_message {
+            app.change(id, |r| {
+                promote_unphased_answer(&mut r.message_times);
+            })?;
+        }
+        let reusable =
+            phase == Phase::Completed && !cancelling && retain && native.retired_paths.len() < 32;
+        // Close attempt authority before parking the loaded thread. The
+        // stable transport is only a router; it never owns an effect grant.
+        if let Some(t) = &native.transport {
+            t.deactivate();
+        }
+        let detached = reusable && native.transport.is_some();
+        if !detached {
+            if native.shared.is_some() {
+                native.retire_thread().await?;
+            } else {
+                native.terminate().await?;
+            }
+        }
+        app.change(id, |r| {
+            crate::decisions::invalidate_native_attempt(r, "Native turn settled before response release");
+            for d in r.decisions.iter_mut().filter(|d| d.task.is_none()) {
+                if d.file.is_none() && d.state == DecisionState::Delivered {
+                    d.state = DecisionState::Settled;
+                    d.detail = if d.native.is_some() {
+                        "Native turn settled after permission reply; inspect recorded effects"
+                    } else {
+                        "Answer delivered as information; no effect grant created"
+                    }.into();
+                } else if d.file.is_some() && matches!(d.state, DecisionState::Delivered | DecisionState::Dispatching) {
+                    d.state = DecisionState::Uncertain;
+                    d.detail = "Native turn settled without an observed file result; inspect before new work".into();
+                }
+            }
+            r.phase = if r.decisions.iter().any(|d| d.state == DecisionState::Uncertain) {
+                Phase::Uncertain
+            } else {
+                phase
+            };
+            r.detail = match r.phase {
+                Phase::Completed => "Native turn completed. Output is recorded, not independently verified.",
+                Phase::Cancelled => "Native acknowledged interruption. Partial output retained.",
+                Phase::Uncertain => "Native turn settled without a file result. Outcome is uncertain; inspect before recovery.",
+                _ => "Native turn failed. Check native authentication/network using its CLI; partial output retained.",
+            }.into();
+        })?;
+        Ok(detached)
+    }
+}
+
+impl TurnOutput {
+    async fn batch_delta(
+        &mut self,
+        native: &mut Native,
+        thread: &str,
+        turn_id: &str,
+        value: &mut Value,
+    ) {
+        // Batch only consecutive deltas of this exact item. A protocol barrier
+        // (including EOF or an approval) is handled immediately after the batch.
+        if value.get("id").is_none()
+            && value["method"] == "item/agentMessage/delta"
+            && value["params"]["threadId"] == thread
+            && value["params"]["turnId"] == turn_id
+            && let Some(delta) = value["params"]["delta"].as_str()
+        {
+            if !self.first_delta {
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+                let mut batch = delta.to_owned();
+                while batch.len() < 16384 && tokio::time::Instant::now() < deadline {
+                    let Ok(next) = tokio::time::timeout_at(deadline, native.read()).await else {
+                        break;
+                    };
+                    if let Ok(next_value) = &next
+                        && next_value.get("id").is_none()
+                        && next_value["method"] == value["method"]
+                        && next_value["params"]["threadId"] == thread
+                        && next_value["params"]["turnId"] == turn_id
+                        && next_value["params"]["itemId"] == value["params"]["itemId"]
+                        && let Some(text) = next_value["params"]["delta"].as_str()
+                        && self.written + batch.len() + text.len() <= 1024 * 1024
+                    {
+                        batch.push_str(text);
+                    } else {
+                        self.deferred = Some(next);
+                        break;
+                    }
+                }
+                value["params"]["delta"] = Value::String(batch);
+            }
+            self.first_delta = false;
+        }
+    }
+
+    fn start_message(&mut self, turn: &NativeTurn<'_>, p: &Value) -> Result<(), String> {
+        let NativeTurn { app, id, .. } = *turn;
+        self.new_message = true;
+        self.last_unphased = p["item"]["phase"].as_str().is_none();
+        self.message_kind = codex_message_kind(p["item"]["phase"].as_str());
+        app.change(id, |r| {
+            if !r.text.is_empty() {
+                r.text.push_str("\n\n");
+                self.written = r.text.len();
+            }
+        })?;
+        Ok(())
+    }
+
+    fn finish_message(&mut self, turn: &NativeTurn<'_>, p: &Value) -> Result<(), String> {
+        let NativeTurn { app, id, .. } = *turn;
+        if let Some(phase) = p["item"]["phase"].as_str()
+            && !self.new_message
+        {
+            self.last_unphased = false;
+            app.change(id, |r| {
+                if let Some(m) = r.message_times.last_mut() {
+                    m.kind = Some(codex_message_kind(Some(phase)));
+                }
+            })?;
+        }
+        let s = app.store.lock().unwrap();
+        let r = s.get(id)?.ok_or("Reply receipt missing")?;
+        s.notification_message(&r, &p["item"])?;
+        Ok(())
+    }
+
+    fn append_delta(
+        &mut self,
+        turn: &NativeTurn<'_>,
+        value: &Value,
+        p: &Value,
+    ) -> Result<(), String> {
+        let NativeTurn {
+            app,
+            id,
+            thread,
+            turn_id,
+            ..
+        } = *turn;
+        let delta = p["delta"].as_str().ok_or("Malformed native text delta")?;
+        if self.written + delta.len() > 1024 * 1024 {
+            return Err("Response exceeded the 1 MiB limit; native process stopped; partial output retained".into());
+        }
+        app.change(id, |r| {
+            crate::observations::observe(
+                &mut r.context,
+                value,
+                thread,
+                turn_id,
+                &r.attempt,
+                r.model.as_deref(),
+            );
+            let at_ms = crate::now();
+            if self.new_message && !delta.is_empty() {
+                r.message_times.push(deck2_shared::MessageTime {
+                    start: r.text.encode_utf16().count(),
+                    at_ms,
+                    kind: Some(self.message_kind),
+                });
+                self.new_message = false;
+            }
+            r.text.push_str(delta);
+            if !delta.is_empty() {
+                r.first_output_ms.get_or_insert(at_ms);
+            }
+            self.written = r.text.len();
+        })?;
+        if self.written >= 1024 * 1024 {
+            return Err("Response reached the 1 MiB limit; native process stopped".into());
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn codex_message_kind(phase: Option<&str>) -> deck2_shared::MessageKind {
+    match phase { Some("partial_answer" | "final_answer") => deck2_shared::MessageKind::Answer, _ => deck2_shared::MessageKind::Progress }
+}
+
+pub(super) fn promote_unphased_answer(times: &mut [deck2_shared::MessageTime]) {
+    if !times.iter().any(|m| m.kind == Some(deck2_shared::MessageKind::Answer)) {
+        if let Some(m) = times.last_mut() { m.kind = Some(deck2_shared::MessageKind::Answer); }
+    }
+}

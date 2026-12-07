@@ -13,6 +13,22 @@ use tower::ServiceExt;
 const HOST: &str = "127.0.0.1:32126";
 const SESSION: &str = "claude-sdk-test-session";
 
+// A bridge that reports but exits badly must never look like clean settlement.
+#[tokio::test]
+async fn sdk_settlement_distinguishes_failed_exit_and_timeout() {
+    for (script, expected) in [("exit 23", "exit status: 23"), ("exec sleep 30", "timed out")] {
+        let mut child = tokio::process::Command::new("sh")
+            .args(["-c", script])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        let diagnostic = drain_sdk(&mut child, pid).await.unwrap().unwrap();
+        assert!(diagnostic.contains(expected), "{diagnostic}");
+        assert!(process_group_stopped(pid as i32));
+    }
+}
+
 #[test]
 fn claude_launch_settings_disable_commit_and_pr_attribution() {
     let settings: Value =

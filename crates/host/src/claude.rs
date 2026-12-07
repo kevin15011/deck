@@ -544,9 +544,14 @@ fn check_ready(app: &App, ready: &Value, assignment: &str) -> Result<(), String>
     Err(message.into())
 }
 
-async fn drain_sdk(child: &mut Child, pid: u32) -> Result<bool, String> {
+async fn drain_sdk(child: &mut Child, pid: u32) -> Result<Option<String>, String> {
     let wait = timeout(Duration::from_secs(2), child.wait()).await;
-    let clean = matches!(wait, Ok(Ok(status)) if status.success());
+    let diagnostic = match wait {
+        Ok(Ok(status)) if status.success() => None,
+        Ok(Ok(status)) => Some(format!("Claude SDK bridge exited unsuccessfully ({status})")),
+        Ok(Err(error)) => Some(format!("Cannot wait for Claude SDK bridge: {error}")),
+        Err(_) => Some("Claude SDK bridge timed out during settlement".into()),
+    };
     // The bridge and its CLI share a process group. Keep the slot through teardown.
     unsafe { libc::kill(-(pid as i32), libc::SIGKILL); }
     child.wait().await.map_err(|_| "Cannot verify Claude SDK bridge stopped")?;
@@ -554,7 +559,7 @@ async fn drain_sdk(child: &mut Child, pid: u32) -> Result<bool, String> {
     if !process_group_stopped(pid as i32) {
         return Err("Claude Code process group still owns this attempt.".into());
     }
-    Ok(clean)
+    Ok(diagnostic)
 }
 
 pub(crate) fn lead_instructions(
@@ -1019,7 +1024,7 @@ pub(crate) async fn lead(
     drop(mcp_proxy);
     let dispatched = app.receipt(id)?.dispatch_ms.is_some();
     let clean = match settlement {
-        Ok(clean) => clean,
+        Ok(diagnostic) => diagnostic.is_none(),
         Err(message) => return app.change(id, |r| {
             approval::settle(r);
             r.phase = Phase::Uncertain;

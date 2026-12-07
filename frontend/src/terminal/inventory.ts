@@ -2,7 +2,7 @@ import {useEffect, useState} from 'react';
 import {hostRequest} from '../api';
 
 export const terminalEndpoint='/api/terminals';
-export type TerminalExit={code:number|null;signal:number|null};
+export type TerminalExit={code:number|null;signal:number|null;durationMs?:number};
 export type TerminalInfo={
  id:string;cwd:string;projectId:string|null;busy:boolean;
  waiting?:boolean;exit?:TerminalExit|null;actionName?:string|null;

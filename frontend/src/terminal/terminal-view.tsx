@@ -1,15 +1,22 @@
 import React, {useEffect, useRef, useState} from 'react';
 import {hostRequest} from '../api';
 import {DirectoryInput} from '../directory-input';
-import {terminalEndpoint,useTerminalInventory,type TerminalInfo} from './inventory';
+import {terminalEndpoint,useTerminalInventory,type TerminalExit,type TerminalInfo} from './inventory';
 import {SavedActions,type ProjectDirectory} from './terminal-actions';
 import {TerminalScreen,type TerminalScreenHandle} from './terminal-screen';
 import {terminalPasteTarget,type PasteRequest} from './bridges';
+import type {TerminalSize} from './emulator';
 
 const endpoint=terminalEndpoint;
 
 function terminalLabel(item:TerminalInfo){
  return item.actionName || item.cwd.split('/').filter(Boolean).at(-1) || '/';
+}
+
+function exitLabel(exit:TerminalExit){
+ if(exit.code===0)return 'Exited (0)';
+ if(exit.code!==null)return 'Failed (exit '+exit.code+')';
+ return exit.signal===null?'Failed':'Stopped (signal '+exit.signal+')';
 }
 
 export default function TerminalView({project,projects,inventory,pasteRequest,onPasteHandled,onOutput,selection}:{
@@ -25,6 +32,7 @@ export default function TerminalView({project,projects,inventory,pasteRequest,on
  const selectedId=selection?selection.id:localSelection;
  const setSelectedId=selection?.set??setLocalSelection;
  const [pending,setPending]=useState(false);
+ const [launch,setLaunch]=useState<{actionName?:string;measure:(size:TerminalSize|undefined)=>void}>();
  const [clearCount,setClearCount]=useState(0);
  const [error,setError]=useState('');
  const [showDirectory,setShowDirectory]=useState(false);
@@ -34,13 +42,17 @@ export default function TerminalView({project,projects,inventory,pasteRequest,on
  const handled=useRef<number>(0);
  const screen=useRef<TerminalScreenHandle>(null);
  const visible=items?.filter(item=>!project||project.id===item.projectId)??[];
- const hasLive=visible.some(item=>!item.exit);
  const selected=visible.find(item=>item.id===selectedId)??visible.find(item=>!item.exit)??visible[0];
+ const actionName=launch?launch.actionName:selected?.actionName;
+ const exit=launch?undefined:selected?.exit;
+ const showDirectoryForm=!project&&!launch&&(!selected||showDirectory);
 
- async function create(actionId?:string, projectId=project?.id){
+ async function create(actionId?:string, projectId=project?.id, actionName?:string){
   setPending(true);setError('');
   try{
-   const item=await hostRequest('POST',endpoint,{cwd:projectId?undefined:cwd||undefined,projectId,actionId}) as TerminalInfo;
+   const size=await new Promise<TerminalSize|undefined>(measure=>setLaunch({actionName,measure}));
+   if(!size)return;
+   const item=await hostRequest('POST',endpoint,{cwd:projectId?undefined:cwd||undefined,projectId,actionId,...size}) as TerminalInfo;
    setSelectedId(item.id);setClearCount(0);
    setItems(previous=>[...(previous??[]).filter(existing=>existing.id!==item.id),item]);
    refresh();
@@ -51,7 +63,7 @@ export default function TerminalView({project,projects,inventory,pasteRequest,on
    if(actionId)throw e;
    setError((e as Error).message);
   }
-  finally{setPending(false);}
+  finally{setLaunch(undefined);setPending(false);}
  }
 
  useEffect(()=>{
@@ -107,14 +119,14 @@ export default function TerminalView({project,projects,inventory,pasteRequest,on
        disabled={pending} onClick={()=>{setSelectedId(item.id);setClearCount(0);}} title={item.cwd}>
        <span>{base}{duplicate?' #'+(duplicate+1):''}</span>
        {item.waiting&&<small className="terminal-badge" data-state="waiting" aria-label="Waiting for input" title="Waiting for input">Input</small>}
-       {item.exit&&<small className="terminal-badge" data-state={item.exit.code===0?'success':'failure'} aria-label={item.exit.code===0?'Exited successfully':'Terminal exited with an error'} title={item.exit.code===null?'Terminal exited':'Exit code '+item.exit.code}>
-        {item.exit.code===0?'✓':item.exit.code??'!'}
+       {item.exit&&<small className="terminal-badge" data-state={item.exit.code===0?'success':'failure'}>
+        {exitLabel(item.exit)}
        </small>}
       </button>;
      })}
     </div>}
     <button type="button" className="quiet terminal-add" disabled={pending} aria-label="New terminal" title={project?'New terminal at project root':'New terminal'}
-     aria-expanded={project?undefined:showDirectory||!hasLive} onClick={()=>{if(project)void create();else setShowDirectory(open=>!open);}}>
+     aria-expanded={project?undefined:showDirectoryForm} onClick={()=>{if(project)void create();else setShowDirectory(open=>!open);}}>
      {project?'+':'+ New terminal'}
     </button>
     <button type="button" className="quiet" aria-haspopup="dialog" aria-expanded={showActions} onClick={()=>setShowActions(open=>!open)}>Actions</button>
@@ -127,7 +139,7 @@ export default function TerminalView({project,projects,inventory,pasteRequest,on
      </>}
     </div>
    </div>
-   {!project&&(!hasLive||showDirectory)&&<div className="terminal-tools">
+   {showDirectoryForm&&<div className="terminal-tools">
     <form onSubmit={event=>{event.preventDefault();void create();}}>
      <DirectoryInput label="Working directory" allowTypedPath compact value={cwd} onChange={setCwd} disabled={pending}/>
      <button type="submit" disabled={pending}>Open terminal</button>
@@ -135,8 +147,16 @@ export default function TerminalView({project,projects,inventory,pasteRequest,on
    </div>}
    {showActions&&<SavedActions project={project} projects={projects} pending={pending} run={create} onClose={()=>setShowActions(false)}/>}
    {error&&<p role="alert" className="error">{error}</p>}
-   {selected?<TerminalScreen key={selected.id} ref={screen} id={selected.id} clearCount={clearCount} statusHost={statusHost}
-     pasteRequest={pasteTarget?.id===selected.id?pasteTarget.request:undefined} onPasteHandled={id=>{
+   {actionName&&<header className="terminal-run-status">
+    <strong title={actionName}>{actionName}</strong>
+    <span role="status" data-state={exit?exit.code===0?'success':'failure':'running'}>
+     {exit?exitLabel(exit):launch?'Starting…':'Running…'}
+     {exit?.durationMs!==undefined&&' · '+(exit.durationMs<1000?exit.durationMs+' ms':(exit.durationMs/1000).toFixed(1)+' s')}
+    </span>
+   </header>}
+   {launch||selected?<TerminalScreen key={launch?'launch':selected?.id} ref={screen} id={launch?undefined:selected?.id}
+     clearCount={launch?0:clearCount} statusHost={statusHost} onMeasure={launch?.measure} onExit={refresh}
+     pasteRequest={!launch&&pasteTarget?.id===selected?.id?pasteTarget?.request:undefined} onPasteHandled={id=>{
       setPasteTarget(target=>target?.request.id===id?undefined:target);
       onPasteHandled?.(id);
      }}/>

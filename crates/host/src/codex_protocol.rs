@@ -5,6 +5,9 @@ use deck2_shared::{Decision, DecisionResponse, DecisionState, NativeApproval, Ph
 use serde_json::{Value, json};
 use std::path::Path;
 
+const MAX_RETAINED_PARAMETERS: usize = 64 * 1024;
+const MAX_FILE_APPROVAL_PARAMETERS: usize = 8 * 1024 * 1024;
+
 pub(crate) fn record_decision(
     app: &crate::server::App,
     decision: Decision,
@@ -104,7 +107,9 @@ pub(crate) fn validate_legacy_native(d: &Decision) -> Result<(), String> {
             return Err("Native approval transport mismatch".into());
         }
     }
-    if (!native_method(&n.method) && n.method != "deck/approve") || n.parameters.len() > 65536 {
+    if (!native_method(&n.method) && n.method != "deck/approve")
+        || n.parameters.len() > MAX_RETAINED_PARAMETERS
+    {
         return Err("Native action invalid".into());
     }
     let p: Value = serde_json::from_str(&n.parameters).map_err(|_| "Native action corrupt")?;
@@ -157,33 +162,16 @@ pub fn native_decision(
         return Err("General elicitation is not a tool approval".into());
     }
     let parameters = p.to_string();
-    if parameters.len() > 65536 {
+    let (parameters, identity) = if parameters.len() <= MAX_RETAINED_PARAMETERS {
+        (parameters, action_identity(r, method, p))
+    } else if method == "item/fileChange/requestApproval"
+        && parameters.len() <= MAX_FILE_APPROVAL_PARAMETERS
+    {
+        let (compacted, identity) = compact_file_approval(p, &parameters);
+        (compacted, Some(identity))
+    } else {
         return Err("Oversized native action".into());
-    }
-    let native_tool = native_tool_name(p);
-    let action = delegation_action(r, method, p).or_else(|| match method {
-        "item/commandExecution/requestApproval" => {
-            if p["command"].is_string() {
-                Some(json!({"command":p["command"],"cwd":p["cwd"]}))
-            } else {
-                None
-            }
-        }
-        "item/fileChange/requestApproval" => {
-            if p["changes"].is_array() || p["paths"].is_array() {
-                Some(json!({"changes":p["changes"],"paths":p["paths"],"grantRoot":p["grantRoot"]}))
-            } else {
-                None
-            }
-        }
-        "item/permissions/requestApproval" => {
-            Some(json!({"permissions":p["permissions"],"cwd":p["cwd"]}))
-        }
-        _ => native_tool.filter(|_|p["_meta"].get("tool_params").is_some()).map(|tool|json!({"server":p["serverName"],"tool":tool,"input":p["_meta"]["tool_params"]})),
-    });
-    let identity = action
-        .map(|a| json!({"method":method,"action":a}).to_string())
-        .filter(|s| s.len() <= 16384);
+    };
     let amendment = command_prefix(method, p);
     let native=NativeApproval{file_proposal:None,resolution_provenance:None,permission:None,transport:Some(deck2_shared::NativeTransport::CodexJsonRpc),method:method.into(),parameters,summary:if let Some(command)=p["command"].as_str(){command.chars().take(4096).collect()}else{p["message"].as_str().or_else(||p["reason"].as_str()).unwrap_or(method).chars().take(4096).collect()},identity,always_note:amendment.as_ref().map(|a|format!("Codex stores this command prefix on this machine for future sessions. Deck cannot revoke it: {}",json!(a)))};
     let d = Decision {
@@ -210,6 +198,68 @@ pub fn native_decision(
     };
     validate_native(&d)?;
     Ok(d)
+}
+
+fn action_identity(r: &Receipt, method: &str, p: &Value) -> Option<String> {
+    let native_tool = native_tool_name(p);
+    delegation_action(r, method, p).or_else(|| match method {
+        "item/commandExecution/requestApproval" => {
+            if p["command"].is_string() {
+                Some(json!({"command":p["command"],"cwd":p["cwd"]}))
+            } else {
+                None
+            }
+        }
+        "item/fileChange/requestApproval" => {
+            if p["changes"].is_array() || p["paths"].is_array() {
+                Some(json!({"changes":p["changes"],"paths":p["paths"],"grantRoot":p["grantRoot"]}))
+            } else {
+                None
+            }
+        }
+        "item/permissions/requestApproval" => {
+            Some(json!({"permissions":p["permissions"],"cwd":p["cwd"]}))
+        }
+        _ => native_tool.filter(|_|p["_meta"].get("tool_params").is_some()).map(|tool|json!({"server":p["serverName"],"tool":tool,"input":p["_meta"]["tool_params"]})),
+    }).map(|a| json!({"method":method,"action":a}).to_string())
+        .filter(|s| s.len() <= 16384)
+}
+
+fn compact_file_approval(p: &Value, parameters: &str) -> (String, String) {
+    fn preview_path(path: &str) -> String {
+        let end = path.floor_char_boundary(160);
+        if path.len() == end {
+            path.to_owned()
+        } else {
+            format!("{}…", &path[..end])
+        }
+    }
+
+    let mut paths = p["changes"].as_array().into_iter().flatten()
+        .flat_map(|change| [&change["path"], &change["kind"]["move_path"]])
+        .chain(p["paths"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str);
+    let preview: Vec<_> = paths.by_ref().take(8).map(preview_path).collect();
+    let fingerprint = json!({
+        "sha256": crate::tasks::digest(parameters.as_bytes()),
+        "bytes": parameters.len()
+    });
+    // File replies carry only a decision. Omit the changes array so the preview
+    // cannot qualify as a trusted file proposal or authorize a reusable grant.
+    let compacted = json!({
+        "threadId": p["threadId"],
+        "turnId": p["turnId"],
+        "itemId": p["itemId"],
+        "paths": preview,
+        "grantRoot": p["grantRoot"].as_str().map(preview_path),
+        "omitted_paths": paths.count(),
+        "omitted_request": fingerprint
+    });
+    let identity = json!({
+        "method": "item/fileChange/requestApproval",
+        "omitted_request": fingerprint
+    });
+    (compacted.to_string(), identity.to_string())
 }
 pub fn native_reply(d: &Decision) -> Result<Value, String> {
     validate_native(d)?;
@@ -377,7 +427,15 @@ pub(crate) fn action_view(method:&str, parameters:&str)->Option<(&'static str,Va
     let p:Value=serde_json::from_str(parameters).ok()?;
     Some(match method {
         "item/commandExecution/requestApproval"=>("command",json!({"command":p["command"],"cwd":p["cwd"]})),
-        "item/fileChange/requestApproval"=>("file_changes",json!({"changes":p["changes"],"paths":p["paths"],"grant_root":p["grantRoot"]})),
+        "item/fileChange/requestApproval"=>{
+            let mut details = json!({"changes":p["changes"],"paths":p["paths"],"grant_root":p["grantRoot"]});
+            if p["changes"].is_null() && p["omitted_request"].is_object() {
+                details["omitted_paths"] = p["omitted_paths"].clone();
+                details["omitted_request"] = p["omitted_request"].clone();
+                details["display"] = json!("The full file diff was omitted from the approval record.");
+            }
+            ("file_changes", details)
+        }
         "item/permissions/requestApproval"=>("permissions",json!({"permissions":p["permissions"],"cwd":p["cwd"]})),
         "mcpServer/elicitation/request"=>("tool",json!({"server":p["serverName"],"tool":native_tool_name(&p),"input":p["_meta"]["tool_params"]})),
         _=>return None,

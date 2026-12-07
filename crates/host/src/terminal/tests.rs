@@ -661,7 +661,7 @@ async fn saved_actions_are_guarded_and_replay_result_from_the_project_root() {
         .unwrap();
     let body = serde_json::json!({
         "name": "Check location",
-        "command": "printf 'action-result:'; pwd; exit 7",
+        "command": "stty size; printf 'action-result:'; pwd; exit 7",
         "projectId": project.id,
     });
     let denied = client
@@ -696,6 +696,7 @@ async fn saved_actions_are_guarded_and_replay_result_from_the_project_root() {
     let response = request(Method::POST, "/api/terminals")
         .json(&serde_json::json!({
             "actionId": action["id"], "projectId": project.id, "cwd": "/",
+            "cols": 97, "rows": 43,
         }))
         .send()
         .await
@@ -712,10 +713,15 @@ async fn saved_actions_are_guarded_and_replay_result_from_the_project_root() {
     let mut socket = connect(addr, id).await;
     expect_bytes(
         &mut socket,
-        format!("action-result:{}\r\n", project.root).as_bytes(),
+        format!("43 97\r\naction-result:{}\r\n", project.root).as_bytes(),
     )
     .await;
-    assert_eq!(next_control(&mut socket).await["status"]["code"], 7);
+    let exit = &next_control(&mut socket).await["status"];
+    assert_eq!(exit["code"], 7);
+    assert!(exit["durationMs"].is_u64());
+    let inventory = request(Method::GET, "/api/terminals").send().await.unwrap();
+    let inventory: Value = inventory.json().await.unwrap();
+    assert_eq!(inventory["terminals"][0]["exit"], *exit);
     let response = request(Method::DELETE, &format!("/api/terminals/{id}"))
         .send()
         .await

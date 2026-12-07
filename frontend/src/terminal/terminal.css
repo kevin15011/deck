@@ -1,3 +1,5 @@
+@import "@xterm/xterm/css/xterm.css";
+
 .terminal-nav { width:100%; text-align:start; margin-bottom:12px; }
 .terminal-nav[aria-current="page"], .terminal-list button[aria-pressed="true"], .terminal-keys button[aria-pressed="true"] {
   border-color:var(--accent); color:var(--accent);
@@ -14,12 +16,19 @@
 .terminal-list { display:flex; flex:none; gap:6px; overflow-x:auto; padding-bottom:4px; }
 .terminal-list button { display:flex; flex:none; align-items:center; max-width:min(26rem, 80vw); gap:8px; }
 .terminal-list button span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.terminal-list button small { flex:none; color:var(--muted); }
+.terminal-list button small { flex:none; white-space:nowrap; color:var(--muted); }
+.terminal-run-status { display:flex; flex:none; align-items:baseline; gap:8px; min-width:0; font-size:.85rem; }
+.terminal-run-status strong { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.terminal-run-status [role="status"] { flex:none; color:var(--muted); }
+.terminal-run-status [data-state="success"] { color:var(--success, light-dark(#236242, #88cda4)); }
+.terminal-run-status [data-state="failure"] { color:var(--error); }
 .terminal-notice, .terminal-screen > p { margin:0; padding:8px 0; }
 .terminal-screen { display:flex; flex:1; flex-direction:column; min-width:0; min-height:120px; gap:4px; }
 .terminal-connection { display:flex; flex:none; align-items:center; min-height:24px; gap:8px; color:var(--muted); font-size:.85rem; }
 /* FitAddon uses the parent's computed width and height to size the terminal. */
-.terminal-emulator { box-sizing:content-box; flex:1; min-height:0; min-width:0; background:#101418; padding:8px; border-radius:6px; overflow:hidden; }
+.terminal-emulator { box-sizing:content-box; flex:1 1 0; min-height:0; min-width:0; background:var(--canvas); padding:8px; border-radius:6px; overflow:hidden; }
+.terminal-emulator > .xterm { box-sizing:content-box; line-height:normal; letter-spacing:normal; }
+.terminal-emulator .xterm-helper-textarea:focus-visible { outline:none; }
 .terminal-keys { display:none; }
 .session-panes > .terminal-dock {
   --dock-max-height:min(55%, max(30%, calc(100% - 260px)));
@@ -48,8 +57,8 @@
 .terminal-connection-dot[data-connected="true"] { background:#54ac86; }
 .terminal-badge { display:inline-flex; align-items:center; justify-content:center; min-width:16px; margin-inline:2px; padding:1px 3px; border:1px solid currentColor; border-radius:4px; font-size:.65rem; line-height:1; }
 .terminal-list .terminal-badge, .terminal-badge { color:#bd8037; }
-.terminal-list .terminal-badge[data-state="success"], .terminal-badge[data-state="success"] { color:#479674; }
-.terminal-list .terminal-badge[data-state="failure"], .terminal-badge[data-state="failure"] { color:#cb655f; }
+.terminal-list .terminal-badge[data-state="success"], .terminal-badge[data-state="success"] { color:light-dark(#236242, #88cda4); }
+.terminal-list .terminal-badge[data-state="failure"], .terminal-badge[data-state="failure"] { color:light-dark(#a72536, #f28482); }
 .session-terminal-toggle { display:inline-flex; align-items:center; }
 .workspace-dialog.saved-terminal-actions {
  width:min(35rem, calc(100% - 2rem));

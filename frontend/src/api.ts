@@ -13,6 +13,7 @@ export interface LoadedSkill {name:string;references:string[]}
 export interface Receipt {
  skillsLoaded?:LoadedSkill[];
  can_steer?:boolean;
+ settling?:boolean;
  steering?:SteeringReceipt[];
  presentation?:ReceiptPresentation;
  message_times?:{start:number;at_ms:number;kind?:'progress'|'answer'}[];
@@ -70,6 +71,7 @@ export function receipt(v:unknown):Receipt {
  if(v.message_times!==undefined&&(!Array.isArray(v.message_times)||v.message_times.some((m,i,list)=>!object(m)||!integer(m.start)||!integer(m.at_ms)||(m.kind!==undefined&&m.kind!=='progress'&&m.kind!=='answer')||(m.start as number)>=(v.text as string).length||(i===0?m.start!==0:(m.start as number)<=list[i-1].start))))throw Error('Invalid message delivery times');
  if(v.cancel_requested!==undefined&&typeof v.cancel_requested!=='boolean')throw Error('Invalid cancellation state');
  if(v.can_steer!==undefined&&typeof v.can_steer!=='boolean')throw Error('Invalid live steering capability');
+ if(v.settling!==undefined&&typeof v.settling!=='boolean')throw Error('Invalid Lead settlement state');
  if(v.steering!==undefined&&(!Array.isArray(v.steering)||v.steering.map(steeringReceipt).some(s=>s.session!==v.session||s.threadId!==v.thread||s.expectedTurnId!==v.turn)))throw Error('Live message belongs to a different turn');
  const startupRetry=v.claude_startup_retry;
  if(startupRetry!==undefined&&(!object(startupRetry)||!integer(startupRetry.retries)||!integer(startupRetry.after_ms)))throw Error('Invalid Claude startup retry');

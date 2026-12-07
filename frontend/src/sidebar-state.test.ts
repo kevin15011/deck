@@ -39,6 +39,14 @@ test('queued input waits behind the active outcome while approvals still take pr
  expect(processingState([{...outcome,decisions:[approval]},queued],true,false).phase).toBe('approval');
 });
 
+test('uncertain Lead receipts only block the progress indicator while settling',()=>{
+ const uncertain={...r,phase:'uncertain' as const};
+ expect(processingState([{...uncertain,settling:true}],true,false).phase).toBe('waiting');
+ expect(processingState([uncertain],true,false).phase).toBe('idle');
+ const queued={...r,id:'queued',phase:'queued' as const};
+ expect(processingState([uncertain,queued],true,false)).toEqual(processingState([queued],true,false));
+});
+
 // Protects observed completion independently from connection readiness and unread receipts.
 test('composed completed indicator is available while disconnected and preserves unread',()=>{
  const session=sessionStatus({...w,receipts:[{...r,phase:'completed'}]},'session-a');

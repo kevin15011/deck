@@ -3,7 +3,7 @@ import {createPortal} from 'react-dom';
 import {terminalPaste,TerminalPasteNeedsMode,type PasteRequest} from './bridges';
 import {Terminal} from '@xterm/xterm';
 import {FitAddon} from '@xterm/addon-fit';
-import '@xterm/xterm/css/xterm.css';
+import {fitTerminal,openTerminal,terminalOptions,terminalTheme,type TerminalSize} from './emulator';
 
 type Connection = 'connecting'|'attached'|'occupied'|'disconnected'|'exited'|'taken_over'|'closed';
 const encoder=new TextEncoder();
@@ -18,9 +18,10 @@ const messages:Record<Connection,string>={
 };
 
 export type TerminalScreenHandle={output:()=>string};
-export function TerminalScreen({id,clearCount,statusHost,ref,pasteRequest,onPasteHandled}:{
- id:string;clearCount:number;statusHost:HTMLSpanElement|null;
+export function TerminalScreen({id,clearCount,statusHost,ref,pasteRequest,onPasteHandled,onExit,onMeasure}:{
+ id?:string;clearCount:number;statusHost:HTMLSpanElement|null;
  ref:React.Ref<TerminalScreenHandle>;pasteRequest?:PasteRequest;onPasteHandled:(id:number)=>void;
+ onExit:()=>void;onMeasure?:(size:TerminalSize|undefined)=>void;
 }){
  const screen=useRef<HTMLDivElement>(null);
  const socket=useRef<WebSocket>(null);
@@ -32,6 +33,7 @@ export function TerminalScreen({id,clearCount,statusHost,ref,pasteRequest,onPast
  const [error,setError]=useState('');
  const [exit,setExit]=useState('');
  const pasteHandled=useRef(0);
+ const notifyExit=useEffectEvent(onExit);
  useImperativeHandle(ref,()=>({output(){
   const term=emulator.current;
   if(!term)return '';
@@ -66,32 +68,70 @@ export function TerminalScreen({id,clearCount,statusHost,ref,pasteRequest,onPast
  }
  useEffect(()=>{
   if(!screen.current)return;
+  const container=screen.current;
   setConnection('connecting');setError('');setExit('');
-  const term=new Terminal({
-   cursorBlink:true, scrollback:3500, convertEol:false,
-   fontFamily:'ui-monospace, SFMono-Regular, Consolas, monospace',
-   fontSize:13, theme:{background:'#101418',foreground:'#e7edf2'},
-  });
+  const term=new Terminal({...terminalOptions,theme:terminalTheme(container)});
   const fit=new FitAddon();
   emulator.current=term;
   term.loadAddon(fit);
-  term.open(screen.current);
-  const ws=new WebSocket(new URL('/api/terminals/'+id+'/ws',location.href.replace(/^http/,'ws')));
+  openTerminal(term,container);
+  function applyTheme(){
+   const theme=terminalTheme(container);
+   term.options.theme=theme;
+   container.style.backgroundColor=theme.background??'';
+  }
+  applyTheme();
+  const themeObserver=new MutationObserver(applyTheme);
+  themeObserver.observe(container.ownerDocument.documentElement,{attributes:true,attributeFilter:['data-theme']});
+  term.attachCustomKeyEventHandler(event=>{
+   if(event.type!=='keydown'||!event.ctrlKey||event.altKey||event.metaKey||event.key.toLowerCase()!=='c')return true;
+   if(!term.hasSelection())return !event.shiftKey;
+   const clipboard=navigator.clipboard;
+   if(!clipboard){
+    if(event.shiftKey)setError('Use your device’s Copy command to copy this selection.');
+    return false;
+   }
+   event.preventDefault();
+   void clipboard.writeText(term.getSelection()).catch(()=>{
+    setError('Clipboard access was denied. Use your device’s Copy command.');
+   });
+   return false;
+  });
+
+  const ws=id?new WebSocket(new URL('/api/terminals/'+id+'/ws',location.href.replace(/^http/,'ws'))):null;
   socket.current=ws;
-  ws.binaryType='arraybuffer';
+  if(ws)ws.binaryType='arraybuffer';
   let alive=true, attached=false;
+  let frame=0, fontsReady=false;
+  let lastSize:TerminalSize|undefined;
   const attachRetries:ReturnType<typeof setTimeout>[]=[];
   function resize(){
-   fit.fit();
-   if(attached&&ws.readyState===WebSocket.OPEN)ws.send(JSON.stringify({type:'resize',cols:term.cols,rows:term.rows}));
+   if(!fontsReady||frame)return;
+   frame=requestAnimationFrame(()=>{
+    frame=0;
+    if(!container.clientWidth||!container.clientHeight)return;
+    const size=fitTerminal(term,fit);
+    if(!size)return;
+    onMeasure?.(size);
+    if(attached&&ws?.readyState===WebSocket.OPEN&&(size.cols!==lastSize?.cols||size.rows!==lastSize.rows)){
+     ws.send(JSON.stringify({type:'resize',...size}));
+     lastSize=size;
+    }
+   });
   }
   const observer=new ResizeObserver(resize);
-  observer.observe(screen.current);
+  observer.observe(container);
+  void container.ownerDocument.fonts.ready.then(()=>{
+   if(!alive)return;
+   fontsReady=true;
+   resize();
+   if(id)term.focus();
+  });
   const typed=term.onData(data=>{if(attached)input(data);});
   const binary=term.onBinary(data=>{
    if(attached)send(Uint8Array.from(data,ch=>ch.charCodeAt(0)&255));
   });
-  ws.onmessage=event=>{
+  if(ws)ws.onmessage=event=>{
    if(!alive)return;
    if(event.data instanceof ArrayBuffer){term.write(new Uint8Array(event.data));return;}
    try{
@@ -111,17 +151,20 @@ export function TerminalScreen({id,clearCount,statusHost,ref,pasteRequest,onPast
      attached=false;
      setExit(typeof message.status?.code==='number'?'Shell exited with code '+message.status.code+'.':'Shell exited.');
      setConnection('exited');
+     notifyExit();
     }
    }catch{/* Only terminal protocol messages affect the connection status. */}
   };
-  ws.onclose=()=>{if(alive){attached=false;setConnection(previous=>previous==='exited'||previous==='taken_over'||previous==='closed'?previous:'disconnected');}};
+  if(ws)ws.onclose=()=>{if(alive){attached=false;setConnection(previous=>previous==='exited'||previous==='taken_over'||previous==='closed'?previous:'disconnected');}};
   return ()=>{
    alive=false;
    socket.current=null;emulator.current=null;
+   cancelAnimationFrame(frame);
+   onMeasure?.(undefined);
    attachRetries.forEach(timer=>clearTimeout(timer));
-   ws.close();observer.disconnect();typed.dispose();binary.dispose();term.dispose();
+   ws?.close();observer.disconnect();themeObserver.disconnect();typed.dispose();binary.dispose();term.dispose();
   };
- },[id,retry]);
+ },[id,retry,onMeasure]);
  useEffect(()=>{
   if(clearCount)emulator.current?.write('\x1b[3J');
  },[clearCount]);
@@ -160,7 +203,7 @@ export function TerminalScreen({id,clearCount,statusHost,ref,pasteRequest,onPast
   }catch{setError('Clipboard access was denied. Use your device’s Paste command.');}
  }
  return <div className="terminal-screen">
-  {statusHost&&createPortal(<span className="terminal-connection-dot" data-connected={connection==='attached'} title={messages[connection]}>
+  {id&&statusHost&&createPortal(<span className="terminal-connection-dot" data-connected={connection==='attached'} title={messages[connection]}>
    <span className="sr-only" role="status">{connection==='exited'?exit:messages[connection]}</span>
   </span>,statusHost)}
   {connection!=='attached'&&connection!=='connecting'&&connection!=='exited'&&<div className="terminal-connection">

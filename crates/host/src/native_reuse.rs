@@ -28,14 +28,14 @@ impl Slot {
     pub(crate) fn settle_waiting_roots(
         &self, store: &mut crate::Store, live: &std::collections::HashSet<String>,
     ) -> Result<bool, String> {
-        let rows = store.pending_receipts()?;
         let mut retry = false;
-        for mut r in rows.iter().filter(|r| r.phase == Phase::Uncertain && r.mode == Mode::SessionV1).cloned() {
+        for mut r in store.pending_receipts()?.into_iter()
+            .filter(|r| r.phase == Phase::Uncertain && r.mode == Mode::SessionV1)
+        {
             // The intent names the process and thread before turn/start. A
             // missing reply leaves the result unknown but cannot keep owning
             // the queue once the recorded process group is gone.
             if live.contains(&r.id)
-                || !rows.iter().any(|q| q.phase == Phase::Queued && q.session == r.session)
                 || r.dispatch_ms.is_none()
                 || !r.decisions.iter().all(|d| matches!(d.state,
                     deck2_shared::DecisionState::Settled | deck2_shared::DecisionState::Invalidated))
@@ -48,9 +48,9 @@ impl Slot {
                 || context.mode != r.mode || context.thread.is_empty()
                 || r.thread.as_ref() != Some(&context.thread)
             { continue; }
-            let absent = |id| unsafe { libc::kill(id, 0) } == -1
-                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
-            if !absent(pid) || !absent(-pid) || !self.registry.release_stopped(&r.session, pid) {
+            if !crate::claude::process_group_stopped(pid)
+                || !self.registry.release_stopped(&r.session, pid)
+            {
                 retry = true;
                 continue;
             }
@@ -515,6 +515,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retained_codex_reloads_after_same_metadata_agents_edit() {
+        use std::fs::{self, FileTimes, OpenOptions};
+        use std::os::unix::fs::MetadataExt;
+
+        let (dir, app) = fixture();
+        let agents = dir.path().join("AGENTS.md");
+        fs::write(&agents, "Use alpha.\n").unwrap();
+        let first = turn(&app, "agents-cold").await;
+        let resume = turn(&app, "agents-load").await;
+        let retained = turn(&app, "agents-unchanged").await;
+
+        let before = fs::metadata(&agents).unwrap();
+        fs::write(&agents, "Use bravo.\n").unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(&agents)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(before.modified().unwrap()))
+            .unwrap();
+        let after = fs::metadata(&agents).unwrap();
+        assert_eq!(before.ino(), after.ino());
+        assert_eq!(before.len(), after.len());
+        assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+
+        let changed = turn(&app, "agents-changed").await;
+        let retained_again = turn(&app, "agents-unchanged-again").await;
+        app.retire_native().await.unwrap();
+
+        for receipt in [&first, &resume, &retained, &changed, &retained_again] {
+            assert_eq!(receipt.phase, Phase::Completed, "{}", receipt.detail);
+            assert_eq!(receipt.thread, first.thread);
+            assert_eq!(receipt.native_pid, first.native_pid);
+        }
+        assert_eq!(resume.startup_timing.unwrap().thread_method, "thread/resume");
+        assert_eq!(retained.startup_timing.unwrap().thread_method, "retained");
+        assert_eq!(changed.startup_timing.unwrap().thread_method, "thread/resume");
+        assert_eq!(retained_again.startup_timing.unwrap().thread_method, "retained");
+    }
+
+    #[tokio::test]
+    async fn retained_codex_bypasses_instruction_cache_over_aggregate_budget() {
+        let (dir, app) = fixture();
+        let project = dir.path().join("nested-project");
+        let session = "oversized-agents";
+        let nested = add_project(&app, &project, session);
+        let first = turn_for(&nested, "oversized-agents-cold", session).await;
+        let loaded = turn_for(&nested, "oversized-agents-load", session).await;
+        let retained = turn_for(&nested, "oversized-agents-retained", session).await;
+
+        for path in [project.join("AGENTS.md"), dir.path().join("AGENTS.md")] {
+            std::fs::File::create(path)
+                .unwrap()
+                .set_len(40 * 1024)
+                .unwrap();
+        }
+        let oversized = turn_for(&nested, "oversized-agents-change", session).await;
+        let still_oversized = turn_for(&nested, "oversized-agents-repeat", session).await;
+        app.retire_native().await.unwrap();
+
+        for receipt in [&first, &loaded, &retained, &oversized, &still_oversized] {
+            assert_eq!(receipt.phase, Phase::Completed, "{}", receipt.detail);
+            assert_eq!(receipt.thread, first.thread);
+            assert_eq!(receipt.native_pid, first.native_pid);
+        }
+        assert_eq!(retained.startup_timing.unwrap().thread_method, "retained");
+        for receipt in [oversized, still_oversized] {
+            assert_eq!(
+                receipt.startup_timing.unwrap().thread_method,
+                "thread/resume"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn remove_session_rechecks_input_during_native_retirement() {
         use axum::{
             body::Body,
@@ -807,11 +881,13 @@ mod tests {
     #[test]
     fn stopped_queued_root_keeps_its_thread_and_claims_only_the_next_input() {
         for turn in [Some("previous-turn"), None] {
-            assert_stopped_queued_root(turn);
+            for queued_before_stop in [true, false] {
+                assert_stopped_queued_root(turn, queued_before_stop);
+            }
         }
     }
 
-    fn assert_stopped_queued_root(turn: Option<&str>) {
+    fn assert_stopped_queued_root(turn: Option<&str>, queued_before_stop: bool) {
         use std::os::unix::process::CommandExt;
         let (_dir, app) = fixture();
         let mut store = app.store.lock().unwrap();
@@ -833,7 +909,9 @@ mod tests {
             thread: old.thread.clone().unwrap(), provenance: None,
         });
         store.save_session(&session).unwrap();
-        store.admit(&command("next-message", true)).unwrap();
+        if queued_before_stop {
+            store.admit(&command("next-message", true)).unwrap();
+        }
         let slot = Slot::default();
         slot.recover(&store).unwrap();
         assert!(slot.settle_waiting_roots(&mut store, &Default::default()).unwrap());
@@ -846,6 +924,9 @@ mod tests {
         assert_eq!(previous.phase, Phase::Failed);
         assert_eq!(previous.text, old.text);
         assert_eq!(store.session_by_id("reuse-session").unwrap().native, session.native);
+        if !queued_before_stop {
+            store.admit(&command("next-message", true)).unwrap();
+        }
         assert_eq!(store.claim_next().unwrap().unwrap().id, "next-message");
         assert!(store.claim_next().unwrap().is_none());
     }
@@ -1486,6 +1567,10 @@ mod tests {
         use tower::ServiceExt;
         let (_dir, app) = fixture();
         assert_eq!(turn(&app, "reuse-first").await.phase, Phase::Completed);
+        app.change("reuse-first", |r| {
+            r.phase = Phase::Uncertain;
+            r.native_pid = None;
+        }).unwrap();
         let router = crate::server::router(app.clone());
         let auth = router
             .clone()
@@ -1527,6 +1612,10 @@ mod tests {
                 serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
                     .unwrap();
             assert_eq!(body["process_active"], owned);
+            let receipt = body["receipts"].as_array().unwrap().iter()
+                .find(|receipt| receipt["id"] == "reuse-first").unwrap();
+            assert_eq!(receipt["phase"], "uncertain");
+            assert_eq!(receipt["settling"].as_bool().unwrap_or(false), owned);
         }
         app.retire_native().await.unwrap();
     }
