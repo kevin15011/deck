@@ -508,25 +508,39 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
         .await;
     }
     drop(stdin);
-    let clean = super::drain_sdk(&mut child, pid)
+    // Retain the observed report before cleanup: a failed or uncertain cleanup
+    // must not turn it into a final report, but it remains useful evidence.
+    let saved = if let Ok(text) = &result {
+        retain_report(app, task, attempt, text)
+    } else {
+        Ok(())
+    };
+    let diagnostic = super::drain_sdk(&mut child, pid)
         .await
         .map_err(|e| format!("member_cleanup_uncertain:{e}"))?;
+    saved?;
     settle(
         app,
         task,
         attempt,
-        result.and_then(|text| {
-            clean
-                .then_some(text)
-                .ok_or("Claude member SDK exited without confirmed settlement".into())
-        }),
+        result.and_then(|text| diagnostic.map_or(Ok(text), Err)),
     )
+}
+
+pub(crate) fn retain_report(app: &App, task: &str, attempt: &str, text: &str) -> Result<(), String> {
+    update(app, task, attempt, |a| {
+        a.report = Some(TaskReport {
+            attempt: attempt.into(),
+            digest: digest(text.as_bytes()),
+            text: text.into(),
+        });
+    })
 }
 
 /// Map one bridge lifecycle signal onto the shared, already-bounded step shape.
 /// Only an id, a coarse kind, a short summary and a status are accepted.
 
-fn settle(
+pub(crate) fn settle(
     app: &App,
     task: &str,
     attempt: &str,
