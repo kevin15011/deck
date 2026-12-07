@@ -1266,6 +1266,7 @@ impl Store {
 }
 
 #[cfg(test)]
+#[path = "persistence_test.rs"]
 mod persistence_tests;
 
 // Notification integration fixtures need an internally consistent timeline even

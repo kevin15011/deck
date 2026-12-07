@@ -1129,5 +1129,5 @@ fn activity(
 }
 
 #[cfg(test)]
-#[path = "agy_tests.rs"]
+#[path = "agy_test.rs"]
 mod tests;

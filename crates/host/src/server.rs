@@ -2721,7 +2721,7 @@ pub fn router(app: App) -> Router {
 }
 
 #[cfg(test)]
-#[path = "review_panel_tests.rs"]
+#[path = "review_panel_test.rs"]
 mod review_panel_tests;
 
 #[cfg(test)]
@@ -4190,5 +4190,5 @@ mod tests {
 }
 
 #[cfg(test)]
-#[path = "project_settings_tests.rs"]
+#[path = "project_settings_test.rs"]
 mod project_settings_tests;

@@ -1723,5 +1723,5 @@ pub(crate) fn inspect_state(conn: &rusqlite::Connection) -> Result<(), String> {
 }
 
 #[cfg(test)]
-#[path = "runner_management_tests.rs"]
+#[path = "runner_management_test.rs"]
 mod boundary_tests;

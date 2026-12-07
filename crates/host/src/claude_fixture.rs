@@ -243,5 +243,5 @@ pub(crate) async fn lead(
 }
 
 #[cfg(test)]
-#[path = "claude_fixture_tests.rs"]
+#[path = "claude_fixture_test.rs"]
 mod tests;
