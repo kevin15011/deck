@@ -127,25 +127,49 @@ pub(crate) mod seatbelt {
         }
 
         pub(crate) fn system_runtime(&mut self) -> io::Result<()> {
-            // Allow startup queries and metadata traversal required by dyld and
-            // libSystem on macOS 15 without granting reads of unrelated file
-            // contents or unlisted executable launches.
+            // Allow startup queries, dyld shared-cache mapping, and metadata
+            // traversal required by macOS 15 Sequoia without granting reads of
+            // unrelated user file contents or unlisted executable launches.
             self.0.push_str(concat!(
                 "(allow sysctl-read)\n",
                 "(allow signal (target same-sandbox))\n",
                 "(allow process-info* (target same-sandbox))\n",
                 "(allow file-read-metadata)\n",
+                "(allow file-test-existence)\n",
+                "(allow system-mac-syscall (mac-policy-name \"vnguard\"))\n",
+                "(allow system-mac-syscall (require-all (mac-policy-name \"Sandbox\") (mac-syscall-number 67)))\n",
                 "(allow file-ioctl (literal \"/dev/null\") (literal \"/dev/tty\") (literal \"/dev/dtracehelper\"))\n",
-                "(allow mach-lookup (global-name \"com.apple.system.logger\") (global-name \"com.apple.system.opendirectoryd.libinfo\"))\n",
+                "(allow mach-lookup ",
+                "(global-name \"com.apple.system.logger\") ",
+                "(global-name \"com.apple.system.notification_center\") ",
+                "(global-name \"com.apple.system.opendirectoryd.libinfo\") ",
+                "(global-name \"com.apple.system.DirectoryService.libinfo_v1\"))\n",
+                "(allow ipc-posix-shm-read* (ipc-posix-name \"apple.shm.notification_center\"))\n",
+                "(allow file-read* (literal \"/\"))\n",
+                "(allow file-read-data file-write-data (subpath \"/dev/fd\"))\n",
+                "(allow file-read* file-write-data (literal \"/dev/null\") (literal \"/dev/zero\"))\n",
+                "(allow file-read* file-write-data file-ioctl (literal \"/dev/dtracehelper\"))\n",
+                "(allow file-read* (literal \"/dev/autofs_nowait\") (literal \"/dev/random\") (literal \"/dev/urandom\"))\n",
             ));
             for path in [
                 "/usr/lib",
+                "/Library/Apple/usr/lib",
+                "/Library/Apple/System/Library/Frameworks",
+                "/Library/Apple/System/Library/PrivateFrameworks",
                 "/System/Volumes/Preboot/Cryptexes/OS/usr/lib",
                 "/System/Volumes/Preboot/Cryptexes/OS/System/Library",
             ] {
                 let path = Path::new(path);
                 self.read_tree(path)?;
                 self.path_rule("file-map-executable", "subpath", path)?;
+            }
+            for path in [
+                "/usr/share",
+                "/Library/Apple",
+                "/private/var/db/timezone",
+                "/private/var/db/dyld",
+            ] {
+                self.read_tree(Path::new(path))?;
             }
             // The APFS Data volume is also reachable below /System. Its mount
             // must not inherit the permission granted to system libraries.
@@ -154,10 +178,6 @@ pub(crate) mod seatbelt {
                 "(require-all (subpath \"/System\") ",
                 "(require-not (subpath \"/System/Volumes\"))))\n",
             ));
-            self.read_file(Path::new("/dev/null"))?;
-            self.read_file(Path::new("/dev/random"))?;
-            self.read_file(Path::new("/dev/urandom"))?;
-            self.0.push_str("(allow file-write-data (require-all (literal \"/dev/null\") (vnode-type CHARACTER-DEVICE)))\n");
             Ok(())
         }
 

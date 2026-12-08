@@ -62,6 +62,11 @@ jobs:
           printf '%s\n' 'TMPDIR=/private/tmp/dk' 'RUST_TEST_THREADS=6' >> "$GITHUB_ENV"
       - name: Smoke-test macOS platform adapters
         run: 'cargo test --locked -p deck2 --lib platform:: -- --nocapture'
+      - name: Diagnose Seatbelt denials on failure
+        if: failure()
+        run: |
+          log show --last 2m --style compact --predicate 'eventMessage CONTAINS "Sandbox:" OR eventMessage CONTAINS "deny("' 2>/dev/null | tail -n 60 || true
+          ls -lt ~/Library/Logs/DiagnosticReports /Library/Logs/DiagnosticReports 2>/dev/null | head -n 10 || true
       - name: Smoke-test read-only Apple Git
         run: cargo test --locked -p deck2 --lib git_review::tests::git_sections_raw_bases_and_nonmutation -- --exact --nocapture
       - name: Smoke-test Antigravity quota PTY settlement
