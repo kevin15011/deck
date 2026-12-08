@@ -42,6 +42,33 @@ fn catalog() -> Artifact {
 }
 const MODEL: &str = "ggml-large-v3-turbo-q5_0.bin";
 type Result<T> = std::result::Result<T, &'static str>;
+
+/// whisper.cpp scales with physical cores; SMT siblings add little and can slow it.
+fn dictation_threads() -> usize {
+    let logical = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    std::fs::read_to_string("/proc/cpuinfo")
+        .ok()
+        .and_then(|info| physical_cores(&info))
+        .map(|cores| cores.clamp(1, 8))
+        .unwrap_or_else(|| logical.saturating_sub(1).clamp(1, 8))
+}
+
+/// Distinct (physical id, core id) pairs; None when the kernel omits topology.
+fn physical_cores(cpuinfo: &str) -> Option<usize> {
+    let mut cores = std::collections::HashSet::new();
+    for block in cpuinfo.split("\n\n") {
+        let field = |name: &str| {
+            block.lines().find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                (key.trim() == name).then(|| value.trim().to_owned())
+            })
+        };
+        if let Some(core) = field("core id") {
+            cores.insert((field("physical id").unwrap_or_default(), core));
+        }
+    }
+    (!cores.is_empty()).then_some(cores.len())
+}
 fn settings_value(value: &Value) -> Result<(bool, &str)> {
     let language = value["language"].as_str()
         .filter(|lang| matches!(*lang,"es"|"en"|"auto"))
@@ -540,10 +567,7 @@ impl Service {
             // Descriptor paths keep model/audio identity pinned even if pathnames change.
             let base = format!("/proc/{}/fd/{}", std::process::id(), dir.0.as_raw_fd());
             let model_path = format!("/proc/{}/fd/{}", std::process::id(), model.as_raw_fd());
-            let threads = std::thread::available_parallelism()
-                .map(|n| n.get().saturating_sub(1).clamp(1, 8))
-                .unwrap_or(1)
-                .to_string();
+            let threads = dictation_threads().to_string();
             let args = [
                 "-m",
                 &model_path,
@@ -553,6 +577,12 @@ impl Service {
                 &language,
                 "-t",
                 &threads,
+                // Greedy decoding: whisper-cli defaults to beam search (5/5), which is
+                // markedly slower on CPU-only hosts for little dictation accuracy gain.
+                "-bs",
+                "1",
+                "-bo",
+                "1",
                 "-nt",
                 "-np",
                 "-mc",

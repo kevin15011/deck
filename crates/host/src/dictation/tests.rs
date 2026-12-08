@@ -56,7 +56,7 @@ async fn fixture() -> (tempfile::TempDir, App, Arc<Service>) {
 import sys,json,pathlib,os,time,subprocess
 root=pathlib.Path(__file__).parent
 if '-h' in sys.argv:
- print('-m -f -l -t -nt -np -mc -sns -oj -of',file=sys.stderr);sys.exit(0)
+ print('-m -f -l -t -bs -bo -nt -np -mc -sns -oj -of',file=sys.stderr);sys.exit(0)
 (root/'entered').write_text(str(os.getpid()))
 (root/'invocation.json').write_text(json.dumps({'language':sys.argv[sys.argv.index('-l')+1], 'model':pathlib.Path(sys.argv[sys.argv.index('-m')+1]).read_bytes().decode(), 'audio':sys.argv[sys.argv.index('-f')+1]}))
 if (root/'hold').exists():
@@ -524,7 +524,7 @@ async fn readiness_reuses_engine_probe_and_invalidates_replacement_and_mode() {
     let engine = temp.path().join("whisper-cli");
     let marker = temp.path().join("probed");
     let script = format!(
-        "#!/bin/sh\n[ -e '{}' ] && exit 1\ntouch '{}'\necho '-m -f -l -t -nt -np -mc -sns -oj -of'\n",
+        "#!/bin/sh\n[ -e '{}' ] && exit 1\ntouch '{}'\necho '-m -f -l -t -bs -bo -nt -np -mc -sns -oj -of'\n",
         marker.display(),
         marker.display()
     );
@@ -687,4 +687,19 @@ async fn settled_lease_releases_inherited_description() {
         "settled lease retained by inherited descriptor"
     );
     drop(inherited);
+}
+
+// Protects whisper thread sizing: SMT siblings share a core, so two logical CPUs with the
+// same (physical id, core id) count once; missing topology falls back to the logical rule.
+#[test]
+fn physical_cores_counts_distinct_cores_not_smt_siblings() {
+    let cpu = |n: u32, socket: u32, core: u32| {
+        format!("processor\t: {n}\nphysical id\t: {socket}\ncore id\t\t: {core}\n")
+    };
+    let smt = [cpu(0, 0, 0), cpu(1, 0, 0), cpu(2, 0, 1), cpu(3, 0, 1)].join("\n");
+    assert_eq!(super::physical_cores(&smt), Some(2));
+    let two_sockets = [cpu(0, 0, 0), cpu(1, 1, 0)].join("\n");
+    assert_eq!(super::physical_cores(&two_sockets), Some(2));
+    assert_eq!(super::physical_cores("processor\t: 0\nmodel name\t: vm\n"), None);
+    assert!((1..=8).contains(&super::dictation_threads()));
 }
