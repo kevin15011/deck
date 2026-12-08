@@ -8,7 +8,7 @@ use serde_json::Value;
 use std::{
     fs::{self, OpenOptions},
     io,
-    os::unix::fs::{MetadataExt, OpenOptionsExt, symlink},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::Stdio,
 };
@@ -70,11 +70,13 @@ impl Sandbox {
         let state = owner.directory("profile", true)?.path()?;
         let home = tempfile::Builder::new()
             .prefix("home-")
+            .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(owner.path()?)
             .map_err(io)?;
         // Use a short private path for MCP applications that create Unix sockets.
         let scratch = tempfile::Builder::new()
             .prefix("d2agy-")
+            .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in("/private/tmp")
             .map_err(io)?;
         let skills = tempfile::Builder::new()
@@ -88,6 +90,21 @@ impl Sandbox {
         profile.loopback_connect(bridge_port);
         profile.provider_egress().map_err(io)?;
         profile.execute(&binary).map_err(io)?;
+        // The macOS test runner launches a Python script in place of the native binary.
+        #[cfg(test)]
+        if std::env::var_os("DECK2_AGY_FIXTURE")
+            .is_some_and(|root| binary.parent() == Some(Path::new(&root)))
+        {
+            let python = std::env::var_os("DECK2_AGY_FIXTURE_PYTHON")
+                .ok_or("Antigravity fixture interpreter unavailable")?;
+            let prefix = std::env::var_os("DECK2_AGY_FIXTURE_PYTHON_PREFIX")
+                .ok_or("Antigravity fixture interpreter libraries unavailable")?;
+            profile.execute(Path::new(&python)).map_err(io)?;
+            profile
+                .execute(&Path::new(&python).canonicalize().map_err(io)?)
+                .map_err(io)?;
+            profile.read_test_runtime(Path::new(&prefix)).map_err(io)?;
+        }
         for tool in [
             "/bin/sh",
             "/bin/bash",

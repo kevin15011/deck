@@ -1379,6 +1379,12 @@ mod tests {
         *app.artifact_store.lock().unwrap() = Some(artifacts.path().into());
         (project, artifacts, app)
     }
+    fn fixture_control_listener(service: &Service) -> std::os::unix::net::UnixListener {
+        let address = crate::cbm_runtime::control_address(&service.directory, true).unwrap();
+        assert!(address.as_os_str().len() < crate::platform::SUN_PATH_MAX);
+        std::os::unix::net::UnixListener::bind(address).unwrap()
+    }
+
     async fn until(app: &App, id: &str) -> Operation {
         for _ in 0..1000 {
             let o = app.store.lock().unwrap().cbm_operation(id).unwrap();
@@ -2403,8 +2409,7 @@ mod tests {
         let snap = Snapshot::capture(project.path(), &["handler.rs".into()]).unwrap();
         let service = Service::create(artifacts.path(), &snap, "0.12.0").unwrap();
         service.mark_ready().unwrap();
-        let listener =
-            std::os::unix::net::UnixListener::bind(service.path.join("control.sock")).unwrap();
+        let listener = fixture_control_listener(&service);
         listener.set_nonblocking(true).unwrap();
         let effect = std::thread::spawn(move || {
             let end = Instant::now() + Duration::from_millis(500);
@@ -2553,9 +2558,7 @@ mod tests {
         let snapshot = Snapshot::capture(project.path(), &["handler.rs".into()]).unwrap();
         let service = Service::create(artifacts.path(), &snapshot, "0.12.0").unwrap();
         service.mark_ready().unwrap();
-        let listener =
-            std::os::unix::net::UnixListener::bind(service.directory.path().unwrap().join("control.sock"))
-                .unwrap();
+        let listener = fixture_control_listener(&service);
         let effect = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let mut line = String::new();

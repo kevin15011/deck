@@ -2,6 +2,7 @@
 """External native HTTP/process oracle; never contacts a provider."""
 import sys,json,os,pathlib,threading,queue,time,base64,socket
 from http.server import ThreadingHTTPServer,BaseHTTPRequestHandler
+from socketserver import TCPServer
 root=pathlib.Path(__file__).parent
 sys.stderr=(root/'fixture-stderr').open('a',buffering=1)
 def stage(name):
@@ -111,7 +112,13 @@ class Handler(BaseHTTPRequestHandler):
    report='Connected OpenCode '+body['model']['providerID']+'/'+body['model']['modelID']
    return self.reply({'info':{'sessionID':sid,'id':aid,'role':'assistant','parentID':mid},'parts':[{'sessionID':sid,'messageID':aid,'type':'text','text':report}]})
   self.reply({},404)
-server=ThreadingHTTPServer(('127.0.0.1',0),Handler);server.daemon_threads=True
+class FixtureServer(ThreadingHTTPServer):
+ def server_bind(self):
+  # HTTPServer would perform a reverse DNS lookup before announcing readiness.
+  TCPServer.server_bind(self)
+  self.server_name, self.server_port = self.server_address
+
+server=FixtureServer(('127.0.0.1',0),Handler);server.daemon_threads=True
 print('opencode server listening on http://127.0.0.1:'+str(server.server_port),flush=True)
 stage('listening')
 server.serve_forever()

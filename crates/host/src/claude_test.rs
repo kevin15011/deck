@@ -1101,13 +1101,7 @@ async fn claude_sdk_lead_coordinates_with_codex() {
     }
     let dir = sdk_fixture();
     let codex = dir.path().join("codex");
-    let fixture = include_str!("../tests/fake_session_native.py").replacen(
-        "#!/usr/bin/env python3",
-        "#!/usr/bin/python3",
-        1,
-    );
-    std::fs::write(&codex, fixture).unwrap();
-    std::fs::set_permissions(codex, std::fs::Permissions::from_mode(0o700)).unwrap();
+    crate::test_python::write_script(&codex, include_str!("../tests/fake_session_native.py"));
     run_sdk_case(dir.path(), "coordination").await;
 }
 
@@ -2661,16 +2655,7 @@ else:
     std::fs::write(&cli, include_str!("../tests/fake_claude_sdk.py")).unwrap();
     std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
     let codex = dir.path().join("codex");
-    std::fs::write(
-        &codex,
-        include_str!("../tests/fake_session_native.py").replacen(
-            "#!/usr/bin/env python3",
-            "#!/usr/bin/python3",
-            1,
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o700)).unwrap();
+    crate::test_python::write_script(&codex, include_str!("../tests/fake_session_native.py"));
     let primary = dir.path().join("primary");
     std::fs::create_dir(&primary).unwrap();
     member_git(&primary, &["init", "-b", "main"]);
@@ -3328,8 +3313,7 @@ async fn codex_command_family_consent_is_reused_over_native_wire() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("project")).unwrap();
     let codex = dir.path().join("codex");
-    std::fs::write(&codex, include_str!("../tests/fake_session_native.py").replacen("#!/usr/bin/env python3", "#!/usr/bin/python3", 1)).unwrap();
-    std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o700)).unwrap();
+    crate::test_python::write_script(&codex, include_str!("../tests/fake_session_native.py"));
     let host = app(dir.path());
     host.store.lock().unwrap().select_project_folder_with_trust(&host.project, true).unwrap();
     let browser = Browser::open(&host).await;

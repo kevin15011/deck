@@ -89,6 +89,10 @@ fn fixture() -> tempfile::TempDir {
         ("codex", include_str!("../tests/fake_session_native.py")),
     ] {
         let binary = path.join(name);
+        if name == "codex" || cfg!(target_os = "macos") {
+            crate::test_python::write_script(&binary, contents);
+            continue;
+        }
         std::fs::write(&binary, contents).unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
@@ -102,12 +106,19 @@ fn subprocess(dir: &Path, action: &str) -> Command {
     command
         .args(["--exact", TEST, "--nocapture"])
         .env_clear()
-        .env("PATH", format!("{}:/usr/bin", dir.display()))
+        .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
         .env("HOME", dir)
         .env("TMPDIR", std::env::temp_dir())
         .env("DECK2_AGY_FIXTURE", dir)
         .env("DECK2_AGY_CASE", action)
         .kill_on_drop(true);
+    #[cfg(target_os = "macos")]
+    {
+        let python = crate::test_python::runtime();
+        command
+            .env("DECK2_AGY_FIXTURE_PYTHON", &python.executable)
+            .env("DECK2_AGY_FIXTURE_PYTHON_PREFIX", &python.prefix);
+    }
     command
 }
 

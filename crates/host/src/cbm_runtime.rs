@@ -119,13 +119,20 @@ fn line(stream: &mut impl Read, cap: usize) -> Result<Vec<u8>, String> {
         }
     }
 }
+pub(crate) fn control_address(
+    directory: &crate::managed_tools::Directory,
+    _create: bool,
+) -> Result<PathBuf, String> {
+    #[cfg(target_os = "linux")]
+    let runtime = directory.path()?;
+    #[cfg(target_os = "macos")]
+    let runtime = crate::cbm_service::macos_runtime_directory(directory, _create)?.path()?;
+    Ok(runtime.join("control.sock"))
+}
+
 pub fn control(path: &Path, request: &Value) -> Result<Value, String> {
     let directory = crate::managed_tools::Directory::open_root(path)?;
-    #[cfg(target_os = "linux")]
-    let address = directory.path()?.join("control.sock");
-    #[cfg(target_os = "macos")]
-    let address = crate::cbm_service::macos_runtime_directory(&directory, false)?.path()?.join("control.sock");
-    let mut s = UnixStream::connect(address)
+    let mut s = UnixStream::connect(control_address(&directory, false)?)
         .map_err(|_| "Managed supervisor unavailable; reconcile and explicitly reprepare")?;
     s.set_read_timeout(Some(Duration::from_secs(120)))
         .map_err(io)?;

@@ -64,6 +64,12 @@ pub(crate) mod seatbelt {
             self.0.push_str("(allow process-fork)\n");
         }
 
+        #[cfg(all(test, target_os = "macos"))]
+        pub(crate) fn read_test_runtime(&mut self, path: &Path) -> io::Result<()> {
+            self.read_tree(path)?;
+            self.path_rule("file-map-executable", "subpath", path)
+        }
+
         #[cfg_attr(not(test), allow(dead_code))]
         pub(crate) fn unix_socket(&mut self, path: &Path) -> io::Result<()> {
             self.unix_socket_at("path-literal", path)

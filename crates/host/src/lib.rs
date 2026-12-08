@@ -58,6 +58,9 @@ mod agy_approval;
 mod agy_readiness;
 mod claude;
 mod claude_readiness;
+
+#[cfg(test)]
+mod test_python;
 #[cfg(test)]
 mod claude_fixture;
 pub mod server;

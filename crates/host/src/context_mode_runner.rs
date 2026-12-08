@@ -1378,7 +1378,7 @@ args = ["this"]
         let file = runner.root.join("config.toml");
         fs::write(&file, original).unwrap();
         fs::write(home.path().join("data"), "preserve opaque data").unwrap();
-        fs::write(&binary, r#"#!/usr/bin/python3
+        crate::test_python::write_script(&binary, r#"#!/usr/bin/env python3
 import hashlib, json, sys, tomllib
 from pathlib import Path
 home = Path(__file__).parent
@@ -1441,8 +1441,7 @@ for line in sys.stdin:
     else:
         raise AssertionError(method)
     print(json.dumps({'id':request['id'],'result':result}), flush=True)
-"#).unwrap();
-        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+"#);
 
         for _ in 0..2 {
             assert_eq!(

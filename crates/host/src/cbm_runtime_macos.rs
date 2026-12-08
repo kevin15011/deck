@@ -352,7 +352,7 @@ mod tests {
         profile.read_file(&owned).unwrap();
         profile.read_file(&foreign).unwrap();
         control_socket_policy(&mut profile, dir.path()).unwrap();
-        let status = |args: &[&str]| {
+        let output = |args: &[&str]| {
             sandbox::command(&profile, nc)
                 .unwrap()
                 .args(args)
@@ -360,13 +360,25 @@ mod tests {
                 .env_clear()
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
+                .output()
                 .unwrap()
-                .success()
         };
-        assert!(status(&["-z", "-U", owned.to_str().unwrap()]));
-        assert!(!status(&["-z", "-U", foreign.to_str().unwrap()]));
-        assert!(!status(&["-z", "-w", "1", "127.0.0.1", &port]));
+        // Apple's nc returns failure for -z in Unix socket mode even after connect.
+        let allowed = output(&["-d", "-w", "1", "-U", owned.to_str().unwrap()]);
+        assert!(
+            allowed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&allowed.stderr)
+        );
+        assert!(
+            !output(&["-d", "-w", "1", "-U", foreign.to_str().unwrap()])
+                .status
+                .success()
+        );
+        assert!(
+            !output(&["-n", "-z", "-w", "1", "127.0.0.1", &port])
+                .status
+                .success()
+        );
     }
 }

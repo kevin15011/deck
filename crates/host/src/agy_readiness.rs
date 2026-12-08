@@ -18,7 +18,7 @@ use tokio::process::Command;
 
 const QUOTA_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_QUOTA_BYTES: usize = 256 * 1024;
-const QUOTA_CAPTURE_COMMAND: &str = r#"tmp="${DECK_AGY_QUOTA_OUT}.tmp.$$"; head -c 262144 > "$tmp" && mv -f "$tmp" "$DECK_AGY_QUOTA_OUT""#;
+const QUOTA_CAPTURE_COMMAND: &str = r#"tmp="${DECK_AGY_QUOTA_OUT}.tmp.$$"; /usr/bin/head -c 262144 > "$tmp" && /bin/mv -f "$tmp" "$DECK_AGY_QUOTA_OUT""#;
 
 type Probe = Result<Value, &'static str>;
 struct Entry {
