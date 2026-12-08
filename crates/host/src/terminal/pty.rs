@@ -179,6 +179,25 @@ pub(super) fn kill_session(fd: RawFd, pid: libc::pid_t) -> Vec<libc::pid_t> {
     groups.into_iter().collect()
 }
 
+pub(super) async fn reap_shell(master: RawFd, child: &mut Child) -> io::Result<ExitStatus> {
+    #[cfg(target_os = "macos")]
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        // Darwin waits for pending output before exiting a controlling shell.
+        // Once forwarding stops, discard output, including bytes queued while
+        // the kill signals were being delivered. This also clears stopped output.
+        unsafe { libc::tcflush(master, libc::TCOFLUSH) };
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = master;
+        child.wait().await
+    }
+}
+
 pub(super) fn read(fd: RawFd, bytes: &mut [u8]) -> io::Result<usize> {
     let n = unsafe { libc::read(fd, bytes.as_mut_ptr().cast(), bytes.len()) };
     checked(n as libc::c_int).map(|n| n as usize)

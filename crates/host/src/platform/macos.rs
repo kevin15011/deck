@@ -198,7 +198,13 @@ pub(super) fn open_beneath(
     flags: i32,
     same_mount: bool,
 ) -> io::Result<File> {
-    let flags = flags | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
+    // O_SYMLINK opens the link inode itself. O_NOFOLLOW rejects links.
+    let no_follow = if flags & libc::O_SYMLINK == 0 {
+        libc::O_NOFOLLOW
+    } else {
+        0
+    };
+    let flags = flags | no_follow | libc::O_CLOEXEC | libc::O_NONBLOCK;
     let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
@@ -271,8 +277,8 @@ pub(super) fn probe_walk(
 
 fn entry_open_flags(mode: libc::mode_t) -> io::Result<i32> {
     match mode & libc::S_IFMT {
-        libc::S_IFREG => Ok(libc::O_RDONLY),
-        libc::S_IFDIR => Ok(libc::O_RDONLY | libc::O_DIRECTORY),
+        libc::S_IFREG => Ok(libc::O_RDONLY | libc::O_NOFOLLOW),
+        libc::S_IFDIR => Ok(libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW),
         libc::S_IFLNK => Ok(libc::O_SYMLINK),
         _ => Err(io::ErrorKind::Unsupported.into()),
     }
@@ -342,23 +348,53 @@ pub(crate) fn read_pinned_link(dir: &File, name: &CStr, file: &File) -> io::Resu
     Ok(bytes)
 }
 
-fn no_extended_acl(file: &File) -> io::Result<bool> {
+fn has_no_acl_grants(file: &File) -> io::Result<bool> {
     const ACL_TYPE_EXTENDED: libc::c_int = 0x00000100;
+    const ACL_FIRST_ENTRY: libc::c_int = 0;
+    const ACL_NEXT_ENTRY: libc::c_int = -1;
+    const ACL_EXTENDED_DENY: libc::c_int = 2;
     unsafe extern "C" {
         fn acl_get_fd_np(fd: libc::c_int, acl_type: libc::c_int) -> *mut libc::c_void;
+        fn acl_get_entry(
+            acl: *mut libc::c_void,
+            id: libc::c_int,
+            entry: *mut *mut libc::c_void,
+        ) -> libc::c_int;
+        fn acl_get_tag_type(entry: *mut libc::c_void, tag: *mut libc::c_int) -> libc::c_int;
         fn acl_free(object: *mut libc::c_void) -> libc::c_int;
     }
-    let acl = unsafe { acl_get_fd_np(file.as_raw_fd(), ACL_TYPE_EXTENDED) };
+    let acl = unsafe {
+        *libc::__error() = 0;
+        acl_get_fd_np(file.as_raw_fd(), ACL_TYPE_EXTENDED)
+    };
     if acl.is_null() {
-        let error = io::Error::last_os_error();
-        return if error.raw_os_error() == Some(libc::ENOENT) {
-            Ok(true)
-        } else {
-            Err(error)
+        return match errno() {
+            0 | libc::ENOENT => Ok(true),
+            error => Err(io::Error::from_raw_os_error(error)),
         };
     }
+    let mut id = ACL_FIRST_ENTRY;
+    let result = loop {
+        let mut entry = ptr::null_mut();
+        if unsafe { acl_get_entry(acl, id, &mut entry) } != 0 {
+            // Darwin returns -1/EINVAL at the end, including for an empty ACL.
+            break match errno() {
+                libc::EINVAL => Ok(true),
+                error => Err(io::Error::from_raw_os_error(error)),
+            };
+        }
+        let mut tag = 0;
+        if unsafe { acl_get_tag_type(entry, &mut tag) } != 0 {
+            break Err(io::Error::last_os_error());
+        }
+        // A deny entry only restricts access. Reject allow and unknown tags.
+        if tag != ACL_EXTENDED_DENY {
+            break Ok(false);
+        }
+        id = ACL_NEXT_ENTRY;
+    };
     unsafe { acl_free(acl) };
-    Ok(false)
+    result
 }
 
 pub(crate) fn open_trust_candidate(path: &Path) -> io::Result<File> {
@@ -366,12 +402,12 @@ pub(crate) fn open_trust_candidate(path: &Path) -> io::Result<File> {
     let flags = entry_open_flags(expected.mode() as libc::mode_t)?;
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(flags | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .custom_flags(flags | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(path)?;
     let opened = file.metadata()?;
     if (expected.dev(), expected.ino(), expected.file_type())
         != (opened.dev(), opened.ino(), opened.file_type())
-        || !no_extended_acl(&file)?
+        || !has_no_acl_grants(&file)?
     {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
@@ -784,6 +820,17 @@ mod tests {
     use std::process::Command;
 
     #[test]
+    fn system_temp_alias_resolves_through_trusted_prefixes() {
+        for path in ["/", "/private", "/tmp"] {
+            open_trust_candidate(Path::new(path)).unwrap_or_else(|error| panic!("{path}: {error}"));
+        }
+        assert_eq!(
+            resolve_system_prefix(Path::new("/tmp/deck-test")),
+            Path::new("/private/tmp/deck-test")
+        );
+    }
+
+    #[test]
     fn trust_candidates_reject_extended_permissions_on_the_open_inode() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("directory");
@@ -791,13 +838,22 @@ mod tests {
         let pinned = open_trust_candidate(&path).unwrap();
         assert!(
             Command::new("/bin/chmod")
-                .args(["+a", "everyone allow add_file"])
+                .args(["+a", "everyone deny delete"])
                 .arg(&path)
                 .status()
                 .unwrap()
                 .success()
         );
-        assert!(!no_extended_acl(&pinned).unwrap());
+        assert!(has_no_acl_grants(&pinned).unwrap());
+        assert!(
+            Command::new("/bin/chmod")
+                .args(["+a#", "1", "everyone allow add_file"])
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(!has_no_acl_grants(&pinned).unwrap());
         assert_eq!(
             open_trust_candidate(&path).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied

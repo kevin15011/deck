@@ -1664,7 +1664,10 @@ mod tests {
         let (resume,wait)=std::sync::mpsc::channel();
         *app.git_review.scan_pause.lock().unwrap()=Some((tx,wait));
         let task=tokio::spawn(async move {call(&router,Some(&cookie),"/api/cbm/plans",json!({"api":API,"expected_revision":revision,"action":"prepare_project","paths":[]})).await});
-        rx.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), rx)
+            .await
+            .expect("timed out waiting for the Git scan to reach its revocation gate")
+            .expect("Git scan dropped its revocation gate");
         app.store.lock().unwrap().set_trust(&app.project,false).unwrap();
         resume.send(()).unwrap();
         assert_ne!(task.await.unwrap().0,200);

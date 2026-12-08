@@ -36,7 +36,7 @@ fn enabled(dir: &Path) -> Manager {
     manager
 }
 
-async fn wait_until(mut check: impl FnMut() -> bool) {
+async fn wait_until(condition: &str, mut check: impl FnMut() -> bool) {
     timeout(LIMIT, async {
         while !check() {
             tokio::task::yield_now().await;
@@ -44,7 +44,7 @@ async fn wait_until(mut check: impl FnMut() -> bool) {
         }
     })
     .await
-    .expect("observed terminal condition");
+    .unwrap_or_else(|_| panic!("timed out after {LIMIT:?} waiting for {condition}"));
 }
 
 #[test]
@@ -179,16 +179,19 @@ async fn foreground_work_and_revocation_end_only_the_affected_work() {
         .attach(second, Some("creator".into()), false, || true)
         .unwrap_or_else(|_| panic!("second lease attaches"));
     assert_eq!(manager.busy_count(), 0);
-    terminal
-        .input(lease.id, b"sleep 60 & sleep 60\n")
+    timeout(LIMIT, terminal.input(lease.id, b"sleep 60 & sleep 60\n"))
         .await
+        .expect("timed out writing jobs to the shell")
         .unwrap();
-    wait_until(|| manager.busy_count() == 1).await;
+    wait_until("the foreground job to become busy", || manager.busy_count() == 1).await;
     let foreground = pty::foreground(terminal.master.as_raw_fd());
     assert_ne!(foreground, terminal.pid);
     manager.revoke_device("other");
     assert_eq!(
-        *lease.cancelled.wait_for(Option::is_some).await.unwrap(),
+        *timeout(LIMIT, lease.cancelled.wait_for(Option::is_some))
+            .await
+            .expect("timed out revoking the attached writer")
+            .unwrap(),
         Some(Disconnect::Silent)
     );
     assert_eq!(
@@ -198,14 +201,15 @@ async fn foreground_work_and_revocation_end_only_the_affected_work() {
     );
     manager.revoke_device("creator");
     assert_eq!(
-        *other_lease
-            .cancelled
-            .wait_for(Option::is_some)
+        *timeout(LIMIT, other_lease.cancelled.wait_for(Option::is_some))
             .await
+            .expect("timed out revoking the creator's other lease")
             .unwrap(),
         Some(Disconnect::Silent)
     );
-    terminal.wait().await;
+    timeout(LIMIT, terminal.wait())
+        .await
+        .expect("timed out reaping the revoked shell");
     assert!(!manager.owned_pids().is_empty(), "host-owned PTY survives");
     assert_eq!(manager.busy_count(), 0);
     assert_eq!(
@@ -213,7 +217,10 @@ async fn foreground_work_and_revocation_end_only_the_affected_work() {
         -1,
         "shell was reaped"
     );
-    wait_until(|| unsafe { libc::kill(-foreground, 0) } == -1).await;
+    wait_until("the foreground process group to disappear", || unsafe {
+        libc::kill(-foreground, 0) == -1
+    })
+    .await;
     manager.shutdown();
     timeout(LIMIT, manager.drain()).await.unwrap();
 }
@@ -233,13 +240,57 @@ async fn a_slow_writer_backpressures_the_pty_until_it_detaches() {
         .input(lease.id, b"head -c 1048576 /dev/zero\n")
         .await
         .unwrap();
-    wait_until(|| lease.output.capacity() == 0 && manager.busy_count() == 1).await;
+    wait_until("the attached writer to backpressure the foreground job", || {
+        lease.output.capacity() == 0 && manager.busy_count() == 1
+    })
+    .await;
     assert!(terminal.state.lock().unwrap().scrollback.len() <= 8 * CHUNK);
     terminal.detach_lease(lease.id);
-    wait_until(|| manager.busy_count() == 0).await;
+    wait_until("the detached terminal to drain its output", || manager.busy_count() == 0).await;
     assert_eq!(terminal.state.lock().unwrap().scrollback.len(), SCROLLBACK);
     manager.shutdown();
     timeout(LIMIT, manager.drain()).await.unwrap();
+}
+
+#[tokio::test]
+async fn revocation_reaps_a_shell_with_pending_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = enabled(dir.path());
+    let id = manager
+        .create(
+            dir.path().into(),
+            None,
+            Size::DEFAULT,
+            Some("creator".into()),
+            || true,
+        )
+        .unwrap_or_else(|_| panic!("shell opens"))
+        .id;
+    let (terminal, lease) = manager
+        .attach(id, Some("creator".into()), false, || true)
+        .unwrap_or_else(|_| panic!("shell attaches"));
+    timeout(LIMIT, terminal.input(lease.id, b"head -c 1048576 /dev/zero\n"))
+        .await
+        .expect("timed out starting the output producer")
+        .unwrap();
+    wait_until("the writer queue to fill", || {
+        lease.output.capacity() == 0 && manager.busy_count() == 1
+    })
+    .await;
+    #[cfg(target_os = "macos")]
+    wait_until("the kernel PTY output queue to contain unread bytes", || {
+        let mut bytes = 0;
+        let result =
+            unsafe { libc::ioctl(terminal.master.as_raw_fd(), libc::TIOCOUTQ, &mut bytes) };
+        assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+        bytes > 0
+    })
+    .await;
+    manager.revoke_device("creator");
+    timeout(LIMIT, terminal.wait())
+        .await
+        .expect("timed out reaping the revoked shell with pending PTY output");
+    assert!(manager.owned_pids().is_empty());
 }
 
 fn app(addr: SocketAddr, dir: &Path, policy: Policy) -> App {
@@ -447,7 +498,7 @@ async fn disable_web_terminals(busy: bool) {
                 .send(Message::Binary(b"sleep 60\n".as_slice().into()))
                 .await
                 .unwrap();
-            wait_until(|| manager.busy_count() == 1).await;
+            wait_until("the foreground job to become busy", || manager.busy_count() == 1).await;
         }
         let foreground = pty::foreground(terminal.master.as_raw_fd());
         let response = disable(r#"{"enabled":false}"#).await.unwrap();
@@ -558,7 +609,10 @@ async fn production_websocket_resizes_replays_takes_over_clears_and_reports_exit
             .terminals
             .get(id, || true)
             .unwrap_or_else(|_| panic!("shell survives socket drop"));
-        wait_until(|| terminal.state.lock().unwrap().writer.is_none()).await;
+        wait_until("the disconnected writer to detach", || {
+            terminal.state.lock().unwrap().writer.is_none()
+        })
+        .await;
         let clear = reqwest::Client::new()
             .post(format!("http://{addr}/api/terminals/{id}/clear"))
             .header("cookie", cookie(addr))
@@ -575,7 +629,10 @@ async fn production_websocket_resizes_replays_takes_over_clears_and_reports_exit
             .send(Message::Binary(vec![b'a'; 16 * 1024 + 1].into()))
             .await
             .unwrap();
-        wait_until(|| terminal.state.lock().unwrap().writer.is_none()).await;
+        wait_until("the oversized input writer to detach", || {
+            terminal.state.lock().unwrap().writer.is_none()
+        })
+        .await;
 
         let mut third = connect(addr, &id.to_string()).await;
         assert_eq!(next_control(&mut third).await["state"], "attached");
@@ -647,7 +704,7 @@ async fn restart_warns_for_foreground_work_and_an_accepted_restart_reaps_it() {
     let idle = json_body(request(Method::GET, Body::empty()).await.unwrap()).await;
     assert_eq!(idle["busyTerminals"], 0);
     terminal.input(lease.id, b"sleep 60\n").await.unwrap();
-    wait_until(|| app.terminals.busy_count() == 1).await;
+    wait_until("the foreground job to become busy", || app.terminals.busy_count() == 1).await;
     let active = json_body(request(Method::GET, Body::empty()).await.unwrap()).await;
     assert_eq!(active["busyTerminals"], 1);
     assert_eq!(active["busy"], false);
@@ -742,7 +799,7 @@ async fn saved_actions_are_guarded_and_replay_result_from_the_project_root() {
     assert_eq!(response.status(), StatusCode::CREATED);
     let terminal: Value = response.json().await.unwrap();
     let id = terminal["id"].as_str().unwrap();
-    wait_until(|| {
+    wait_until("the saved action to finish and become replayable", || {
         app.terminals
             .replay(Uuid::parse_str(id).unwrap(), || true)
             .is_ok()
@@ -798,13 +855,16 @@ async fn terminal_waiting_requires_a_quiet_foreground_tty_read() {
         )
         .await
         .unwrap();
-    wait_until(|| terminal.metadata().is_some_and(|meta| meta.waiting)).await;
+    wait_until("the terminal to report waiting for input", || {
+        terminal.metadata().is_some_and(|meta| meta.waiting)
+    })
+    .await;
     let notice = manager.take_notices().pop().unwrap();
     assert!(notice.kind == NoticeKind::Waiting);
     assert!(manager.notice_current(notice.id, notice.kind, notice.occurrence));
     terminal.input(attachment.id, b"done\n").await.unwrap();
     assert!(!manager.notice_current(notice.id, notice.kind, notice.occurrence));
-    wait_until(|| {
+    wait_until("the terminal to become idle", || {
         terminal
             .metadata()
             .is_some_and(|meta| !meta.busy && !meta.waiting)

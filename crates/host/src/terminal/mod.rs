@@ -699,7 +699,7 @@ async fn run(manager: Manager, terminal: Arc<Terminal>, mut child: Child, starte
     }
     let groups = killed_groups
         .unwrap_or_else(|| pty::kill_session(terminal.master.as_raw_fd(), terminal.pid));
-    let status = child.wait().await.ok();
+    let status = pty::reap_shell(terminal.master.as_raw_fd(), &mut child).await.ok();
     let exit = Exit::new(status, started.elapsed());
     // Bound settlement time across all the groups in the PTY. Settle the
     // tracked shell first so time spent on other jobs cannot delay untracking.

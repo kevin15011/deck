@@ -13,6 +13,7 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-24.04
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
@@ -33,6 +34,7 @@ jobs:
 
   verify-macos:
     runs-on: macos-15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
@@ -48,5 +50,9 @@ jobs:
           bun-version: '1.4.0'
       - run: bun install --frozen-lockfile --omit optional
       - run: bun run build
+      - uses: Swatinem/rust-cache@v2
       - run: mkdir -p /tmp/dk
-      - run: TMPDIR=/tmp/dk cargo test --locked -p deck2
+      - run: cargo test --locked -p deck2
+        env:
+          TMPDIR: /tmp/dk
+          RUST_TEST_THREADS: '6'
