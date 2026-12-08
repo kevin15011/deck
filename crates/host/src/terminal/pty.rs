@@ -179,7 +179,7 @@ pub(super) fn kill_session(fd: RawFd, pid: libc::pid_t) -> Vec<libc::pid_t> {
     groups.into_iter().collect()
 }
 
-pub(super) async fn reap_shell(master: RawFd, child: &mut Child) -> io::Result<ExitStatus> {
+pub(crate) async fn reap_shell(master: RawFd, child: &mut Child) -> io::Result<ExitStatus> {
     #[cfg(target_os = "macos")]
     loop {
         if let Some(status) = child.try_wait()? {

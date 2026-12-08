@@ -133,9 +133,7 @@ pub fn supervisor(
 fn worker_profile(executable: &Path, owned: &Layout, daemon: bool) -> std::io::Result<Profile> {
     let mut profile = Profile::new();
     profile.system_runtime()?;
-    profile.runtime_info();
     profile.execute(executable)?;
-    profile.read_file(Path::new("/dev/urandom"))?;
     profile.read_tree(&owned.source)?;
     // The pinned daemon opens each existing ancestor before checking owner and ACL.
     let parents: std::collections::BTreeSet<_> = [
@@ -358,6 +356,7 @@ mod tests {
             sandbox::command(&profile, nc)
                 .unwrap()
                 .args(args)
+                .current_dir(dir.path())
                 .env_clear()
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())

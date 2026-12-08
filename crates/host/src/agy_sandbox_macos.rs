@@ -84,7 +84,6 @@ impl Sandbox {
         let binary = binary.canonicalize().map_err(io)?;
         let mut profile = Profile::new();
         profile.system_runtime().map_err(io)?;
-        profile.runtime_info();
         profile.allow_fork();
         profile.loopback_connect(bridge_port);
         profile.provider_egress().map_err(io)?;
@@ -110,9 +109,7 @@ impl Sandbox {
                 .execute(&Path::new(tool).canonicalize().map_err(io)?)
                 .map_err(io)?;
         }
-        for device in ["/dev/random", "/dev/urandom"] {
-            profile.read_file(Path::new(device)).map_err(io)?;
-        }
+        profile.read_file(Path::new("/dev/random")).map_err(io)?;
         for dir in [home.path(), scratch.path(), &state] {
             profile.read_tree(dir).map_err(io)?;
             profile.write_tree(dir).map_err(io)?;

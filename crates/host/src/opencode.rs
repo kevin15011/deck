@@ -1378,7 +1378,6 @@ fn guarded_macos_command(
     let mut profile = Profile::new();
     let build = (|| -> std::io::Result<()> {
         profile.system_runtime()?;
-        profile.runtime_info();
         profile.execute(binary)?;
         let owned = owned.canonicalize()?;
         profile.read_tree(&owned)?;

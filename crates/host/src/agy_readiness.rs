@@ -217,20 +217,29 @@ pub(crate) async fn read_quota_from(
         command.as_std_mut(),
         libc::SIGKILL,
         crate::platform::child::SessionOrder::BeforeDeathSignal,
-    ).map_err(|_| "Cannot establish native process ownership")?;
+    )
+    .map_err(|_| "Cannot establish native process ownership")?;
     unsafe {
         command.pre_exec(|| {
-            let _ = libc::ioctl(0, libc::TIOCSCTTY as _, 0);
+            if libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
             Ok(())
         });
     }
     let child = crate::platform::child::spawn_async(&mut command)
         .map_err(|_| "Could not start Antigravity to check subscription quota.")?;
+    // The command retains its copies of the slave descriptors after spawning.
+    drop(command);
     let pid = child
         .id()
         .ok_or("Antigravity quota process PID unavailable")?;
     let mut guard = ProcessGroup::new(child, pid);
     guard.hold_cleanup(dir);
+    let master_fd = master.as_raw_fd();
+    // Darwin may need the master flushed while the controlling process exits.
+    // Give it to the reaper before the first await, including on cancellation.
+    guard.hold_pty(master);
 
     let mut result = Err("Antigravity did not report subscription quota.".into());
     let deadline = Instant::now() + QUOTA_TIMEOUT;
@@ -238,13 +247,7 @@ pub(crate) async fn read_quota_from(
     loop {
         // Keep the PTY master drained so interactive rendering never blocks on a full buffer.
         for _ in 0..16 {
-            let n = unsafe {
-                libc::read(
-                    master.as_raw_fd(),
-                    scratch.as_mut_ptr().cast(),
-                    scratch.len(),
-                )
-            };
+            let n = unsafe { libc::read(master_fd, scratch.as_mut_ptr().cast(), scratch.len()) };
             if n <= 0 {
                 break;
             }
@@ -277,7 +280,6 @@ pub(crate) async fn read_quota_from(
         }
     }
 
-    drop(master);
     guard.stop().await?;
     result
 }

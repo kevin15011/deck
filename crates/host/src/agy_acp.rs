@@ -1,5 +1,10 @@
 //! Antigravity's bounded JSON-RPC stdio transport.
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{
+    os::fd::{AsRawFd, OwnedFd},
+    path::Path,
+    process::Stdio,
+    time::Duration,
+};
 
 use serde_json::{Value, json};
 use tokio::{
@@ -203,6 +208,7 @@ impl Client {
 // keeps the Child and its reservation even if the HTTP observer is dropped.
 pub(super) struct ProcessGroup {
     pub(super) child: Option<Child>,
+    pty_master: Option<OwnedFd>,
     pid: u32,
     reservation: Option<std::sync::Arc<dyn Send + Sync>>,
     owner: Option<Box<dyn Send + Sync>>,
@@ -214,6 +220,7 @@ impl ProcessGroup {
     pub(super) fn new(child: Child, pid: u32) -> Self {
         Self {
             child: Some(child),
+            pty_master: None,
             pid,
             reservation: crate::native::PROBE_RESERVATION.try_with(Clone::clone).ok(),
             owner: None,
@@ -228,6 +235,10 @@ impl ProcessGroup {
         self.owner = Some(Box::new(owner));
     }
 
+    pub(super) fn hold_pty(&mut self, master: OwnedFd) {
+        self.pty_master = Some(master);
+    }
+
     pub(super) async fn stop(mut self) -> Result<(), String> {
         self.start_reaper()
             .expect("owned Antigravity process")
@@ -237,6 +248,7 @@ impl ProcessGroup {
 
     fn start_reaper(&mut self) -> Option<tokio::task::JoinHandle<()>> {
         let mut child = self.child.take()?;
+        let master = self.pty_master.take();
         let pid = self.pid;
         let mut signalled = kill_group(pid, libc::SIGKILL);
         let reservation = self.reservation.take();
@@ -248,7 +260,15 @@ impl ProcessGroup {
             loop {
                 let settled = async {
                     signalled?;
-                    let waited = timeout(Duration::from_secs(1), child.wait())
+                    let wait = async {
+                        match &master {
+                            Some(master) => {
+                                crate::terminal::pty::reap_shell(master.as_raw_fd(), &mut child).await
+                            }
+                            None => child.wait().await,
+                        }
+                    };
+                    let waited = timeout(Duration::from_secs(1), wait)
                         .await
                         .map_err(|_| "Antigravity process did not stop")?;
                     // The daemon's zombie reaper can independently reap a
@@ -285,6 +305,7 @@ impl ProcessGroup {
                     signalled = kill_group(pid, libc::SIGKILL);
                 }
             }
+            drop(master);
             drop(owner);
             drop(reservation);
         }))

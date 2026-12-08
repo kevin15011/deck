@@ -937,6 +937,7 @@ for line in sys.stdin:
             r#"#!/usr/bin/env python3
 import json, os, subprocess, sys, time
 assert os.isatty(0) and os.isatty(1), "agy statusLine requires a TTY"
+assert os.tcgetpgrp(0) == os.getpgrp(), "agy statusLine requires a controlling TTY"
 assert "--settings" in sys.argv, sys.argv
 settings_path = sys.argv[sys.argv.index("--settings") + 1]
 with open(settings_path) as f:
@@ -978,8 +979,18 @@ time.sleep(30)
         *app.scope_root.lock().unwrap() = Some(dir.path().join("scopes"));
         *app.agy_binary.lock().unwrap() = Some(binary);
 
-        let response = refresh(State(app.clone()), Path("agy".into())).await;
-        assert_eq!(response.status(), StatusCode::OK);
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            refresh(State(app.clone()), Path("agy".into())),
+        )
+        .await
+        .expect("Antigravity quota refresh or PTY settlement exceeded 20 seconds");
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "Antigravity quota refresh failed: {:?}",
+            app.quota_state(),
+        );
         assert!(!app.active.lock().unwrap().contains_key("quota:agy"));
         assert!(!app.agy_quota_runtime.lock().unwrap().busy);
         assert!(app.scope_lock(true).is_ok());

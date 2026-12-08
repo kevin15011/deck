@@ -521,8 +521,12 @@ mod macos_git {
     }
 
     fn trusted(path: &FsPath, file: bool) -> Result<(), String> {
-        let pinned = crate::platform::fs::open_trust_candidate(path)
-            .map_err(|_| error("Git toolchain unavailable or has an untrusted ACL"))?;
+        let pinned = crate::platform::fs::open_trust_candidate(path).map_err(|cause| {
+            error(&format!(
+                "Cannot validate Git toolchain path {}: {cause}",
+                path.display()
+            ))
+        })?;
         let metadata = pinned.metadata().map_err(|_| error("Git toolchain unavailable"))?;
         if metadata.uid() != 0
             || metadata.mode() & 0o022 != 0
@@ -532,7 +536,12 @@ mod macos_git {
                 !metadata.is_dir()
             }
         {
-            return Err(error("Git toolchain is not root-owned and protected"));
+            return Err(error(&format!(
+                "Git toolchain path {} is unsafe (owner {}, mode {:04o})",
+                path.display(),
+                metadata.uid(),
+                metadata.mode() & 0o7777,
+            )));
         }
         Ok(())
     }

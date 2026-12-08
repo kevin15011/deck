@@ -542,6 +542,7 @@ mod tests {
     }
     use std::fs::File;
     // External fake process only; same Rust supervision/confinement used in production.
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn bounded_helper_success_faults_and_cancellation_settle() {
         for (script, ok) in [
@@ -567,6 +568,16 @@ mod tests {
         .await;
         assert!(result.is_err());
         h.settle().await.unwrap();
+    }
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn snapshot_helper_fails_closed_on_macos() {
+        let (_tmp, file, directory) = helper("touch snapshot-helper-started");
+        let path = directory.path().unwrap();
+        let helpers = Arc::new(Helpers::default());
+        assert!(execute(file, directory, helpers.clone(), &|| true).await.is_err());
+        assert!(!path.join("snapshot-helper-started").exists());
+        assert_eq!(helpers.active.load(Ordering::SeqCst), 0);
     }
     // Lossy delivery must not silently include the full source payload; the exact
     // source is available only through the explicit retained snapshot route.
@@ -601,6 +612,7 @@ mod tests {
         );
     }
     // A dropped request cannot silently release helper/process ownership.
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn interrupted_helper_future_retains_cleanup_uncertainty() {
         let (_tmp, file, directory) = helper("printf started; sleep 5");

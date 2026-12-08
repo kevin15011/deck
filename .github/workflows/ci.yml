@@ -51,8 +51,22 @@ jobs:
       - run: bun install --frozen-lockfile --omit optional
       - run: bun run build
       - uses: Swatinem/rust-cache@v2
-      - run: mkdir -p /tmp/dk
+      - name: Select the packaged Apple Git toolchain
+        # The runner's Xcode apps are unpacked by the image builder. Deck
+        # requires Git and its parent directories to be protected and root-owned.
+        run: sudo xcode-select --switch /Library/Developer/CommandLineTools
+      - name: Prepare a short canonical test directory
+        run: |
+          mkdir -m 0700 -p /tmp/dk
+          # Project identities require a canonical path. /tmp is a symlink on macOS.
+          printf '%s\n' 'TMPDIR=/private/tmp/dk' 'RUST_TEST_THREADS=6' >> "$GITHUB_ENV"
+      - name: Smoke-test macOS platform adapters
+        run: 'cargo test --locked -p deck2 --lib platform:: -- --nocapture'
+      - name: Smoke-test read-only Apple Git
+        run: cargo test --locked -p deck2 --lib git_review::tests::git_sections_raw_bases_and_nonmutation -- --exact --nocapture
+      - name: Smoke-test Antigravity quota PTY settlement
+        run: >-
+          cargo test --locked -p deck2 --lib
+          quota::native_tests::agy_refresh_persists_five_hour_and_weekly_and_settles_process
+          -- --exact --nocapture
       - run: cargo test --locked -p deck2
-        env:
-          TMPDIR: /tmp/dk
-          RUST_TEST_THREADS: '6'

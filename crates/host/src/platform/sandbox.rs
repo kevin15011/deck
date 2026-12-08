@@ -127,8 +127,18 @@ pub(crate) mod seatbelt {
         }
 
         pub(crate) fn system_runtime(&mut self) -> io::Result<()> {
+            // Allow startup queries and traversal of system directories without
+            // granting reads of unrelated file contents or executable launches.
+            self.0.push_str(concat!(
+                "(allow sysctl-read)\n",
+                "(allow signal (target self))\n",
+                "(allow file-read-metadata (literal \"/\") (literal \"/bin\") ",
+                "(literal \"/usr\") (literal \"/dev\") (literal \"/private\") ",
+                "(literal \"/private/tmp\"))\n",
+            ));
             for path in [
                 "/usr/lib",
+                "/System/Volumes/Preboot/Cryptexes/OS/usr/lib",
                 "/System/Volumes/Preboot/Cryptexes/OS/System/Library",
             ] {
                 let path = Path::new(path);
@@ -143,12 +153,9 @@ pub(crate) mod seatbelt {
                 "(require-not (subpath \"/System/Volumes\"))))\n",
             ));
             self.read_file(Path::new("/dev/null"))?;
+            self.read_file(Path::new("/dev/urandom"))?;
             self.0.push_str("(allow file-write-data (require-all (literal \"/dev/null\") (vnode-type CHARACTER-DEVICE)))\n");
             Ok(())
-        }
-
-        pub(crate) fn runtime_info(&mut self) {
-            self.0.push_str("(allow sysctl-read)\n");
         }
 
         fn path_rule(&mut self, operation: &str, filter: &str, path: &Path) -> io::Result<()> {
@@ -356,22 +363,23 @@ mod macos {
         if !wrapper.is_file() {
             return Err(Unavailable("sandbox-exec is missing".into()));
         }
-        let check = || -> io::Result<bool> {
+        let check = || -> io::Result<()> {
             let fixture = tempfile::tempdir_in("/private/tmp")?;
-            let writable = fixture.path().join("allowed");
+            let root = fixture.path().canonicalize()?;
+            let writable = root.join("allowed");
             std::fs::create_dir(&writable)?;
             let permitted = writable.join("inside");
-            let forbidden = fixture.path().join("outside");
+            let forbidden = root.join("outside");
             // Prove the outside file is writable without confinement.
             std::fs::write(&forbidden, "original")?;
             let shell = Path::new("/bin/bash");
             let mut profile = Profile::new();
             profile.system_runtime()?;
-            profile.read_file(fixture.path())?;
+            profile.read_directory(&root)?;
             profile.read_tree(&writable)?;
             profile.write_tree(&writable)?;
             profile.execute(shell)?;
-            let status = raw_command(wrapper, &profile, shell)
+            let output = raw_command(wrapper, &profile, shell)
                 .args([
                     "-c",
                     r#"printf confined > "$1" || exit 2
@@ -381,20 +389,26 @@ exit 0"#,
                 ])
                 .arg(&permitted)
                 .arg(&forbidden)
-                .env_clear()
+                .current_dir(&writable)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()?;
-            Ok(status.success()
-                && std::fs::read(&permitted)? == b"confined"
-                && std::fs::read(&forbidden)? == b"original")
+                .output()?;
+            if !output.status.success() {
+                return Err(io::Error::other(format!(
+                    "write-denial probe failed ({}): {}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr).trim(),
+                )));
+            }
+            if std::fs::read(&permitted)? != b"confined" || std::fs::read(&forbidden)? != b"original"
+            {
+                return Err(io::Error::other(
+                    "write-denial probe observed unexpected file contents",
+                ));
+            }
+            Ok(())
         };
-        match check() {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(Unavailable("write-denial probe failed".into())),
-            Err(error) => Err(Unavailable(error.to_string())),
-        }
+        check().map_err(|error| Unavailable(error.to_string()))
     }
 
     #[cfg(test)]
@@ -420,6 +434,7 @@ exit 0"#,
             profile.execute(shell).unwrap();
             let output = command(&profile, shell)
                 .unwrap()
+                .current_dir("/")
                 .args([
                     "-c",
                     r#"printf started; if read -r line < "$1"; then printf exposed; fi"#,
@@ -428,7 +443,12 @@ exit 0"#,
                 .arg(&alternate)
                 .output()
                 .unwrap();
-            assert!(output.status.success());
+            assert!(
+                output.status.success(),
+                "{}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr),
+            );
             assert_eq!(output.stdout, b"started");
         }
 
@@ -442,6 +462,7 @@ exit 0"#,
             profile.allow_fork();
             let output = command(&profile, shell)
                 .unwrap()
+                .current_dir("/")
                 .args([
                     "-c",
                     "printf started; /usr/bin/true; result=$?; printf :%s \"$result\"",
@@ -449,7 +470,12 @@ exit 0"#,
                 .env_clear()
                 .output()
                 .unwrap();
-            assert!(output.status.success());
+            assert!(
+                output.status.success(),
+                "{}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr),
+            );
             assert!(output.stdout.starts_with(b"started:"));
             assert_ne!(output.stdout, b"started:0");
         }
