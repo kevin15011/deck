@@ -31,7 +31,7 @@ const messages:Record<string,string>={
  'dictation-audio-too-long':'This recording is too long. Try a shorter clip.',
  'dictation-engine-output-limit':'The local engine exceeded its output limit. Try a shorter clip.',
  'daemon-stopping':'Host maintenance is in progress. Try again after it finishes.',
- 'dictation-model-not-installed':'Choose an installed model in Settings.', 'dictation-engine-missing':'Install whisper-cli on the Deck host, then check Settings.',
+ 'dictation-model-not-installed':'Choose an installed model in Settings.', 'dictation-engine-missing':'Use a Deck release with the bundled dictation engine.',
  'dictation-busy':'Another dictation is running on this host. Try again shortly.', 'dictation-engine-timeout':'Transcription took too long. Try a shorter recording.',
  'dictation-engine-failed':'The local engine could not transcribe this audio.', 'dictation-cancelled':'Dictation cancelled.', 'device-required':'Reconnect this device before dictating.',
 };

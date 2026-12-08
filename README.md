@@ -31,7 +31,7 @@ To install a specific release from [Deck releases](https://github.com/kevin15011
 curl -fsSL https://raw.githubusercontent.com/kevin15011/deck/main/scripts/install.sh | bash -s -- --version v2.0.0
 ```
 
-To build from source, install Bun 1.4.0 and have a C compiler and linker available. The bootstrap script prepares the repository-local Rust 1.92.0 toolchain.
+To build from source, install Bun 1.4.0 and have C and C++ compilers, a linker, CMake, Make, and curl available. The bootstrap script prepares the repository-local Rust 1.92.0 toolchain.
 
 ```sh
 git clone https://github.com/kevin15011/deck.git
@@ -58,6 +58,10 @@ deck stop
 - `deck build-info` prints the executable's build identity. `deck stop` requests a graceful shutdown. Use `deck serve --foreground` to run an attached host.
 
 Deck serves the local workspace on authenticated loopback. Its default state directory is `${XDG_STATE_HOME:-$HOME/.local/state}/deck2`. For an isolated workspace, use the same explicit `--state-dir` with the host commands.
+
+## Local dictation
+
+In **Settings → Dictation**, download and select the model on your Deck host. The Linux x86-64 release includes Whisper, and the browser can show completed phrases as you speak. Stop to add the transcription to your draft. Deck leaves the draft open for editing.
 
 ## Migrate from Deck 1
 

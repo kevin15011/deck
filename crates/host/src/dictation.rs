@@ -279,7 +279,7 @@ struct Info {
     model_state: &'static str,
     received: u64,
     error: Option<&'static str>,
-    engine: Option<PathBuf>,
+    engine: Option<Value>,
     last: Option<Value>,
     download: Option<(watch::Sender<bool>, watch::Receiver<bool>)>,
 }
@@ -538,18 +538,19 @@ impl Service {
             let path = runtime::resolve(
                 app,
                 cancel,
+                &self.root,
                 self.engine_override.as_deref(),
                 &self.verified_engine,
             )
             .await?;
             let mut i = self.info.lock().unwrap();
             i.model_state = state;
-            i.engine = path;
+            i.engine = path.map(|engine| engine.summary());
         }
         admitted(app)?;
         let i = self.info.lock().unwrap();
         Ok(
-            json!({"ok":true,"available":i.engine.is_some()&&i.selected&&i.model_state=="installed","runtime":i.engine.as_ref().map(|p|json!({"state":"ready","path":p})).unwrap_or(json!({"state":"missing"})),"models":[{"id":ID,"label":"Large v3 Turbo · Q5_0","bytes":self.artifact.bytes,"state":i.model_state,"source":"deck2","received":i.received,"error":i.error}],"selected":i.selected.then_some(ID),"language":i.language,"active":self.serial.try_lock().is_err(),"lastRun":i.last}),
+            json!({"ok":true,"available":i.engine.is_some()&&i.selected&&i.model_state=="installed","runtime":i.engine.clone().unwrap_or_else(||json!({"state":"missing"})),"models":[{"id":ID,"label":"Large v3 Turbo · Q5_0","bytes":self.artifact.bytes,"state":i.model_state,"source":"deck2","received":i.received,"error":i.error}],"selected":i.selected.then_some(ID),"language":i.language,"active":self.serial.try_lock().is_err(),"lastRun":i.last}),
         )
     }
     async fn perform(
@@ -573,6 +574,7 @@ impl Service {
         let engine = runtime::resolve(
             app,
             cancel,
+            &self.root,
             self.engine_override.as_deref(),
             &self.verified_engine,
         )
@@ -645,7 +647,7 @@ impl Service {
                 }
                 runtime::run(
                     app,
-                    &engine,
+                    &engine.command_path(),
                     &args,
                     cancel,
                     Duration::from_millis((audio_ms * 6).clamp(

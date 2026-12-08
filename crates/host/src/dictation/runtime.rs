@@ -110,12 +110,99 @@ pub(super) async fn run(
     }
     result
 }
+pub(super) struct Engine {
+    path: PathBuf,
+    pinned: Option<File>,
+}
+impl Engine {
+    pub(super) fn command_path(&self) -> PathBuf {
+        self.pinned.as_ref().map_or_else(
+            || self.path.clone(),
+            |file| PathBuf::from(format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd())),
+        )
+    }
+    pub(super) fn summary(&self) -> Value {
+        let source = if self.pinned.is_some() { "managed" } else { "external" };
+        json!({"state": "ready", "path": self.path, "source": source})
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn publish_file(dir: &Directory, name: &str, bytes: &[u8], mode: u32) -> Result<()> {
+    let stage = tempfile::NamedTempFile::new_in(dir.path()).map_err(|_| "dictation-disk-full")?;
+    stage.as_file().write_all(bytes).map_err(|_| "dictation-disk-full")?;
+    stage.as_file()
+        .set_permissions(std::fs::Permissions::from_mode(mode))
+        .map_err(|_| "dictation-unsafe-path")?;
+    stage.as_file().sync_all().map_err(|_| "dictation-disk-full")?;
+    stage.persist(dir.path().join(name))
+        .map_err(|_| "dictation-unsafe-path")?;
+    dir.0.sync_all().map_err(|_| "dictation-disk-full")?;
+    Ok(())
+}
+
+#[cfg(target_arch = "x86_64")]
+fn verified_binary(dir: &Directory, name: &str, expected: &[u8]) -> Option<File> {
+    let file = dir.file(name, false).ok()?;
+    let meta = file.metadata().ok()?;
+    if meta.len() != expected.len() as u64 || meta.mode() & 0o700 != 0o700 {
+        return None;
+    }
+    let mut actual = Vec::with_capacity(expected.len());
+    (&file).take(expected.len() as u64 + 1)
+        .read_to_end(&mut actual)
+        .ok()?;
+    (actual == expected).then_some(file)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn bundled_engine(root: &Directory) -> Result<Option<Engine>> {
+    const PORTABLE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/whisper-cli-portable"));
+    const AVX2: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/whisper-cli-avx2"));
+    const LICENSE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/whisper-license"));
+    if PORTABLE.is_empty() {
+        return Ok(None);
+    }
+    let accelerated = std::arch::is_x86_feature_detected!("sse4.2")
+        && std::arch::is_x86_feature_detected!("avx")
+        && std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("bmi2")
+        && std::arch::is_x86_feature_detected!("fma")
+        && std::arch::is_x86_feature_detected!("f16c");
+    let bytes = if accelerated { AVX2 } else { PORTABLE };
+    let dir = root.directory("engine", true).map_err(|_| "dictation-unsafe-path")?;
+    let license_name = "LICENSE.whisper.cpp";
+    if dir.bytes(license_name, LICENSE.len() as u64).ok().as_deref() != Some(LICENSE) {
+        publish_file(&dir, license_name, LICENSE, 0o600)?;
+    }
+    let name = "whisper-cli";
+    let file = match verified_binary(&dir, name, bytes) {
+        Some(file) => file,
+        None => {
+            publish_file(&dir, name, bytes, 0o700)?;
+            verified_binary(&dir, name, bytes).ok_or("dictation-engine-unavailable")?
+        }
+    };
+    let path = std::fs::read_link(dir.path())
+        .map_err(|_| "dictation-unsafe-path")?
+        .join(name);
+    Ok(Some(Engine { path, pinned: Some(file) }))
+}
+
 pub(super) async fn resolve(
     app: &App,
     cancel: &mut watch::Receiver<bool>,
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_variables))]
+    root: &Directory,
     override_path: Option<&FsPath>,
     cache: &Mutex<Option<(PathBuf, Identity)>>,
-) -> Result<Option<PathBuf>> {
+) -> Result<Option<Engine>> {
+    #[cfg(target_arch = "x86_64")]
+    if override_path.is_none() {
+        if let Some(engine) = bundled_engine(root)? {
+            return Ok(Some(engine));
+        }
+    }
     let candidates = if let Some(p) = override_path {
         vec![p.to_path_buf()]
     } else {
@@ -148,7 +235,7 @@ pub(super) async fn resolve(
         }
         let identity = Identity::of(&meta);
         if cache.lock().unwrap().as_ref() == Some(&(path.clone(), identity.clone())) {
-            return Ok(Some(path));
+            return Ok(Some(Engine { path, pinned: None }));
         }
         let help = run(
             app,
@@ -181,7 +268,7 @@ pub(super) async fn resolve(
                     continue;
                 }
                 *cache.lock().unwrap() = Some((path.clone(), identity));
-                return Ok(Some(path));
+                return Ok(Some(Engine { path, pinned: None }));
             }
         }
     }

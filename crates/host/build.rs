@@ -6,6 +6,26 @@ fn git(args: &[&str]) -> Option<String> {
     Some(String::from_utf8(output.stdout).ok()?.trim().to_owned())
 }
 
+fn bundle_whisper(output: &std::path::Path) {
+    const ENV: &str = "DECK_BUNDLED_WHISPER_DIR";
+    println!("cargo:rerun-if-env-changed={ENV}");
+    let source = std::env::var_os(ENV).map(PathBuf::from);
+    for name in ["whisper-cli-portable", "whisper-cli-avx2", "whisper-license"] {
+        let destination = output.join(name);
+        if let Some(source) = &source {
+            let asset = source.join(name);
+            println!("cargo:rerun-if-changed={}", asset.display());
+            assert!(
+                std::fs::copy(&asset, destination).expect("Cannot embed managed whisper.cpp") > 0,
+                "Managed whisper.cpp asset is empty: {}",
+                asset.display()
+            );
+        } else {
+            std::fs::write(destination, []).expect("Cannot prepare optional Whisper asset");
+        }
+    }
+}
+
 fn main() {
     for path in [
         "src",
@@ -39,7 +59,9 @@ fn main() {
     println!("cargo:rerun-if-changed=../../dist/assets");
     let bridge = std::path::Path::new("../../dist/claude-sdk.mjs");
     println!("cargo:rerun-if-changed={}", bridge.display());
-    let output = PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("claude-sdk.mjs");
+    let output_dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    bundle_whisper(&output_dir);
+    let output = output_dir.join("claude-sdk.mjs");
     if bridge.is_file() {
         std::fs::copy(bridge, output).expect("Cannot embed Claude SDK bridge");
     } else {

@@ -6,6 +6,10 @@ source scripts/env.sh
 bun install --frozen-lockfile --omit optional
 bun run typecheck
 bun run build
+if [[ "$(uname -s)" == Linux && "$(uname -m)" == x86_64 ]]; then
+  export DECK_BUNDLED_WHISPER_DIR="$PWD/.tools/whisper"
+  bash scripts/build-dictation-engine.sh "$DECK_BUNDLED_WHISPER_DIR"
+fi
 cargo build --locked -p deck2 --release --bin deck
 target/release/deck build-info >/dev/null
 candidate=$(mktemp dist/.deck.XXXXXX)
