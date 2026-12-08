@@ -63,7 +63,12 @@ if (root/'hold').exists():
  child=subprocess.Popen(['/bin/sleep','600']);(root/'descendant.tmp').write_text(str(child.pid));os.replace(root/'descendant.tmp',root/'descendant')
  while (root/'hold').exists():time.sleep(.01)
 out=sys.argv[sys.argv.index('-of')+1]+'.json'
-pathlib.Path(out).write_text(json.dumps({'transcription':[{'text':' local speech '}]}))
+text = ' local speech '
+if (root/'repeat-reduced').exists():
+ text = ' Una frase bastante clara.'
+ if sys.argv[sys.argv.index('-ac')+1] != '0':
+  text += ' Una frase bastante clara.'
+pathlib.Path(out).write_text(json.dumps({'transcription':[{'text':text}]}))
 "#,
     )
     .unwrap();
@@ -125,6 +130,19 @@ async fn call(
     let bytes = to_bytes(r.into_body(), 2 * 1024 * 1024).await.unwrap();
     (code, serde_json::from_slice(&bytes).unwrap())
 }
+#[tokio::test]
+async fn retries_a_duplicated_transcript_with_full_audio_context() {
+    let (temp, app, service) = fixture().await;
+    std::fs::write(temp.path().join("repeat-reduced"), "").unwrap();
+    let c = cookie(&app).await;
+    let (status, result) = call(
+        &app, &c, "POST", "/api/dictation/transcriptions", "audio/wav", wav(16000),
+    ).await;
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(result["text"], "Una frase bastante clara.");
+    assert_eq!(std::fs::read_dir(service.tmp.path()).unwrap().count(), 0);
+}
+
 #[tokio::test]
 async fn default_router_auth_settings_and_transcription() {
     let (_temp, app, s) = fixture().await;

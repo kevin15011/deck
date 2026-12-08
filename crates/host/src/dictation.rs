@@ -55,6 +55,29 @@ fn audio_context(audio_ms: u64) -> u64 {
     if rounded >= FULL { 0 } else { rounded.max(FLOOR) }
 }
 
+// Detect whole-transcript loops without assuming that punctuation or casing repeats.
+fn repeated_transcript(text: &str) -> bool {
+    let words: Vec<_> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    if words.len() < 6 {
+        return false;
+    }
+    // The longest matching prefix and suffix gives the shortest period.
+    let mut prefix = vec![0; words.len()];
+    for i in 1..words.len() {
+        let mut length = prefix[i - 1];
+        while length > 0 && words[i] != words[length] {
+            length = prefix[length - 1];
+        }
+        prefix[i] = length + usize::from(words[i] == words[length]);
+    }
+    let period = words.len() - prefix[words.len() - 1];
+    period >= 3 && period <= words.len() / 2 && words.len() % period == 0
+}
+
 /// whisper.cpp scales with physical cores; SMT siblings add little and can slow it.
 fn dictation_threads() -> usize {
     let logical = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
@@ -574,73 +597,87 @@ impl Service {
             .map_err(|_| "dictation-unsafe-path")?;
             dir.write("audio.wav", &b)
                 .map_err(|_| "dictation-disk-full")?;
-            dir.write("result.json", b"")
-                .map_err(|_| "dictation-disk-full")?;
             // Descriptor paths keep model/audio identity pinned even if pathnames change.
             let base = format!("/proc/{}/fd/{}", std::process::id(), dir.0.as_raw_fd());
             let model_path = format!("/proc/{}/fd/{}", std::process::id(), model.as_raw_fd());
             let threads = dictation_threads().to_string();
-            let args = [
-                "-m",
-                &model_path,
-                "-f",
-                &format!("{base}/audio.wav"),
-                "-l",
-                &language,
-                "-t",
-                &threads,
-                // Greedy decoding: whisper-cli defaults to beam search (5/5), which is
-                // markedly slower on CPU-only hosts for little dictation accuracy gain.
-                "-bs",
-                "1",
-                "-bo",
-                "1",
-                "-ac",
-                &audio_context(audio_ms).to_string(),
-                "-nt",
-                "-np",
-                "-mc",
-                "0",
-                "-sns",
-                "-oj",
-                "-of",
-                &format!("{base}/result"),
-            ]
-            .map(String::from);
-            runtime::run(
-                app,
-                &engine,
-                &args,
-                cancel,
-                Duration::from_millis((audio_ms * 6).clamp(60000, 600000)),
-                OUTPUT_LIMIT as usize,
-                false,
-                Some(dir.path().join("result.json")),
-            )
-            .await?;
-            admitted(app)?;
-            if *cancel.borrow() {
-                return Err("dictation-cancelled");
-            }
-            let output = dir
-                .bytes("result.json", OUTPUT_LIMIT)
-                .map_err(|_| "dictation-engine-output-limit")?;
-            let v: Value =
-                serde_json::from_slice(&output).map_err(|_| "dictation-engine-invalid-output")?;
-            let segments = v["transcription"]
-                .as_array()
-                .filter(|s| s.len() <= 10000)
-                .ok_or("dictation-engine-invalid-output")?;
-            let mut text = String::new();
-            for s in segments {
-                let t = s["text"]
-                    .as_str()
-                    .ok_or("dictation-engine-invalid-output")?;
-                text.push_str(t);
-                if text.chars().count() > 100000 {
-                    return Err("dictation-engine-output-limit");
+            let initial_context = audio_context(audio_ms);
+            let mut context = initial_context;
+            let text = loop {
+                let output_name = if context == 0 { "full" } else { "result" };
+                let output_file = format!("{output_name}.json");
+                dir.write(&output_file, b"")
+                    .map_err(|_| "dictation-disk-full")?;
+                let args = [
+                    "-m",
+                    &model_path,
+                    "-f",
+                    &format!("{base}/audio.wav"),
+                    "-l",
+                    &language,
+                    "-t",
+                    &threads,
+                    // Greedy decoding: whisper-cli defaults to beam search (5/5), which is
+                    // markedly slower on CPU-only hosts for little dictation accuracy gain.
+                    "-bs",
+                    "1",
+                    "-bo",
+                    "1",
+                    "-ac",
+                    &context.to_string(),
+                    "-nt",
+                    "-np",
+                    "-mc",
+                    "0",
+                    "-sns",
+                    "-oj",
+                    "-of",
+                    &format!("{base}/{output_name}"),
+                ]
+                .map(String::from);
+                runtime::run(
+                    app,
+                    &engine,
+                    &args,
+                    cancel,
+                    Duration::from_millis((audio_ms * 6).clamp(
+                        if context == initial_context { 60_000 } else { 180_000 },
+                        600_000,
+                    )),
+                    OUTPUT_LIMIT as usize,
+                    false,
+                    Some(dir.path().join(&output_file)),
+                )
+                .await?;
+                admitted(app)?;
+                if *cancel.borrow() {
+                    return Err("dictation-cancelled");
                 }
-            }
+                let output = dir
+                    .bytes(&output_file, OUTPUT_LIMIT)
+                    .map_err(|_| "dictation-engine-output-limit")?;
+                let v: Value =
+                    serde_json::from_slice(&output).map_err(|_| "dictation-engine-invalid-output")?;
+                let segments = v["transcription"]
+                    .as_array()
+                    .filter(|s| s.len() <= 10000)
+                    .ok_or("dictation-engine-invalid-output")?;
+                let mut text = String::new();
+                for s in segments {
+                    let t = s["text"]
+                        .as_str()
+                        .ok_or("dictation-engine-invalid-output")?;
+                    text.push_str(t);
+                    if text.chars().count() > 100000 {
+                        return Err("dictation-engine-output-limit");
+                    }
+                }
+                if context == 0 || !repeated_transcript(&text) {
+                    break text;
+                }
+                // A full-window retry keeps genuine repetition if Whisper confirms it.
+                context = 0;
+            };
             let last = json!({"modelId":ID,"audioMs":audio_ms,"elapsedMs":started.elapsed().as_millis()as u64});
             self.info.lock().unwrap().last = Some(last.clone());
             Ok(
