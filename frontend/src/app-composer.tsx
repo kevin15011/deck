@@ -133,6 +133,13 @@ export function SessionComposer({
  send,
  queueControl,
 }: SessionComposerProps) {
+ const [dictationPreview, setDictationPreview] = React.useState('');
+ const dictationPreviewNode = React.useRef<HTMLOutputElement>(null);
+ React.useLayoutEffect(() => {
+  const node = dictationPreviewNode.current;
+  if (node) node.scrollTop = node.scrollHeight;
+ }, [dictationPreview]);
+
  return (
   <div ref={composerDock} className="composer-dock">
    {mode === 'session_v1' && (
@@ -329,6 +336,11 @@ export function SessionComposer({
        }
       }}
      />
+     {dictationPreview && (
+      <output ref={dictationPreviewNode} className="dictation-preview" aria-live="off" aria-label="Dictation in progress" dir="auto">
+       {dictationPreview}
+      </output>
+     )}
      <div className="composer-footer">
       {!statusLine && <ComposerQuota quota={quota} connected={connected} />}
       <div className="composer-actions">
@@ -349,6 +361,7 @@ export function SessionComposer({
        <DictationControl
         sessionId={selected}
         drafts={dictationDrafts}
+        onPreview={setDictationPreview}
         navigationKey={Number(
          !!original.selection ||
           settingsOpen ||

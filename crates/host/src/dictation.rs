@@ -1,4 +1,4 @@
-//! Local dictation. Browser values never choose a path, URL or engine arguments.
+//! Local dictation. Browser values never choose paths, URLs or engine flags.
 use crate::{managed_tools::Directory, server::App};
 use axum::{
     Json,
@@ -6,6 +6,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
     fs::File,
@@ -556,6 +557,7 @@ impl Service {
         app: &App,
         b: Vec<u8>,
         audio_ms: u64,
+        phrase: Option<Phrase>,
         cancel: &mut watch::Receiver<bool>,
     ) -> Result<Value> {
         let started = Instant::now();
@@ -603,12 +605,14 @@ impl Service {
             let threads = dictation_threads().to_string();
             let initial_context = audio_context(audio_ms);
             let mut context = initial_context;
+            let prompt = phrase.as_ref().map(|phrase| phrase.prompt.as_str())
+                .filter(|prompt| !prompt.is_empty());
             let text = loop {
                 let output_name = if context == 0 { "full" } else { "result" };
                 let output_file = format!("{output_name}.json");
                 dir.write(&output_file, b"")
                     .map_err(|_| "dictation-disk-full")?;
-                let args = [
+                let mut args = [
                     "-m",
                     &model_path,
                     "-f",
@@ -628,13 +632,17 @@ impl Service {
                     "-nt",
                     "-np",
                     "-mc",
-                    "0",
+                    if prompt.is_some() { "128" } else { "0" },
                     "-sns",
                     "-oj",
                     "-of",
                     &format!("{base}/{output_name}"),
                 ]
-                .map(String::from);
+                .map(String::from)
+                .to_vec();
+                if let Some(prompt) = prompt {
+                    args.extend(["--prompt".into(), prompt.into()]);
+                }
                 runtime::run(
                     app,
                     &engine,
@@ -680,9 +688,14 @@ impl Service {
             };
             let last = json!({"modelId":ID,"audioMs":audio_ms,"elapsedMs":started.elapsed().as_millis()as u64});
             self.info.lock().unwrap().last = Some(last.clone());
-            Ok(
-                json!({"ok":true,"text":text.trim(),"modelId":ID,"audioMs":audio_ms,"elapsedMs":last["elapsedMs"]}),
-            )
+            let mut result = json!({
+                "ok": true, "text": text.trim(), "modelId": ID,
+                "audioMs": audio_ms, "elapsedMs": last["elapsedMs"]
+            });
+            if let Some(phrase) = phrase {
+                result["sequence"] = json!(phrase.sequence);
+            }
+            Ok(result)
         }
         .await;
         remove_owned(temp.path(), true).await;
@@ -815,6 +828,7 @@ fn response(r: Result<Value>) -> Response {
                 "dictation-audio-too-short" => 422,
                 "dictation-settings-invalid"
                 | "dictation-model-invalid"
+                | "dictation-phrase-invalid"
                 | "dictation-language-invalid" => 400,
                 "dictation-cancelled" => 408,
                 _ => 409,
@@ -850,6 +864,33 @@ pub(crate) async fn summary(State(app): State<App>) -> Response {
     })
     .await
 }
+struct Phrase {
+    sequence: u32,
+    prompt: String,
+}
+
+fn phrase_headers(headers: &axum::http::HeaderMap) -> Result<Option<Phrase>> {
+    const INVALID: &str = "dictation-phrase-invalid";
+    let prompt = headers.get("x-deck-dictation-prompt");
+    let Some(sequence) = headers.get("x-deck-dictation-sequence") else {
+        return if prompt.is_none() { Ok(None) } else { Err(INVALID) };
+    };
+    let sequence = sequence.to_str().ok().and_then(|value| value.parse::<u32>().ok())
+        .filter(|sequence| *sequence < 1000).ok_or(INVALID)?;
+    let prompt = match prompt {
+        Some(value) if value.len() <= 1024 => {
+            let bytes = STANDARD.decode(value.as_bytes()).map_err(|_| INVALID)?;
+            String::from_utf8(bytes).map_err(|_| INVALID)?
+        }
+        Some(_) => return Err(INVALID),
+        None => String::new(),
+    };
+    if prompt.contains('\0') {
+        return Err(INVALID);
+    }
+    Ok(Some(Phrase { sequence, prompt }))
+}
+
 pub(crate) async fn transcribe(State(app): State<App>, request: Request) -> Response {
     if !request
         .headers()
@@ -865,6 +906,10 @@ pub(crate) async fn transcribe(State(app): State<App>, request: Request) -> Resp
     {
         return response(Err("dictation-audio-format"));
     }
+    let phrase = match phrase_headers(request.headers()) {
+        Ok(phrase) => phrase,
+        Err(error) => return response(Err(error)),
+    };
     let service = match service(&app).await {
         Ok(s) => s,
         Err(e) => return response(Err(e)),
@@ -873,8 +918,24 @@ pub(crate) async fn transcribe(State(app): State<App>, request: Request) -> Resp
         Ok(l) => l,
         Err(e) => return response(Err(e)),
     };
-    owned(app,move|app,mut cancel|async move{let _lease=lease;admitted(&app)?;
- let b=tokio::select!{r=tokio::time::timeout(Duration::from_secs(90),axum::body::to_bytes(request.into_body(),MAX_BYTES))=>r.map_err(|_|"dictation-audio-too-large")?.map_err(|_|"dictation-audio-too-large")?,_=cancel.changed()=>return Err("dictation-cancelled")};admitted(&app)?;let ms=parse_wav(&b)?;service.perform(&app,b.to_vec(),ms,&mut cancel).await}).await
+    owned(app, move |app, mut cancel| async move {
+        let _lease = lease;
+        admitted(&app)?;
+        let bytes = tokio::select! {
+            result = tokio::time::timeout(
+                Duration::from_secs(90),
+                axum::body::to_bytes(request.into_body(), MAX_BYTES),
+            ) => result.map_err(|_| "dictation-audio-too-large")?
+                .map_err(|_| "dictation-audio-too-large")?,
+            _ = cancel.changed() => return Err("dictation-cancelled"),
+        };
+        admitted(&app)?;
+        let ms = parse_wav(&bytes)?;
+        if phrase.is_some() && ms > 21_000 {
+            return Err("dictation-phrase-invalid");
+        }
+        service.perform(&app, bytes.to_vec(), ms, phrase, &mut cancel).await
+    }).await
 }
 pub(crate) async fn settings(State(app): State<App>, Json(body): Json<Value>) -> Response {
     owned(app, move |app, mut cancel| async move {

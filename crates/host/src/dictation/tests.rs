@@ -58,7 +58,7 @@ root=pathlib.Path(__file__).parent
 if '-h' in sys.argv:
  print('-m -f -l -t -bs -bo -ac -nt -np -mc -sns -oj -of',file=sys.stderr);sys.exit(0)
 (root/'entered').write_text(str(os.getpid()))
-(root/'invocation.json').write_text(json.dumps({'language':sys.argv[sys.argv.index('-l')+1], 'model':pathlib.Path(sys.argv[sys.argv.index('-m')+1]).read_bytes().decode(), 'audio':sys.argv[sys.argv.index('-f')+1]}))
+(root/'invocation.json').write_text(json.dumps({'language':sys.argv[sys.argv.index('-l')+1], 'model':pathlib.Path(sys.argv[sys.argv.index('-m')+1]).read_bytes().decode(), 'audio':sys.argv[sys.argv.index('-f')+1], 'prompt':sys.argv[sys.argv.index('--prompt')+1] if '--prompt' in sys.argv else None, 'context':int(sys.argv[sys.argv.index('-mc')+1])}))
 if (root/'hold').exists():
  child=subprocess.Popen(['/bin/sleep','600']);(root/'descendant.tmp').write_text(str(child.pid));os.replace(root/'descendant.tmp',root/'descendant')
  while (root/'hold').exists():time.sleep(.01)
@@ -141,6 +141,47 @@ async fn retries_a_duplicated_transcript_with_full_audio_context() {
     assert_eq!(status, 200, "{result}");
     assert_eq!(result["text"], "Una frase bastante clara.");
     assert_eq!(std::fs::read_dir(service.tmp.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn authenticated_phrase_preserves_sequence_and_enables_the_whisper_prompt() {
+    let (temp, app, service) = fixture().await;
+    let c = cookie(&app).await;
+    let prompt = "Texto previo: cañón y árbol.";
+    let router = crate::server::router(app.clone());
+    for (sequence, encoded) in [(0, String::new()), (1, STANDARD.encode(prompt))] {
+        let response = router.clone().oneshot(
+            HttpRequest::builder()
+                .method("POST")
+                .uri("/api/dictation/transcriptions")
+                .header("host", &app.host)
+                .header("origin", format!("http://{}", app.host))
+                .header("cookie", &c)
+                .header("content-type", "audio/wav")
+                .header("x-deck-dictation-sequence", sequence)
+                .header("x-deck-dictation-prompt", &encoded)
+                .body(Body::from(wav(16000)))
+                .unwrap(),
+        ).await.unwrap();
+        assert_eq!(response.status(), 200);
+        let payload = to_bytes(response.into_body(), 4096).await.unwrap();
+        let result: Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(result["sequence"], sequence);
+        assert_eq!(result["text"], "local speech");
+        let invocation: Value = serde_json::from_slice(
+            &std::fs::read(temp.path().join("invocation.json")).unwrap(),
+        ).unwrap();
+        if sequence == 0 {
+            assert!(invocation["prompt"].is_null());
+        } else {
+            assert_eq!(invocation["prompt"], prompt);
+            assert!(invocation["context"].as_u64().unwrap() > 0);
+        }
+        let pid: libc::pid_t = std::fs::read_to_string(temp.path().join("entered"))
+            .unwrap().parse().unwrap();
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        assert_eq!(std::fs::read_dir(service.tmp.path()).unwrap().count(), 0);
+    }
 }
 
 #[tokio::test]
@@ -607,7 +648,7 @@ async fn real_http_disconnect_and_shutdown_settle_descendants_and_audio() {
         });
         let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
         let b = wav(16000);
-        socket.write_all(format!("POST /api/dictation/transcriptions HTTP/1.1\r\nHost: {}\r\nOrigin: http://{}\r\nCookie: {}\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\n\r\n",app.host,app.host,c,b.len()).as_bytes()).await.unwrap();
+        socket.write_all(format!("POST /api/dictation/transcriptions HTTP/1.1\r\nHost: {}\r\nOrigin: http://{}\r\nCookie: {}\r\nContent-Type: audio/wav\r\nX-Deck-Dictation-Sequence: 0\r\nContent-Length: {}\r\n\r\n",app.host,app.host,c,b.len()).as_bytes()).await.unwrap();
         socket.write_all(&b).await.unwrap();
         // HTTP admission, body collection and model verification precede the
         // engine's cancellation fixture. Synchronize with engine entry first;

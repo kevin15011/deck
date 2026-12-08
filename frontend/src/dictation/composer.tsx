@@ -4,9 +4,23 @@ export interface DraftStore {get(id:string):string|undefined;set(id:string,value
 import type {DictationSummary,DictationResult} from './contract';
 import {captureAvailable,startCapture,type Capture} from './capture';
 import {insertDictation} from './audio-pcm';
+import {PhraseStream} from './stream';
 export async function dictationRequest<T>(path='',init:RequestInit={}):Promise<T>{
  const response=await fetch(`/api/dictation${path}`,{...init,headers:{...(init.body&&!(init.body instanceof Uint8Array)?{'Content-Type':'application/json'}:{}),...init.headers}});
  const data=await response.json();if(!response.ok||data.ok===false)throw Error(data.code??'dictation-failed');return data as T;
+}
+function transcribe(bytes: Uint8Array, signal: AbortSignal, phrase?: {sequence: number; prompt: string}) {
+ const headers: Record<string, string> = {'Content-Type': 'audio/wav'};
+ if (phrase) {
+  headers['X-Deck-Dictation-Sequence'] = String(phrase.sequence);
+  if (phrase.prompt) {
+   const prompt = new TextEncoder().encode(phrase.prompt);
+   headers['X-Deck-Dictation-Prompt'] = btoa(String.fromCharCode(...prompt));
+  }
+ }
+ return dictationRequest<DictationResult>('/transcriptions', {
+  method: 'POST', headers, body: bytes as BodyInit, signal,
+ });
 }
 const messages:Record<string,string>={
  'dictation-download-busy':'A model download is active on this host. Wait or cancel it first.',
@@ -22,10 +36,10 @@ const messages:Record<string,string>={
  'dictation-engine-failed':'The local engine could not transcribe this audio.', 'dictation-cancelled':'Dictation cancelled.', 'device-required':'Reconnect this device before dictating.',
 };
 export function dictationMessage(error:unknown){const code=error instanceof Error?error.message:String(error);return messages[code]??(code.startsWith('dictation-')?'Dictation failed. Check Settings and try again.':code);}
-export function DictationControl({sessionId,drafts,navigationKey,disabled,onSettings}:{sessionId:string;drafts:DraftStore;navigationKey:number;disabled:boolean;onSettings:()=>void}){
+export function DictationControl({sessionId,drafts,navigationKey,disabled,onSettings,onPreview}:{sessionId:string;drafts:DraftStore;navigationKey:number;disabled:boolean;onSettings:()=>void;onPreview:(text:string)=>void}){
  const [phase,setPhase]=useState<'idle'|'permission'|'recording'|'retained'|'transcribing'>('idle'),[notice,setNotice]=useState(''),[announcement,setAnnouncement]=useState(''),[seconds,setSeconds]=useState(0),[limitSeconds,setLimitSeconds]=useState(300);
- const work=useRef<{controller:AbortController;transcribing:boolean;capture?:Capture;initial:string;selection?:[number,number]}|undefined>(undefined),surface=useRef<HTMLDivElement>(null),status=useRef<HTMLDivElement>(null),meter=useRef<HTMLSpanElement>(null),startButton=useRef<HTMLButtonElement>(null),stopButton=useRef<HTMLButtonElement>(null),restoreFocus=useRef(false);
- const cancel=(message='Dictation cancelled.')=>{const job=work.current;work.current=undefined;job?.controller.abort();job?.capture?.cancel();setPhase('idle');setNotice(message);setAnnouncement('');};
+ const work=useRef<{controller:AbortController;transcribing:boolean;stream:PhraseStream;capture?:Capture;initial:string;selection?:[number,number]}|undefined>(undefined),surface=useRef<HTMLDivElement>(null),status=useRef<HTMLDivElement>(null),meter=useRef<HTMLSpanElement>(null),startButton=useRef<HTMLButtonElement>(null),stopButton=useRef<HTMLButtonElement>(null),restoreFocus=useRef(false);
+ const cancel=(message='Dictation cancelled.')=>{const job=work.current;work.current=undefined;job?.controller.abort();job?.capture?.cancel();onPreview('');setPhase('idle');setNotice(message);setAnnouncement('');};
  useLayoutEffect(()=>{cancel('');return()=>{const job=work.current;work.current=undefined;job?.controller.abort();job?.capture?.cancel();};},[sessionId,navigationKey,disabled]);
  useEffect(()=>{const interrupt=()=>{if(work.current)cancel('Recording interrupted. Your draft is kept.');};const visibility=()=>{if(document.hidden)interrupt();};document.addEventListener('visibilitychange',visibility);window.addEventListener('pagehide',interrupt);return()=>{document.removeEventListener('visibilitychange',visibility);window.removeEventListener('pagehide',interrupt);};},[]);
  useEffect(()=>{if(phase!=='recording')return;setSeconds(0);const timer=setInterval(()=>setSeconds(n=>n+1),1000);return()=>clearInterval(timer);},[phase]);
@@ -34,14 +48,25 @@ export function DictationControl({sessionId,drafts,navigationKey,disabled,onSett
  useEffect(()=>{const bar=meter.current;return()=>{if(bar)gsap.killTweensOf(bar);};},[phase]);
  async function start(){
   if(work.current)return;setNotice('');setAnnouncement('');setPhase('permission');
-  const input=document.getElementById('prompt') as HTMLTextAreaElement|null,job={controller:new AbortController(),initial:drafts.get(sessionId)??'',selection:input?[input.selectionStart,input.selectionEnd] as [number,number]:undefined,limited:false,transcribing:false,capture:undefined as Capture|undefined};work.current=job;
+  const controller=new AbortController();
+  const stream=new PhraseStream(controller.signal,
+   (bytes,phrase)=>transcribe(bytes,controller.signal,phrase),
+   text=>{if(work.current?.controller===controller)onPreview(text);},
+  );
+  const input=document.getElementById('prompt') as HTMLTextAreaElement|null,job={controller,stream,initial:drafts.get(sessionId)??'',selection:input?[input.selectionStart,input.selectionEnd] as [number,number]:undefined,limited:false,transcribing:false,capture:undefined as Capture|undefined};work.current=job;
   try{const summary=await dictationRequest<DictationSummary>('',{signal:job.controller.signal});if(work.current!==job)return;if(!summary.available){cancel('Set up the local engine and choose a model in Settings.');onSettings();return;}
-   job.capture=await startCapture(job.controller.signal,()=>{job.limited=true;if(work.current===job&&!job.transcribing){setPhase('retained');setNotice('Recording limit reached.');}},level=>{if(meter.current)gsap.to(meter.current,{scaleX:Math.min(1,level*5),duration:reducedMotion()?0:.1,overwrite:true});},()=>{if(work.current===job)cancel('Microphone interrupted. Your draft is kept.');});if(work.current!==job){job.capture.cancel();return;}setLimitSeconds(job.capture.limitSeconds);setPhase(job.limited?'retained':'recording');
+   job.capture=await startCapture(job.controller.signal,()=>{job.limited=true;if(work.current===job&&!job.transcribing){setPhase('retained');setNotice('Recording limit reached.');}},level=>{if(meter.current)gsap.to(meter.current,{scaleX:Math.min(1,level*5),duration:reducedMotion()?0:.1,overwrite:true});},()=>{if(work.current===job)cancel('Microphone interrupted. Your draft is kept.');}, encode=>stream.enqueue(encode));if(work.current!==job){job.capture.cancel();return;}setLimitSeconds(job.capture.limitSeconds);setPhase(job.limited?'retained':'recording');
   }catch(error){if(work.current===job)cancel((error as DOMException).name==='NotAllowedError'?'Microphone permission was denied. Allow it in your browser and try again.':dictationMessage(error));}
  }
  async function stop(){const job=work.current;if(!job?.capture||job.transcribing)return;job.transcribing=true;setPhase('transcribing');
-  try{const bytes=await job.capture.stop();if(work.current!==job)return;const result=await dictationRequest<DictationResult>('/transcriptions',{method:'POST',headers:{'Content-Type':'audio/wav'},body:bytes as BodyInit,signal:job.controller.signal});if(work.current!==job)return;
-   const current=drafts.get(sessionId)??'',next=insertDictation(current,job.initial,job.selection,result.text);drafts.set(sessionId,next);work.current=undefined;setPhase('idle');setNotice(result.text?'':'No speech detected.');setAnnouncement(result.text?'Dictation added to your draft.':'');
+  try{
+   const fullRecording=await job.capture.stop();
+   if(work.current!==job)return;
+   const text=await job.stream.finish(fullRecording);
+   if(work.current!==job)return;
+   const current=drafts.get(sessionId)??'',next=insertDictation(current,job.initial,job.selection,text);
+   drafts.set(sessionId,next);job.capture.cancel();work.current=undefined;onPreview('');
+   setPhase('idle');setNotice(text?'':'No speech detected.');setAnnouncement(text?'Dictation added to your draft.':'');
    const input=document.getElementById('prompt') as HTMLTextAreaElement|null;if(input){input.focus({preventScroll:true});input.setSelectionRange(next.length,next.length);}
   }catch(error){if(work.current===job)cancel(dictationMessage(error));}
  }
