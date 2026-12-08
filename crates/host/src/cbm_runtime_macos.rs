@@ -340,7 +340,10 @@ mod tests {
         fs::create_dir(&rendezvous).unwrap();
         let owned = rendezvous.join("owned.sock");
         let foreign = dir.path().join("foreign.sock");
-        let _owned = UnixListener::bind(&owned).unwrap();
+        let owned_listener = UnixListener::bind(&owned).unwrap();
+        let accept_owned = std::thread::spawn(move || {
+            let _ = owned_listener.accept();
+        });
         let _foreign = UnixListener::bind(&foreign).unwrap();
         let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = tcp.local_addr().unwrap().port().to_string();
@@ -363,8 +366,13 @@ mod tests {
                 .output()
                 .unwrap()
         };
-        // Apple's nc returns failure for -z in Unix socket mode even after connect.
+        // Apple's nc returns failure for -z in Unix socket mode and waits for
+        // peer EOF after connect; accept once and close so connect returns 0.
         let allowed = output(&["-d", "-w", "1", "-U", owned.to_str().unwrap()]);
+        if !allowed.status.success() {
+            let _ = std::os::unix::net::UnixStream::connect(&owned);
+        }
+        let _ = accept_owned.join();
         assert!(
             allowed.status.success(),
             "{}",
