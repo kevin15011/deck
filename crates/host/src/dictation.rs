@@ -43,6 +43,18 @@ fn catalog() -> Artifact {
 const MODEL: &str = "ggml-large-v3-turbo-q5_0.bin";
 type Result<T> = std::result::Result<T, &'static str>;
 
+/// Whisper's encoder always processes a 30 s window (1500 positions, 20 ms each), so a
+/// short dictation pays for 30 s of audio. Size the window to the clip plus a margin,
+/// with a floor that keeps very short clips stable; 0 keeps whisper's full window.
+fn audio_context(audio_ms: u64) -> u64 {
+    const FULL: u64 = 1500;
+    const MARGIN: u64 = 128;
+    const FLOOR: u64 = 384;
+    let positions = audio_ms.div_ceil(20) + MARGIN;
+    let rounded = positions.div_ceil(64) * 64;
+    if rounded >= FULL { 0 } else { rounded.max(FLOOR) }
+}
+
 /// whisper.cpp scales with physical cores; SMT siblings add little and can slow it.
 fn dictation_threads() -> usize {
     let logical = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
@@ -583,6 +595,8 @@ impl Service {
                 "1",
                 "-bo",
                 "1",
+                "-ac",
+                &audio_context(audio_ms).to_string(),
                 "-nt",
                 "-np",
                 "-mc",

@@ -171,7 +171,7 @@ pub(super) async fn resolve(
                 .map(|s| s.trim_end_matches(','))
                 .collect::<Vec<_>>();
             if [
-                "-m", "-f", "-l", "-t", "-bs", "-bo", "-nt", "-np", "-mc", "-sns", "-oj", "-of",
+                "-m", "-f", "-l", "-t", "-bs", "-bo", "-ac", "-nt", "-np", "-mc", "-sns", "-oj", "-of",
             ]
             .iter()
             .all(|f| words.contains(f))

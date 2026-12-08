@@ -56,7 +56,7 @@ async fn fixture() -> (tempfile::TempDir, App, Arc<Service>) {
 import sys,json,pathlib,os,time,subprocess
 root=pathlib.Path(__file__).parent
 if '-h' in sys.argv:
- print('-m -f -l -t -bs -bo -nt -np -mc -sns -oj -of',file=sys.stderr);sys.exit(0)
+ print('-m -f -l -t -bs -bo -ac -nt -np -mc -sns -oj -of',file=sys.stderr);sys.exit(0)
 (root/'entered').write_text(str(os.getpid()))
 (root/'invocation.json').write_text(json.dumps({'language':sys.argv[sys.argv.index('-l')+1], 'model':pathlib.Path(sys.argv[sys.argv.index('-m')+1]).read_bytes().decode(), 'audio':sys.argv[sys.argv.index('-f')+1]}))
 if (root/'hold').exists():
@@ -524,7 +524,7 @@ async fn readiness_reuses_engine_probe_and_invalidates_replacement_and_mode() {
     let engine = temp.path().join("whisper-cli");
     let marker = temp.path().join("probed");
     let script = format!(
-        "#!/bin/sh\n[ -e '{}' ] && exit 1\ntouch '{}'\necho '-m -f -l -t -bs -bo -nt -np -mc -sns -oj -of'\n",
+        "#!/bin/sh\n[ -e '{}' ] && exit 1\ntouch '{}'\necho '-m -f -l -t -bs -bo -ac -nt -np -mc -sns -oj -of'\n",
         marker.display(),
         marker.display()
     );
@@ -702,4 +702,18 @@ fn physical_cores_counts_distinct_cores_not_smt_siblings() {
     assert_eq!(super::physical_cores(&two_sockets), Some(2));
     assert_eq!(super::physical_cores("processor\t: 0\nmodel name\t: vm\n"), None);
     assert!((1..=8).contains(&super::dictation_threads()));
+}
+
+// Protects encoder sizing: short clips get a window covering the audio plus margin (never
+// below the floor), and clips near or past whisper's 30 s window keep the full default (0).
+#[test]
+fn audio_context_covers_the_clip_and_keeps_full_window_for_long_audio() {
+    use super::audio_context;
+    assert_eq!(audio_context(1_000), 384);
+    let five = audio_context(5_000);
+    assert!(five * 20 >= 5_000 && five < 1500, "{five}");
+    let fifteen = audio_context(15_000);
+    assert!(fifteen * 20 >= 15_000 + 2_000 && fifteen < 1500, "{fifteen}");
+    assert_eq!(audio_context(28_000), 0);
+    assert_eq!(audio_context(60_000), 0);
 }
