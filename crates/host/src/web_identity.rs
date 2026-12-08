@@ -159,7 +159,7 @@ pub(crate) fn root(path: &Path) -> Result<File> {
     let f = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
-        .open(path)
+        .open(crate::platform::fs::resolve_system_prefix(path))
         .map_err(|_| fail())?;
     private(&f, true)?;
     Ok(f)
@@ -684,8 +684,7 @@ impl Identity {
         Ok(r)
     }
     fn devices_or_new_in(&self, dir: &File, filename: &str) -> Result<Vec<Device>> {
-        use std::os::fd::AsRawFd;
-        let p = PathBuf::from(format!("/proc/self/fd/{}/{filename}", dir.as_raw_fd()));
+        let p = crate::platform::fs::child_path(dir, filename).map_err(|_| fail())?;
         if fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
             Ok(vec![])
         } else {
@@ -694,8 +693,7 @@ impl Identity {
     }
 }
 pub(crate) fn atomic(dir: &File, name: &str, b: &[u8]) -> Result<()> {
-    use std::os::fd::AsRawFd;
-    let dirpath = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+    let dirpath = crate::platform::fs::current_path(dir).map_err(|_| fail())?;
     let tmp = dirpath.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()));
     let result = (|| {
         let mut f = OpenOptions::new()

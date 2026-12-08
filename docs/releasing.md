@@ -1,6 +1,6 @@
 # Releasing Deck 2
 
-Deck 2 releases are published to `kevin15011/deck` from stable `v2.*` tags on `main`. The first release targets GNU/Linux x86-64 and builds on Ubuntu 22.04. The host requires Linux interfaces such as `/proc`, `prctl`, and Linux system calls for process and filesystem isolation. Deck 1’s macOS and Linux ARM64 packages use a different build pipeline.
+Deck 2 releases are published to `kevin15011/deck` from stable `v2.*` tags on `main`. Releases target both GNU/Linux x86-64 (`x86_64-unknown-linux-gnu` on Ubuntu 22.04) and macOS Apple Silicon (`aarch64-apple-darwin` on `macos-15`).
 
 ## Configure the signing key once
 
@@ -31,14 +31,17 @@ git tag -a v2.0.0 origin/main -m "Deck 2.0.0"
 git push origin v2.0.0
 ```
 
-The tag workflow runs CI, builds and probes the native binary, signs the manifest, and uploads four assets before publishing the release.
+The tag workflow runs CI on Linux and macOS Apple Silicon, builds and probes both native binaries, signs both manifests, and uploads seven assets before publishing the release.
 
 | Asset | Contents |
 | --- | --- |
-| `deck_v2.0.0_linux-x64` | Raw `deck` executable |
-| `checksums.txt` | SHA-256 of the executable in `sha256sum` format |
-| `deck-update-x86_64-unknown-linux-gnu.json` | Signed update metadata with the build ID and version-pinned download URL |
-| `deck-update-x86_64-unknown-linux-gnu.json.sig` | Raw 64-byte Ed25519 signature over the exact JSON bytes |
+| `deck_v2.2.0_linux-x64` | Raw `deck` executable for Linux x86-64 |
+| `deck_v2.2.0_darwin-arm64` | Raw `deck` executable for macOS Apple Silicon |
+| `checksums.txt` | Combined SHA-256 checksums for all release binaries |
+| `deck-update-x86_64-unknown-linux-gnu.json` | Signed update metadata for Linux x86-64 |
+| `deck-update-x86_64-unknown-linux-gnu.json.sig` | Raw 64-byte Ed25519 signature over the Linux JSON bytes |
+| `deck-update-aarch64-apple-darwin.json` | Signed update metadata for macOS Apple Silicon |
+| `deck-update-aarch64-apple-darwin.json.sig` | Raw 64-byte Ed25519 signature over the macOS JSON bytes |
 
 The updater resolves the manifest from GitHub’s latest release. The manifest declares the earliest compatible state schema. Review that floor in `scripts/release-manifest.py` when releasing a breaking state migration.
 

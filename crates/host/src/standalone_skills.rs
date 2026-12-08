@@ -242,7 +242,7 @@ fn read_json<T: DeserializeOwned>(state: &Directory, name: &str) -> Result<Optio
 
 fn save_json(state: &Directory, name: &str, data: &impl Serialize) -> Result<(), Error> {
     let bytes = serde_json::to_vec(data).map_err(|e| e.to_string())?;
-    let root = safe::fd_path(&state.0);
+    let root = safe::fd_path(&state.0)?;
     let mut stage = tempfile::Builder::new()
         .prefix(".ledger-")
         .tempfile_in(&root)?;
@@ -460,7 +460,7 @@ fn install(
     let root = files::root(&target.root, true)?;
     let stage = tempfile::Builder::new()
         .prefix(".deck2-stage-")
-        .tempdir_in(safe::fd_path(&root))?;
+        .tempdir_in(safe::fd_path(&root)?)?;
     let stage_name = stage.path().file_name().unwrap();
     files::write_skill(stage.path(), &target.skill_id, bundle)?;
     let staged = files::Snapshot::read(&root, stage_name)?;

@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
-    fs::{self, File, Permissions},
+    fs::{File, Permissions},
     io::{self, Read, Write},
     ops::Range,
     os::unix::fs::{MetadataExt, PermissionsExt},
@@ -688,7 +688,7 @@ fn directory_files(path: &Path) -> Result<Vec<PathBuf>, String> {
     };
     let mut entries = Vec::new();
     for entry in
-        fs::read_dir(safe::fd_path(&dir)).map_err(|_| fail(path, "cannot list runner directory"))?
+        crate::platform::fs::read_dir_fd(&dir).map_err(|_| fail(path, "cannot list runner directory"))?
     {
         let entry = entry.map_err(|_| fail(path, "cannot read runner directory entry"))?;
         if entries.len() == 4096 {
@@ -1108,7 +1108,7 @@ fn replace(
     let parent = safe::directory(record.path.parent().ok_or("Runner file has no parent")?)
         .map_err(|_| fail(&record.path, "runner parent unavailable"))?;
     let name = record.path.file_name().ok_or("Invalid runner file name")?;
-    let fd_path = safe::fd_path(&parent);
+    let fd_path = safe::fd_path(&parent).map_err(|_| fail(&record.path, "cannot resolve runner directory"))?;
     let staged = output
         .map(|bytes| {
             let mut temp = tempfile::NamedTempFile::new_in(&fd_path)

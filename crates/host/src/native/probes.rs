@@ -1,3 +1,4 @@
+#[cfg(target_os = "linux")]
 use crate::server::App;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -204,27 +205,9 @@ pub(crate) async fn claude_quota_probe(cmd: Command) -> Result<Vec<u8>, String> 
         .map(|(_, output)| output)
 }
 
-pub(crate) fn own_child(cmd: &mut Command) -> Result<(), String> {
-    if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) } != 0 {
-        return Err("Cannot establish native process ownership".into());
-    }
-    let parent = std::process::id() as i32;
-    unsafe {
-        cmd.pre_exec(move || {
-            if libc::setpgid(0, 0) != 0 || libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            if libc::getppid() != parent {
-                return Err(std::io::Error::other("Native process parent exited"));
-            }
-            Ok(())
-        });
-    }
-    Ok(())
-}
-
 /// Reap reparented subreaper zombies that outlived their original parent without
 /// touching live processes or any PID still owned by a parked/active Child handle.
+#[cfg(target_os = "linux")]
 pub fn start_zombie_reaper(app: App) {
     tokio::spawn(async move {
         let mut seen = std::collections::HashMap::<i32, u64>::new();
@@ -251,44 +234,19 @@ pub fn start_zombie_reaper(app: App) {
     });
 }
 
-fn direct_child_pids() -> Vec<i32> {
-    let mut pids = std::collections::HashSet::new();
-    let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
-        return Vec::new();
-    };
-    for entry in tasks.flatten() {
-        let Ok(raw) = std::fs::read_to_string(entry.path().join("children")) else {
-            continue;
-        };
-        for token in raw.split_whitespace() {
-            if let Ok(pid) = token.parse::<i32>()
-                && pid > 1
-            {
-                pids.insert(pid);
-            }
-        }
-    }
-    pids.into_iter().collect()
-}
-
+#[cfg(target_os = "linux")]
 pub(super) fn zombie_starttime(pid: i32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let (_, fields) = stat.rsplit_once(") ")?;
-    let mut parts = fields.split_whitespace();
-    if parts.next()? != "Z" {
-        return None;
-    }
-    // Field 3 is state (index 0); field 22 is starttime (index 19 -> nth(18) after state).
-    parts.nth(18)?.parse::<u64>().ok()
+    crate::platform::process::zombie_starttime(pid)
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn reap_orphaned_zombies(
     excluded: &std::collections::HashSet<i32>,
     seen: &mut std::collections::HashMap<i32, u64>,
 ) -> usize {
     let mut next_seen = std::collections::HashMap::new();
     let mut reaped = 0;
-    for pid in direct_child_pids() {
+    for pid in crate::platform::process::direct_child_pids() {
         if excluded.contains(&pid) {
             continue;
         }
@@ -322,13 +280,13 @@ pub(super) async fn probe(
     _version: bool,
     timeout: Duration,
 ) -> Result<(bool, Vec<u8>), String> {
-    own_child(&mut cmd)?;
+    crate::platform::child::own(cmd.as_std_mut(), libc::SIGKILL)
+        .map_err(|_| "Cannot establish native process ownership")?;
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let mut child = cmd
-        .spawn()
+    let mut child = crate::platform::child::spawn_async(&mut cmd)
         .map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => "Selected native executable missing",
             std::io::ErrorKind::PermissionDenied => "Selected native executable permission denied",
@@ -417,19 +375,31 @@ pub(crate) async fn reap_group(pid: u32) -> Result<(), String> {
         }
     }
 
+    let pgid = i32::try_from(pid).ok().filter(|pid| *pid > 1)
+        .ok_or("Invalid native process group")?;
     tokio::time::timeout(Duration::from_secs(1), async {
         loop {
-            let reaped =
-                unsafe { libc::waitpid(-(pid as i32), std::ptr::null_mut(), libc::WNOHANG) };
-            if reaped < 0 {
-                if std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
-                    return Ok(());
+            #[cfg(target_os = "linux")]
+            loop {
+                let reaped = unsafe { libc::waitpid(-pgid, std::ptr::null_mut(), libc::WNOHANG) };
+                if reaped == 0 {
+                    break;
                 }
-                return Err("Cannot reap native probe descendants".to_string());
+                if reaped < 0 {
+                    match crate::platform::process::errno() {
+                        libc::ECHILD => break,
+                        libc::EINTR => continue,
+                        _ => return Err("Cannot reap native probe descendants"),
+                    }
+                }
             }
-            if reaped == 0 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+            if crate::platform::child::group_absent(pgid)
+                .map_err(|_| "Cannot inspect native process group")?
+            {
+                crate::platform::child::untrack(pgid);
+                return Ok::<(), &str>(());
             }
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await

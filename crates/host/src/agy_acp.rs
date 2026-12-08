@@ -36,6 +36,13 @@ impl Client {
         Self::start(&mut command).map_err(|_| Error::Transport)
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn spawn_member(mut command: Command) -> Result<Self, String> {
+        Self::start(&mut command)
+            .map_err(|error| format!("Cannot launch Antigravity under Seatbelt: {error}"))
+    }
+
+    #[cfg(target_os = "linux")]
     pub(super) fn spawn_member(
         binary: &Path,
         configure: impl FnOnce(&mut Command),
@@ -59,14 +66,16 @@ impl Client {
             .stderr(Stdio::null())
             .kill_on_drop(true);
         if sandbox {
+            #[cfg(target_os = "macos")]
+            crate::platform::sandbox::available().map_err(|_| Error::Transport)?;
             command.arg("--sandbox");
         }
-        crate::native::own_child(&mut command).map_err(|_| Error::Transport)?;
+        crate::platform::child::own(command.as_std_mut(), libc::SIGKILL).map_err(|_| Error::Transport)?;
         Ok(command)
     }
 
     fn start(command: &mut Command) -> std::io::Result<Self> {
-        let mut child = command.spawn()?;
+        let mut child = crate::platform::child::spawn_async(command)?;
         // A freshly spawned Tokio child with these Stdio settings owns all three handles.
         let pid = child.id().expect("spawned process PID");
         let stdin = child.stdin.take().expect("piped process stdin");

@@ -1,14 +1,12 @@
 use std::{
     ffi::{OsStr, OsString},
     io,
-    os::{
-        fd::{FromRawFd, OwnedFd, RawFd},
-        unix::process::{CommandExt, ExitStatusExt},
-    },
+    os::{fd::{AsRawFd, FromRawFd, OwnedFd, RawFd}, unix::process::ExitStatusExt},
     path::Path,
     process::{ExitStatus, Stdio},
     time::Duration,
 };
+use std::os::unix::process::CommandExt;
 use tokio::{io::unix::AsyncFd, process::Child};
 
 #[derive(Clone, Copy, serde::Deserialize)]
@@ -60,24 +58,27 @@ pub(super) fn shell_environment(
     env
 }
 
-pub(super) fn spawn(
-    cwd: &Path,
-    size: Size,
-    action: Option<&str>,
-) -> io::Result<(AsyncFd<OwnedFd>, Child)> {
-    // Allocate descriptors with CLOEXEC at open time. Other host threads can
-    // spawn children concurrently, so setting this flag afterward would race.
-    let master_fd = checked(unsafe {
-        libc::posix_openpt(libc::O_RDWR | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOCTTY)
-    })?;
+pub(crate) fn open_pty() -> io::Result<(OwnedFd, OwnedFd)> {
+    // Use atomic close-on-exec where posix_openpt supports it.
+    let flags = libc::O_RDWR | libc::O_NOCTTY;
+    let master_fd = unsafe { libc::posix_openpt(flags | libc::O_CLOEXEC | libc::O_NONBLOCK) };
+    #[cfg(target_os = "macos")]
+    let master_fd = if master_fd < 0 && crate::platform::process::errno() == libc::EINVAL {
+        unsafe { libc::posix_openpt(flags) }
+    } else {
+        master_fd
+    };
+    let master_fd = checked(master_fd)?;
     let master_owned = unsafe { OwnedFd::from_raw_fd(master_fd) };
+    #[cfg(target_os = "macos")]
+    {
+        checked(unsafe { libc::fcntl(master_fd, libc::F_SETFD, libc::FD_CLOEXEC) })?;
+        let flags = checked(unsafe { libc::fcntl(master_fd, libc::F_GETFL) })?;
+        checked(unsafe { libc::fcntl(master_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) })?;
+    }
     checked(unsafe { libc::grantpt(master_fd) })?;
     checked(unsafe { libc::unlockpt(master_fd) })?;
-    let mut name = [0; 256];
-    let result = unsafe { libc::ptsname_r(master_fd, name.as_mut_ptr(), name.len()) };
-    if result != 0 {
-        return Err(io::Error::from_raw_os_error(result));
-    }
+    let name = crate::platform::process::pty_slave_name(master_fd)?;
     let slave = checked(unsafe {
         libc::open(
             name.as_ptr(),
@@ -85,6 +86,16 @@ pub(super) fn spawn(
         )
     })?;
     let slave = unsafe { OwnedFd::from_raw_fd(slave) };
+    Ok((master_owned, slave))
+}
+
+pub(super) fn spawn(
+    cwd: &Path,
+    size: Size,
+    action: Option<&str>,
+) -> io::Result<(AsyncFd<OwnedFd>, Child)> {
+    let (master_owned, slave) = open_pty()?;
+    let master_fd = master_owned.as_raw_fd();
     // The registered descriptor is owned by AsyncFd through deregistration.
     // No caller replaces or closes the raw descriptor out of band.
     let master = unsafe { AsyncFd::register(master_owned)? };
@@ -108,33 +119,26 @@ pub(super) fn spawn(
         .stdin(Stdio::from(slave.try_clone()?))
         .stdout(Stdio::from(slave.try_clone()?))
         .stderr(Stdio::from(slave));
-    #[cfg(target_os = "linux")]
-    checked(unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) })?;
-    #[cfg(target_os = "linux")]
-    let parent = std::process::id() as libc::pid_t;
+    crate::platform::child::own_session(
+        &mut command,
+        libc::SIGHUP,
+        crate::platform::child::SessionOrder::AfterDeathSignal,
+    )?;
     // Only async-signal-safe syscalls may run between fork and exec.
     unsafe {
-        command.pre_exec(move || {
-            #[cfg(target_os = "linux")]
-            {
-                checked(libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGHUP))?;
-                if libc::getppid() != parent {
-                    return Err(io::Error::from_raw_os_error(libc::ESRCH));
-                }
-            }
-            checked(libc::setsid())?;
-            checked(libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY, 0))?;
+        command.pre_exec(|| {
+            checked(libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, 0))?;
             Ok(())
         });
     }
-    let child = tokio::process::Command::from(command)
-        .kill_on_drop(true)
-        .spawn()?;
+    let mut command = tokio::process::Command::from(command);
+    command.kill_on_drop(true);
+    let child = crate::platform::child::spawn_async(&mut command)?;
     Ok((master, child))
 }
 
 pub(super) fn resize(fd: RawFd, size: Size) -> io::Result<()> {
-    checked(unsafe { libc::ioctl(fd, libc::TIOCSWINSZ, &size.winsize()) })?;
+    checked(unsafe { libc::ioctl(fd, libc::TIOCSWINSZ as _, &size.winsize()) })?;
     Ok(())
 }
 
@@ -156,48 +160,7 @@ pub(super) fn exited(pid: libc::pid_t) -> bool {
     }
 }
 
-// Linux exposes the active syscall and its descriptor without reading PTY input.
-#[cfg(target_os = "linux")]
-pub(super) fn reading_terminal(master: RawFd, pid: libc::pid_t) -> bool {
-    let mut number: libc::c_uint = 0;
-    if unsafe { libc::ioctl(master, libc::TIOCGPTN, &mut number) } < 0 {
-        return false;
-    }
-    let Ok(syscall) = std::fs::read_to_string(format!("/proc/{pid}/syscall")) else {
-        return false;
-    };
-    let mut words = syscall.split_whitespace();
-    let Some(call) = words
-        .next()
-        .and_then(|word| word.parse::<libc::c_long>().ok())
-    else {
-        return false;
-    };
-    if call != libc::SYS_read && call != libc::SYS_readv {
-        return false;
-    }
-    let Some(fd) = words
-        .next()
-        .and_then(|word| u32::from_str_radix(word.trim_start_matches("0x"), 16).ok())
-    else {
-        return false;
-    };
-    let Ok(path) = std::fs::read_link(format!("/proc/{pid}/fd/{fd}")) else {
-        return false;
-    };
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
-    let slave = std::fs::metadata(format!("/dev/pts/{number}"));
-    let fd = std::fs::metadata(format!("/proc/{pid}/fd/{fd}"));
-    // Device identity handles descriptors opened through /dev/tty as well.
-    path == Path::new(&format!("/dev/pts/{number}"))
-        || matches!((slave, fd), (Ok(a), Ok(b)) if b.file_type().is_char_device()
-            && (a.rdev() == b.rdev() || path == Path::new("/dev/tty")))
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(super) fn reading_terminal(_: RawFd, _: libc::pid_t) -> bool {
-    false
-}
+pub(super) use crate::platform::process::reading_terminal;
 
 pub(super) fn kill_session(fd: RawFd, pid: libc::pid_t) -> Vec<libc::pid_t> {
     let mut groups = std::collections::HashSet::new();
@@ -212,35 +175,7 @@ pub(super) fn kill_session(fd: RawFd, pid: libc::pid_t) -> Vec<libc::pid_t> {
     kill(pid);
     // Interactive shells place background jobs in separate process groups.
     // Only signal groups that belong to this PTY's session.
-    #[cfg(target_os = "linux")]
-    if let Ok(entries) = std::fs::read_dir("/proc") {
-        for entry in entries.flatten() {
-            if !entry
-                .file_name()
-                .as_encoded_bytes()
-                .iter()
-                .all(u8::is_ascii_digit)
-            {
-                continue;
-            }
-            let Ok(stat) = std::fs::read(entry.path().join("stat")) else {
-                continue;
-            };
-            let Some(end) = stat.iter().rposition(|&b| b == b')') else {
-                continue;
-            };
-            let Ok(fields) = std::str::from_utf8(&stat[end + 1..]) else {
-                continue;
-            };
-            let mut fields = fields.split_whitespace().skip(2);
-            if let (Some(group), Some(session)) = (fields.next(), fields.next())
-                && session.parse::<libc::pid_t>() == Ok(pid)
-                && let Ok(group) = group.parse::<libc::pid_t>()
-            {
-                kill(group);
-            }
-        }
-    }
+    crate::platform::process::session_groups(pid, kill);
     groups.into_iter().collect()
 }
 

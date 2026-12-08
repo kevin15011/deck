@@ -154,7 +154,7 @@ fn registry_dir(project: &Path) -> Result<Option<File>, String> {
 }
 
 fn read_registry(dir: &File) -> Result<Option<(String, Registry)>, String> {
-    let path = PathBuf::from(format!("/proc/self/fd/{}/{REGISTRY}", dir.as_raw_fd()));
+    let path = crate::platform::fs::child_path(dir, REGISTRY).map_err(|_| "Unsafe project registry directory")?;
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)

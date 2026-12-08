@@ -1,4 +1,5 @@
 //! Fixed Codex artifacts, reviewed project selection and bounded native login.
+use crate::platform::fs as platform;
 use crate::{
     Store,
     managed_tools::{Artifacts, Directory},
@@ -14,15 +15,29 @@ use std::{
     collections::BTreeMap,
     io::Read,
     os::{
-        fd::AsRawFd,
         unix::fs::{MetadataExt, PermissionsExt},
     },
     path::{Path, PathBuf},
     time::Duration,
 };
 
-const CATALOG: &str = include_str!("../resources/codex/catalog.json");
-const CANDIDATE_CATALOG: &str = include_str!("../resources/codex/0.167.1/catalog.json");
+const LINUX_CATALOG: &str = include_str!("../resources/codex/catalog.json");
+const LINUX_CANDIDATE: &str = include_str!("../resources/codex/0.167.1/catalog.json");
+const DARWIN_CATALOG: &str = include_str!("../resources/codex/catalog.darwin-arm64.json");
+const DARWIN_CANDIDATE: &str = include_str!("../resources/codex/0.167.1/catalog.darwin-arm64.json");
+
+fn catalogs_for(platform: &str) -> Result<[&'static str; 2], crate::managed_tools::CatalogUnavailable<'_>> {
+    use crate::managed_tools::platform_catalog;
+    Ok([
+        platform_catalog("Codex", platform, LINUX_CATALOG, Some(DARWIN_CATALOG))?,
+        platform_catalog("Codex", platform, LINUX_CANDIDATE, Some(DARWIN_CANDIDATE))?,
+    ])
+}
+
+fn catalogs() -> [&'static str; 2] {
+    catalogs_for(crate::platform::catalog_key()).expect("catalogs for supported host")
+}
+
 pub const QUALIFICATION: &str = "deck2-codex-0.166.0-s7a-v1";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Member {
@@ -43,10 +58,10 @@ pub struct Release {
     pub qualification: String,
 }
 pub fn release() -> Release {
-    serde_json::from_str(CATALOG).expect("embedded reviewed catalog")
+    serde_json::from_str(catalogs()[0]).expect("embedded reviewed catalog")
 }
 fn catalog_bytes(reference: &str) -> Result<&'static str, String> {
-    [CATALOG, CANDIDATE_CATALOG]
+    catalogs()
         .into_iter()
         .find(|c| digest(c.as_bytes()) == reference)
         .ok_or("Unknown runner release reference; no fallback".into())
@@ -55,10 +70,10 @@ pub fn release_for_catalog(reference: &str) -> Result<Release, String> {
     serde_json::from_str(catalog_bytes(reference)?).map_err(|_| "Invalid embedded release".into())
 }
 pub fn candidate_catalog() -> String {
-    digest(CANDIDATE_CATALOG.as_bytes())
+    digest(catalogs()[1].as_bytes())
 }
 pub fn catalog() -> String {
-    digest(CATALOG.as_bytes())
+    digest(catalogs()[0].as_bytes())
 }
 fn notices() -> [(&'static str, &'static [u8]); 2] {
     [
@@ -178,7 +193,12 @@ pub fn pin_release(path: &Path, reference: &str) -> Result<PathBuf, String> {
             return Err("Runner companion identity mismatch".into());
         }
     }
-    Ok(path.join("runners").join(reference).join("bin/codex"))
+    let binary = path.join("runners").join(reference).join("bin/codex");
+    if crate::platform::catalog_key() == "darwin-arm64" {
+        let file = relative_file(&d, "bin/codex")?;
+        platform::exec_path(&file, &binary).map_err(|_| "Cannot execute verified runner")?;
+    }
+    Ok(binary)
 }
 pub fn publish(path: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
     publish_release(path, &catalog(), bytes)
@@ -250,7 +270,11 @@ pub fn publish_release(path: &Path, reference: &str, bytes: &[u8]) -> Result<Pat
         target.write(last, &b)?;
         let f = target.file(last, false)?;
         f.set_permissions(std::fs::Permissions::from_mode(
-            if b.starts_with(b"\x7fELF") {
+            if b.starts_with(b"\x7fELF")
+                || (r.platform == "aarch64-apple-darwin"
+                    && (b.starts_with(b"\xcf\xfa\xed\xfe")
+                        || b.starts_with(b"\xca\xfe\xba\xbe")))
+            {
                 0o500
             } else {
                 0o400
@@ -286,21 +310,9 @@ pub fn publish_release(path: &Path, reference: &str, bytes: &[u8]) -> Result<Pat
         .map_err(|_| "Cannot seal package")?;
     let from = std::ffi::CString::new(stage).unwrap();
     let to = std::ffi::CString::new(reference).unwrap();
-    if unsafe {
-        libc::syscall(
-            libc::SYS_renameat2,
-            parent.0.as_raw_fd(),
-            from.as_ptr(),
-            parent.0.as_raw_fd(),
-            to.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    } < 0
-    {
-        return Err(
-            "Immutable runner publication failed; retained staging requires inspection".into(),
-        );
-    }
+    platform::rename_noreplace(&parent.0, &from, &parent.0, &to).map_err(|_| {
+        "Immutable runner publication failed; retained staging requires inspection"
+    })?;
     parent
         .0
         .sync_all()
@@ -640,10 +652,10 @@ impl App {
     ) -> Result<crate::managed_tools::OwnedLock, String> {
         #[cfg(test)]
         let root = self.scope_root.lock().unwrap().clone().unwrap_or_else(|| {
-            PathBuf::from("/tmp").join(format!("deck2-codex-scopes-{}", unsafe { libc::geteuid() }))
+            platform::resolve_system_prefix(Path::new("/tmp")).join(format!("deck2-codex-scopes-{}", unsafe { libc::geteuid() }))
         });
         #[cfg(not(test))]
-        let root = PathBuf::from("/tmp")
+        let root = platform::resolve_system_prefix(Path::new("/tmp"))
             .join(format!("deck2-codex-scopes-{}", unsafe { libc::geteuid() }));
         let scope = std::env::var_os("CODEX_HOME")
             .map(PathBuf::from)
@@ -925,7 +937,22 @@ async fn worker(app: &App, id: &str) -> Result<(), String> {
 }
 #[cfg(test)]
 mod tests {
-    use crate::Store;
+    use super::*;
+
+    #[test]
+    fn codex_catalog_selects_verified_packages_and_preserves_linux_digests() {
+        let linux = catalogs_for("linux-x64").unwrap();
+        assert_eq!(digest(linux[0].as_bytes()), "cde6d895212b0324ab6fa6b9787dc976cb25632ec530e06cf8ae7465c17ba8bf");
+        assert_eq!(digest(linux[1].as_bytes()), "3eddbb430494161d26182a4658f174b9b4a63010f50cb9fefabbb3bf0b97e9a8");
+        for (catalog, version) in catalogs_for("darwin-arm64").unwrap().into_iter().zip(["0.166.0", "0.167.1"]) {
+            let release: Release = serde_json::from_str(catalog).unwrap();
+            assert_eq!(release.version, version);
+            assert_eq!(release.platform, "aarch64-apple-darwin");
+            assert!(release.url.ends_with("/codex-package-aarch64-apple-darwin.tar.gz"));
+            assert!(release.members["bin/codex"].sha256.is_some());
+        }
+    }
+
     // Protects persisted selection against a startup override. Oracle: S7a
     // selection is explicit; registering a different executable must fail closed.
     #[test]
@@ -975,7 +1002,7 @@ async fn inspect(crate::server::ProjectState(app): crate::server::ProjectState<A
                 live.observation_invalidated || v.get("binding") != Some(&json!(c.runner))
             });
         Ok(
-            json!({"api":API,"revision":c.revision,"selected":c.runner,"catalog":catalog(),"release":release(),"candidate":{"catalog":candidate_catalog(),"release":release_for_catalog(&candidate_catalog())?,"installed":root(&app.artifact_root()?).and_then(|r| r.existing_dir(&candidate_catalog())).and_then(|d| d.bytes("manifest.json",100000)).is_ok_and(|b| b == CANDIDATE_CATALOG.as_bytes()),"activation_available":false,"detail":"Full native-state and execution qualification are pending. Acquisition does not select or start this release.","notices":release_notices(&candidate_catalog())?.iter().map(|(n,b)|json!({"name":n,"body":String::from_utf8_lossy(b)})).collect::<Vec<_>>()},"notices":notices().iter().map(|(n,b)|json!({"name":n,"body":String::from_utf8_lossy(b)})).collect::<Vec<_>>(),"observation":observation,"historical":historical,"refresh_error":refresh_error,"operations":s.runner_operations()?,"open_code":{"assignment":c.investigator,"ready":app.team.lock().unwrap().as_ref().is_some_and(|r|r.matches_project(&app.project)),"scope":"Qualified Investigator only; administration unavailable"}}),
+            json!({"api":API,"revision":c.revision,"selected":c.runner,"catalog":catalog(),"release":release(),"candidate":{"catalog":candidate_catalog(),"release":release_for_catalog(&candidate_catalog())?,"installed":root(&app.artifact_root()?).and_then(|r| r.existing_dir(&candidate_catalog())).and_then(|d| d.bytes("manifest.json",100000)).is_ok_and(|b| b == catalogs()[1].as_bytes()),"activation_available":false,"detail":"Full native-state and execution qualification are pending. Acquisition does not select or start this release.","notices":release_notices(&candidate_catalog())?.iter().map(|(n,b)|json!({"name":n,"body":String::from_utf8_lossy(b)})).collect::<Vec<_>>()},"notices":notices().iter().map(|(n,b)|json!({"name":n,"body":String::from_utf8_lossy(b)})).collect::<Vec<_>>(),"observation":observation,"historical":historical,"refresh_error":refresh_error,"operations":s.runner_operations()?,"open_code":{"assignment":c.investigator,"ready":app.team.lock().unwrap().as_ref().is_some_and(|r|r.matches_project(&app.project)),"scope":"Qualified Investigator only; administration unavailable"}}),
         )
     })())
 }

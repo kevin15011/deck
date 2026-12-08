@@ -2,7 +2,7 @@
 //! can attach a writer. Terminal bytes never enter the session or event store.
 mod actions;
 pub(crate) mod http;
-mod pty;
+pub(crate) mod pty;
 
 use axum::body::Bytes;
 use pty::{Exit, Size};
@@ -701,10 +701,11 @@ async fn run(manager: Manager, terminal: Arc<Terminal>, mut child: Child, starte
         .unwrap_or_else(|| pty::kill_session(terminal.master.as_raw_fd(), terminal.pid));
     let status = child.wait().await.ok();
     let exit = Exit::new(status, started.elapsed());
-    // Job-control groups become children of the host subreaper when their
-    // shell exits. Bound settlement time across all the groups in the PTY.
+    // Bound settlement time across all the groups in the PTY. Settle the
+    // tracked shell first so time spent on other jobs cannot delay untracking.
     let _ = tokio::time::timeout(Duration::from_secs(1), async {
-        for group in groups {
+        let _ = crate::native::reap_group(terminal.pid as u32).await;
+        for group in groups.into_iter().filter(|group| *group != terminal.pid) {
             let _ = crate::native::reap_group(group as u32).await;
         }
     })

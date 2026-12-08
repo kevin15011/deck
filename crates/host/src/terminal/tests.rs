@@ -117,6 +117,44 @@ fn scrollback_keeps_only_the_latest_bytes_and_config_defaults_off() {
 }
 
 #[tokio::test]
+async fn pty_echo_round_trip_and_session_kill() {
+    let cwd = std::env::current_dir().unwrap();
+    let (master, mut child) = pty::spawn(
+        &cwd,
+        Size::DEFAULT,
+        Some(r#"stty -echo; printf 'ready\n'; IFS= read -r message; printf 'received:%s\n' "$message"; exec sleep 30"#),
+    ).unwrap();
+    let pid = child.id().unwrap() as libc::pid_t;
+    let read_until = |needle: &'static [u8]| {
+        let master = &master;
+        async move {
+            timeout(LIMIT, async {
+                let mut bytes = Vec::new();
+                while !bytes.windows(needle.len()).any(|window| window == needle) {
+                    let mut buffer = [0; 256];
+                    let n = master.async_io(tokio::io::Interest::READABLE, |fd| {
+                        pty::read(fd.as_raw_fd(), &mut buffer)
+                    }).await.unwrap();
+                    assert_ne!(n, 0);
+                    bytes.extend_from_slice(&buffer[..n]);
+                }
+            }).await.unwrap();
+        }
+    };
+    read_until(b"ready").await;
+    let input = b"slice-two\n";
+    let written = master.async_io(tokio::io::Interest::WRITABLE, |fd| {
+        pty::write(fd.as_raw_fd(), input)
+    }).await.unwrap();
+    assert_eq!(written, input.len());
+    read_until(b"received:slice-two").await;
+    assert!(pty::kill_session(master.as_raw_fd(), pid).contains(&pid));
+    use std::os::unix::process::ExitStatusExt;
+    assert_eq!(timeout(LIMIT, child.wait()).await.unwrap().unwrap().signal(), Some(libc::SIGKILL));
+    crate::native::reap_group(pid as u32).await.unwrap();
+}
+
+#[tokio::test]
 async fn foreground_work_and_revocation_end_only_the_affected_work() {
     let dir = tempfile::tempdir().unwrap();
     let manager = enabled(dir.path());

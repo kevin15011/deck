@@ -1,11 +1,10 @@
 //! Ordinary native process owner. The caller retains the bridge and reservation
 //! until this process group is drained; HTTP failures never retry an input.
 use super::*;
-use std::{path::Path, process::Stdio};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
-    process::{Child, Command},
-};
+use std::path::Path;
+use std::process::Stdio;
+use tokio::process::Child;
+use tokio::{io::{AsyncBufReadExt, AsyncReadExt, BufReader}, process::Command};
 
 pub const HELPER_LIMITS: &str = "Deck-managed CBM freshness and RTK automatic rewriting are not qualified on this OpenCode route. Use exact native source tools and ordinary commands. Personal native integrations remain under their native policy; do not claim managed helper availability.";
 
@@ -39,7 +38,7 @@ fn fail(_: Failure) -> String {
     "OpenCode native transport failed; dispatch acknowledgment/effect may be uncertain".into()
 }
 impl Process {
-    pub async fn start(
+        pub async fn start(
         binary: &Path,
         project: &str,
         config: Value,
@@ -58,9 +57,6 @@ impl Process {
         let reservation = crate::managed_tools::Directory::open_root(&scope)?
             .lock_mode(storage, false)
             .map_err(|_| "Another Deck attempt owns this OpenCode storage")?;
-        if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) } != 0 {
-            return Err("Cannot establish native ownership".into());
-        }
         let password = crate::server::secret();
         let mut cmd = Command::new(binary);
         cmd.args(["serve", "--hostname", "127.0.0.1", "--port", "0"])
@@ -83,16 +79,10 @@ impl Process {
                 cmd.env_remove(k);
             }
         }
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::setpgid(0, 0) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-                Ok(())
-            });
-        }
-        let mut child = cmd.spawn().map_err(|_| "Cannot start OpenCode")?;
+        crate::platform::child::own(cmd.as_std_mut(), libc::SIGKILL)
+            .map_err(|_| "Cannot establish native ownership")?;
+        let mut child = crate::platform::child::spawn_async(&mut cmd)
+            .map_err(|_| "Cannot start OpenCode")?;
         let pid = child.id().ok_or("Native process identity unavailable")?;
         // Own cleanup before any fallible handshake, including source tracking.
         let (tx, events) = tokio::sync::mpsc::channel(128);

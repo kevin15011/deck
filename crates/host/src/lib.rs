@@ -1,3 +1,4 @@
+pub mod platform;
 pub mod migration;
 pub mod updater;
 
@@ -1376,3 +1377,5 @@ pub(crate) mod test_clock {
         }
     }
 }
+
+mod whisper_assets;

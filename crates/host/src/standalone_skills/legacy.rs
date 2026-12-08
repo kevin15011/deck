@@ -204,7 +204,7 @@ pub(crate) fn remove_design(
 
 pub(super) fn already_removed(parent: &File, id: &std::ffi::OsStr, quarantine: &str) -> bool {
     let missing = |dir: &File, name: &std::ffi::OsStr| {
-        safe::open(dir, name, libc::O_PATH, true)
+        crate::platform::fs::probe_entry(dir, name, true)
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
     };
     missing(parent, id) && missing(parent, quarantine.as_ref())

@@ -1,3 +1,6 @@
+#[path = "src/whisper_assets.rs"]
+mod whisper_assets;
+
 use std::{path::PathBuf, process::Command};
 
 fn git(args: &[&str]) -> Option<String> {
@@ -10,19 +13,29 @@ fn bundle_whisper(output: &std::path::Path) {
     const ENV: &str = "DECK_BUNDLED_WHISPER_DIR";
     println!("cargo:rerun-if-env-changed={ENV}");
     let source = std::env::var_os(ENV).map(PathBuf::from);
-    for name in ["whisper-cli-portable", "whisper-cli-avx2", "whisper-license"] {
+    let key = match std::env::var("TARGET").unwrap().as_str() {
+        "x86_64-unknown-linux-gnu" => "linux-x64",
+        "aarch64-apple-darwin" => "darwin-arm64",
+        _ => "",
+    };
+    let baseline = whisper_assets::engine_asset(key, false);
+    let accelerated =
+        whisper_assets::engine_asset(key, true).filter(|name| Some(*name) != baseline);
+    for name in baseline
+        .into_iter()
+        .chain(accelerated)
+        .chain(["whisper-license"])
+    {
         let destination = output.join(name);
         if let Some(source) = &source {
             let asset = source.join(name);
             println!("cargo:rerun-if-changed={}", asset.display());
-            assert!(
-                std::fs::copy(&asset, destination).expect("Cannot embed managed whisper.cpp") > 0,
-                "Managed whisper.cpp asset is empty: {}",
-                asset.display()
-            );
-        } else {
-            std::fs::write(destination, []).expect("Cannot prepare optional Whisper asset");
+            if asset.is_file() {
+                std::fs::copy(&asset, destination).expect("Cannot embed managed whisper.cpp");
+                continue;
+            }
         }
+        std::fs::write(destination, []).expect("Cannot prepare optional Whisper asset");
     }
 }
 

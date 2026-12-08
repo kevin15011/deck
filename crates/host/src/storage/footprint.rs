@@ -1,9 +1,10 @@
+use crate::platform::fs::{self as platform, EntryMetadata};
 use crate::migration::fs as safe;
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, HashSet},
     ffi::{OsStr, OsString},
-    fs::{self, File},
+    fs::File,
     io,
     os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Component, Path, PathBuf},
@@ -147,7 +148,10 @@ impl Walk<'_> {
                 if matches!(kind, RootKind::Legacy) {
                     self.result.legacy_roots.push(root.to_owned());
                 }
-                self.visit(dir, root, root, kind, excluded, 0);
+                match dir.metadata() {
+                    Ok(meta) => self.visit((EntryMetadata::from(&meta), Some(dir)), root, root, kind, excluded, 0),
+                    Err(_) => self.result.skip(root),
+                }
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(_) => self.result.skip(root),
@@ -156,7 +160,7 @@ impl Walk<'_> {
 
     fn visit(
         &mut self,
-        fd: File,
+        entry: (EntryMetadata, Option<File>),
         path: &Path,
         root: &Path,
         kind: RootKind,
@@ -171,15 +175,11 @@ impl Walk<'_> {
             return;
         }
         self.visits += 1;
-        let Ok(meta) = fd.metadata() else {
-            self.result.skip(path);
-            return;
-        };
+        let (meta, directory) = entry;
         if !(meta.is_file() || meta.is_dir()) {
-            // O_PATH can open a symlink itself. No contents are accessed.
             return;
         }
-        let stamp = safe::Stamp::of(&meta);
+        let stamp = safe::Stamp::of_entry(&meta);
         let first = self.seen.insert(stamp.identity());
         let bytes = if first { stamp.bytes } else { 0 };
         let category = match kind {
@@ -202,6 +202,10 @@ impl Walk<'_> {
         if !first || !meta.is_dir() {
             return;
         }
+        let Some(fd) = directory else {
+            self.result.skip(path);
+            return;
+        };
         let db_names = if depth == 0 && matches!(kind, RootKind::State) {
             self.database_names()
         } else {
@@ -214,13 +218,13 @@ impl Walk<'_> {
             if excluded.contains(&child.as_path()) {
                 continue;
             }
-            match safe::open(&fd, name, libc::O_PATH, true) {
+            match platform::probe_walk(&fd, name, true) {
                 Ok(entry) => self.visit(entry, &child, root, kind, excluded, depth + 1),
                 Err(err) if err.kind() == io::ErrorKind::NotFound => (),
                 Err(_) => self.result.skip(&child),
             }
         }
-        let Ok(children) = fs::read_dir(safe::fd_path(&fd)) else {
+        let Ok(children) = platform::read_dir_fd(&fd) else {
             self.result.skip(path);
             return;
         };
@@ -241,7 +245,7 @@ impl Walk<'_> {
             if excluded.contains(&child.as_path()) {
                 continue;
             }
-            match safe::open(&fd, &name, libc::O_PATH, true) {
+            match platform::probe_walk(&fd, &name, true) {
                 Ok(entry) => self.visit(entry, &child, root, kind, excluded, depth + 1),
                 Err(_) => self.result.skip(&child),
             }

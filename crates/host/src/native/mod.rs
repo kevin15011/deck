@@ -21,13 +21,15 @@ mod startup;
 pub(crate) mod transport;
 
 pub use dispatch::run;
-pub use probes::{start_zombie_reaper, version};
+#[cfg(target_os = "linux")]
+pub use probes::start_zombie_reaper;
+pub use probes::version;
 
 pub(crate) use hooks::HOOKS_CHANGED;
 pub(crate) use probes::{
     PROBE_RESERVATION, PROBE_TIMED_OUT, agy_update_help, claude_auth_probe, claude_catalog_probe,
     claude_quota_probe, codex_version, command_probe, executable_identity,
-    invalidate_qualifications, own_child, qualify_version, read_command_probe, reap_group,
+    invalidate_qualifications, qualify_version, read_command_probe, reap_group,
 };
 pub(crate) use runtime::rpc_timeout;
 

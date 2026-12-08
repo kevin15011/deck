@@ -42,8 +42,21 @@ while (( $# > 0 )); do
             ;;
     esac
 done
-[[ "$(uname -s)" == Linux && "$(uname -m)" == x86_64 ]] ||
-    fail 'Deck 2 is available for GNU/Linux x86-64.'
+os=$(uname -s)
+arch=$(uname -m)
+case "$os/$arch" in
+    Linux/x86_64) catalog_key=linux-x64 ;;
+    Darwin/arm64) catalog_key=darwin-arm64 ;;
+    *) fail "Unsupported platform $os/$arch. Deck 2 supports GNU/Linux x86-64 and macOS Apple Silicon." ;;
+esac
+
+if command -v sha256sum >/dev/null; then
+    hash_command=(sha256sum)
+elif command -v shasum >/dev/null; then
+    hash_command=(shasum -a 256)
+else
+    fail 'Install requires sha256sum or shasum to verify the download.'
+fi
 
 fetch() {
     curl --disable --fail --silent --show-error --location --proto '=https' --proto-redir '=https' "$@"
@@ -58,7 +71,7 @@ else
 fi
 [[ "$tag" =~ $tag_pattern ]] || fail 'Expected a stable Deck 2 release tag such as v2.0.0.'
 
-asset="deck_${tag}_linux-x64"
+asset="deck_${tag}_${catalog_key}"
 url="$release_root/download/$tag"
 install_dir=${DECK_INSTALL_DIR:-"$HOME/.local/bin"}
 mkdir -p -- "$install_dir"
@@ -77,8 +90,10 @@ expected=$(awk -v name="$asset" '$2 == name { digest = $1; matches++ }
 [[ "$expected" =~ ^[a-f0-9]{64}$ ]] || fail "Invalid SHA-256 checksum for $asset."
 
 fetch --output "$staging/deck" "$url/$asset"
-actual=$(sha256sum < "$staging/deck")
+actual=$("${hash_command[@]}" < "$staging/deck")
 [[ "${actual%% *}" == "$expected" ]] || fail 'SHA-256 checksum mismatch.'
-chmod 0755 -- "$staging/deck"
-mv -fT -- "$staging/deck" "$destination"
+chmod -- 0755 "$staging/deck"
+# The staged file shares the destination directory's filesystem. Passing the
+# parent to mv preserves the basename and replaces deck with the staged inode.
+mv -f -- "$staging/deck" "$install_dir/"
 printf 'Installed Deck %s at %s\n' "${tag#v}" "$destination"

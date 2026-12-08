@@ -1,4 +1,5 @@
 use axum::{Router, extract::State, routing::get};
+use deck2::platform;
 use deck2::updater::{BUILD, ReleaseManifest, ReleasePolicy, verify_release};
 use openssl::{pkey::PKey, sign::Signer};
 use serde_json::{Value, json};
@@ -23,7 +24,8 @@ fn release_packaging_matches_the_updater_contract() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path();
     let tag = format!("v{}", BUILD.version);
-    let asset_name = format!("deck_{tag}_linux-x64");
+    let asset_name = format!("deck_{tag}_{}", platform::catalog_key());
+    let target = platform::release_target();
     let asset = path.join(&asset_name);
     fs::write(&asset, b"release binary").unwrap();
     let info = Command::new(env!("CARGO_BIN_EXE_deck"))
@@ -41,13 +43,14 @@ fn release_packaging_matches_the_updater_contract() {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
+    let script = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../scripts/release-manifest.py"
+    );
     let package = |publisher: &str| {
         Command::new("python3")
-            .arg(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../scripts/release-manifest.py"
-            ))
-            .args(["package", &tag, commit])
+            .arg(script)
+            .args(["package", "--target", target, &tag, commit])
             .arg(&info_path)
             .arg(path)
             .env(
@@ -58,7 +61,7 @@ fn release_packaging_matches_the_updater_contract() {
             .output()
             .unwrap()
     };
-    let manifest_path = path.join(format!("deck-update-{}.json", BUILD.target));
+    let manifest_path = path.join(format!("deck-update-{target}.json"));
     assert!(!package(&"00".repeat(32)).status.success());
     assert!(!manifest_path.exists());
     let result = package(&public_hex);
@@ -80,7 +83,7 @@ fn release_packaging_matches_the_updater_contract() {
         &ReleasePolicy {
             running_version: &semver::Version::parse("2.0.0-rc.1").unwrap(),
             channel: "stable",
-            target: BUILD.target,
+            target,
             state_schema: deck2::STATE_SCHEMA,
             earliest_publication: 1,
             latest_publication: SystemTime::now()
@@ -95,6 +98,17 @@ fn release_packaging_matches_the_updater_contract() {
     assert_eq!(
         release_manifest.url,
         format!("https://github.com/kevin15011/deck/releases/download/{tag}/{asset_name}")
+    );
+    let result = Command::new("python3")
+        .arg(script)
+        .args(["checksums", "--target", target, &tag])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
     );
     assert_eq!(
         fs::read_to_string(path.join("checksums.txt")).unwrap(),
@@ -132,7 +146,8 @@ impl Fixture {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let root = tempfile::tempdir().unwrap();
         let executable = root.path().join("deck");
-        let state = root.path().join("s");
+        // The host canonicalizes state paths. On macOS /tmp is a symlink.
+        let state = root.path().canonicalize().unwrap().join("s");
         fs::copy(env!("CARGO_BIN_EXE_deck"), &executable).unwrap();
         let previous_inode = fs::metadata(&executable).unwrap().ino();
         let codex = root.path().join("codex");
@@ -336,7 +351,7 @@ fn signed(
         version: version.into(),
         build_id: build_id.into(),
         channel: "stable".into(),
-        target: BUILD.target.into(),
+        target: platform::release_target().into(),
         sha256: format!("{:x}", Sha256::digest(&binary)),
         url: format!("{origin}/deck"),
         min_compatible_schema: deck2::STATE_SCHEMA,
@@ -384,7 +399,7 @@ wire.flush()
 assert wire.readline() == "go\n"
 pathlib.Path(state, "candidate-committed").write_text(identity)
 "#,
-        target = BUILD.target,
+        target = platform::release_target(),
         schema = deck2::STATE_SCHEMA
     )
     .into_bytes()
@@ -682,6 +697,11 @@ async fn supervised_activation_refuses_busy_work_and_rolls_back_crashes_and_bad_
     }
     assert_eq!(fs::read_to_string(marker).unwrap(), build);
     assert_eq!(fs::read(&deck.executable).unwrap(), binary);
+    assert_ne!(
+        fs::metadata(&deck.executable).unwrap().ino(),
+        deck.previous_inode,
+        "activation must replace the running executable with a fresh inode"
+    );
     assert!(no_backup(&deck.executable));
 }
 

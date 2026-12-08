@@ -19,7 +19,7 @@ Deck runs a Developer Team across Codex, Claude Code, Antigravity CLI, and OpenC
 
 ## Install
 
-Install the latest stable Deck v2 release on GNU/Linux x86-64 (verifies SHA-256 checksums and installs to `~/.local/bin/deck` by default):
+Install the latest stable Deck v2 release on GNU/Linux x86-64 or macOS Apple Silicon. The installer verifies the SHA-256 checksum and installs to `~/.local/bin/deck` by default.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/kevin15011/deck/main/scripts/install.sh | bash
@@ -38,10 +38,10 @@ git clone https://github.com/kevin15011/deck.git
 cd deck
 ./scripts/bootstrap.sh
 ./scripts/build.sh
-./dist/deck build-info
+./dist/deck2 build-info
 ```
 
-The build script compiles the web workspace, embeds it in the release binary, and verifies the binary before replacing `dist/deck`. Use `./dist/deck` from the checkout or put that binary on your `PATH` as `deck`.
+The build script compiles the web workspace, embeds it in the release binary, and verifies the binary before replacing `dist/deck2`. Use `./dist/deck2` from the checkout or put that binary on your `PATH` as `deck`.
 
 ## Quick start
 
@@ -61,7 +61,7 @@ Deck serves the local workspace on authenticated loopback. Its default state dir
 
 ## Local dictation
 
-In **Settings → Dictation**, download and select the model on your Deck host. The Linux x86-64 release includes Whisper, and the browser can show completed phrases as you speak. Stop to add the transcription to your draft. Deck leaves the draft open for editing.
+In **Settings → Dictation**, download and select the model on your Deck host. Both release binaries include Whisper, and the browser can show completed phrases as you speak. Stop to add the transcription to your draft. Deck leaves the draft open for editing.
 
 ## Migrate from Deck 1
 

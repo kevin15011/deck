@@ -4,6 +4,7 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt},
     process::Command,
 };
+
 async fn bounded(reader: impl AsyncRead + Unpin, limit: usize) -> Result<Vec<u8>> {
     let mut b = vec![];
     reader
@@ -31,25 +32,16 @@ pub(super) async fn run(
     if *cancel.borrow() {
         return Err("dictation-cancelled");
     }
-    if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) } != 0 {
-        return Err("dictation-engine-unavailable");
-    }
     let mut cmd = Command::new(path);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setpgid(0, 0) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-            Ok(())
-        });
-    }
-    let mut child = cmd.spawn().map_err(|_| "dictation-engine-unavailable")?;
+    crate::platform::child::own(cmd.as_std_mut(), libc::SIGKILL)
+        .map_err(|_| "dictation-engine-unavailable")?;
+    let mut child = crate::platform::child::spawn_async(&mut cmd)
+        .map_err(|_| "dictation-engine-unavailable")?;
     let pid = child.id().ok_or("dictation-engine-unavailable")?;
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
@@ -115,33 +107,46 @@ pub(super) struct Engine {
     pinned: Option<File>,
 }
 impl Engine {
-    pub(super) fn command_path(&self) -> PathBuf {
-        self.pinned.as_ref().map_or_else(
-            || self.path.clone(),
-            |file| PathBuf::from(format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd())),
-        )
+    pub(super) fn command_path(&self) -> Result<PathBuf> {
+        match &self.pinned {
+            Some(file) => crate::platform::fs::exec_path(file, &self.path)
+                .map_err(|_| "dictation-engine-unavailable"),
+            None => Ok(self.path.clone()),
+        }
     }
     pub(super) fn summary(&self) -> Value {
-        let source = if self.pinned.is_some() { "managed" } else { "external" };
+        let source = if self.pinned.is_some() {
+            "managed"
+        } else {
+            "external"
+        };
         json!({"state": "ready", "path": self.path, "source": source})
     }
 }
 
-#[cfg(target_arch = "x86_64")]
 fn publish_file(dir: &Directory, name: &str, bytes: &[u8], mode: u32) -> Result<()> {
-    let stage = tempfile::NamedTempFile::new_in(dir.path()).map_err(|_| "dictation-disk-full")?;
-    stage.as_file().write_all(bytes).map_err(|_| "dictation-disk-full")?;
-    stage.as_file()
+    let stage = tempfile::NamedTempFile::new_in(dir.path().map_err(|_| "dictation-disk-full")?)
+        .map_err(|_| "dictation-disk-full")?;
+    stage
+        .as_file()
+        .write_all(bytes)
+        .map_err(|_| "dictation-disk-full")?;
+    stage
+        .as_file()
         .set_permissions(std::fs::Permissions::from_mode(mode))
         .map_err(|_| "dictation-unsafe-path")?;
-    stage.as_file().sync_all().map_err(|_| "dictation-disk-full")?;
-    stage.persist(dir.path().join(name))
+    stage
+        .as_file()
+        .sync_all()
+        .map_err(|_| "dictation-disk-full")?;
+    // Publish a fresh inode so the Apple Silicon executable retains its signature.
+    stage
+        .persist(dir.path().map_err(|_| "dictation-disk-full")?.join(name))
         .map_err(|_| "dictation-unsafe-path")?;
     dir.0.sync_all().map_err(|_| "dictation-disk-full")?;
     Ok(())
 }
 
-#[cfg(target_arch = "x86_64")]
 fn verified_binary(dir: &Directory, name: &str, expected: &[u8]) -> Option<File> {
     let file = dir.file(name, false).ok()?;
     let meta = file.metadata().ok()?;
@@ -149,30 +154,61 @@ fn verified_binary(dir: &Directory, name: &str, expected: &[u8]) -> Option<File>
         return None;
     }
     let mut actual = Vec::with_capacity(expected.len());
-    (&file).take(expected.len() as u64 + 1)
+    (&file)
+        .take(expected.len() as u64 + 1)
         .read_to_end(&mut actual)
         .ok()?;
     (actual == expected).then_some(file)
 }
 
-#[cfg(target_arch = "x86_64")]
-fn bundled_engine(root: &Directory) -> Result<Option<Engine>> {
-    const PORTABLE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/whisper-cli-portable"));
-    const AVX2: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/whisper-cli-avx2"));
-    const LICENSE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/whisper-license"));
-    if PORTABLE.is_empty() {
-        return Ok(None);
-    }
-    let accelerated = std::arch::is_x86_feature_detected!("sse4.2")
+// Share the target-to-asset mapping with build.rs.
+use crate::whisper_assets::engine_asset;
+
+fn supports_avx2() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return std::arch::is_x86_feature_detected!("sse4.2")
         && std::arch::is_x86_feature_detected!("avx")
         && std::arch::is_x86_feature_detected!("avx2")
         && std::arch::is_x86_feature_detected!("bmi2")
         && std::arch::is_x86_feature_detected!("fma")
         && std::arch::is_x86_feature_detected!("f16c");
-    let bytes = if accelerated { AVX2 } else { PORTABLE };
-    let dir = root.directory("engine", true).map_err(|_| "dictation-unsafe-path")?;
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
+fn bundled_engine(root: &Directory) -> Result<Option<Engine>> {
+    const LICENSE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/whisper-license"));
+    let bytes: &[u8] = match engine_asset(crate::platform::catalog_key(), supports_avx2()) {
+        #[cfg(target_os = "linux")]
+        Some("whisper-cli-portable") => {
+            include_bytes!(concat!(env!("OUT_DIR"), "/whisper-cli-portable"))
+        }
+        #[cfg(target_os = "linux")]
+        Some("whisper-cli-avx2") => {
+            let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/whisper-cli-avx2"));
+            if bytes.is_empty() {
+                include_bytes!(concat!(env!("OUT_DIR"), "/whisper-cli-portable"))
+            } else {
+                bytes
+            }
+        }
+        #[cfg(target_os = "macos")]
+        Some("whisper-cli-metal") => include_bytes!(concat!(env!("OUT_DIR"), "/whisper-cli-metal")),
+        _ => return Ok(None),
+    };
+    if bytes.is_empty() || LICENSE.is_empty() {
+        return Ok(None);
+    }
+    let dir = root
+        .directory("engine", true)
+        .map_err(|_| "dictation-unsafe-path")?;
     let license_name = "LICENSE.whisper.cpp";
-    if dir.bytes(license_name, LICENSE.len() as u64).ok().as_deref() != Some(LICENSE) {
+    if dir
+        .bytes(license_name, LICENSE.len() as u64)
+        .ok()
+        .as_deref()
+        != Some(LICENSE)
+    {
         publish_file(&dir, license_name, LICENSE, 0o600)?;
     }
     let name = "whisper-cli";
@@ -183,21 +219,22 @@ fn bundled_engine(root: &Directory) -> Result<Option<Engine>> {
             verified_binary(&dir, name, bytes).ok_or("dictation-engine-unavailable")?
         }
     };
-    let path = std::fs::read_link(dir.path())
+    let path = crate::platform::fs::real_path(&dir.0)
         .map_err(|_| "dictation-unsafe-path")?
         .join(name);
-    Ok(Some(Engine { path, pinned: Some(file) }))
+    Ok(Some(Engine {
+        path,
+        pinned: Some(file),
+    }))
 }
 
 pub(super) async fn resolve(
     app: &App,
     cancel: &mut watch::Receiver<bool>,
-    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_variables))]
     root: &Directory,
     override_path: Option<&FsPath>,
     cache: &Mutex<Option<(PathBuf, Identity)>>,
 ) -> Result<Option<Engine>> {
-    #[cfg(target_arch = "x86_64")]
     if override_path.is_none() {
         if let Some(engine) = bundled_engine(root)? {
             return Ok(Some(engine));
@@ -258,7 +295,8 @@ pub(super) async fn resolve(
                 .map(|s| s.trim_end_matches(','))
                 .collect::<Vec<_>>();
             if [
-                "-m", "-f", "-l", "-t", "-bs", "-bo", "-ac", "-nt", "-np", "-mc", "-sns", "-oj", "-of",
+                "-m", "-f", "-l", "-t", "-bs", "-bo", "-ac", "-nt", "-np", "-mc", "-sns", "-oj",
+                "-of",
             ]
             .iter()
             .all(|f| words.contains(f))

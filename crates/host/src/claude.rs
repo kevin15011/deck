@@ -331,39 +331,17 @@ fn absent(pid: i32) -> bool {
 // supervisor may retain those PIDs, but a zombie cannot own a native turn.
 // An unreadable procfs or a live member leaves ownership unresolved.
 pub(crate) fn process_group_stopped(pid: i32) -> bool {
+    use crate::platform::process::{group_members, stat};
     if absent(pid) && absent(-pid) {
         return true;
     }
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return false;
-    };
-    for entry in entries {
-        let Ok(entry) = entry else {
-            return false;
-        };
-        let Ok(process) = entry.file_name().to_string_lossy().parse::<i32>() else {
-            continue;
-        };
-        let stat = match std::fs::read_to_string(entry.path().join("stat")) {
-            Ok(stat) => stat,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return false,
-        };
-        let Some((_, fields)) = stat.rsplit_once(") ") else {
-            return false;
-        };
-        let mut fields = fields.split_whitespace();
-        let Some(state) = fields.next() else {
-            return false;
-        };
-        let Some(group) = fields.nth(1).and_then(|v| v.parse::<i32>().ok()) else {
-            return false;
-        };
-        if (pid == process || pid == group) && !matches!(state, "Z" | "X") {
-            return false;
-        }
+    // Inspect the original PID separately in case it now belongs to another group.
+    match stat(pid) {
+        Ok(stat) if !stat.zombie => return false,
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return false,
+        _ => {}
     }
-    true
+    group_members(pid).is_ok_and(|members| members.iter().all(|member| member.zombie))
 }
 
 pub(crate) fn settle_recovered(store: &mut Store, live: &HashSet<String>) -> Result<bool, String> {
@@ -471,8 +449,9 @@ fn spawn_sdk(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    crate::native::own_child(&mut command)?;
-    command.spawn().map_err(|_| "Could not start the Claude Agent SDK bridge".into())
+    crate::platform::child::own(command.as_std_mut(), libc::SIGKILL)
+        .map_err(|_| "Cannot establish Claude process ownership")?;
+    crate::platform::child::spawn_async(&mut command).map_err(|_| "Could not start the Claude Agent SDK bridge".into())
 }
 
 fn bootstrap(bridge: &crate::session_mcp::Bridge, instructions: String, trusted: bool, can_write: bool, allow_bash: bool, yolo: bool) -> Value {

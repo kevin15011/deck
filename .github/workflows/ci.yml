@@ -30,3 +30,23 @@ jobs:
       - name: Allow unprivileged user namespaces for sandbox tests
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: cargo test --locked -p deck2
+
+  verify-macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Use OpenSSL 3 for the release metadata tests
+        run: printf '%s\n' "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
+      - run: python3 -m unittest discover -s scripts -p 'test_*.py'
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.0'
+      - run: bun install --frozen-lockfile --omit optional
+      - run: bun run build
+      - run: mkdir -p /tmp/dk
+      - run: TMPDIR=/tmp/dk cargo test --locked -p deck2

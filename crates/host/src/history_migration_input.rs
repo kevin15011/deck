@@ -34,7 +34,7 @@ fn db_error(e: rusqlite::Error) -> String {
 }
 
 pub(crate) fn optional_entry(dir: &File, name: &str) -> Result<bool> {
-    match std::fs::symlink_metadata(format!("/proc/self/fd/{}/{name}", dir.as_raw_fd())) {
+    match crate::platform::fs::child_path(dir, name).and_then(std::fs::symlink_metadata) {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(_) => Err(error("cannot inspect source entry")),

@@ -104,7 +104,7 @@ fn subprocess(dir: &Path, action: &str) -> Command {
         .env_clear()
         .env("PATH", format!("{}:/usr/bin", dir.display()))
         .env("HOME", dir)
-        .env("TMPDIR", "/dev/shm")
+        .env("TMPDIR", std::env::temp_dir())
         .env("DECK2_AGY_FIXTURE", dir)
         .env("DECK2_AGY_CASE", action)
         .kill_on_drop(true);
@@ -1043,6 +1043,7 @@ async fn run_permission_regression(
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn agy_dropped_probe_reaps_process_group() {
     let dir = fixture();

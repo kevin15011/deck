@@ -1323,9 +1323,9 @@ mod tests {
         std::fs::set_permissions(f.path().join("sessions/original/tasks"), std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
         // A boot different from this kernel is positive containment evidence.
-        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+        let boot = crate::platform::process::boot_id().unwrap();
         let old = if boot.trim() == "00000000-0000-0000-0000-000000000001" {"00000000-0000-0000-0000-000000000002"} else {"00000000-0000-0000-0000-000000000001"};
-        let lease = json!({"v":1,"taskId":"lead","nonce":"fixture","createdAt":"2026-01-01Z","state":"live","daemon":{"pid":1},"anchor":{"pid":1,"platform":"linux","boot":old,"starttime":"1"},"group":1});
+        let lease = json!({"v":1,"taskId":"lead","nonce":"fixture","createdAt":"2026-01-01Z","state":"live","daemon":{"pid":1},"anchor":{"pid":1,"platform":crate::platform::PLATFORM,"boot":old,"starttime":"1"},"group":1});
         write(&p.join("lease.json"), lease.to_string());
         lease
     }
@@ -1387,24 +1387,23 @@ mod tests {
     // current-boot absent, active and reused identities. All effects are fixture-owned.
     #[test]
     fn recovery_process_evidence_matrix_refuses_uncertain_ownership() {
-        let boot=std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
-        let stat=std::fs::read_to_string(format!("/proc/{}/stat",std::process::id())).unwrap();
-        let start=stat.rsplit_once(')').unwrap().1.split_whitespace().nth(19).unwrap();
+        let boot=crate::platform::process::boot_id().unwrap();
+        let start=crate::platform::process::stat(std::process::id() as i32).unwrap().starttime.to_string();
         for case in ["claiming","malformed","incomplete","platform","boot","worker","alive","reused","same-boot-absent"] {
             let f=recovery_fixture("running");
             let mut lease=settled_lease(&f);
             match case {
                 "claiming" => lease["state"]=json!("claiming"),
                 "incomplete" => {lease.as_object_mut().unwrap().remove("anchor");},
-                "platform" => lease["anchor"]["platform"]=json!("darwin"),
+                "platform" => lease["anchor"]["platform"]=json!(if crate::platform::PLATFORM == "linux" {"darwin"} else {"linux"}),
                 "boot" => lease["anchor"]["boot"]=json!("unknown"),
-                "worker" => lease["worker"]=json!({"pid":1,"platform":"linux","boot":"unknown","starttime":"1"}),
+                "worker" => lease["worker"]=json!({"pid":1,"platform":crate::platform::PLATFORM,"boot":"unknown","starttime":"1"}),
                 "alive" | "reused" => {
-                    lease["anchor"]=json!({"pid":std::process::id(),"platform":"linux","boot":boot.trim(),"starttime":if case=="alive"{start}else{"0"}});
+                    lease["anchor"]=json!({"pid":std::process::id(),"platform":crate::platform::PLATFORM,"boot":boot.trim(),"starttime":if case=="alive"{start.as_str()}else{"0"}});
                     lease["group"]=json!(std::process::id());
                 }
                 "same-boot-absent" => {
-                    lease["anchor"]=json!({"pid":2147483647,"platform":"linux","boot":boot.trim(),"starttime":"1"});
+                    lease["anchor"]=json!({"pid":2147483647,"platform":crate::platform::PLATFORM,"boot":boot.trim(),"starttime":"1"});
                     lease["group"]=json!(2147483647);
                 }
                 _ => {}
@@ -1542,14 +1541,17 @@ mod tests {
         let group=Group(child);
         let mut zombie=None;
         for _ in 0..200 {
-            let stat=std::fs::read_to_string(format!("/proc/{}/stat",group.0.id())).unwrap();
-            let fields=stat.rsplit_once(')').unwrap().1.split_whitespace().collect::<Vec<_>>();
-            if fields[0]=="Z" {zombie=Some(fields[19].to_string());break;}
+            if let Ok(stat) = crate::platform::process::stat(group.0.id() as i32)
+                && stat.zombie
+            {
+                zombie = Some(stat.starttime.to_string());
+                break;
+            }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let start=zombie.expect("fixture anchor did not exit");
         let mut lease=settled_lease(&f);
-        lease["anchor"]=json!({"pid":group.0.id(),"platform":"linux","boot":std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap().trim(),"starttime":start});
+        lease["anchor"]=json!({"pid":group.0.id(),"platform":crate::platform::PLATFORM,"boot":crate::platform::process::boot_id().unwrap().trim(),"starttime":start});
         lease["group"]=json!(group.0.id());
         write(&f.path().join("sessions/original/tasks/lead/lease.json"),lease.to_string());
         let (dir,_)=Reader{root:Some(f.path().into()),..Default::default()}.metadata("original").unwrap();
@@ -1557,6 +1559,7 @@ mod tests {
     }
     // Context validation waiting for history must not retain Store: workspace and
     // notification projections need both locks and must remain able to finish.
+    #[cfg(target_os = "linux")]
     #[test]
     fn original_context_wait_does_not_block_independent_store_progress() {
         let root=tempfile::tempdir().unwrap();

@@ -9,10 +9,11 @@ use axum::{
 };
 #[cfg(test)]
 use {serde::Serialize, std::collections::BTreeSet};
+use std::io::Write;
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::{Read, Write},
+    io::Read,
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::ffi::OsStrExt,
@@ -380,10 +381,10 @@ fn namespace(dir: &FsPath) -> Result<Vec<(std::path::PathBuf, Vec<u8>)>, String>
     result.sort();
     Ok(result)
 }
-pub(crate) fn names(dir: &File) -> Result<fs::ReadDir, String> {
-    // /proc references an owned descriptor. Iterate lazily so a wide directory
+pub(crate) fn names(dir: &File) -> Result<crate::platform::fs::ReadDir, String> {
+    // Iterate using the owned descriptor so a wide directory
     // cannot allocate names beyond the caller's entry and deadline bounds.
-    fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+    crate::platform::fs::read_dir_fd(dir)
         .map_err(|_| error("Cannot enumerate Git metadata"))
 }
 fn copy_tree(
@@ -454,7 +455,10 @@ fn git_output(
     limit: usize,
 ) -> Result<(Vec<u8>, bool), String> {
     check(deadline)?;
+    #[cfg(target_os = "linux")]
     let mut cmd = git_command(work.path());
+    #[cfg(target_os = "macos")]
+    let mut cmd = macos_git::command(work.path(), &[work.path(), gitdir.unwrap_or(work.path())])?;
     cmd.arg("--git-dir").arg(
         gitdir
             .map(FsPath::to_path_buf)
@@ -484,6 +488,7 @@ fn git_output(
     Ok((bytes, status.success()))
 }
 
+#[cfg(target_os = "linux")]
 fn git_command(cwd: &FsPath) -> Command {
     // Fixed system executable; PATH, GIT_*, HOME and loader overrides are not inherited.
     let mut cmd = Command::new("/usr/bin/git");
@@ -504,6 +509,117 @@ fn git_command(cwd: &FsPath) -> Command {
     cmd
 }
 
+#[cfg(target_os = "macos")]
+mod macos_git {
+    use super::*;
+    use crate::platform::sandbox::{self, seatbelt::Profile};
+    use std::{os::unix::fs::MetadataExt, path::PathBuf, sync::OnceLock};
+
+    struct Git {
+        executable: PathBuf,
+        developer: PathBuf,
+    }
+
+    fn trusted(path: &FsPath, file: bool) -> Result<(), String> {
+        let pinned = crate::platform::fs::open_trust_candidate(path)
+            .map_err(|_| error("Git toolchain unavailable or has an untrusted ACL"))?;
+        let metadata = pinned.metadata().map_err(|_| error("Git toolchain unavailable"))?;
+        if metadata.uid() != 0
+            || metadata.mode() & 0o022 != 0
+            || if file {
+                !metadata.is_file() || metadata.mode() & 0o111 == 0
+            } else {
+                !metadata.is_dir()
+            }
+        {
+            return Err(error("Git toolchain is not root-owned and protected"));
+        }
+        Ok(())
+    }
+
+    fn selected() -> Result<&'static Git, String> {
+        static GIT: OnceLock<Result<Git, String>> = OnceLock::new();
+        GIT.get_or_init(|| {
+            let locate = |tool: &str, args: &[&str]| -> Result<PathBuf, String> {
+                let out = Command::new(tool)
+                    .args(args)
+                    .env_clear()
+                    .env("PATH", "/usr/bin:/bin")
+                    .stdin(Stdio::null())
+                    .stderr(Stdio::null())
+                    .output()
+                    .map_err(|_| error("Cannot locate Apple's Git toolchain"))?;
+                if !out.status.success() {
+                    return Err(error(
+                        "Install or select Apple's command-line developer tools",
+                    ));
+                }
+                let path = std::str::from_utf8(&out.stdout)
+                    .map_err(|_| error("Git toolchain returned an invalid path"))?
+                    .strip_suffix('\n')
+                    .ok_or_else(|| error("Git toolchain returned an invalid path"))?;
+                if !FsPath::new(path).is_absolute() || path.chars().any(char::is_control) {
+                    return Err(error("Git toolchain returned an invalid path"));
+                }
+                fs::canonicalize(path).map_err(|_| error("Cannot resolve Apple's Git toolchain"))
+            };
+            let developer = locate("/usr/bin/xcode-select", &["-p"])?;
+            let executable = locate("/usr/bin/xcrun", &["--find", "git"])?;
+            if executable == FsPath::new("/usr/bin/git") || !executable.starts_with(&developer) {
+                return Err(error(
+                    "Git must be located in Apple's selected developer directory",
+                ));
+            }
+            trusted(&executable, true)?;
+            for parent in executable.ancestors().skip(1) {
+                trusted(parent, false)?;
+            }
+            Ok(Git {
+                executable,
+                developer,
+            })
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+    }
+
+    pub(super) fn available() -> Result<(), String> {
+        sandbox::available().map_err(|e| e.to_string())?;
+        selected().map(|_| ())
+    }
+
+    pub(super) fn command(cwd: &FsPath, reads: &[&FsPath]) -> Result<Command, String> {
+        let git = selected()?;
+        let mut profile = Profile::new();
+        let build = (|| -> std::io::Result<()> {
+            profile.system_runtime()?;
+            profile.read_tree(&git.developer)?;
+            profile.execute(&git.executable)?;
+            for root in reads {
+                profile.read_tree(&root.canonicalize()?)?;
+            }
+            Ok(())
+        })();
+        build.map_err(|_| error("Cannot prepare the Git Seatbelt profile"))?;
+        let mut cmd = sandbox::command(&profile, &git.executable).map_err(|e| e.to_string())?;
+        cmd.current_dir(cwd)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("LC_ALL", "C")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .arg("--no-pager");
+        Ok(cmd)
+    }
+}
+
 fn run_git(
     work: &Arc<Work>,
     mut cmd: Command,
@@ -513,12 +629,13 @@ fn run_git(
 ) -> Result<(Vec<u8>, std::process::ExitStatus), String> {
     check(deadline)?;
     authority()?;
+    #[cfg(target_os = "linux")]
     use std::os::unix::process::CommandExt;
+    crate::platform::child::own(&mut cmd, libc::SIGKILL)
+        .map_err(|_| error("Cannot establish Git process ownership"))?;
+    #[cfg(target_os = "linux")]
     unsafe {
         cmd.pre_exec(|| {
-            if libc::setpgid(0, 0) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
             let limit = libc::rlimit {
                 rlim_cur: 512 * 1024 * 1024,
                 rlim_max: 512 * 1024 * 1024,
@@ -529,8 +646,7 @@ fn run_git(
             Ok(())
         });
     }
-    let mut child = cmd
-        .spawn()
+    let mut child = crate::platform::child::spawn(&mut cmd)
         .map_err(|_| error("Cannot start Git with the required process restrictions"))?;
     let pipe = child.stdout.take().unwrap();
     let reader = std::thread::spawn(move || {
@@ -640,6 +756,7 @@ fn member_metadata(project: &FsPath, root: &File) -> Result<(File, File), String
 
 /// Landlock keeps live worktree and object reads descriptor-scoped and blocks
 /// repository writes and helper execution, including if a path changes mid-call.
+#[cfg(target_os = "linux")]
 fn restrict_member_git(
     readable: &[File],
     executables: &[File],
@@ -765,7 +882,9 @@ pub(crate) struct ConfinedGit {
     private: std::path::PathBuf,
     object_path: std::path::PathBuf,
     directories: Arc<[File; 4]>,
+    #[cfg(target_os = "linux")]
     executables: Arc<[File; 2]>,
+    #[cfg(target_os = "linux")]
     null: Arc<File>,
     source: Option<GitSource>,
 }
@@ -777,6 +896,8 @@ impl ConfinedGit {
         permit: Arc<OwnedSemaphorePermit>,
         deadline: Instant,
     ) -> Result<Self, String> {
+        #[cfg(target_os = "macos")]
+        macos_git::available()?;
         let work = Work::new(Some(permit))?;
         let private = work.path().join("empty.git");
         let marker_path = FsPath::new(".git");
@@ -845,7 +966,7 @@ impl ConfinedGit {
         } else {
             (directory(&private.join("objects"))?, None)
         };
-        let object_path = fs::read_link(format!("/proc/self/fd/{}", objects.as_raw_fd()))
+        let object_path = crate::platform::fs::real_path(&objects)
             .map_err(|_| error("Git object directory unavailable"))?;
         let directories = Arc::new([
             root,
@@ -853,22 +974,27 @@ impl ConfinedGit {
             directory(work.path())?,
             directory(FsPath::new("/usr/lib"))?,
         ]);
+        #[cfg(target_os = "linux")]
         let loader = match std::env::consts::ARCH {
             "x86_64" => "/lib64/ld-linux-x86-64.so.2",
             "aarch64" => "/lib/ld-linux-aarch64.so.1",
             _ => return Err(error("Git inspection is unavailable on this architecture")),
         };
+        #[cfg(target_os = "linux")]
         let executables = Arc::new([
             File::open("/usr/bin/git").map_err(|_| error("Git unavailable"))?,
             File::open(loader).map_err(|_| error("Git dynamic loader unavailable"))?,
         ]);
+        #[cfg(target_os = "linux")]
         let null = Arc::new(File::open("/dev/null").map_err(|_| error("Null device unavailable"))?);
         Ok(Self {
             work,
             private,
             object_path,
             directories,
+            #[cfg(target_os = "linux")]
             executables,
+            #[cfg(target_os = "linux")]
             null,
             source,
         })
@@ -964,8 +1090,14 @@ impl ConfinedGit {
         authority: &dyn Fn() -> Result<(), String>,
     ) -> Result<(Vec<u8>, std::process::ExitStatus), String> {
         use std::os::unix::process::CommandExt;
-        let parent = std::process::id() as libc::pid_t;
+        #[cfg(target_os = "linux")]
         let mut cmd = git_command(self.work.path());
+        #[cfg(target_os = "macos")]
+        let mut cmd = {
+            let root = crate::platform::fs::real_path(&self.directories[0])
+                .map_err(|_| error("Git worktree unavailable"))?;
+            macos_git::command(self.work.path(), &[&root, &self.object_path, self.work.path()])?
+        };
         if args.first().is_none_or(|arg| *arg != "check-ignore") {
             cmd.arg("--literal-pathspecs");
         }
@@ -993,19 +1125,19 @@ impl ConfinedGit {
             cmd.stdin(file);
         }
         let directories = self.directories.clone();
+        #[cfg(target_os = "linux")]
         let executables = self.executables.clone();
+        #[cfg(target_os = "linux")]
         let null = self.null.clone();
         unsafe {
             cmd.pre_exec(move || {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) < 0
-                    || libc::fchdir(directories[0].as_raw_fd()) < 0
-                {
+                if libc::fchdir(directories[0].as_raw_fd()) < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
-                if libc::getppid() != parent {
-                    return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
-                }
-                restrict_member_git(directories.as_ref(), executables.as_ref(), &null)
+                #[cfg(target_os = "linux")]
+                return restrict_member_git(directories.as_ref(), executables.as_ref(), &null);
+                #[cfg(target_os = "macos")]
+                Ok(())
             });
         }
         run_git(&self.work, cmd, deadline, limit, authority)
@@ -1080,9 +1212,11 @@ fn settled(child: &mut std::process::Child, pid: u32, _work: &Work) -> bool {
     }
     let deadline = Instant::now() + Duration::from_secs(1);
     loop {
-        let result = unsafe { libc::waitpid(-(pid as i32), std::ptr::null_mut(), libc::WNOHANG) };
-        if result < 0 {
-            return std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD);
+        #[cfg(target_os = "linux")]
+        while unsafe { libc::waitpid(-(pid as i32), std::ptr::null_mut(), libc::WNOHANG) } > 0 {}
+        if matches!(crate::platform::child::group_absent(pid as i32), Ok(true)) {
+            crate::platform::child::untrack(pid as i32);
+            return true;
         }
         if Instant::now() > deadline {
             return false;

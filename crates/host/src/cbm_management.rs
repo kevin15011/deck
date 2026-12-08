@@ -20,6 +20,11 @@ use std::time::{Duration, Instant};
 // Automatic reviews are reconciled within a rolling per-project window. Pending
 // operations are never archived; expiry refuses effects rather than recreating them.
 const AUTOMATIC_RECEIPTS: usize = 64;
+const MANAGED_VERSIONS: [&str; 2] = ["0.12.0", "0.12.1"];
+
+fn managed_releases() -> Result<Vec<crate::cbm_artifacts::Release>, String> {
+    MANAGED_VERSIONS.into_iter().map(release).collect()
+}
 /// Inspection lists at most this many retained services. Unit tests use a
 /// smaller bound so the retirement oracle exceeds it in a few cycles.
 const SERVICE_HISTORY: usize = if cfg!(test) { 16 } else { 128 };
@@ -326,9 +331,9 @@ pub async fn inspect(crate::server::ProjectState(app): crate::server::ProjectSta
         // Opening existing paths never calls mkdir. A cold/absent store is empty.
         if root.try_exists().map_err(|_| "Cannot inspect graph store")? {
             let directory = crate::managed_tools::Directory::existing_root(&root)?;
-            if directory.path().join("cbm-services").try_exists().map_err(|_| "Cannot inspect graph services")? {
+            if directory.path()?.join("cbm-services").try_exists().map_err(|_| "Cannot inspect graph services")? {
                 let services = directory.existing_dir("cbm-services")?;
-                for entry in std::fs::read_dir(services.path()).map_err(|_| "Cannot inspect graph services")? {
+                for entry in std::fs::read_dir(services.path()?).map_err(|_| "Cannot inspect graph services")? {
                     let entry = entry.map_err(|_| "Cannot inspect graph service entry")?;
                     if let Some(id) = entry.file_name().to_str() {
                         if id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()) { ids.insert(id.to_string()); }
@@ -366,7 +371,22 @@ pub async fn inspect(crate::server::ProjectState(app): crate::server::ProjectSta
         }
         Ok(list)
     };
-    match services(){Ok(services)=>Json(json!({"api":API,"selected":selected,"services":services,"releases":[release("0.12.0").unwrap(),release("0.12.1").unwrap()],"instructions":definitions(),"limits":"Linux namespaces; 128 explicit UTF-8 source files, 64 KiB each and 4 MiB total. Optional scoped-read fallback is admitted. Retained bindings require explicit release after settlement."})).into_response(),Err(e)=>problem(StatusCode::CONFLICT,"cbm_inspection",e)}
+    let limits = match crate::platform::catalog_key() {
+        "linux-x64" => "Linux namespaces; 128 explicit UTF-8 source files, 64 KiB each and 4 MiB total. Optional scoped-read fallback is admitted. Retained bindings require explicit release after settlement.",
+        _ => "Managed CBM containment is unavailable on darwin-arm64.",
+    };
+    match services().and_then(|services| managed_releases().map(|releases| (services, releases))) {
+        Ok((services, releases)) => Json(json!({
+            "api": API,
+            "selected": selected,
+            "services": services,
+            "releases": releases,
+            "instructions": definitions(),
+            "limits": limits,
+        }))
+        .into_response(),
+        Err(error) => problem(StatusCode::CONFLICT, "cbm_inspection", error),
+    }
 }
 pub async fn plan(
     crate::server::ProjectState(app): crate::server::ProjectState<App>,
@@ -456,7 +476,7 @@ pub async fn plan(
         }
         let root = app.artifact_root()?;
         let a = Artifacts::open(&root)?;
-        let store_path = std::fs::canonicalize(a.root.path())
+        let store_path = std::fs::canonicalize(a.root.path()?)
             .map_err(|_| "Cannot resolve owned store")?
             .to_string_lossy()
             .into_owned();
@@ -500,12 +520,9 @@ pub async fn plan(
     })
     .await
     .unwrap_or_else(|_| Err("Code scan was interrupted. Try again.".into()));
-    match result {
-        Ok(p) => Json(
-            json!({"plan":p,"releases":[release("0.12.0").unwrap(),release("0.12.1").unwrap()]}),
-        )
-        .into_response(),
-        Err(e) => problem(StatusCode::CONFLICT, "cbm_plan", e),
+    match result.and_then(|plan| managed_releases().map(|releases| (plan, releases))) {
+        Ok((plan, releases)) => Json(json!({"plan":plan,"releases":releases})).into_response(),
+        Err(error) => problem(StatusCode::CONFLICT, "cbm_plan", error),
     }
 }
 fn capture_plan_snapshot(
@@ -992,8 +1009,7 @@ async fn perform_with(
     }
     match p.request.action.as_str() {
         "prepare" | "prepare_project" => {
-            for version in ["0.12.0", "0.12.1"] {
-                let r = release(version)?;
+            for r in managed_releases()? {
                 authority.check()?;
                 let a = Artifacts::open(std::path::Path::new(&p.store))?;
                 if a.verify(&r).is_err() {
@@ -1171,12 +1187,18 @@ async fn start(root: &str, id: &str, authority: &Authority) -> Result<(), String
             return Ok(());
         }
     }
+    #[cfg(target_os = "macos")]
+    crate::platform::sandbox::available().map_err(|error| error.to_string())?;
+    #[cfg(target_os = "linux")]
+    let unavailable = "Linux managed namespace unavailable; inspect kernel/user/mount/PID/network/IPC namespace prerequisites. Ordinary scoped reads remain available.";
+    #[cfg(target_os = "macos")]
+    let unavailable = "Managed CBM supervisor could not start with Seatbelt. Ordinary scoped reads remain available.";
     let root = root.to_string();
     let id = id.to_string();
     let path = s.path.clone();
     let authority = authority.clone();
     tokio::task::spawn_blocking(move||{authority.check()?;let mut child=std::process::Command::new(std::env::current_exe().map_err(|_|"Cannot locate packaged supervisor")?).args(["cbm-supervisor","--store",&root,"--service",&id]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().map_err(|_|"Cannot launch managed Rust supervisor")?;let end=Instant::now()+Duration::from_secs(60);loop{if crate::cbm_runtime::control(&path,&json!({"action":"status"})).is_ok(){std::thread::spawn(move||{let _=child.wait();});return Ok(())}
-if child.try_wait().map_err(|_|"Supervisor status unavailable")?.is_some(){return Err("Linux managed namespace unavailable; inspect kernel/user/mount/PID/network/IPC namespace prerequisites. Ordinary scoped reads remain available.".into())}
+if child.try_wait().map_err(|_|"Supervisor status unavailable")?.is_some(){return Err(unavailable.into())}
 if Instant::now()>end{return Err("Supervisor startup deadline; ownership uncertain, preserve state".into())}std::thread::sleep(Duration::from_millis(20));}}).await.map_err(|_|"Supervisor launch worker failed")?
 }
 
@@ -2529,7 +2551,7 @@ mod tests {
         let service = Service::create(artifacts.path(), &snapshot, "0.12.0").unwrap();
         service.mark_ready().unwrap();
         let listener =
-            std::os::unix::net::UnixListener::bind(service.directory.path().join("control.sock"))
+            std::os::unix::net::UnixListener::bind(service.directory.path().unwrap().join("control.sock"))
                 .unwrap();
         let effect = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
@@ -2594,23 +2616,15 @@ mod tests {
     }
     // Fake only the already-prepared supervisor identity/lock. The shared journal,
     // host admission transaction, persistence fault and reviewed reconciliation are real.
-    #[tokio::test]
+    #[cfg(target_os = "linux")]
+#[tokio::test]
     async fn failed_two_store_admission_retains_reservation_until_reviewed_reconciliation() {
         let (project, artifacts, app) = fixture();
         let snapshot = Snapshot::capture(project.path(), &["handler.rs".into()]).unwrap();
         let service = Service::create(artifacts.path(), &snapshot, "0.12.0").unwrap();
         let _singleton = service.directory.lock("supervisor.lock").unwrap();
         let mut r = service.record().unwrap();
-        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
-        let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
-        let start = stat
-            .rsplit_once(')')
-            .unwrap()
-            .1
-            .split_whitespace()
-            .nth(19)
-            .unwrap();
-        r.supervisor = Some(format!("{}:{}:{}", boot.trim(), std::process::id(), start));
+        r.supervisor = Some(crate::cbm_service::SupervisorIdentity::current().unwrap());
         service.save(&r).unwrap();
         service.mark_ready().unwrap();
         let binding = GraphBinding {

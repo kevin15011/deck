@@ -128,7 +128,7 @@ fn scoped_target(
             return Err("Directory is not a source snapshot".into());
         }
         let mut names = Vec::new();
-        for item in std::fs::read_dir(format!("/proc/self/fd/{}", file.as_raw_fd()))
+        for item in crate::platform::fs::read_dir_fd(&file)
             .map_err(|_| "Cannot list directory")?
             .take(201)
         {
@@ -560,7 +560,12 @@ impl Runner {
             return Err("Invalid native executable".into());
         }
         let bytes = std::fs::read(&binary).map_err(|_| "Cannot inspect OpenCode executable")?;
-        if digest(&bytes) != "541bb0aa88d0b317967efbc947aa54506606c257d3b6ed1dee644756879fb4be" {
+        #[cfg(target_os = "linux")]
+        let expected = "541bb0aa88d0b317967efbc947aa54506606c257d3b6ed1dee644756879fb4be";
+        #[cfg(target_os = "macos")]
+        // Executable from the immutable upstream 1.19.1 darwin-arm64 archive.
+        let expected = "d4419d0e4ff251cdf50e99aa180c6fbe273ab647080296cf858dc3a339aab560";
+        if digest(&bytes) != expected {
             return Err("OpenCode executable is not the qualified 1.19.1 artifact; team unavailable until requalified".into());
         }
         if Path::new("/etc/opencode").exists() {
@@ -611,12 +616,13 @@ impl Runner {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .map_err(|_| "Cannot bind scoped read endpoint")?;
-        let endpoint = format!(
-            "http://{}/mcp",
-            listener
-                .local_addr()
-                .map_err(|_| "Cannot inspect read endpoint")?
-        );
+        let address = listener.local_addr().map_err(|_| "Cannot inspect read endpoint")?;
+        let endpoint = format!("http://{address}/mcp");
+        let native_log = data.join("opencode/log");
+        #[cfg(target_os = "macos")]
+        let mut cmd = guarded_macos_command(&binary, &owned, &data, &native_log, address.port())?;
+        #[cfg(target_os = "linux")]
+        let mut cmd = Command::new(&binary);
         let router = Router::new()
             .route("/mcp", post(mcp))
             .layer(axum::extract::DefaultBodyLimit::max(16384))
@@ -625,7 +631,6 @@ impl Runner {
             let _ = axum::serve(listener, router).await;
         });
         let config = json!({"plugin":[],"mcp":{"deck_project":{"type":"remote","url":endpoint,"headers":{"Authorization":format!("Bearer {}",scope.token)}}},"permission":{"*":"deny","deck_project_*":"allow"},"agent":{"investigator":{"mode":"primary","steps":12,"prompt":INVESTIGATOR,"permission":{"*":"deny","deck_project_*":"allow"}}}});
-        let mut cmd = Command::new(&binary);
         cmd.args([
             "serve",
             "--pure",
@@ -670,22 +675,25 @@ impl Runner {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        let native_log = data.join("opencode/log");
         // Allocate path strings before fork. The pre-exec hook uses syscalls only.
+        #[cfg(target_os = "linux")]
         let guard_paths = [
             std::ffi::CString::new(owned.as_os_str().as_encoded_bytes())
                 .map_err(|_| "Invalid owned guard path")?,
             std::ffi::CString::new(native_log.as_os_str().as_encoded_bytes())
                 .map_err(|_| "Invalid native log path")?,
         ];
+        if crate::platform::child::own(cmd.as_std_mut(), libc::SIGKILL).is_err() {
+            handle.abort();
+            return Err("Cannot establish guarded OpenCode ownership".into());
+        }
+        #[cfg(target_os = "linux")]
         unsafe {
             cmd.pre_exec(move || {
-                libc::setpgid(0, 0);
-                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
                 restrict_writes(&guard_paths)
             });
         }
-        let mut child = match cmd.spawn() {
+        let mut child = match crate::platform::child::spawn_async(&mut cmd) {
             Ok(c) => c,
             Err(_) => {
                 handle.abort();
@@ -709,11 +717,11 @@ impl Runner {
             Err(e) => {
                 handle.abort();
                 if let Some(pid) = child.id() {
-                    unsafe {
-                        libc::kill(-(pid as i32), libc::SIGKILL);
+                    unsafe { libc::kill(-(pid as i32), libc::SIGKILL); }
+                    if child.wait().await.is_ok() {
+                        let _ = crate::native::reap_group(pid).await;
                     }
                 }
-                let _ = child.wait().await;
                 return Err(e);
             }
         };
@@ -1347,15 +1355,59 @@ fn finish_run(
     }
 }
 
+#[cfg(target_os = "linux")]
 #[repr(C)]
 struct Rules {
     handled: u64,
 }
+#[cfg(target_os = "linux")]
 #[repr(C)]
 struct Beneath {
     allowed: u64,
     parent: i32,
 }
+#[cfg(target_os = "macos")]
+fn guarded_macos_command(
+    binary: &Path,
+    owned: &Path,
+    data: &Path,
+    native_log: &Path,
+    mcp_port: u16,
+) -> Result<Command, String> {
+    use crate::platform::sandbox::{self, seatbelt::Profile};
+    let mut profile = Profile::new();
+    let build = (|| -> std::io::Result<()> {
+        profile.system_runtime()?;
+        profile.runtime_info();
+        profile.execute(binary)?;
+        let owned = owned.canonicalize()?;
+        profile.read_tree(&owned)?;
+        profile.write_tree(&owned)?;
+        // The native CLI reads its existing authentication and writes only its log.
+        let native_root = data.join("opencode").canonicalize()?;
+        let auth = native_root.join("auth.json");
+        let log = native_root.join("log");
+        if auth.canonicalize()? != auth || !auth.is_file()
+            || native_log.canonicalize()? != log || !log.is_dir()
+        {
+            return Err(std::io::Error::other("Invalid OpenCode authentication or log path"));
+        }
+        profile.read_file(&auth)?;
+        profile.read_tree(&log)?;
+        profile.write_tree(&log)?;
+        profile.read_file(Path::new("/dev/urandom"))?;
+        profile.loopback_connect(mcp_port);
+        profile.loopback_listen();
+        profile.provider_egress()?;
+        Ok(())
+    })();
+    build.map_err(|error| format!("Cannot prepare OpenCode Seatbelt profile: {error}"))?;
+    sandbox::command(&profile, binary)
+        .map(Command::from)
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn restrict_writes(paths: &[std::ffi::CString]) -> std::io::Result<()> {
     // ABI3 write boundary; provider HTTP remains native. No write access to project,
     // personal database/config or credentials. Native logging is an explicit exception.

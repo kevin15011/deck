@@ -1,14 +1,12 @@
 //! Descriptor-relative access for the confirmed migration inventory.
+use crate::platform::fs::{self as platform, EntryMetadata, name};
 use serde::{Deserialize, Serialize};
 use std::{
-    ffi::{CString, OsStr},
+    ffi::OsStr,
     fs::{File, Metadata},
     io,
-    os::{
-        fd::{AsRawFd, FromRawFd},
-        unix::{ffi::OsStrExt, fs::MetadataExt},
-    },
-    path::{Component, Path, PathBuf},
+    os::fd::AsRawFd,
+    path::{Component, Path},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,16 +23,19 @@ pub(crate) struct Stamp {
 }
 impl Stamp {
     pub fn of(meta: &Metadata) -> Self {
+        Self::of_entry(&EntryMetadata::from(meta))
+    }
+    pub fn of_entry(meta: &EntryMetadata) -> Self {
         Self {
-            dev: meta.dev(),
-            ino: meta.ino(),
-            mode: meta.mode(),
-            uid: meta.uid(),
-            len: meta.len(),
-            modified: (meta.mtime(), meta.mtime_nsec()),
-            changed: (meta.ctime(), meta.ctime_nsec()),
-            links: meta.nlink(),
-            bytes: meta.blocks().saturating_mul(512),
+            dev: meta.dev,
+            ino: meta.ino,
+            mode: meta.mode,
+            uid: meta.uid,
+            len: meta.len,
+            modified: meta.modified,
+            changed: meta.changed,
+            links: meta.links,
+            bytes: meta.blocks.saturating_mul(512),
         }
     }
     pub fn identity(&self) -> (u64, u64) {
@@ -51,54 +52,26 @@ impl Stamp {
     }
 }
 
-pub(crate) fn fd_path(fd: &File) -> PathBuf {
-    PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+pub(crate) use platform::current_path as fd_path;
+pub(crate) use platform::open_beneath as open;
+
+pub(crate) fn probe(path: &Path) -> io::Result<EntryMetadata> {
+    let parent = directory(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+    let entry = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    platform::probe_entry(&parent, entry, true)
 }
 
-fn name(value: &OsStr) -> io::Result<CString> {
-    if !matches!(
-        Path::new(value).components().collect::<Vec<_>>().as_slice(),
-        [Component::Normal(_)]
-    ) || value.as_bytes().contains(&b'/')
-    {
-        return Err(io::Error::from(io::ErrorKind::InvalidInput));
-    }
-    CString::new(value.as_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
-}
-
-pub(crate) fn open(dir: &File, entry: &OsStr, flags: i32, same_mount: bool) -> io::Result<File> {
-    let entry = name(entry)?;
-    let flags = flags | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    let flags = if flags & libc::O_PATH == 0 {
-        flags | libc::O_NONBLOCK
-    } else {
-        flags
-    };
-    let fd = if same_mount {
-        // RESOLVE_NO_XDEV also rejects bind mounts on the same device.
-        let how = [flags as u64, 0, 0x01_u64];
-        unsafe {
-            libc::syscall(
-                libc::SYS_openat2,
-                dir.as_raw_fd(),
-                entry.as_ptr(),
-                how.as_ptr(),
-                size_of_val(&how),
-            ) as i32
-        }
-    } else {
-        unsafe { libc::openat(dir.as_raw_fd(), entry.as_ptr(), flags) }
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(unsafe { File::from_raw_fd(fd) })
+pub(crate) fn probe_walk(path: &Path) -> io::Result<(EntryMetadata, Option<File>)> {
+    let parent = directory(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+    let entry = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    platform::probe_walk(&parent, entry, true)
 }
 
 pub(crate) fn directory(path: &Path) -> io::Result<File> {
     if !path.is_absolute() {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
     }
+    let path = platform::resolve_system_prefix(path);
     let mut dir = File::open("/")?;
     for part in path.components().skip(1) {
         let Component::Normal(entry) = part else {

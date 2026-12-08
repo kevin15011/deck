@@ -18,8 +18,7 @@ use std::{
     fs::{self, File},
     io::ErrorKind,
     net::IpAddr,
-    os::fd::AsRawFd,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, Mutex},
 };
 use tokio::sync::watch;
@@ -225,7 +224,7 @@ fn valid_node(node: &str) -> bool {
 }
 
 fn read_or_default<T: DeserializeOwned + Default>(dir: &File, name: &str) -> Result<T> {
-    let path = PathBuf::from(format!("/proc/self/fd/{}/{name}", dir.as_raw_fd()));
+    let path = crate::platform::fs::child_path(dir, name).map_err(|_| STORE)?;
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(T::default()),
         Err(_) => Err(STORE),

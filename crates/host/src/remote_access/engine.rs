@@ -3,8 +3,8 @@ use super::{
     Desired, Mode, Observation, RemoteAccess, TransportStatus, VerifiedProxy, direct_local,
     remote_port,
     system::{
-        Client, ClientOs, Fault, LeaseState, NodeStatus, Outcome, OwnedServeLease,
-        PlatformAndClients, ProbeResult, RemoteSystem, ServeConfig, System,
+        Client, ClientOs, Fault, LeaseState, MACOS_APP_CLI, NodeStatus, Outcome, OwnedServeLease,
+        PlatformAndClients, ProbeResult, RemoteSystem, ServeConfig, ServiceManager, System,
         WINDOWS_FOREGROUND_STARTUP,
     },
     valid_node, validate_proxy,
@@ -13,7 +13,7 @@ use axum::http::{HeaderMap, Method};
 use serde_json::Value;
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -186,14 +186,35 @@ fn supported(raw: &str) -> bool {
     })
 }
 
-fn fault(fault: Fault, os: ClientOs, systemd: bool) -> Report {
+const MACOS_DOWNLOAD: &str = "https://tailscale.com/download/mac";
+
+fn fault(
+    fault: Fault,
+    os: ClientOs,
+    service_manager: ServiceManager,
+    path: Option<&Path>,
+) -> Report {
     let cli = os.cli();
     match fault {
         Fault::Daemon => {
             match os {
                 ClientOs::Windows => Report::issue("daemonUnavailable", "daemonUnavailable", "Start the Tailscale service in elevated PowerShell.")
                     .command(os, "Start-Service Tailscale"),
-                _ if systemd => Report::issue("daemonUnavailable", "daemonUnavailable", "Start the Tailscale service.")
+                ClientOs::Macos => {
+                    let report = Report::issue("daemonUnavailable", "daemonUnavailable", "Start Tailscale on macOS.")
+                        .shell(os)
+                        .action(MACOS_DOWNLOAD);
+                    let canonical = path.and_then(|path| path.canonicalize().ok());
+                    let paths = [path, canonical.as_deref()];
+                    if paths.iter().flatten().any(|path| *path == Path::new(MACOS_APP_CLI)) {
+                        report.command(os, "open -a Tailscale")
+                    } else if paths.iter().flatten().any(|path| path.starts_with("/opt/homebrew") || path.starts_with("/usr/local")) {
+                        report.command(os, "sudo brew services start tailscale")
+                    } else {
+                        report
+                    }
+                }
+                _ if service_manager == ServiceManager::Systemd => Report::issue("daemonUnavailable", "daemonUnavailable", "Start the Tailscale service.")
                     .command(os, "sudo systemctl enable --now tailscaled"),
                 _ => Report::issue("daemonUnavailable", "daemonUnavailable", "Start tailscaled using your distribution's service instructions.").shell(os),
             }
@@ -218,7 +239,7 @@ fn evaluate_node(
     client: Client,
     node: NodeStatus,
     port: u16,
-    systemd: bool,
+    service_manager: ServiceManager,
 ) -> Result<Candidate, Report> {
     let os = client.os;
     let cli = os.cli();
@@ -271,10 +292,10 @@ fn evaluate_node(
             )
             .action("https://login.tailscale.com/admin/machines"));
         }
-        _ => return Err(fault(Fault::Unsupported, os, systemd)),
+        _ => return Err(fault(Fault::Unsupported, os, service_manager, None)),
     }
     let Some(own) = node.own_node.filter(|own| valid_node(&own.id)) else {
-        return Err(fault(Fault::Unsupported, os, systemd));
+        return Err(fault(Fault::Unsupported, os, service_manager, None));
     };
     let Some(dns) = dns_name(&own.dns_name).filter(|dns| {
         node.current_tailnet.as_ref().is_some_and(|tailnet| {
@@ -305,7 +326,7 @@ fn evaluate_node(
         .action(DNS_SETTINGS));
     }
     if !supported(&node.version) {
-        return Err(fault(Fault::Unsupported, os, systemd));
+        return Err(fault(Fault::Unsupported, os, service_manager, None));
     }
     Ok(Candidate {
         client,
@@ -412,21 +433,28 @@ async fn select_client(
         windows.or(local)
     };
     if platform.windows_uninspectable {
-        return Err(fault(Fault::Interop, ClientOs::Windows, platform.systemd));
+        return Err(fault(
+            Fault::Interop,
+            ClientOs::Windows,
+            platform.service_manager,
+            None,
+        ));
     }
     if platform.local_uninspectable {
-        return Err(fault(Fault::Unknown, ClientOs::Wsl, platform.systemd));
+        return Err(fault(
+            Fault::Unknown,
+            ClientOs::Wsl,
+            platform.service_manager,
+            None,
+        ));
     }
     let Some((client, node)) = selected else {
-        let os = if platform.wsl {
-            ClientOs::Windows
+        let (os, url) = if platform.wsl {
+            (ClientOs::Windows, "https://tailscale.com/download/windows")
+        } else if platform.service_manager == ServiceManager::Launchd {
+            (ClientOs::Macos, MACOS_DOWNLOAD)
         } else {
-            ClientOs::Linux
-        };
-        let url = if platform.wsl {
-            "https://tailscale.com/download/windows"
-        } else {
-            "https://tailscale.com/download/linux"
+            (ClientOs::Linux, "https://tailscale.com/download/linux")
         };
         return Err(Report::issue(
             "missing",
@@ -436,7 +464,8 @@ async fn select_client(
         .shell(os)
         .action(url));
     };
-    let node = node.map_err(|err| fault(err, client.os, platform.systemd))?;
+    let node =
+        node.map_err(|err| fault(err, client.os, platform.service_manager, Some(&client.path)))?;
     Ok((client, node))
 }
 
@@ -675,7 +704,7 @@ struct ObservedRoute {
     candidate: Candidate,
     config: ServeConfig,
     public_port: u16,
-    systemd: bool,
+    service_manager: ServiceManager,
 }
 
 enum RouteDiscoveryError {
@@ -697,7 +726,7 @@ impl ObservedRoute {
             .public_port
             .or_else(|| desired.origin.as_deref().and_then(remote_port))
             .unwrap_or(443);
-        let candidate = match evaluate_node(client, node, public_port, platform.systemd) {
+        let candidate = match evaluate_node(client, node, public_port, platform.service_manager) {
             Ok(candidate) => candidate,
             Err(report) => return Err(RouteDiscoveryError::Observation(report)),
         };
@@ -707,14 +736,16 @@ impl ObservedRoute {
                 return Err(RouteDiscoveryError::Version(fault(
                     Fault::Unsupported,
                     candidate.client.os,
-                    platform.systemd,
+                    platform.service_manager,
+                    Some(&candidate.client.path),
                 )));
             }
             Err(err) => {
                 return Err(RouteDiscoveryError::Version(fault(
                     err,
                     candidate.client.os,
-                    platform.systemd,
+                    platform.service_manager,
+                    Some(&candidate.client.path),
                 )));
             }
         }
@@ -724,7 +755,8 @@ impl ObservedRoute {
                 return Err(RouteDiscoveryError::Observation(fault(
                     err,
                     candidate.client.os,
-                    platform.systemd,
+                    platform.service_manager,
+                    Some(&candidate.client.path),
                 )));
             }
         };
@@ -732,7 +764,7 @@ impl ObservedRoute {
             candidate,
             config,
             public_port,
-            systemd: platform.systemd,
+            service_manager: platform.service_manager,
         })
     }
 
@@ -747,13 +779,20 @@ impl ObservedRoute {
         let candidate = &self.candidate;
         let final_node = match system.status(&candidate.client).await {
             Ok(node) => node,
-            Err(err) => return fault(err, candidate.client.os, self.systemd),
+            Err(err) => {
+                return fault(
+                    err,
+                    candidate.client.os,
+                    self.service_manager,
+                    Some(&candidate.client.path),
+                );
+            }
         };
         match evaluate_node(
             candidate.client.clone(),
             final_node,
             self.public_port,
-            self.systemd,
+            self.service_manager,
         ) {
             Ok(observed) if observed == *candidate => {}
             Ok(_) => {
@@ -769,7 +808,14 @@ impl ObservedRoute {
         // Verify the route remains the one just probed, even in manual mode.
         let final_config = match system.serve_status(&candidate.client).await {
             Ok(config) => config,
-            Err(err) => return fault(err, candidate.client.os, self.systemd),
+            Err(err) => {
+                return fault(
+                    err,
+                    candidate.client.os,
+                    self.service_manager,
+                    Some(&candidate.client.path),
+                );
+            }
         };
         if final_config.mapping(candidate, target) != Mapping::Exact(owner)
             || owned.is_some_and(|owned| owned.lease.state() != LeaseState::Running)
@@ -1558,7 +1604,13 @@ fn mutation_fault(err: Fault, candidate: &Candidate, port: u16) -> Report {
         report.info.manual_command = Some(candidate.command(port));
         report
     } else {
-        fault(err, candidate.client.os, false).candidate(candidate)
+        fault(
+            err,
+            candidate.client.os,
+            ServiceManager::Unknown,
+            Some(&candidate.client.path),
+        )
+        .candidate(candidate)
     }
 }
 
@@ -1625,6 +1677,53 @@ mod tests {
     const HOST: &str = "127.0.0.1:3333";
     const ORIGIN: &str = "https://box.tailnet.ts.net";
     const TARGET: &str = "http://127.0.0.1:3333";
+
+    #[test]
+    fn macos_daemon_guidance_matches_the_tailscale_installation() {
+        for (path, command) in [
+            (MACOS_APP_CLI, "open -a Tailscale"),
+            (
+                "/opt/homebrew/bin/tailscale",
+                "sudo brew services start tailscale",
+            ),
+            (
+                "/usr/local/bin/tailscale",
+                "sudo brew services start tailscale",
+            ),
+        ] {
+            let report = fault(
+                Fault::Daemon,
+                ClientOs::Macos,
+                ServiceManager::Launchd,
+                Some(Path::new(path)),
+            );
+            assert_eq!(report.status.issue.as_deref(), Some("daemonUnavailable"));
+            assert_eq!(report.info.shell, Some("macOS"));
+            assert_eq!(report.info.command.as_deref(), Some(command));
+            assert_eq!(
+                report.info.action_url.as_deref(),
+                Some("https://tailscale.com/download/mac")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_macos_client_points_to_the_mac_download() {
+        let system = Fake::with(Model::default());
+        let platform = PlatformAndClients {
+            service_manager: ServiceManager::Launchd,
+            ..PlatformAndClients::default()
+        };
+        let Err(report) = select_client(system.as_ref(), &platform).await else {
+            panic!("missing client must return installation guidance");
+        };
+        assert_eq!(report.status.issue.as_deref(), Some("missing"));
+        assert_eq!(report.info.shell, Some("macOS"));
+        assert_eq!(
+            report.info.action_url.as_deref(),
+            Some("https://tailscale.com/download/mac")
+        );
+    }
 
     fn node(state: &str) -> Value {
         json!({
@@ -1746,7 +1845,7 @@ mod tests {
                 let model = self.model.lock().unwrap();
                 PlatformAndClients {
                     wsl: model.wsl,
-                    systemd: true,
+                    service_manager: ServiceManager::Systemd,
                     windows_uninspectable: model.interop,
                     local_uninspectable: false,
                     windows: model.windows.as_ref().map(|_| client(ClientOs::Windows)),

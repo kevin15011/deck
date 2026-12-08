@@ -11,10 +11,7 @@ use serde_json::{Value, json};
 use std::{
     fs::File,
     io::{Read, Write},
-    os::{
-        fd::AsRawFd,
-        unix::fs::{MetadataExt, PermissionsExt},
-    },
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path as FsPath, PathBuf},
     sync::{Arc, Mutex, atomic::Ordering},
     time::{Duration, Instant},
@@ -82,29 +79,16 @@ fn repeated_transcript(text: &str) -> bool {
 /// whisper.cpp scales with physical cores; SMT siblings add little and can slow it.
 fn dictation_threads() -> usize {
     let logical = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-    std::fs::read_to_string("/proc/cpuinfo")
-        .ok()
-        .and_then(|info| physical_cores(&info))
-        .map(|cores| cores.clamp(1, 8))
+    threads_for(crate::platform::process::physical_cores(), logical)
+}
+
+fn threads_for(physical: Option<usize>, logical: usize) -> usize {
+    physical.map(|cores| cores.clamp(1, 8))
         .unwrap_or_else(|| logical.saturating_sub(1).clamp(1, 8))
 }
 
-/// Distinct (physical id, core id) pairs; None when the kernel omits topology.
-fn physical_cores(cpuinfo: &str) -> Option<usize> {
-    let mut cores = std::collections::HashSet::new();
-    for block in cpuinfo.split("\n\n") {
-        let field = |name: &str| {
-            block.lines().find_map(|line| {
-                let (key, value) = line.split_once(':')?;
-                (key.trim() == name).then(|| value.trim().to_owned())
-            })
-        };
-        if let Some(core) = field("core id") {
-            cores.insert((field("physical id").unwrap_or_default(), core));
-        }
-    }
-    (!cores.is_empty()).then_some(cores.len())
-}
+#[cfg(all(test, target_os = "linux"))]
+use crate::platform::process::parse_physical_cores as physical_cores;
 fn settings_value(value: &Value) -> Result<(bool, &str)> {
     let language = value["language"].as_str()
         .filter(|lang| matches!(*lang,"es"|"en"|"auto"))
@@ -164,10 +148,10 @@ fn import_with_catalog(source: &FsPath, destination: &FsPath, artifact: Artifact
     if source_has_model {
         let mut source=input::source_file(&directory,&FsPath::new("models").join(MODEL)).map_err(|_|"dictation-model-invalid")?;
         if !service.model_present() {
-            let mut temporary=tempfile::NamedTempFile::new_in(service.models.path()).map_err(|_|"dictation-disk-full")?;
+            let mut temporary=tempfile::NamedTempFile::new_in(service.models.path().map_err(|_| "dictation-unsafe-path")?).map_err(|_|"dictation-disk-full")?;
             copy_model(&mut source,temporary.as_file_mut(),&service.artifact)?;
             temporary.as_file().sync_all().map_err(|_|"dictation-disk-full")?;
-            temporary.persist_noclobber(service.models.path().join(MODEL)).map_err(|_|"dictation-model-invalid")?;
+            temporary.persist_noclobber(service.models.path().map_err(|_| "dictation-unsafe-path")?.join(MODEL)).map_err(|_|"dictation-model-invalid")?;
             service.models.0.sync_all().map_err(|_|"dictation-disk-full")?;
         } else {
             copy_model(&mut source,std::io::sink(),&service.artifact)?;
@@ -305,16 +289,19 @@ struct Lease {
 // Both names were used by Deck 2. Promote an owned compatibility file only
 // when there is no canonical file. The operation lock serializes this with writers.
 fn promote_compatible(dir: &Directory, legacy: &str, canonical: &str) -> Result<()> {
-    if !matches!(dir.path().join(canonical).symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound) {
+    let root = dir.path().map_err(|_| "dictation-unsafe-path")?;
+    let canonical = root.join(canonical);
+    let legacy_path = root.join(legacy);
+    if !matches!(canonical.symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound) {
         return Ok(());
     }
-    match dir.path().join(legacy).symlink_metadata() {
+    match legacy_path.symlink_metadata() {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(_) => return Err("dictation-unsafe-path"),
         Ok(_) => {}
     }
     dir.file(legacy, false).map_err(|_| "dictation-unsafe-path")?;
-    std::fs::rename(dir.path().join(legacy), dir.path().join(canonical))
+    std::fs::rename(legacy_path, canonical)
         .and_then(|_| dir.0.sync_all())
         .map_err(|_| "dictation-unsafe-path")
 }
@@ -363,7 +350,7 @@ impl Service {
         promote_compatible(&service.models, "compatible-model.bin", MODEL)?;
         service.read_settings()?;
         for dir in [&service.models, &service.tmp] {
-            for entry in std::fs::read_dir(dir.path()).map_err(|_| "dictation-unsafe-path")? {
+            for entry in std::fs::read_dir(dir.path().map_err(|_| "dictation-unsafe-path")?).map_err(|_| "dictation-unsafe-path")? {
                 let e = entry.map_err(|_| "dictation-unsafe-path")?;
                 let name = e.file_name();
                 let n = name.to_string_lossy();
@@ -398,7 +385,7 @@ impl Service {
     }
     fn read_settings(&self) -> Result<()> {
         let name = "settings.json";
-        match self.root.path().join(name).symlink_metadata() {
+        match self.root.path().map_err(|_| "dictation-unsafe-path")?.join(name).symlink_metadata() {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(_) => return Err("dictation-settings-invalid"),
             Ok(_) => {}
@@ -428,15 +415,13 @@ impl Service {
             serde_json::to_vec(&json!({"selected":selected.then_some(ID),"language":language}))
                 .unwrap();
         let n = format!(".settings-{}", uuid::Uuid::new_v4());
+        let root = self.root.path().map_err(|_| "dictation-unsafe-path")?;
         self.root
             .write(&n, &bytes)
             .map_err(|_| "dictation-disk-full")?;
-        let result = std::fs::rename(
-            self.root.path().join(&n),
-            self.root.path().join("settings.json"),
-        )
-        .map_err(|_| "dictation-settings-invalid");
-        let _ = std::fs::remove_file(self.root.path().join(n));
+        let result = std::fs::rename(root.join(&n), root.join("settings.json"))
+            .map_err(|_| "dictation-settings-invalid");
+        let _ = std::fs::remove_file(root.join(n));
         result?;
         self.root
             .0
@@ -447,7 +432,7 @@ impl Service {
         self.models.file(MODEL, false).map_err(|_| "dictation-model-not-installed")
     }
     fn model_present(&self) -> bool {
-        self.models.path().join(MODEL).symlink_metadata().is_ok()
+        self.models.path().is_ok_and(|path| path.join(MODEL).symlink_metadata().is_ok())
     }
     async fn verify(&self) -> Result<File> {
         *self.verified_model.lock().unwrap() = None;
@@ -587,7 +572,7 @@ impl Service {
         crate::web_identity::admit()?;
         let temp = tempfile::Builder::new()
             .prefix("clip-")
-            .tempdir_in(self.tmp.path())
+            .tempdir_in(self.tmp.path().map_err(|_| "dictation-unsafe-path")?)
             .map_err(|_| "dictation-disk-full")?;
         let result = async {
             std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700))
@@ -602,8 +587,8 @@ impl Service {
             dir.write("audio.wav", &b)
                 .map_err(|_| "dictation-disk-full")?;
             // Descriptor paths keep model/audio identity pinned even if pathnames change.
-            let base = format!("/proc/{}/fd/{}", std::process::id(), dir.0.as_raw_fd());
-            let model_path = format!("/proc/{}/fd/{}", std::process::id(), model.as_raw_fd());
+            let base = crate::platform::fs::external_path(&dir.0).map_err(|_| "dictation-unsafe-path")?;
+            let model_path = crate::platform::fs::external_path(&model).map_err(|_| "dictation-unsafe-path")?;
             let threads = dictation_threads().to_string();
             let initial_context = audio_context(audio_ms);
             let mut context = initial_context;
@@ -647,7 +632,7 @@ impl Service {
                 }
                 runtime::run(
                     app,
-                    &engine.command_path(),
+                    &engine.command_path()?,
                     &args,
                     cancel,
                     Duration::from_millis((audio_ms * 6).clamp(
@@ -656,7 +641,7 @@ impl Service {
                     )),
                     OUTPUT_LIMIT as usize,
                     false,
-                    Some(dir.path().join(&output_file)),
+                    Some(dir.path().map_err(|_| "dictation-unsafe-path")?.join(&output_file)),
                 )
                 .await?;
                 admitted(app)?;
@@ -706,7 +691,7 @@ impl Service {
     async fn acquire(&self, app: &App, cancel: &mut watch::Receiver<bool>) -> Result<()> {
         use sha2::{Digest, Sha256};
         let name = format!(".partial-{}", uuid::Uuid::new_v4());
-        let path = self.models.path().join(&name);
+        let path = self.models.path().map_err(|_| "dictation-unsafe-path")?.join(&name);
         let observed = cancel.clone();
         let effect = async {
             let client = reqwest::Client::builder()
@@ -759,7 +744,7 @@ impl Service {
             if *observed.borrow() {
                 return Err("dictation-cancelled");
             }
-            std::fs::rename(&path, self.models.path().join(MODEL))
+            std::fs::rename(&path, self.models.path().map_err(|_| "dictation-unsafe-path")?.join(MODEL))
                 .map_err(|_| "dictation-download-failed")?;
             self.models
                 .0
@@ -1055,7 +1040,7 @@ pub(crate) async fn delete(State(app): State<App>, Path(id): Path<String>) -> Re
         crate::web_identity::admit()?;
         // Remove the old alias first so a subsequent open cannot restore the model.
         for name in ["compatible-model.bin", MODEL] {
-            match std::fs::remove_file(s.models.path().join(name)) {
+            match std::fs::remove_file(s.models.path().map_err(|_| "dictation-unsafe-path")?.join(name)) {
                 Ok(()) => (),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
                 Err(_) => return Err("dictation-unsafe-path"),

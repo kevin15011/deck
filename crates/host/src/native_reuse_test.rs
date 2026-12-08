@@ -412,7 +412,8 @@ if '--version' in sys.argv:"#)
             .unwrap();
         assert_ne!(receipt.native_pid, Some(retired));
         assert!(
-            !Path::new(&format!("/proc/{retired}")).exists(),
+            crate::platform::process::stat(retired as libc::pid_t)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
             "aborted preparation process still owns native resources"
         );
         let wire = std::fs::read_to_string(dir.join("startup-wire")).unwrap();

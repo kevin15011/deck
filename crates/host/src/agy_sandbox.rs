@@ -1,4 +1,5 @@
 //! Filesystem namespace for delegated Antigravity processes.
+#![cfg(target_os = "linux")]
 use std::{
     ffi::{CStr, CString},
     fs::{self, File, OpenOptions},
@@ -175,7 +176,7 @@ impl Sandbox {
             }
         }
 
-        let state_path = profile.path().canonicalize().map_err(layout_error)?;
+        let state_path = profile.path()?.canonicalize().map_err(layout_error)?;
         if let Some((project, project_identity, readonly)) = project {
             let meta = fs::symlink_metadata(project).map_err(layout_error)?;
             if !meta.is_dir() || (meta.dev(), meta.ino()) != project_identity {

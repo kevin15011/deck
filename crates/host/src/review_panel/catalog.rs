@@ -4,9 +4,8 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{CString, OsStr},
     fs::Metadata,
-    io::{self, Read},
+    io::Read,
     os::{
-        fd::{AsRawFd, FromRawFd},
         unix::ffi::OsStrExt,
     },
 };
@@ -1374,32 +1373,37 @@ pub(super) fn verify_absent(root: &File, path: &[u8]) -> Result<()> {
 
 fn path_metadata(root: &File, path: &[u8]) -> Result<Option<Metadata>> {
     node(root, path)?
-        .map(|file| file.metadata().map_err(|_| UNSUPPORTED))
+        .map(|entry| entry.file.metadata().map_err(|_| UNSUPPORTED))
         .transpose()
 }
 
-fn node(root: &File, path: &[u8]) -> Result<Option<File>> {
+struct PinnedNode {
+    file: File,
+    parent: Option<File>,
+    name: CString,
+}
+
+fn node(root: &File, path: &[u8]) -> Result<Option<PinnedNode>> {
     validate_path(path)?;
     let mut parts = path.split(|byte| *byte == b'/').peekable();
     let mut parent = None;
     while let Some(part) = parts.next() {
         let name = CString::new(part).map_err(|_| UNSUPPORTED)?;
         let dir = parent.as_ref().unwrap_or(root);
-        let flags = libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-        let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
-        if fd < 0 {
-            return match io::Error::last_os_error().raw_os_error() {
-                Some(libc::ENOENT | libc::ENOTDIR) => Ok(None),
-                _ => Err(UNSUPPORTED),
-            };
+        let file = match crate::platform::fs::pin_entry(dir, &name) {
+            Ok(file) => file,
+            Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => return Ok(None),
+            Err(_) => return Err(UNSUPPORTED),
+        };
+        if parts.peek().is_none() {
+            return Ok(Some(PinnedNode { file, parent, name }));
         }
-        let file = unsafe { File::from_raw_fd(fd) };
-        if parts.peek().is_some() && !file.metadata().map_err(|_| UNSUPPORTED)?.is_dir() {
+        if !file.metadata().map_err(|_| UNSUPPORTED)?.is_dir() {
             return Ok(None);
         }
         parent = Some(file);
     }
-    Ok(parent)
+    Ok(None)
 }
 
 fn walk(
@@ -1499,15 +1503,13 @@ impl WorkEntry {
     }
 
     pub(super) fn regular(&self, root: &File, path: &[u8]) -> Result<File> {
-        let pinned = node(root, path)?.ok_or(STALE)?;
+        let pinned = node(root, path)?.ok_or(STALE)?.file;
         let meta = pinned.metadata().map_err(|_| UNSUPPORTED)?;
         if !meta.is_file() || !self.matches(&meta) {
             return Err(STALE);
         }
-        // Reopen the owned O_PATH descriptor. A path swapped to a device
-        // between inspection and reading can never trigger a device open.
-        let file =
-            File::open(format!("/proc/self/fd/{}", pinned.as_raw_fd())).map_err(|_| UNSUPPORTED)?;
+        // Reopening the pinned entry prevents a replacement from changing what is read.
+        let file = crate::platform::fs::read_pinned(&pinned).map_err(|_| UNSUPPORTED)?;
         if !self.matches(&file.metadata().map_err(|_| UNSUPPORTED)?) {
             return Err(STALE);
         }
@@ -1515,23 +1517,12 @@ impl WorkEntry {
     }
 
     pub(super) fn link_target(&self, root: &File, path: &[u8]) -> Result<Vec<u8>> {
-        let file = node(root, path)?.ok_or(STALE)?;
+        let PinnedNode { file, parent, name } = node(root, path)?.ok_or(STALE)?;
         if !self.matches(&file.metadata().map_err(|_| UNSUPPORTED)?) {
             return Err(STALE);
         }
-        let mut bytes = vec![0u8; 4096];
-        let size = unsafe {
-            libc::readlinkat(
-                file.as_raw_fd(),
-                c"".as_ptr(),
-                bytes.as_mut_ptr().cast(),
-                bytes.len(),
-            )
-        };
-        if size < 0 || size as usize == bytes.len() {
-            return Err(UNSUPPORTED);
-        }
-        bytes.truncate(size as usize);
+        let bytes = crate::platform::fs::read_pinned_link(parent.as_ref().unwrap_or(root), &name, &file)
+            .map_err(|_| UNSUPPORTED)?;
         self.check(root, path)?;
         Ok(bytes)
     }
@@ -1540,6 +1531,43 @@ impl WorkEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worktree_reads_regular_and_symlink_entries_and_rejects_replacements() {
+        use std::{io::Read, os::unix::fs::symlink};
+
+        let fixture = tempfile::tempdir().unwrap();
+        let root = File::open(fixture.path()).unwrap();
+        let dir = fixture.path().join("nested");
+        std::fs::create_dir(&dir).unwrap();
+        let regular = dir.join("regular");
+        let link = dir.join("link");
+        std::fs::write(&regular, b"reviewed").unwrap();
+        symlink("missing-target", &link).unwrap();
+
+        assert!(path_metadata(&root, b"nested/missing").unwrap().is_none());
+        assert!(path_metadata(&root, b"nested/link/child").unwrap().is_none());
+        let work_entry = |path: &[u8], kind, mode: &str| WorkEntry {
+            kind,
+            mode: mode.into(),
+            meta: path_metadata(&root, path).unwrap().unwrap(),
+            gitlink: None,
+        };
+        let file_entry = work_entry(b"nested/regular", Kind::File, "100644");
+        let link_entry = work_entry(b"nested/link", Kind::Symlink, "120000");
+        let mut pinned = file_entry.regular(&root, b"nested/regular").unwrap();
+        assert_eq!(link_entry.link_target(&root, b"nested/link").unwrap(), b"missing-target");
+
+        std::fs::write(dir.join("replacement"), b"different").unwrap();
+        std::fs::rename(dir.join("replacement"), &regular).unwrap();
+        symlink("other-target", dir.join("replacement")).unwrap();
+        std::fs::rename(dir.join("replacement"), &link).unwrap();
+        assert!(file_entry.regular(&root, b"nested/regular").is_err());
+        assert!(link_entry.link_target(&root, b"nested/link").is_err());
+        let mut bytes = Vec::new();
+        pinned.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"reviewed");
+    }
 
     #[test]
     fn review_git_records_keep_raw_rename_paths_and_distinguish_display_escapes() {

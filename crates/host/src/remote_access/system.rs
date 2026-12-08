@@ -41,6 +41,7 @@ pub(super) enum Fault {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ClientOs {
     Linux,
+    Macos,
     Wsl,
     Windows,
 }
@@ -49,6 +50,7 @@ impl ClientOs {
     pub fn label(self) -> &'static str {
         match self {
             Self::Linux => "Linux",
+            Self::Macos => "macOS",
             Self::Wsl => "WSL",
             Self::Windows => "Windows",
         }
@@ -57,6 +59,7 @@ impl ClientOs {
     pub fn backend(self) -> &'static str {
         match self {
             Self::Linux => "linux",
+            Self::Macos => "macos",
             Self::Wsl => "wsl",
             Self::Windows => "windows",
         }
@@ -77,10 +80,18 @@ pub(super) struct Client {
     pub path: PathBuf,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum ServiceManager {
+    Systemd,
+    Launchd,
+    #[default]
+    Unknown,
+}
+
 #[derive(Default)]
 pub(super) struct PlatformAndClients {
     pub wsl: bool,
-    pub systemd: bool,
+    pub service_manager: ServiceManager,
     pub windows_uninspectable: bool,
     pub local_uninspectable: bool,
     pub windows: Option<Client>,
@@ -215,11 +226,20 @@ impl System {
 
 fn resolve(name: &str, fallback: &[&str]) -> Option<PathBuf> {
     let paths = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&paths)
+    resolve_in(&paths, name, fallback, |path| path.is_file())
+}
+
+fn resolve_in(
+    paths: &OsStr,
+    name: &str,
+    fallback: &[&str],
+    mut is_file: impl FnMut(&Path) -> bool,
+) -> Option<PathBuf> {
+    std::env::split_paths(paths)
         .filter(|path| path.is_absolute())
         .map(|path| path.join(name))
         .chain(fallback.iter().map(PathBuf::from))
-        .find(|path| path.is_file())
+        .find(|path| is_file(path))
 }
 
 fn windows_tool(name: &str) -> Option<PathBuf> {
@@ -322,6 +342,7 @@ async fn capture(
     }
 }
 
+#[cfg(target_os = "linux")]
 fn windows_text(bytes: &[u8]) -> String {
     if bytes.contains(&0) {
         let chars: Vec<_> = bytes
@@ -334,6 +355,7 @@ fn windows_text(bytes: &[u8]) -> String {
     }
 }
 
+#[cfg(target_os = "linux")]
 async fn windows_tailscale(where_exe: &Path) -> Outcome<Option<PathBuf>> {
     if let Some(path) = resolve(
         "tailscale.exe",
@@ -367,6 +389,37 @@ async fn windows_tailscale(where_exe: &Path) -> Outcome<Option<PathBuf>> {
     Err(Fault::Interop)
 }
 
+pub(super) const MACOS_APP_CLI: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
+
+#[cfg(any(target_os = "macos", test))]
+fn discover_macos(paths: &OsStr, is_file: impl FnMut(&Path) -> bool) -> PlatformAndClients {
+    let local = resolve_in(
+        paths,
+        "tailscale",
+        &[
+            "/opt/homebrew/bin/tailscale",
+            "/usr/local/bin/tailscale",
+            MACOS_APP_CLI,
+        ],
+        is_file,
+    )
+    .map(|path| Client {
+        os: ClientOs::Macos,
+        path,
+    });
+    PlatformAndClients {
+        local,
+        service_manager: ServiceManager::Launchd,
+        ..PlatformAndClients::default()
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn discover() -> PlatformAndClients {
+    discover_macos(&std::env::var_os("PATH").unwrap_or_default(), Path::is_file)
+}
+
+#[cfg(target_os = "linux")]
 async fn discover() -> PlatformAndClients {
     let kernel = ["/proc/version", "/proc/sys/kernel/osrelease"]
         .iter()
@@ -378,7 +431,11 @@ async fn discover() -> PlatformAndClients {
     let hinted = distro.is_some() || std::env::var_os("WSL_INTEROP").is_some();
     let mut platform = PlatformAndClients {
         wsl: hinted || kernel.contains("microsoft"),
-        systemd: Path::new("/run/systemd/system").is_dir(),
+        service_manager: if Path::new("/run/systemd/system").is_dir() {
+            ServiceManager::Systemd
+        } else {
+            ServiceManager::Unknown
+        },
         ..PlatformAndClients::default()
     };
     if platform.wsl
@@ -807,6 +864,32 @@ async fn native_probe(client: &reqwest::Client, url: &str, proof: &str) -> bool 
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn macos_discovery_prefers_path_then_homebrew_then_the_app() {
+        let candidates = [
+            "/custom/bin/tailscale",
+            "/opt/homebrew/bin/tailscale",
+            "/usr/local/bin/tailscale",
+            MACOS_APP_CLI,
+        ];
+        for first in 0..=candidates.len() {
+            let platform = discover_macos(OsStr::new("/custom/bin"), |path| {
+                candidates[first..]
+                    .iter()
+                    .any(|candidate| path == Path::new(candidate))
+            });
+            assert_eq!(platform.service_manager, ServiceManager::Launchd);
+            assert_eq!(
+                platform.local,
+                candidates.get(first).map(|path| Client {
+                    os: ClientOs::Macos,
+                    path: PathBuf::from(path),
+                }),
+            );
+        }
+        assert_eq!(ClientOs::Macos.backend(), "macos");
+    }
 
     #[tokio::test]
     async fn production_supervisor_runs_typed_foreground_command_and_reaps_owned_child() {

@@ -1,0 +1,100 @@
+{
+  "0.12.0": {
+    "url": "https://github.com/DeusData/codebase-memory-mcp/releases/download/v0.12.0/codebase-memory-mcp-darwin-arm64.tar.gz",
+    "verified_at": "2026-12-08T04:35:21.097693+00:00",
+    "archive_size": 49880243,
+    "archive_sha256": "1be41a9dd6902e3633eb0b280189117dc3db3be623bdd3dd4c6ea74372b5a50b",
+    "members": [
+      {
+        "name": "codebase-memory-mcp",
+        "size": 334786384,
+        "type": "file"
+      },
+      {
+        "name": "LICENSE",
+        "size": 1107,
+        "type": "file"
+      },
+      {
+        "name": "install.sh",
+        "size": 13654,
+        "type": "file"
+      },
+      {
+        "name": "THIRD_PARTY_NOTICES.md",
+        "size": 690430,
+        "type": "file"
+      }
+    ],
+    "extracted": [
+      {
+        "member": "codebase-memory-mcp",
+        "file": "executable",
+        "size": 334786384,
+        "sha256": "d26ba94b11b79f727923eaadb811e044a52618ae6d303670df5467f1e6c25015"
+      },
+      {
+        "member": "LICENSE",
+        "file": "notice-1-LICENSE",
+        "size": 1107,
+        "sha256": "1f58f9911dc5e3bcb96de28bb28e7b6bb7eb323952d29569c5d7214a152146bb"
+      },
+      {
+        "member": "THIRD_PARTY_NOTICES.md",
+        "file": "notice-2-THIRD_PARTY_NOTICES.md",
+        "size": 690430,
+        "sha256": "85ba0e25610a3d1a71df75c46425141644b416f290de5c8d985ae5d2d02092e4"
+      }
+    ],
+    "executed": false
+  },
+  "0.12.1": {
+    "url": "https://github.com/DeusData/codebase-memory-mcp/releases/download/v0.12.1/codebase-memory-mcp-darwin-arm64.tar.gz",
+    "verified_at": "2026-12-08T04:35:21.097693+00:00",
+    "archive_size": 49875423,
+    "archive_sha256": "9bfcbe38414b47969a3e1d1c1999f5357409387c86fa3d24221b5458267660d2",
+    "members": [
+      {
+        "name": "codebase-memory-mcp",
+        "size": 334786400,
+        "type": "file"
+      },
+      {
+        "name": "LICENSE",
+        "size": 1107,
+        "type": "file"
+      },
+      {
+        "name": "install.sh",
+        "size": 13654,
+        "type": "file"
+      },
+      {
+        "name": "THIRD_PARTY_NOTICES.md",
+        "size": 690430,
+        "type": "file"
+      }
+    ],
+    "extracted": [
+      {
+        "member": "codebase-memory-mcp",
+        "file": "executable",
+        "size": 334786400,
+        "sha256": "a36cfa1f5d10d8c4762501d63feef082711aae4704b9e8f9066db52779a8601e"
+      },
+      {
+        "member": "LICENSE",
+        "file": "notice-1-LICENSE",
+        "size": 1107,
+        "sha256": "1f58f9911dc5e3bcb96de28bb28e7b6bb7eb323952d29569c5d7214a152146bb"
+      },
+      {
+        "member": "THIRD_PARTY_NOTICES.md",
+        "file": "notice-2-THIRD_PARTY_NOTICES.md",
+        "size": 690430,
+        "sha256": "85ba0e25610a3d1a71df75c46425141644b416f290de5c8d985ae5d2d02092e4"
+      }
+    ],
+    "executed": false
+  }
+}

@@ -23,7 +23,10 @@ pub fn guidance(state: &Path) -> String {
         "Open/reopen: {command}\nManual private link: {command} --print-url\nThe bare host address does not authenticate. Keep private launch links out of logs and shared terminals."
     )
 }
-fn candidates(wsl: bool) -> Vec<&'static str> {
+fn platform_candidates(os: &str, wsl: bool) -> Vec<&'static str> {
+    if os == "macos" {
+        return vec!["/usr/bin/open"];
+    }
     let mut result = vec!["xdg-open"];
     if wsl {
         result.extend(["wslview", "/mnt/c/Windows/explorer.exe"]);
@@ -33,7 +36,7 @@ fn candidates(wsl: bool) -> Vec<&'static str> {
 pub fn open(url: &str) -> Result<(), &'static str> {
     let wsl =
         std::env::var_os("WSL_DISTRO_NAME").is_some() || std::env::var_os("WSL_INTEROP").is_some();
-    for program in candidates(wsl) {
+    for program in platform_candidates(std::env::consts::OS, wsl) {
         let mut child = match Command::new(program)
             .arg(url)
             .stdin(Stdio::null())
@@ -83,11 +86,12 @@ pub fn open(url: &str) -> Result<(), &'static str> {
 mod tests {
     use super::*;
     #[test]
-    fn platform_candidates() {
-        assert_eq!(candidates(false), ["xdg-open"]);
+    fn browser_openers_follow_the_host_platform() {
+        assert_eq!(platform_candidates("linux", false), ["xdg-open"]);
         assert_eq!(
-            candidates(true),
+            platform_candidates("linux", true),
             ["xdg-open", "wslview", "/mnt/c/Windows/explorer.exe"]
         );
+        assert_eq!(platform_candidates("macos", false), ["/usr/bin/open"]);
     }
 }
