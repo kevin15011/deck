@@ -4,6 +4,12 @@ set -euo pipefail
 output=$(mkdir -p "$1" && cd "$1" && pwd)
 commit=d1be6fde11ac6e0407606b4e42fe72d34add8037
 checksum=645445da884df6dbd52b30f82d7be7c01d1767c938714e477e786b88d529e9f4
+# Reuse a previous build of the same pinned source instead of recompiling every build.
+stamp="$output/whisper-source.sha256"
+if [[ -s "$output/whisper-cli-portable" && -s "$output/whisper-cli-avx2" && -s "$output/whisper-license" ]] \
+  && [[ "$(cat "$stamp" 2>/dev/null)" == "$commit $checksum" ]]; then
+  exit 0
+fi
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
@@ -28,3 +34,4 @@ for variant in portable avx2; do
   install -m 0755 "$work/$variant/bin/whisper-cli" "$output/whisper-cli-$variant"
 done
 install -m 0644 "$work/source/LICENSE" "$output/whisper-license"
+printf '%s %s\n' "$commit" "$checksum" > "$stamp"
