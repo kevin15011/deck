@@ -98,6 +98,10 @@ impl EntryMetadata {
         self.mode & libc::S_IFMT as u32 == libc::S_IFREG as u32
     }
 
+    pub fn is_symlink(&self) -> bool {
+        self.mode & libc::S_IFMT as u32 == libc::S_IFLNK as u32
+    }
+
     pub fn is_socket(&self) -> bool {
         self.mode & libc::S_IFMT as u32 == libc::S_IFSOCK as u32
     }

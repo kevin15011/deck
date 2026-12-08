@@ -259,6 +259,15 @@ impl ProcessGroup {
             let mut reported_error = false;
             loop {
                 let settled = async {
+                    if signalled.is_err()
+                        && matches!(child.try_wait(), Ok(Some(_)))
+                    {
+                        // On Darwin XNU, kill(-pgid, SIGKILL) can return EPERM when the
+                        // only remaining member of the process group is an unreaped zombie.
+                        // Reaping the exited leader first lets kill_group observe ESRCH or
+                        // signal any remaining live descendants.
+                        signalled = kill_group(pid, libc::SIGKILL);
+                    }
                     signalled?;
                     let wait = async {
                         match &master {

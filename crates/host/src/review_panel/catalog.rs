@@ -1073,19 +1073,18 @@ impl<'a> Observation<'a> {
         let Some(meta) = path_metadata(self.root, path)? else {
             return Ok(None);
         };
-        let file_type = meta.file_type();
-        let (kind, mode) = if file_type.is_symlink() {
+        let (kind, mode) = if meta.is_symlink() {
             (Kind::Symlink, "120000")
-        } else if file_type.is_file() {
+        } else if meta.is_file() {
             (
                 Kind::File,
-                if meta.mode() & 0o100 == 0 {
+                if meta.mode & 0o100 == 0 {
                     "100644"
                 } else {
                     "100755"
                 },
             )
-        } else if file_type.is_dir() {
+        } else if meta.is_dir() {
             if index.is_some_and(|entry| entry.gitlink) {
                 (Kind::Gitlink, "160000")
             } else {
@@ -1097,7 +1096,7 @@ impl<'a> Observation<'a> {
         Ok(Some(WorkEntry {
             kind,
             mode: if kind == Kind::Special {
-                format!("{:06o}", meta.mode())
+                format!("{:06o}", meta.mode)
             } else {
                 mode.into()
             },
@@ -1116,7 +1115,7 @@ impl<'a> Observation<'a> {
         budget: &mut usize,
     ) -> Result<Option<String>> {
         let mut hash = openssl::sha::Sha1::new();
-        let size = current.meta.len();
+        let size = current.meta.len;
         hash.update(format!("blob {size}\0").as_bytes());
         match current.kind {
             Kind::File => {
@@ -1371,10 +1370,31 @@ pub(super) fn verify_absent(root: &File, path: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn path_metadata(root: &File, path: &[u8]) -> Result<Option<Metadata>> {
-    node(root, path)?
-        .map(|entry| entry.file.metadata().map_err(|_| UNSUPPORTED))
-        .transpose()
+fn path_metadata(root: &File, path: &[u8]) -> Result<Option<crate::platform::fs::EntryMetadata>> {
+    validate_path(path)?;
+    let mut parts = path.split(|byte| *byte == b'/').peekable();
+    let mut parent = None;
+    while let Some(part) = parts.next() {
+        let dir = parent.as_ref().unwrap_or(root);
+        if parts.peek().is_none() {
+            return match crate::platform::fs::probe_entry(dir, std::ffi::OsStr::from_bytes(part), false) {
+                Ok(meta) => Ok(Some(meta)),
+                Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => Ok(None),
+                Err(_) => Err(UNSUPPORTED),
+            };
+        }
+        let name = CString::new(part).map_err(|_| UNSUPPORTED)?;
+        let file = match crate::platform::fs::pin_entry(dir, &name) {
+            Ok(file) => file,
+            Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => return Ok(None),
+            Err(_) => return Err(UNSUPPORTED),
+        };
+        if !file.metadata().map_err(|_| UNSUPPORTED)?.is_dir() {
+            return Ok(None);
+        }
+        parent = Some(file);
+    }
+    Ok(None)
 }
 
 struct PinnedNode {
@@ -1451,19 +1471,19 @@ fn walk(
 pub(super) struct WorkEntry {
     pub kind: Kind,
     pub mode: String,
-    pub meta: Metadata,
+    pub meta: crate::platform::fs::EntryMetadata,
     pub gitlink: Option<String>,
 }
 
 impl WorkEntry {
     pub(super) fn change_stamp(&self) -> [u8; 48] {
         let parts = [
-            self.meta.dev(),
-            self.meta.ino(),
-            self.meta.mtime() as u64,
-            self.meta.mtime_nsec() as u64,
-            self.meta.ctime() as u64,
-            self.meta.ctime_nsec() as u64,
+            self.meta.dev,
+            self.meta.ino,
+            self.meta.modified.0 as u64,
+            self.meta.modified.1 as u64,
+            self.meta.changed.0 as u64,
+            self.meta.changed.1 as u64,
         ];
         let mut stamp = [0; 48];
         for (chunk, value) in stamp.chunks_exact_mut(8).zip(parts) {
@@ -1480,37 +1500,34 @@ impl WorkEntry {
         Ok(())
     }
 
-    fn matches(&self, now: &Metadata) -> bool {
+    fn matches(&self, now: &crate::platform::fs::EntryMetadata) -> bool {
         (
-            self.meta.dev(),
-            self.meta.ino(),
-            self.meta.mode(),
-            self.meta.len(),
-            self.meta.mtime(),
-            self.meta.mtime_nsec(),
-            self.meta.ctime(),
-            self.meta.ctime_nsec(),
+            self.meta.dev,
+            self.meta.ino,
+            self.meta.mode,
+            self.meta.len,
+            self.meta.modified,
+            self.meta.changed,
         ) == (
-            now.dev(),
-            now.ino(),
-            now.mode(),
-            now.len(),
-            now.mtime(),
-            now.mtime_nsec(),
-            now.ctime(),
-            now.ctime_nsec(),
+            now.dev,
+            now.ino,
+            now.mode,
+            now.len,
+            now.modified,
+            now.changed,
         )
     }
 
     pub(super) fn regular(&self, root: &File, path: &[u8]) -> Result<File> {
         let pinned = node(root, path)?.ok_or(STALE)?.file;
-        let meta = pinned.metadata().map_err(|_| UNSUPPORTED)?;
+        let meta = crate::platform::fs::EntryMetadata::from(&pinned.metadata().map_err(|_| UNSUPPORTED)?);
         if !meta.is_file() || !self.matches(&meta) {
             return Err(STALE);
         }
         // Reopening the pinned entry prevents a replacement from changing what is read.
         let file = crate::platform::fs::read_pinned(&pinned).map_err(|_| UNSUPPORTED)?;
-        if !self.matches(&file.metadata().map_err(|_| UNSUPPORTED)?) {
+        let opened = crate::platform::fs::EntryMetadata::from(&file.metadata().map_err(|_| UNSUPPORTED)?);
+        if !self.matches(&opened) {
             return Err(STALE);
         }
         Ok(file)
@@ -1518,7 +1535,8 @@ impl WorkEntry {
 
     pub(super) fn link_target(&self, root: &File, path: &[u8]) -> Result<Vec<u8>> {
         let PinnedNode { file, parent, name } = node(root, path)?.ok_or(STALE)?;
-        if !self.matches(&file.metadata().map_err(|_| UNSUPPORTED)?) {
+        let meta = crate::platform::fs::EntryMetadata::from(&file.metadata().map_err(|_| UNSUPPORTED)?);
+        if !self.matches(&meta) {
             return Err(STALE);
         }
         let bytes = crate::platform::fs::read_pinned_link(parent.as_ref().unwrap_or(root), &name, &file)
