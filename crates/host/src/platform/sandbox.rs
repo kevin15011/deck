@@ -127,14 +127,16 @@ pub(crate) mod seatbelt {
         }
 
         pub(crate) fn system_runtime(&mut self) -> io::Result<()> {
-            // Allow startup queries and traversal of system directories without
-            // granting reads of unrelated file contents or executable launches.
+            // Allow startup queries and metadata traversal required by dyld and
+            // libSystem on macOS 15 without granting reads of unrelated file
+            // contents or unlisted executable launches.
             self.0.push_str(concat!(
                 "(allow sysctl-read)\n",
-                "(allow signal (target self))\n",
-                "(allow file-read-metadata (literal \"/\") (literal \"/bin\") ",
-                "(literal \"/usr\") (literal \"/dev\") (literal \"/private\") ",
-                "(literal \"/private/tmp\"))\n",
+                "(allow signal (target same-sandbox))\n",
+                "(allow process-info* (target same-sandbox))\n",
+                "(allow file-read-metadata)\n",
+                "(allow file-ioctl (literal \"/dev/null\") (literal \"/dev/tty\") (literal \"/dev/dtracehelper\"))\n",
+                "(allow mach-lookup (global-name \"com.apple.system.logger\") (global-name \"com.apple.system.opendirectoryd.libinfo\"))\n",
             ));
             for path in [
                 "/usr/lib",
@@ -153,6 +155,7 @@ pub(crate) mod seatbelt {
                 "(require-not (subpath \"/System/Volumes\"))))\n",
             ));
             self.read_file(Path::new("/dev/null"))?;
+            self.read_file(Path::new("/dev/random"))?;
             self.read_file(Path::new("/dev/urandom"))?;
             self.0.push_str("(allow file-write-data (require-all (literal \"/dev/null\") (vnode-type CHARACTER-DEVICE)))\n");
             Ok(())
