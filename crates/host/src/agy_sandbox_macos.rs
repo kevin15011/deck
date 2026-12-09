@@ -263,7 +263,7 @@ impl Sandbox {
         let mut command =
             sandbox::command(&self.profile, &self.binary).map_err(|e| e.to_string())?;
         command
-            .args(["acp", "--stdio", "--disable-telemetry"])
+            .args(["acp", "--stdio", "--disable-telemetry", "--sandbox"])
             .current_dir(&self.cwd)
             .env_clear()
             .env("HOME", self.home.path())
