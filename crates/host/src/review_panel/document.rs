@@ -303,7 +303,7 @@ fn work_side(
         return Ok(Side::Absent);
     };
     let mode = current.mode.clone();
-    let size = usize::try_from(current.meta.len()).map_err(|_| LIMIT)?;
+    let size = usize::try_from(current.meta.len).map_err(|_| LIMIT)?;
     let root = observation.root();
     let side = match current.kind {
         Kind::Gitlink => {

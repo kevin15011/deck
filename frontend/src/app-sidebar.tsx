@@ -142,6 +142,7 @@ type SessionSidebarProps = {
  original: ReturnType<typeof useOriginalHistory>;
  selected: string;
  globalTerminals: boolean;
+ terminalCount: number;
  setGlobalTerminals: React.Dispatch<React.SetStateAction<boolean>>;
  nav: boolean;
  setNav: React.Dispatch<React.SetStateAction<boolean>>;
@@ -179,6 +180,7 @@ export function SessionSidebar({
  original,
  selected,
  globalTerminals,
+ terminalCount,
  setGlobalTerminals,
  nav,
  setNav,
@@ -250,6 +252,7 @@ export function SessionSidebar({
    </div>
    <Sidebar
     terminalsSelected={globalTerminals}
+    terminalCount={terminalCount}
     onTerminals={() => {
      hoverSidebar.close();
      setNav(false);

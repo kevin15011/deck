@@ -8,6 +8,10 @@ export type TerminalInfo={
  waiting?:boolean;exit?:TerminalExit|null;actionName?:string|null;
 };
 
+export function countOpenTerminals(items:readonly TerminalInfo[] = [], projectId?:string){
+ return items.filter(item=>!item.exit&&(projectId===undefined||item.projectId===projectId)).length;
+}
+
 export function useTerminalInventory(enabled:boolean, owner?:string){
  const [items,setItems]=useState<TerminalInfo[]>();
  const [accessError,setAccessError]=useState('');

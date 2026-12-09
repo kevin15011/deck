@@ -1,32 +1,29 @@
 //! Private Deck 2 notification indexes and explicit read-only Deck 1 import.
+use crate::platform::fs as platform;
 use crate::web_identity::{atomic, open_at, root, value};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{
     fs::{self, File, OpenOptions},
     os::{
-        fd::AsRawFd,
         unix::fs::{DirBuilderExt, OpenOptionsExt},
     },
-    path::{Path, PathBuf},
+    path::Path,
 };
 pub(crate) type Result<T> = std::result::Result<T, String>;
 fn err(_: impl std::fmt::Display) -> String {
     "notification-storage-unavailable".into()
 }
-fn path(f: &File) -> PathBuf {
-    PathBuf::from(format!("/proc/self/fd/{}", f.as_raw_fd()))
-}
 fn json_file(dir: &File, name: &str, v: &Value) -> Result<()> {
     atomic(dir, name, &serde_json::to_vec(v).map_err(err)?).map_err(err)
 }
 fn source_path(dir: &File) -> Result<String> {
-    fs::read_link(path(dir))
+    platform::real_path(dir)
         .map_err(err)
         .map(|p| p.to_string_lossy().into_owned())
 }
 fn exists(dir: &File, name: &str) -> bool {
-    fs::symlink_metadata(path(dir).join(name)).is_ok()
+    platform::child_path(dir, name).and_then(fs::symlink_metadata).is_ok()
 }
 fn connect(dir: &File, name: &str, readonly: bool) -> Result<Connection> {
     let held = open_at(dir, name, false).map_err(err)?;
@@ -36,7 +33,7 @@ fn connect(dir: &File, name: &str, readonly: bool) -> Result<Connection> {
         }
     }
     let c = Connection::open_with_flags(
-        path(dir).join(name),
+        platform::child_path(dir, name).map_err(err)?,
         if readonly {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
         } else {
@@ -63,7 +60,7 @@ fn create_db(dir: &File, name: &str, sql: &str) -> Result<Connection> {
         .create_new(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(path(dir).join(name))
+        .open(platform::child_path(dir, name).map_err(err)?)
         .map_err(err)?;
     let c = connect(dir, name, false)?;
     c.execute_batch(sql).map_err(err)?;
@@ -168,7 +165,7 @@ impl Storage {
             .ok_or_else(|| err("name"))?;
         if !exists(&parent, name) {
             let stage_name = format!(".{name}-{}", uuid::Uuid::new_v4());
-            let stage = path(&parent).join(&stage_name);
+            let stage = platform::child_path(&parent, &stage_name).map_err(err)?;
             fs::DirBuilder::new()
                 .mode(0o700)
                 .create(&stage)
@@ -191,7 +188,7 @@ impl Storage {
                                 .map_err(err)?;
                             let copied = create_db(&dest, db, "")?;
                             drop(copied);
-                            c.backup(rusqlite::MAIN_DB, path(&dest).join(db), None)
+                            c.backup(rusqlite::MAIN_DB, platform::child_path(&dest, db).map_err(err)?, None)
                                 .map_err(err)?;
                             drop(c);
                             drop(snapshot);
@@ -234,7 +231,7 @@ impl Storage {
                     json_file(&dest, "source.json", &json!({"v":1,"path":source_path(source)?}))?;
                 }
                 Self::load(dest)?;
-                fs::rename(&stage, path(&parent).join(name)).map_err(err)?;
+                fs::rename(&stage, platform::child_path(&parent, name).map_err(err)?).map_err(err)?;
                 parent.sync_all().map_err(err)
             })();
             if result.is_err() {
@@ -464,7 +461,7 @@ mod tests {
         fs::create_dir_all(p).unwrap();
         fs::set_permissions(p, fs::Permissions::from_mode(0o700)).unwrap();
     }
-    fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    fn fixture() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
         let t = tempfile::tempdir().unwrap();
         let original = t.path().join("original");
         let state = t.path().join("state");

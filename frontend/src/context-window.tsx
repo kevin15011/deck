@@ -40,10 +40,17 @@ export function contextEstimate(c?:ContextReading,fallbackCompactWindow?:number)
 const number=(v:number)=>v.toLocaleString('en-US');
 const compact=(v:number)=>new Intl.NumberFormat('en-US',{notation:'compact',maximumSignificantDigits:3}).format(v).toLowerCase();
 export function ContextWindowIndicator({observation:c,compactLimit,owner='Agent',resetKey=''}:{observation?:ContextReading;compactLimit?:number;owner?:string;resetKey?:string}){
- const {used,max,percent,modelMax,autoCompact}=contextEstimate(c,compactLimit);
+ const {used,max,percent}=contextEstimate(c,compactLimit);
  const summary=percent!==null&&used!==null&&max!==null?`≈${percent}% · ${compact(used)} / ${compact(max)}`:used!==null?`${compact(used)} used`:max!==null?`${compact(max)} max`:'Context unavailable';
  return <SecondaryInfo title={`${owner} context`} label={summary} accessibleLabel={`${owner} context details: ${summary}`} className="context-window" resetKey={resetKey}>
   <p className="secondary-info-kicker">Context window</p>
+  <ContextWindowDetails observation={c} compactLimit={compactLimit} resetKey={resetKey}/>
+ </SecondaryInfo>;
+}
+
+export function ContextWindowDetails({observation:c,compactLimit,resetKey=''}:{observation?:ContextReading;compactLimit?:number;resetKey?:string}) {
+ const {used,max,percent,modelMax,autoCompact}=contextEstimate(c,compactLimit);
+ return <>
   <p className="secondary-info-primary">{percent!==null?<>≈{percent}%<span> used</span></>:used!==null?<>{number(used)}<span> tokens used</span></>:max!==null?<>{number(max)}<span> token maximum</span></>:'Not reported yet'}</p>{percent!==null&&used!==null&&max!==null&&<p className="secondary-info-caption context-window-counts">{number(used)} <span>/ {number(max)} tokens</span></p>}
   {c?<><p className="secondary-info-note">{c.basis==='claude-context-usage'?'Claude estimate: tokens in the current request, from the last response and local counts, against the active window.':c.basis==='agy-acp-usage'?'Antigravity reports tokens used and the model window size.':'Codex estimate: the percentage reserves a 12,000-token baseline.'}</p>
    <dl className="secondary-info-facts">
@@ -54,5 +61,5 @@ export function ContextWindowIndicator({observation:c,compactLimit,owner='Agent'
     </>}
    </dl>
    <p className="secondary-info-note">Last observed <time dateTime={new Date(c.observed_ms).toISOString()}>{new Date(c.observed_ms).toLocaleTimeString()}</time> · Attempt {resetKey.split(':').at(-1)||'1'}</p></>:<p className="secondary-info-note">Updates when the runner reports context usage.</p>}
- </SecondaryInfo>;
+ </>;
 }

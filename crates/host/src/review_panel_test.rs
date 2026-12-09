@@ -271,6 +271,8 @@ async fn review_all_pages_raw_paths_empty_directories_and_opaque_sides() {
     let external = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(external.path(), "outside worktree").unwrap();
     symlink(external.path(), f.dir.path().join("link")).unwrap();
+    f.write("raw-\n", "raw\n");
+    #[cfg(target_os = "linux")]
     std::fs::write(
         f.dir
             .path()
@@ -352,6 +354,8 @@ async fn review_all_pages_raw_paths_empty_directories_and_opaque_sides() {
         ("Z-large", "tooLarge"),
         ("link", "symlink"),
         ("fifo", "special"),
+        ("raw-\\u{a}", "text"),
+        #[cfg(target_os = "linux")]
         ("raw-\\xff\\u{a}", "text"),
     ] {
         let entry = row(&all, name);

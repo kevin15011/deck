@@ -38,7 +38,7 @@ export interface MemberAssignment {runnerId:string;modelId:string;thinking?:stri
 export interface SessionContract {version:number;revision:number;members:Record<string,MemberAssignment>;approvals:string;generation:number;leadTask:string}
 export interface ProjectBinding {id:string;root:string;identity:string|null}
 export interface Session {imported_history?:{hidden:boolean;lifecycle:string;order:number|null};project?:ProjectBinding;original?:{fingerprint:string;task:string;attempt:number;thread:string;model:string};contract?:SessionContract;id:string;title:string;native:{thread:string;mode:Mode}|null}
-export interface Workspace {decision_revisions?:Record<string,number>;steerable_queued?:string[];process_active?:boolean;session_availability?:Record<string,string|null>;project_availability?:Record<string,string|null>;project_team_availability?:Record<string,string|null>;initial_project?:string;projects?:ProjectBinding[];project_trust?:Record<string,boolean>;host_id:string;sessions:Session[];queue_paused:boolean;steering_unavailable:string;trusted:boolean; api:number; session:string; project:string; runner:string; availability:string|null; receipts:Receipt[];tasks:Task[];team_availability:string|null}
+export interface Workspace {preview_revision?:number;decision_revisions?:Record<string,number>;steerable_queued?:string[];process_active?:boolean;session_availability?:Record<string,string|null>;project_availability?:Record<string,string|null>;project_team_availability?:Record<string,string|null>;initial_project?:string;projects?:ProjectBinding[];project_trust?:Record<string,boolean>;host_id:string;sessions:Session[];queue_paused:boolean;steering_unavailable:string;trusted:boolean; api:number; session:string; project:string; runner:string; availability:string|null; receipts:Receipt[];tasks:Task[];team_availability:string|null}
 export function sessionStorageScope(workspace:Workspace,session:Session){
  return `host.${workspace.host_id}.project.${encodeURIComponent(session.project?.root??workspace.project)}.session.${session.id}`;
 }
@@ -62,12 +62,7 @@ export function steeringReceipt(v:unknown):SteeringReceipt {
  if(queue!==undefined&&(!object(queue)||typeof queue.id!=='string'||typeof queue.attempt!=='string'))throw Error('Invalid queued live delivery source');
  return v as SteeringReceipt;
 }
-export function receipt(v:unknown):Receipt {
- if(!object(v) || typeof v.fresh!=='boolean' || !['id','session','prompt','text','detail','policy','runner','delivery'].every(k=>typeof v[k]==='string') || !phases.includes(v.phase as Phase)
- || !['model','thread','turn'].every(k=>v[k]===null || typeof v[k]==='string')
- || !['native_pid','handshake_ms','dispatch_ms','first_output_ms'].every(k=>v[k]===null || integer(v[k]))
- || !['accepted_ms','revision','local_tool_calls'].every(k=>integer(v[k]))) throw new Error('Incompatible host receipt. Reload a compatible Deck client; draft retained.');
- validateLoadedSkills(v.skillsLoaded);
+function validateReceiptDelivery(v:Record<string,unknown>):void {
  if(v.message_times!==undefined&&(!Array.isArray(v.message_times)||v.message_times.some((m,i,list)=>!object(m)||!integer(m.start)||!integer(m.at_ms)||(m.kind!==undefined&&m.kind!=='progress'&&m.kind!=='answer')||(m.start as number)>=(v.text as string).length||(i===0?m.start!==0:(m.start as number)<=list[i-1].start))))throw Error('Invalid message delivery times');
  if(v.cancel_requested!==undefined&&typeof v.cancel_requested!=='boolean')throw Error('Invalid cancellation state');
  if(v.can_steer!==undefined&&typeof v.can_steer!=='boolean')throw Error('Invalid live steering capability');
@@ -78,17 +73,31 @@ export function receipt(v:unknown):Receipt {
  if(v.native_reset!==undefined&&typeof v.native_reset!=='string')throw Error('Invalid native session reset notice');
  if(v.steered_to!==undefined&&(typeof v.steered_to!=='string'||v.phase!=='cancelled'||v.dispatch_ms!==null))throw Error('Invalid queued live reservation');
  if(v.recalled_ms!==undefined&&(!integer(v.recalled_ms)||v.dispatch_ms!==null||v.cancel_requested!==true))throw Error('Invalid recalled input timestamp');
+}
 
- if(v.requested_model!==undefined&&v.requested_model!==null&&typeof v.requested_model!=='string')throw new Error('Invalid requested model policy');
- if(v.acknowledgment_ms!==undefined&&v.acknowledgment_ms!==null&&!integer(v.acknowledgment_ms))throw new Error('Invalid native acknowledgment time');
- if(v.continuation!==undefined&&(!object(v.continuation)||!['task','attempt','origin'].every(k=>typeof (v.continuation as Record<string,unknown>)[k]==='string')||!integer(v.continuation.source_seq)))throw Error('Invalid task outcome continuation');
- if(v.attempt!==undefined&&typeof v.attempt!=='string')throw Error('Invalid attempt identity');
+function validateReceiptAuthority(v:Record<string,unknown>):unknown {
  const mode=v.mode??'read_only';
  if(!['read_only','reviewed_edit','team','developer','ordinary_read_only_v1','ordinary_reviewed_v1','session_v1'].includes(mode as string)||!(v.decisions===undefined||Array.isArray(v.decisions)))throw new Error('Incompatible edit projection');
  const admitted=snapshot(v.configuration);
  if((mode==='session_v1')!==!!admitted?.session_contract)throw Error('Session contract differs from receipt authority');
  if(Array.isArray(v.decisions)&&v.decisions.some(d=>object(d)&&d.native!==undefined&&mode!=='session_v1'))throw Error('Legacy receipt cannot expose connected native permissions');
  if(Array.isArray(v.decisions)&&v.decisions.some(d=>!object(d)||d.session!==v.session||d.command!==v.id))throw new Error('Decision conversation ownership mismatch');
+ return mode;
+}
+
+export function receipt(v:unknown):Receipt {
+ if(!object(v) || typeof v.fresh!=='boolean' || !['id','session','prompt','text','detail','policy','runner','delivery'].every(k=>typeof v[k]==='string') || !phases.includes(v.phase as Phase)
+ || !['model','thread','turn'].every(k=>v[k]===null || typeof v[k]==='string')
+ || !['native_pid','handshake_ms','dispatch_ms','first_output_ms'].every(k=>v[k]===null || integer(v[k]))
+ || !['accepted_ms','revision','local_tool_calls'].every(k=>integer(v[k]))) throw new Error('Incompatible host receipt. Reload a compatible Deck client; draft retained.');
+ validateLoadedSkills(v.skillsLoaded);
+ validateReceiptDelivery(v);
+
+ if(v.requested_model!==undefined&&v.requested_model!==null&&typeof v.requested_model!=='string')throw new Error('Invalid requested model policy');
+ if(v.acknowledgment_ms!==undefined&&v.acknowledgment_ms!==null&&!integer(v.acknowledgment_ms))throw new Error('Invalid native acknowledgment time');
+ if(v.continuation!==undefined&&(!object(v.continuation)||!['task','attempt','origin'].every(k=>typeof (v.continuation as Record<string,unknown>)[k]==='string')||!integer(v.continuation.source_seq)))throw Error('Invalid task outcome continuation');
+ if(v.attempt!==undefined&&typeof v.attempt!=='string')throw Error('Invalid attempt identity');
+ const mode=validateReceiptAuthority(v);
  if(v.attachments!==undefined&&(!Array.isArray(v.attachments)||v.attachments.length>8))throw new Error('Invalid image projection');
  if(v.leadImages!==undefined&&(!Array.isArray(v.leadImages)||v.leadImages.length>8))throw new Error('Invalid Lead image projection');
  const leadImages=(v.leadImages as unknown[]|undefined)?.map(leadImage)??[];
@@ -98,6 +107,7 @@ export function receipt(v:unknown):Receipt {
 export function workspace(v:unknown, receiptCache?:WeakMap<object,Receipt>):Workspace {
  if(!object(v) || v.api!==API || !['session','project','runner'].every(k=>typeof v[k]==='string') || !(v.availability===null || typeof v.availability==='string') || !Array.isArray(v.receipts)) throw new Error('Incompatible API or host response. Reload a compatible Deck client; draft retained.');
  if(v.decision_revisions!==undefined&&(!object(v.decision_revisions)||Object.values(v.decision_revisions).some(revision=>!integer(revision))))throw Error('Invalid decision revision');
+ if(v.preview_revision!==undefined&&!integer(v.preview_revision))throw Error('Invalid preview revision');
  if(v.process_active!==undefined&&typeof v.process_active!=='boolean')throw Error('Invalid process ownership projection');
  for(const key of ['project_availability','project_team_availability','session_availability'])if(v[key]!==undefined&&(!object(v[key])||Object.values(v[key]).some(reason=>reason!==null&&typeof reason!=='string')))throw Error('Invalid project availability');
  if(typeof v.host_id!=='string'||typeof v.queue_paused!=='boolean'||typeof v.steering_unavailable!=='string'||!Array.isArray(v.sessions)||v.sessions.some(s=>!object(s)||typeof s.id!=='string'||typeof s.title!=='string'||!(s.native===null||(object(s.native)&&typeof s.native.thread==='string'&&['read_only','reviewed_edit','team','developer','ordinary_read_only_v1','ordinary_reviewed_v1','session_v1'].includes(s.native.mode as string)))))throw new Error('Incompatible conversation projection');

@@ -187,7 +187,7 @@ impl Backend {
         selection.verify()?;
         let runtime = tempfile::Builder::new()
             .prefix("d2cb-")
-            .tempdir_in("/tmp")
+            .tempdir_in(crate::platform::fs::resolve_system_prefix(Path::new("/tmp")))
             .map_err(|_| "Cannot allocate CBM runtime")?;
         let mut spec = selection.spec.clone();
         spec["enabled"] = json!(true);
@@ -331,13 +331,17 @@ fn verify_binary(path: &Path) -> Result<String, String> {
     let release = crate::cbm_artifacts::release("0.12.1")?;
     let expected = if before.len() == release.executable_bytes {
         release.executable
-    } else if before.len() == 331387792 {
+    } else if crate::platform::catalog_key() == "linux-x64" && before.len() == 331387792 {
         "6761236d038de87bf49da5695dd52d7928180d814624d4ceb8d8e849ba07f4c8".into()
     } else {
         return Err("Managed CBM executable unsupported".into());
     };
     if !before.is_file() || before.mode() & 0o022 != 0 || before.mode() & 0o111 == 0 {
         return Err("Managed CBM integrity failed".into());
+    }
+    if crate::platform::catalog_key() == "darwin-arm64" {
+        crate::platform::fs::exec_path(&file, path)
+            .map_err(|_| "Cannot execute verified CBM helper")?;
     }
     let mut file = file.take(before.len() + 1);
     let mut hash = Sha256::new();
@@ -766,7 +770,8 @@ mod freshness_tests {
         )
     }
     // Oracle: failed startup owns the entire private group until every descendant is reaped.
-    #[tokio::test]
+    #[cfg(target_os = "linux")]
+#[tokio::test]
     async fn startup_failures_settle_owned_descendants() {
         let mut failures = vec![];
         for phase in [
@@ -816,7 +821,8 @@ mod freshness_tests {
         assert!(failures.is_empty(), "{}", failures.join("; "));
     }
     // Oracle: unavailable wait confirmation must retain the runtime and block conflicting reuse.
-    #[tokio::test]
+    #[cfg(target_os = "linux")]
+#[tokio::test]
     async fn unconfirmed_startup_retains_lease_and_runtime() {
         if std::env::var_os("DECK2_UNCONFIRMED_PROBE").is_none() {
             let output = std::process::Command::new(std::env::current_exe().unwrap())

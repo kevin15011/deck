@@ -1,0 +1,278 @@
+{
+  "version": "0.167.1",
+  "platform": "aarch64-apple-darwin",
+  "release": "https://github.com/openai/codex/releases/tag/rust-v0.167.1",
+  "published_at": "2026-11-10T21:32:01Z",
+  "retrieved_at": "2026-12-08T04:35:21.097693+00:00",
+  "provider": "GitHub REST release metadata and exact asset",
+  "url": "https://github.com/openai/codex/releases/download/rust-v0.167.1/codex-package-aarch64-apple-darwin.tar.gz",
+  "archive_bytes": 166615534,
+  "archive_sha256": "5bcbc5866cbca19f9299f7884e9b39b9ccb5469969c170b1f2d2cd6fc4b1ee72",
+  "members": {
+    "bin": {
+      "bytes": 0,
+      "sha256": null,
+      "directory": true
+    },
+    "bin/codex": {
+      "bytes": 271011440,
+      "sha256": "ebabe5f0d79145a9e61274ce9ecf7c02c9021b7b04bfa59b7e61ad4461c32b0b",
+      "directory": false
+    },
+    "bin/codex-code-mode-host": {
+      "bytes": 70309600,
+      "sha256": "ab573dc5cbb3d378e82bf4d568ad606b071ff2a284808fc206fddbe1ae677405",
+      "directory": false
+    },
+    "bin/codex-exec-server": {
+      "bytes": 61038368,
+      "sha256": "21513ee8da5dfa6bfebb884e2c82119fa39572eff0a098df27fcbb3b660b4c78",
+      "directory": false
+    },
+    "codex-package.json": {
+      "bytes": 241,
+      "sha256": "2060b49ee6d347c732182fcf8f9e14680e64616e20777b1bae087a5084ffb8e4",
+      "directory": false
+    },
+    "codex-path": {
+      "bytes": 0,
+      "sha256": null,
+      "directory": true
+    },
+    "codex-path/rg": {
+      "bytes": 4030432,
+      "sha256": "c3f42f7f9c15fe826550c9f2dbeec83e79fc203d897e5f5eab66d854d34e1b8a",
+      "directory": false
+    },
+    "codex-resources": {
+      "bytes": 0,
+      "sha256": null,
+      "directory": true
+    },
+    "codex-resources/voice": {
+      "bytes": 0,
+      "sha256": null,
+      "directory": true
+    },
+    "codex-resources/voice/NOTICE.md": {
+      "bytes": 2403,
+      "sha256": "40097a1799441051aa0b6645cdc819cceb19be73cdd265eb602aa2b15e0b1f48",
+      "directory": false
+    },
+    "codex-resources/voice/bin": {
+      "bytes": 0,
+      "sha256": null,
+      "directory": true
+    },
+    "codex-resources/voice/bin/codex-voice-host": {
+      "bytes": 9572336,
+      "sha256": "af6dc0bc4a3f24940901eb2270732cd5f342d44dfdd57f77f70d978274701d67",
+      "directory": false
+    },
+    "codex-resources/voice/lib": {
+      "bytes": 0,
+      "sha256": null,
+      "directory": true
+    },
+    "codex-resources/voice/lib/libffi.8.dylib": {
+      "bytes": 136768,
+      "sha256": "c5a62addcc97df58202e005aac2a1a25895d75519f139775007fcffb48a1a5ac",
+      "directory": false
+    },
+    "codex-resources/voice/lib/libgio-2.0.0.dylib": {
+      "bytes": 1902992,
+      "sha256": "42242e0c19389385bd1b9d5c2efb5eaf8884d8a8ed6941fd811361b2feafebad",
+      "directory": false
+    },
+    "codex-resources/voice/lib/libglib-2.0.0.dylib": {
+      "bytes": 1353984,
+      "sha256": "771ca825e3a5d90e84e585f0d61094a8a71e71579719b438a0f4f6a29a651dea",
+      "directory": false
+    },
+    "codex-resources/voice/lib/libgmodule-2.0.0.dylib": {
+      "bytes": 68720,
+      "sha256": "bce41145fdc9957c00b4839ec72d0097a27b784d1520322549524f065bfeca0a",
+      "directory": false
+    },
+    "codex-resources/voice/lib/libgobject-2.0.0.dylib": {
+      "bytes": 416896,
+      "sha256": "e410bbb82a7ca5b24b34f26bac634122fd9254fa8a28f2f365558e859c78ec7f",
+      "directory": false
+    },
+    "codex-resources/voice/lib/libgstapp-1.0.0.dylib": {
+      "bytes": 151984,
+      "sha256": "b0ce1511d455df05665322ee360de6e1104dfc0716719eab83f01f92652aa5c4",
+      "directory": false
+    },
+    "codex-resources/voice/lib/libgstaudio-1.0.0.dylib": {
+      "bytes": 560336,
+      "sha256": "8cdce99c4a49ea0f37a9a13afebaff4e34693170e6420f4d3798da8df084692c",
+      "directory": false
+    },
+    "codex-resources/voice/lib/libgstbase-1.0.0.dylib": {
+      "bytes": 520240,
+      "sha256": "30ad816d7e0828370f941e348d96c9b949048a05ad8ce46a33e2512e66f3741e",
+      "directory": false
+    },
+    "codex-resources/voice/lib/libgstnet-1.0.0.dylib": {
+      "bytes": 115920,
+      "sha256": "d62baaa630ae60569b0c193ad1de5496ce3e247fbe1a20b56c40d12e2a6e2e21",
+      "directory": false
+    },
+    "codex-resources/voice/lib/libgstpbutils-1.0.0.dylib": {
+      "bytes": 323552,
+      "sha256": "12be6974ed24fba28b0de7b9af16b68d68cadeeae6d0c8648bbebcc39a333e3b",
+      "directory": false
+    },
+    "codex-resources/voice/lib/libgstreamer-1.0.0.dylib": {
+      "bytes": 1341328,
+      "sha256": "0c3f09d224fe74c1ca64a295038c5a6c23c55ef8cc28581db616275626ddbe88",
+      "directory": false
+    },
+    "codex-resources/voice/lib/libgstrtp-1.0.0.dylib": {
+      "bytes": 222176,
+      "sha256": "749a6e23eeb86600c31f23de5c7d7bde5551504bf9c0c989b8a237bc3c00fb4c",
+      "directory": false
+    },
+    "codex-resources/voice/lib/libgsttag-1.0.0.dylib": {
+      "bytes": 283280,
+      "sha256": "bba378c588feac12fb66a047df2c89a7ac32ab634b8dbf7e47048f0f950000a5",
+      "directory": false
+    },
+    "codex-resources/voice/lib/libgstvideo-1.0.0.dylib": {
+      "bytes": 932496,
+      "sha256": "7f28ee61c717f3488af45826b6ad3538ac400439c3072ecfa53ea4bd7b019668",
+      "directory": false
+    },
+    "codex-resources/voice/lib/libintl.8.dylib": {
+      "bytes": 50080,
+      "sha256": "e211aaea6fca0a7d402f583842278d9c19fdf90f08c90598efb914b9fcc811df",
+      "directory": false
+    },
+    "codex-resources/voice/lib/libopus.0.dylib": {
+      "bytes": 504080,
+      "sha256": "5bafcccdc3e38fc8c132fa6c40f9897fc52a1a98185be72bc2e66009cef4a995",
+      "directory": false
+    },
+    "codex-resources/voice/lib/libpcre2-8.0.dylib": {
+      "bytes": 456816,
+      "sha256": "f88155f93511358e4182304ef37c1d2f399163f096cb0b0c7c15b2043f86e176",
+      "directory": false
+    },
+    "codex-resources/voice/lib/libz.1.dylib": {
+      "bytes": 123312,
+      "sha256": "98755f247c8d3a1ea09337228c71dfcdf3bdb69decd528288d0e338f5bc24a9c",
+      "directory": false
+    },
+    "codex-resources/voice/licenses": {
+      "bytes": 0,
+      "sha256": null,
+      "directory": true
+    },
+    "codex-resources/voice/licenses/LGPL-2.1.txt": {
+      "bytes": 26431,
+      "sha256": "ad2eec519ebd4b5df86ea84dff24ae3bfa2edea846a703b58902dd221ae375db",
+      "directory": false
+    },
+    "codex-resources/voice/licenses/Opus.txt": {
+      "bytes": 1945,
+      "sha256": "01e1167d54a096d123cf6dfbbeb19587278845c6481d2d66d545669846079551",
+      "directory": false
+    },
+    "codex-resources/voice/licenses/PCRE2.md": {
+      "bytes": 4011,
+      "sha256": "197d8a73ffee0d6b09adba2f9c677b5f5aede24edf89258a68e48248d010d811",
+      "directory": false
+    },
+    "codex-resources/voice/licenses/libffi.txt": {
+      "bytes": 1132,
+      "sha256": "17b64dc60f3b6897a60f971e288b973f655c2edcdf08b25f3c3dd5549857881c",
+      "directory": false
+    },
+    "codex-resources/voice/licenses/proxy-libintl.txt": {
+      "bytes": 25292,
+      "sha256": "d245807f90032872d1438d741ed21e2490e1175dc8aa3afa5ddb6c8e529b58e5",
+      "directory": false
+    },
+    "codex-resources/voice/licenses/sljit.txt": {
+      "bytes": 1444,
+      "sha256": "5f216505c0f6ea3273caec89e766eef93cdeb7bbb0c429f9360116d7c938feeb",
+      "directory": false
+    },
+    "codex-resources/voice/licenses/zlib.txt": {
+      "bytes": 1002,
+      "sha256": "e32ff4e00d9d94930537635291da39e7e612703334bf6fde8c7f1686fe8a45a2",
+      "directory": false
+    },
+    "codex-resources/voice/manifest.json": {
+      "bytes": 4637,
+      "sha256": "df92e49fa0842837de5eb69c00c392fd0cdf32eb9566bd3d3387c594561cd85d",
+      "directory": false
+    },
+    "codex-resources/voice/plugins": {
+      "bytes": 0,
+      "sha256": null,
+      "directory": true
+    },
+    "codex-resources/voice/plugins/libgstapp.dylib": {
+      "bytes": 49872,
+      "sha256": "cb438bf18a642028b099e4802fac7af96e5a852792f59276d8ed21c0f7d93aef",
+      "directory": false
+    },
+    "codex-resources/voice/plugins/libgstaudioconvert.dylib": {
+      "bytes": 93344,
+      "sha256": "49c28ec8ea2f3ff150b1cdc621e22fa2ecf619f107e9e6c0a16d3a80504a08f8",
+      "directory": false
+    },
+    "codex-resources/voice/plugins/libgstaudioresample.dylib": {
+      "bytes": 91696,
+      "sha256": "832cabf2ffc83c36fa8963929beb0f0a96cb043d3494319aa67e34c9076d82a6",
+      "directory": false
+    },
+    "codex-resources/voice/plugins/libgstcoreelements.dylib": {
+      "bytes": 458768,
+      "sha256": "25a510a6ab0a45480ad7e899a7c47e269dbb0af525a12c455aa43f5164acce5a",
+      "directory": false
+    },
+    "codex-resources/voice/plugins/libgstopus.dylib": {
+      "bytes": 131120,
+      "sha256": "8b77c551d4e15183d20bcc2a2bf2f0b187b6e1b3f7257c228ad017d1c4c0533b",
+      "directory": false
+    },
+    "codex-resources/voice/plugins/libgstrtp.dylib": {
+      "bytes": 674896,
+      "sha256": "1b585e4ae589ce9962c8a19de752c2c7ffa02ab5232d33ed454acb6955c8acc5",
+      "directory": false
+    },
+    "codex-resources/voice/plugins/libgstrtpmanager.dylib": {
+      "bytes": 538368,
+      "sha256": "d9d05015e1a9ab06b7707cd2ecb011627fdf2ec6a82450a31b4e43af414bbaa1",
+      "directory": false
+    },
+    "codex-resources/voice/runtime.json": {
+      "bytes": 14915,
+      "sha256": "46708784abdab5d30cd15bd7deb84b9749e23242a4354bfe7fa0812857eb9a60",
+      "directory": false
+    },
+    "codex-resources/voice/sources.json": {
+      "bytes": 4911,
+      "sha256": "e2f6b124f6277e7c3c4f5c7cc8830c66190f671ad65e972bb2cc9507dbfcb937",
+      "directory": false
+    }
+  },
+  "notices": [
+    {
+      "file": "LICENSE",
+      "url": "https://raw.githubusercontent.com/openai/codex/rust-v0.167.1/LICENSE",
+      "sha256": "d17f227e4df5da1600391338865ce0f3055211760a36688f816941d58232d8dc",
+      "bytes": 10926
+    },
+    {
+      "file": "NOTICE",
+      "url": "https://raw.githubusercontent.com/openai/codex/rust-v0.167.1/NOTICE",
+      "sha256": "9d71575ecfd9a843fc1677b0efb08053c6ba9fd686a0de1a6f5382fd3c220915",
+      "bytes": 242
+    }
+  ],
+  "qualification": "unqualified-codex-0.167.1"
+}

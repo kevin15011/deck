@@ -1,4 +1,5 @@
 //! Read-only discovery and the exact, fingerprinted reclamation inventory.
+use crate::platform::{SUN_PATH_MAX, fs as platform};
 use super::{
     Continuation, NativeCodex, Sources,
     fs::{self as safe, Stamp},
@@ -16,7 +17,6 @@ use std::{
     io,
     os::unix::{
         ffi::OsStrExt,
-        fs::{FileTypeExt, MetadataExt},
     },
     path::{Path, PathBuf},
 };
@@ -186,19 +186,18 @@ pub(super) fn active(state: &Path) -> bool {
     let daemon = state.join("daemon");
     let socket = daemon.join("daemon.sock");
     if let Ok(dir) = safe::directory(&daemon) {
-        let path = safe::fd_path(&dir);
         if [
             "daemon.lock.gate",
             "runner-mutation.json",
             "runner-mutation.json.gate",
         ]
         .into_iter()
-        .any(|name| path.join(name).symlink_metadata().is_ok())
+        .any(|name| platform::child_path(&dir, name).and_then(fs::symlink_metadata).is_ok())
         {
             return true;
         }
         for name in ["daemon.lock", "daemon.json"] {
-            match path.join(name).symlink_metadata() {
+            match platform::child_path(&dir, name).and_then(fs::symlink_metadata) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(_) => return true,
                 Ok(_) => {}
@@ -216,7 +215,7 @@ pub(super) fn active(state: &Path) -> bool {
             }
         }
     }
-    let socket = if socket.as_os_str().as_bytes().len() >= 108 {
+    let socket = if socket.as_os_str().as_bytes().len() >= SUN_PATH_MAX {
         PathBuf::from(format!("/tmp/deck-{}/daemon.sock", unsafe {
             libc::geteuid()
         }))
@@ -224,13 +223,7 @@ pub(super) fn active(state: &Path) -> bool {
         socket
     };
     if socket.symlink_metadata().is_ok() {
-        let Ok(table) = fs::read_to_string("/proc/net/unix") else {
-            return true;
-        };
-        return table
-            .lines()
-            .filter_map(|line| line.splitn(8, ' ').nth(7))
-            .any(|name| Path::new(name.trim()) == socket);
+        return platform::unix_socket_registered(&socket);
     }
     // Older installations may reserve a top-level lock. Unknown ownership
     // fails closed without acquiring or rewriting it.
@@ -598,7 +591,7 @@ impl Inventory {
         &mut self,
         root: &Path,
         path: &Path,
-        fd: File,
+        entry: (platform::EntryMetadata, Option<File>),
         scope: Root,
         history: &History,
         protected: &[PathBuf],
@@ -607,8 +600,8 @@ impl Inventory {
         if self.count > MAX_ENTRIES || path.strip_prefix(root).unwrap().components().count() > 64 {
             return Err("Deck 1 inventory exceeds scan limits".into());
         }
-        let meta = fd.metadata().map_err(|_| "Cannot inspect Deck 1 entry")?;
-        let stamp = Stamp::of(&meta);
+        let (meta, directory) = entry;
+        let stamp = Stamp::of_entry(&meta);
         if protected.iter().any(|target| path.starts_with(target)) {
             self.retain(path, "Protected project, runner or Deck 2 storage");
             return Ok(false);
@@ -626,13 +619,13 @@ impl Inventory {
             Kind::Directory
         } else if meta.is_file() {
             Kind::File
-        } else if meta.file_type().is_socket() && relative == Path::new("daemon/daemon.sock") {
+        } else if meta.is_socket() && relative == Path::new("daemon/daemon.sock") {
             Kind::Socket
         } else {
             self.retain(path, "Symlink or unexpected filesystem entry");
             return Ok(false);
         };
-        if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o022 != 0 {
+        if meta.uid != unsafe { libc::geteuid() } || meta.mode & 0o022 != 0 {
             self.retain(path, "Entry ownership or permissions are unsafe");
             return Ok(false);
         }
@@ -641,17 +634,22 @@ impl Inventory {
             return Ok(false);
         }
         if kind == Kind::Directory {
-            let fd_path = safe::fd_path(&fd);
+            let fd = directory.ok_or("Cannot inspect Deck 1 directory")?;
+            let exists = |name| {
+                platform::child_path(&fd, name)
+                    .and_then(fs::symlink_metadata)
+                    .is_ok()
+            };
             if path.file_name().is_some_and(|name| name == ".git")
-                || fd_path.join(".git").symlink_metadata().is_ok()
-                || (fd_path.join("HEAD").symlink_metadata().is_ok()
-                    && fd_path.join("objects").symlink_metadata().is_ok())
+                || exists(".git")
+                || (exists("HEAD")
+                    && exists("objects"))
             {
                 self.retain(path, "Git project directory");
                 return Ok(false);
             }
             self.dirs.insert(path.into(), stamp.clone());
-            let mut entries = fs::read_dir(fd_path)
+            let mut entries = platform::read_dir_fd(&fd)
                 .map_err(|_| "Cannot enumerate Deck 1 directory")?
                 .take(MAX_ENTRIES - self.count + 1)
                 .collect::<Result<Vec<_>, _>>()
@@ -664,7 +662,7 @@ impl Inventory {
             for entry in entries {
                 let name = entry.file_name();
                 let child = path.join(&name);
-                match safe::open(&fd, &name, libc::O_PATH, true) {
+                match platform::probe_walk(&fd, &name, true) {
                     Ok(entry) => {
                         empty_after_cleanup &=
                             self.visit(root, &child, entry, scope, history, protected)?
@@ -736,14 +734,14 @@ pub(super) fn scan(env: &Environment, mut protected: Vec<PathBuf>) -> Result<Pre
         {
             return Err("Deck 1 discovery overlaps Deck 2 or a runner directory".into());
         }
-        match safe::entry(path, libc::O_PATH) {
+        match safe::probe(path) {
             Ok(entry) => {
                 detected = true;
                 match input::source_root(path) {
                     Ok(dir)
                         if Stamp::of(&dir.metadata().map_err(|_| "Source unavailable")?)
                             .identity()
-                            == Stamp::of(&entry.metadata().map_err(|_| "Source unavailable")?)
+                            == Stamp::of_entry(&entry)
                                 .identity() =>
                     {
                         inputs.push((path.as_path(), dir))
@@ -808,24 +806,21 @@ pub(super) fn scan(env: &Environment, mut protected: Vec<PathBuf>) -> Result<Pre
     {
         if inputs.iter().any(|(path, _)| *path == root) {
             let entry =
-                safe::entry(root, libc::O_PATH).map_err(|_| "Source changed during scan")?;
+                safe::probe_walk(root).map_err(|_| "Source changed during scan")?;
             inventory.visit(root, root, entry, scope, &history, &protected)?;
         }
     }
     let dest = input::private_root(&env.destination)?;
     for name in ADOPTED {
-        match safe::open(&dest, name.as_ref(), libc::O_PATH, true) {
-            Ok(file) => {
+        match platform::probe_entry(&dest, name.as_ref(), true) {
+            Ok(meta) => {
                 detected = true;
-                let meta = file
-                    .metadata()
-                    .map_err(|_| "Cannot inspect adopted history file")?;
                 let path = env.destination.join(name);
-                let stamp = Stamp::of(&meta);
+                let stamp = Stamp::of_entry(&meta);
                 inventory.seen.insert(path.clone(), stamp.clone());
                 if meta.is_file()
-                    && meta.uid() == unsafe { libc::geteuid() }
-                    && meta.mode() & 0o077 == 0
+                    && meta.uid == unsafe { libc::geteuid() }
+                    && meta.mode & 0o077 == 0
                 {
                     inventory.remove.insert(
                         path.clone(),

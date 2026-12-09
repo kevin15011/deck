@@ -193,7 +193,7 @@ export function ConnectPhoneSettings(){
 
  const address = ready ? status.origin : null;
  const step = status?.step;
- const shellNames: Record<string, string> = {powershell: 'PowerShell', wsl: 'WSL', linux: 'Linux'};
+ const shellNames: Record<string, string> = {powershell: 'PowerShell', wsl: 'WSL', linux: 'Linux', macos: 'macOS'};
  const shell = status?.shell ? (shellNames[status.shell.toLowerCase()] ?? status.shell)
   : status?.actionUrl?.startsWith('https://login.tailscale.com/admin/') ? 'Admin console' : undefined;
  const statusLabel = ready ? 'Connected'

@@ -89,12 +89,13 @@ def mcp(method, params=None):
         "jsonrpc": "2.0", "id": mcp_request, "method": method, "params": params or {},
     }).encode(), headers={"content-type": "application/json",
                          **{header["name"]: header["value"] for header in server["headers"]}})
-    with urllib.request.urlopen(request, timeout=5) as response:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(request, timeout=5) as response:
         return json.load(response)["result"]
 
 
-member = os.environ.get("HOME") == "/deck-member"
 member_profile = Path(os.environ["HOME"]) / ".gemini/antigravity-cli"
+member = os.environ.get("HOME") == "/deck-member" or member_profile.is_symlink()
 mcp_request = 0
 
 def report_error(kind, error, tb):
@@ -153,7 +154,8 @@ for line in sys.stdin:
                 continue
         else:
             assert "--dangerously-skip-permissions" not in sys.argv
-            assert params["cwd"] in (str(root / "project"), "/")
+            assert params["cwd"] in (str(root / "project"), "/") or (
+                member and params["cwd"] == os.environ.get("TMPDIR") == str(Path.cwd()))
             assert servers[0]["type"] == "http"
             for external in servers[1:]:
                 assert Path(external["command"]).is_file()
@@ -442,7 +444,7 @@ for line in sys.stdin:
             continue
         if member:
             role = next(role for role in ("investigate", "apply-fast", "quality") if f"Phase 2 fixture work for {role}." in prompt)
-            untrusted = Path.cwd() == Path("/")
+            untrusted = Path.cwd() != root / "project"
             write = role == "apply-fast" and not untrusted
             log("member-role", role)
             sandbox_target = root / "project" / f"{role}-direct.txt"

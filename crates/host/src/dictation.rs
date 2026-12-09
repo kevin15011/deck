@@ -1,4 +1,4 @@
-//! Local dictation. Browser values never choose a path, URL or engine arguments.
+//! Local dictation. Browser values never choose paths, URLs or engine flags.
 use crate::{managed_tools::Directory, server::App};
 use axum::{
     Json,
@@ -6,14 +6,12 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
     fs::File,
     io::{Read, Write},
-    os::{
-        fd::AsRawFd,
-        unix::fs::{MetadataExt, PermissionsExt},
-    },
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path as FsPath, PathBuf},
     sync::{Arc, Mutex, atomic::Ordering},
     time::{Duration, Instant},
@@ -42,6 +40,55 @@ fn catalog() -> Artifact {
 }
 const MODEL: &str = "ggml-large-v3-turbo-q5_0.bin";
 type Result<T> = std::result::Result<T, &'static str>;
+
+/// Whisper's encoder always processes a 30 s window (1500 positions, 20 ms each), so a
+/// short dictation pays for 30 s of audio. Size the window to the clip plus a margin,
+/// with a floor that keeps very short clips stable; 0 keeps whisper's full window.
+fn audio_context(audio_ms: u64) -> u64 {
+    const FULL: u64 = 1500;
+    const MARGIN: u64 = 128;
+    const FLOOR: u64 = 384;
+    let positions = audio_ms.div_ceil(20) + MARGIN;
+    let rounded = positions.div_ceil(64) * 64;
+    if rounded >= FULL { 0 } else { rounded.max(FLOOR) }
+}
+
+// Detect whole-transcript loops without assuming that punctuation or casing repeats.
+fn repeated_transcript(text: &str) -> bool {
+    let words: Vec<_> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    if words.len() < 6 {
+        return false;
+    }
+    // The longest matching prefix and suffix gives the shortest period.
+    let mut prefix = vec![0; words.len()];
+    for i in 1..words.len() {
+        let mut length = prefix[i - 1];
+        while length > 0 && words[i] != words[length] {
+            length = prefix[length - 1];
+        }
+        prefix[i] = length + usize::from(words[i] == words[length]);
+    }
+    let period = words.len() - prefix[words.len() - 1];
+    period >= 3 && period <= words.len() / 2 && words.len() % period == 0
+}
+
+/// whisper.cpp scales with physical cores; SMT siblings add little and can slow it.
+fn dictation_threads() -> usize {
+    let logical = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    threads_for(crate::platform::process::physical_cores(), logical)
+}
+
+fn threads_for(physical: Option<usize>, logical: usize) -> usize {
+    physical.map(|cores| cores.clamp(1, 8))
+        .unwrap_or_else(|| logical.saturating_sub(1).clamp(1, 8))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+use crate::platform::process::parse_physical_cores as physical_cores;
 fn settings_value(value: &Value) -> Result<(bool, &str)> {
     let language = value["language"].as_str()
         .filter(|lang| matches!(*lang,"es"|"en"|"auto"))
@@ -101,10 +148,10 @@ fn import_with_catalog(source: &FsPath, destination: &FsPath, artifact: Artifact
     if source_has_model {
         let mut source=input::source_file(&directory,&FsPath::new("models").join(MODEL)).map_err(|_|"dictation-model-invalid")?;
         if !service.model_present() {
-            let mut temporary=tempfile::NamedTempFile::new_in(service.models.path()).map_err(|_|"dictation-disk-full")?;
+            let mut temporary=tempfile::NamedTempFile::new_in(service.models.path().map_err(|_| "dictation-unsafe-path")?).map_err(|_|"dictation-disk-full")?;
             copy_model(&mut source,temporary.as_file_mut(),&service.artifact)?;
             temporary.as_file().sync_all().map_err(|_|"dictation-disk-full")?;
-            temporary.persist_noclobber(service.models.path().join(MODEL)).map_err(|_|"dictation-model-invalid")?;
+            temporary.persist_noclobber(service.models.path().map_err(|_| "dictation-unsafe-path")?.join(MODEL)).map_err(|_|"dictation-model-invalid")?;
             service.models.0.sync_all().map_err(|_|"dictation-disk-full")?;
         } else {
             copy_model(&mut source,std::io::sink(),&service.artifact)?;
@@ -216,7 +263,7 @@ struct Info {
     model_state: &'static str,
     received: u64,
     error: Option<&'static str>,
-    engine: Option<PathBuf>,
+    engine: Option<Value>,
     last: Option<Value>,
     download: Option<(watch::Sender<bool>, watch::Receiver<bool>)>,
 }
@@ -242,16 +289,19 @@ struct Lease {
 // Both names were used by Deck 2. Promote an owned compatibility file only
 // when there is no canonical file. The operation lock serializes this with writers.
 fn promote_compatible(dir: &Directory, legacy: &str, canonical: &str) -> Result<()> {
-    if !matches!(dir.path().join(canonical).symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound) {
+    let root = dir.path().map_err(|_| "dictation-unsafe-path")?;
+    let canonical = root.join(canonical);
+    let legacy_path = root.join(legacy);
+    if !matches!(canonical.symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound) {
         return Ok(());
     }
-    match dir.path().join(legacy).symlink_metadata() {
+    match legacy_path.symlink_metadata() {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(_) => return Err("dictation-unsafe-path"),
         Ok(_) => {}
     }
     dir.file(legacy, false).map_err(|_| "dictation-unsafe-path")?;
-    std::fs::rename(dir.path().join(legacy), dir.path().join(canonical))
+    std::fs::rename(legacy_path, canonical)
         .and_then(|_| dir.0.sync_all())
         .map_err(|_| "dictation-unsafe-path")
 }
@@ -300,7 +350,7 @@ impl Service {
         promote_compatible(&service.models, "compatible-model.bin", MODEL)?;
         service.read_settings()?;
         for dir in [&service.models, &service.tmp] {
-            for entry in std::fs::read_dir(dir.path()).map_err(|_| "dictation-unsafe-path")? {
+            for entry in std::fs::read_dir(dir.path().map_err(|_| "dictation-unsafe-path")?).map_err(|_| "dictation-unsafe-path")? {
                 let e = entry.map_err(|_| "dictation-unsafe-path")?;
                 let name = e.file_name();
                 let n = name.to_string_lossy();
@@ -335,7 +385,7 @@ impl Service {
     }
     fn read_settings(&self) -> Result<()> {
         let name = "settings.json";
-        match self.root.path().join(name).symlink_metadata() {
+        match self.root.path().map_err(|_| "dictation-unsafe-path")?.join(name).symlink_metadata() {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(_) => return Err("dictation-settings-invalid"),
             Ok(_) => {}
@@ -365,15 +415,13 @@ impl Service {
             serde_json::to_vec(&json!({"selected":selected.then_some(ID),"language":language}))
                 .unwrap();
         let n = format!(".settings-{}", uuid::Uuid::new_v4());
+        let root = self.root.path().map_err(|_| "dictation-unsafe-path")?;
         self.root
             .write(&n, &bytes)
             .map_err(|_| "dictation-disk-full")?;
-        let result = std::fs::rename(
-            self.root.path().join(&n),
-            self.root.path().join("settings.json"),
-        )
-        .map_err(|_| "dictation-settings-invalid");
-        let _ = std::fs::remove_file(self.root.path().join(n));
+        let result = std::fs::rename(root.join(&n), root.join("settings.json"))
+            .map_err(|_| "dictation-settings-invalid");
+        let _ = std::fs::remove_file(root.join(n));
         result?;
         self.root
             .0
@@ -384,7 +432,7 @@ impl Service {
         self.models.file(MODEL, false).map_err(|_| "dictation-model-not-installed")
     }
     fn model_present(&self) -> bool {
-        self.models.path().join(MODEL).symlink_metadata().is_ok()
+        self.models.path().is_ok_and(|path| path.join(MODEL).symlink_metadata().is_ok())
     }
     async fn verify(&self) -> Result<File> {
         *self.verified_model.lock().unwrap() = None;
@@ -475,18 +523,19 @@ impl Service {
             let path = runtime::resolve(
                 app,
                 cancel,
+                &self.root,
                 self.engine_override.as_deref(),
                 &self.verified_engine,
             )
             .await?;
             let mut i = self.info.lock().unwrap();
             i.model_state = state;
-            i.engine = path;
+            i.engine = path.map(|engine| engine.summary());
         }
         admitted(app)?;
         let i = self.info.lock().unwrap();
         Ok(
-            json!({"ok":true,"available":i.engine.is_some()&&i.selected&&i.model_state=="installed","runtime":i.engine.as_ref().map(|p|json!({"state":"ready","path":p})).unwrap_or(json!({"state":"missing"})),"models":[{"id":ID,"label":"Large v3 Turbo · Q5_0","bytes":self.artifact.bytes,"state":i.model_state,"source":"deck2","received":i.received,"error":i.error}],"selected":i.selected.then_some(ID),"language":i.language,"active":self.serial.try_lock().is_err(),"lastRun":i.last}),
+            json!({"ok":true,"available":i.engine.is_some()&&i.selected&&i.model_state=="installed","runtime":i.engine.clone().unwrap_or_else(||json!({"state":"missing"})),"models":[{"id":ID,"label":"Large v3 Turbo · Q5_0","bytes":self.artifact.bytes,"state":i.model_state,"source":"deck2","received":i.received,"error":i.error}],"selected":i.selected.then_some(ID),"language":i.language,"active":self.serial.try_lock().is_err(),"lastRun":i.last}),
         )
     }
     async fn perform(
@@ -494,6 +543,7 @@ impl Service {
         app: &App,
         b: Vec<u8>,
         audio_ms: u64,
+        phrase: Option<Phrase>,
         cancel: &mut watch::Receiver<bool>,
     ) -> Result<Value> {
         let started = Instant::now();
@@ -509,6 +559,7 @@ impl Service {
         let engine = runtime::resolve(
             app,
             cancel,
+            &self.root,
             self.engine_override.as_deref(),
             &self.verified_engine,
         )
@@ -521,7 +572,7 @@ impl Service {
         crate::web_identity::admit()?;
         let temp = tempfile::Builder::new()
             .prefix("clip-")
-            .tempdir_in(self.tmp.path())
+            .tempdir_in(self.tmp.path().map_err(|_| "dictation-unsafe-path")?)
             .map_err(|_| "dictation-disk-full")?;
         let result = async {
             std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700))
@@ -535,73 +586,103 @@ impl Service {
             .map_err(|_| "dictation-unsafe-path")?;
             dir.write("audio.wav", &b)
                 .map_err(|_| "dictation-disk-full")?;
-            dir.write("result.json", b"")
-                .map_err(|_| "dictation-disk-full")?;
             // Descriptor paths keep model/audio identity pinned even if pathnames change.
-            let base = format!("/proc/{}/fd/{}", std::process::id(), dir.0.as_raw_fd());
-            let model_path = format!("/proc/{}/fd/{}", std::process::id(), model.as_raw_fd());
-            let threads = std::thread::available_parallelism()
-                .map(|n| n.get().saturating_sub(1).clamp(1, 8))
-                .unwrap_or(1)
-                .to_string();
-            let args = [
-                "-m",
-                &model_path,
-                "-f",
-                &format!("{base}/audio.wav"),
-                "-l",
-                &language,
-                "-t",
-                &threads,
-                "-nt",
-                "-np",
-                "-mc",
-                "0",
-                "-sns",
-                "-oj",
-                "-of",
-                &format!("{base}/result"),
-            ]
-            .map(String::from);
-            runtime::run(
-                app,
-                &engine,
-                &args,
-                cancel,
-                Duration::from_millis((audio_ms * 6).clamp(60000, 600000)),
-                OUTPUT_LIMIT as usize,
-                false,
-                Some(dir.path().join("result.json")),
-            )
-            .await?;
-            admitted(app)?;
-            if *cancel.borrow() {
-                return Err("dictation-cancelled");
-            }
-            let output = dir
-                .bytes("result.json", OUTPUT_LIMIT)
-                .map_err(|_| "dictation-engine-output-limit")?;
-            let v: Value =
-                serde_json::from_slice(&output).map_err(|_| "dictation-engine-invalid-output")?;
-            let segments = v["transcription"]
-                .as_array()
-                .filter(|s| s.len() <= 10000)
-                .ok_or("dictation-engine-invalid-output")?;
-            let mut text = String::new();
-            for s in segments {
-                let t = s["text"]
-                    .as_str()
-                    .ok_or("dictation-engine-invalid-output")?;
-                text.push_str(t);
-                if text.chars().count() > 100000 {
-                    return Err("dictation-engine-output-limit");
+            let base = crate::platform::fs::external_path(&dir.0).map_err(|_| "dictation-unsafe-path")?;
+            let model_path = crate::platform::fs::external_path(&model).map_err(|_| "dictation-unsafe-path")?;
+            let threads = dictation_threads().to_string();
+            let initial_context = audio_context(audio_ms);
+            let mut context = initial_context;
+            let prompt = phrase.as_ref().map(|phrase| phrase.prompt.as_str())
+                .filter(|prompt| !prompt.is_empty());
+            let text = loop {
+                let output_name = if context == 0 { "full" } else { "result" };
+                let output_file = format!("{output_name}.json");
+                dir.write(&output_file, b"")
+                    .map_err(|_| "dictation-disk-full")?;
+                let mut args = [
+                    "-m",
+                    &model_path,
+                    "-f",
+                    &format!("{base}/audio.wav"),
+                    "-l",
+                    &language,
+                    "-t",
+                    &threads,
+                    // Greedy decoding: whisper-cli defaults to beam search (5/5), which is
+                    // markedly slower on CPU-only hosts for little dictation accuracy gain.
+                    "-bs",
+                    "1",
+                    "-bo",
+                    "1",
+                    "-ac",
+                    &context.to_string(),
+                    "-nt",
+                    "-np",
+                    "-mc",
+                    if prompt.is_some() { "128" } else { "0" },
+                    "-sns",
+                    "-oj",
+                    "-of",
+                    &format!("{base}/{output_name}"),
+                ]
+                .map(String::from)
+                .to_vec();
+                if let Some(prompt) = prompt {
+                    args.extend(["--prompt".into(), prompt.into()]);
                 }
-            }
+                runtime::run(
+                    app,
+                    &engine.command_path()?,
+                    &args,
+                    cancel,
+                    Duration::from_millis((audio_ms * 6).clamp(
+                        if context == initial_context { 60_000 } else { 180_000 },
+                        600_000,
+                    )),
+                    OUTPUT_LIMIT as usize,
+                    false,
+                    Some(dir.path().map_err(|_| "dictation-unsafe-path")?.join(&output_file)),
+                )
+                .await?;
+                admitted(app)?;
+                if *cancel.borrow() {
+                    return Err("dictation-cancelled");
+                }
+                let output = dir
+                    .bytes(&output_file, OUTPUT_LIMIT)
+                    .map_err(|_| "dictation-engine-output-limit")?;
+                let v: Value =
+                    serde_json::from_slice(&output).map_err(|_| "dictation-engine-invalid-output")?;
+                let segments = v["transcription"]
+                    .as_array()
+                    .filter(|s| s.len() <= 10000)
+                    .ok_or("dictation-engine-invalid-output")?;
+                let mut text = String::new();
+                for s in segments {
+                    let t = s["text"]
+                        .as_str()
+                        .ok_or("dictation-engine-invalid-output")?;
+                    text.push_str(t);
+                    if text.chars().count() > 100000 {
+                        return Err("dictation-engine-output-limit");
+                    }
+                }
+                if context == 0 || !repeated_transcript(&text) {
+                    break text;
+                }
+                // A full-window retry keeps genuine repetition if Whisper confirms it.
+                context = 0;
+            };
             let last = json!({"modelId":ID,"audioMs":audio_ms,"elapsedMs":started.elapsed().as_millis()as u64});
             self.info.lock().unwrap().last = Some(last.clone());
-            Ok(
-                json!({"ok":true,"text":text.trim(),"modelId":ID,"audioMs":audio_ms,"elapsedMs":last["elapsedMs"]}),
-            )
+            let mut result = json!({
+                "ok": true, "text": text.trim(), "modelId": ID,
+                "audioMs": audio_ms, "elapsedMs": last["elapsedMs"]
+            });
+            if let Some(phrase) = phrase {
+                result["sequence"] = json!(phrase.sequence);
+            }
+            Ok(result)
         }
         .await;
         remove_owned(temp.path(), true).await;
@@ -610,7 +691,7 @@ impl Service {
     async fn acquire(&self, app: &App, cancel: &mut watch::Receiver<bool>) -> Result<()> {
         use sha2::{Digest, Sha256};
         let name = format!(".partial-{}", uuid::Uuid::new_v4());
-        let path = self.models.path().join(&name);
+        let path = self.models.path().map_err(|_| "dictation-unsafe-path")?.join(&name);
         let observed = cancel.clone();
         let effect = async {
             let client = reqwest::Client::builder()
@@ -663,7 +744,7 @@ impl Service {
             if *observed.borrow() {
                 return Err("dictation-cancelled");
             }
-            std::fs::rename(&path, self.models.path().join(MODEL))
+            std::fs::rename(&path, self.models.path().map_err(|_| "dictation-unsafe-path")?.join(MODEL))
                 .map_err(|_| "dictation-download-failed")?;
             self.models
                 .0
@@ -734,6 +815,7 @@ fn response(r: Result<Value>) -> Response {
                 "dictation-audio-too-short" => 422,
                 "dictation-settings-invalid"
                 | "dictation-model-invalid"
+                | "dictation-phrase-invalid"
                 | "dictation-language-invalid" => 400,
                 "dictation-cancelled" => 408,
                 _ => 409,
@@ -769,6 +851,33 @@ pub(crate) async fn summary(State(app): State<App>) -> Response {
     })
     .await
 }
+struct Phrase {
+    sequence: u32,
+    prompt: String,
+}
+
+fn phrase_headers(headers: &axum::http::HeaderMap) -> Result<Option<Phrase>> {
+    const INVALID: &str = "dictation-phrase-invalid";
+    let prompt = headers.get("x-deck-dictation-prompt");
+    let Some(sequence) = headers.get("x-deck-dictation-sequence") else {
+        return if prompt.is_none() { Ok(None) } else { Err(INVALID) };
+    };
+    let sequence = sequence.to_str().ok().and_then(|value| value.parse::<u32>().ok())
+        .filter(|sequence| *sequence < 1000).ok_or(INVALID)?;
+    let prompt = match prompt {
+        Some(value) if value.len() <= 1024 => {
+            let bytes = STANDARD.decode(value.as_bytes()).map_err(|_| INVALID)?;
+            String::from_utf8(bytes).map_err(|_| INVALID)?
+        }
+        Some(_) => return Err(INVALID),
+        None => String::new(),
+    };
+    if prompt.contains('\0') {
+        return Err(INVALID);
+    }
+    Ok(Some(Phrase { sequence, prompt }))
+}
+
 pub(crate) async fn transcribe(State(app): State<App>, request: Request) -> Response {
     if !request
         .headers()
@@ -784,6 +893,10 @@ pub(crate) async fn transcribe(State(app): State<App>, request: Request) -> Resp
     {
         return response(Err("dictation-audio-format"));
     }
+    let phrase = match phrase_headers(request.headers()) {
+        Ok(phrase) => phrase,
+        Err(error) => return response(Err(error)),
+    };
     let service = match service(&app).await {
         Ok(s) => s,
         Err(e) => return response(Err(e)),
@@ -792,8 +905,24 @@ pub(crate) async fn transcribe(State(app): State<App>, request: Request) -> Resp
         Ok(l) => l,
         Err(e) => return response(Err(e)),
     };
-    owned(app,move|app,mut cancel|async move{let _lease=lease;admitted(&app)?;
- let b=tokio::select!{r=tokio::time::timeout(Duration::from_secs(90),axum::body::to_bytes(request.into_body(),MAX_BYTES))=>r.map_err(|_|"dictation-audio-too-large")?.map_err(|_|"dictation-audio-too-large")?,_=cancel.changed()=>return Err("dictation-cancelled")};admitted(&app)?;let ms=parse_wav(&b)?;service.perform(&app,b.to_vec(),ms,&mut cancel).await}).await
+    owned(app, move |app, mut cancel| async move {
+        let _lease = lease;
+        admitted(&app)?;
+        let bytes = tokio::select! {
+            result = tokio::time::timeout(
+                Duration::from_secs(90),
+                axum::body::to_bytes(request.into_body(), MAX_BYTES),
+            ) => result.map_err(|_| "dictation-audio-too-large")?
+                .map_err(|_| "dictation-audio-too-large")?,
+            _ = cancel.changed() => return Err("dictation-cancelled"),
+        };
+        admitted(&app)?;
+        let ms = parse_wav(&bytes)?;
+        if phrase.is_some() && ms > 21_000 {
+            return Err("dictation-phrase-invalid");
+        }
+        service.perform(&app, bytes.to_vec(), ms, phrase, &mut cancel).await
+    }).await
 }
 pub(crate) async fn settings(State(app): State<App>, Json(body): Json<Value>) -> Response {
     owned(app, move |app, mut cancel| async move {
@@ -911,7 +1040,7 @@ pub(crate) async fn delete(State(app): State<App>, Path(id): Path<String>) -> Re
         crate::web_identity::admit()?;
         // Remove the old alias first so a subsequent open cannot restore the model.
         for name in ["compatible-model.bin", MODEL] {
-            match std::fs::remove_file(s.models.path().join(name)) {
+            match std::fs::remove_file(s.models.path().map_err(|_| "dictation-unsafe-path")?.join(name)) {
                 Ok(()) => (),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
                 Err(_) => return Err("dictation-unsafe-path"),

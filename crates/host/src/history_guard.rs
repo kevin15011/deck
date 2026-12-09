@@ -1,12 +1,10 @@
-//! Minimal Linux reservation keeper. After fork the child uses only fixed stack
+//! Minimal reservation keeper. After fork the child uses only fixed stack
 //! storage and async-signal-safe syscalls, inherits no application descriptors,
 //! never sends a destructive signal, and never executes application work.
 use super::{Result, error};
-use std::{
-    fs::File,
-    io::{Read, Write},
-    os::fd::{AsRawFd, FromRawFd},
-};
+use crate::platform::process::{cloexec_socketpair, close_all_except, errno, fd_bound};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::{fs::File, io::{Read, Write}};
 pub(super) struct Guard {
     pub pid: i32,
     send: Option<File>,
@@ -15,20 +13,10 @@ pub(super) struct Guard {
 impl Guard {
     pub fn start(dir: &File, nonce: &str) -> Result<Self> {
         let marker = format!("\"nonce\":\"{nonce}\"").into_bytes();
-        let mut pipe = [0; 2];
-        if unsafe {
-            libc::socketpair(
-                libc::AF_UNIX,
-                libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
-                0,
-                pipe.as_mut_ptr(),
-            )
-        } != 0
-        {
-            return Err(error("cannot reserve process containment"));
-        }
+        let pipe = cloexec_socketpair()
+            .map_err(|_| error("cannot reserve process containment"))?;
         let dirfd = dir.as_raw_fd();
-        let maxfd = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) }.max(1024) as i32;
+        let maxfd = fd_bound();
         let pid = unsafe { libc::fork() };
         if pid < 0 {
             unsafe {
@@ -41,24 +29,7 @@ impl Guard {
             unsafe {
                 // No allocator, Rust IO, mutex, or destructor may run in this fork child.
                 libc::setpgid(0, 0);
-                let low = pipe[0].min(dirfd);
-                let high = pipe[0].max(dirfd);
-                let mut fallback = false;
-                for (first, last) in [(0, low - 1), (low + 1, high - 1), (high + 1, i32::MAX)] {
-                    if first <= last
-                        && libc::syscall(libc::SYS_close_range, first as u32, last as u32, 0u32)
-                            != 0
-                    {
-                        fallback = true;
-                    }
-                }
-                if fallback {
-                    for fd in 0..maxfd {
-                        if fd != pipe[0] && fd != dirfd {
-                            libc::close(fd);
-                        }
-                    }
-                }
+                close_all_except(&[pipe[0], dirfd], maxfd);
                 let mut groups = [0i32; 8192];
                 let mut count = 0usize;
                 let mut word = [0u8; 4];
@@ -69,7 +40,7 @@ impl Guard {
                         break;
                     }
                     if n < 0 {
-                        if *libc::__errno_location() == libc::EINTR {
+                        if errno() == libc::EINTR {
                             continue;
                         }
                         loop {
@@ -103,7 +74,7 @@ impl Guard {
                 loop {
                     let mut unknown = false;
                     for group in &groups[..count] {
-                        if libc::kill(-*group, 0) == 0 || *libc::__errno_location() != libc::ESRCH {
+                        if libc::kill(-*group, 0) == 0 || errno() != libc::ESRCH {
                             unknown = true;
                             break;
                         }

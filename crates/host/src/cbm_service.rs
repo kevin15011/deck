@@ -174,10 +174,82 @@ pub struct Record {
     #[serde(default)]
     pub maintenance: Option<Maintenance>,
     pub reservations: Vec<Reservation>,
-    pub supervisor: Option<String>,
+    pub supervisor: Option<SupervisorIdentity>,
 }
+/// Linux journals predate the structured form. Keep their on-disk encoding
+/// for existing diagnostics and accept the platform-tagged Darwin object.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SupervisorIdentity {
+    LegacyLinux(String),
+    Process(ProcessIdentity),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessIdentity {
+    platform: String,
+    boot: String,
+    pid: libc::pid_t,
+    starttime: String,
+}
+
+impl SupervisorIdentity {
+    pub(crate) fn current() -> Result<Self, String> {
+        let pid = std::process::id() as libc::pid_t;
+        let boot = crate::platform::process::boot_id().map_err(io)?;
+        let starttime = crate::platform::process::stat(pid).map_err(io)?.starttime;
+        let boot = boot.trim();
+        Ok(if crate::platform::PLATFORM == "linux" {
+            Self::LegacyLinux(format!("{boot}:{pid}:{starttime}"))
+        } else {
+            Self::Process(ProcessIdentity {
+                platform: crate::platform::PLATFORM.into(),
+                boot: boot.into(),
+                pid,
+                starttime: starttime.to_string(),
+            })
+        })
+    }
+
+    fn parts(&self) -> Option<(&str, uuid::Uuid, libc::pid_t, u64)> {
+        let (platform, boot, pid, starttime) = match self {
+            Self::LegacyLinux(text) => {
+                let mut fields = text.split(':');
+                let value = ("linux", fields.next()?, fields.next()?.parse().ok()?, fields.next()?);
+                if fields.next().is_some() {
+                    return None;
+                }
+                value
+            }
+            Self::Process(identity) => (
+                identity.platform.as_str(), identity.boot.as_str(), identity.pid, identity.starttime.as_str(),
+            ),
+        };
+        if pid <= 0 || !matches!(platform, "linux" | "darwin")
+            || !starttime.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return None;
+        }
+        Some((platform, uuid::Uuid::parse_str(boot).ok()?, pid, starttime.parse().ok()?))
+    }
+}
+
 // This guard owns a completed metadata critical section, not a process lifetime.
 // Explicit unlock prevents unrelated fork copies from prolonging its ownership.
+// Darwin's Unix socket path is shorter than a typical artifact-store path.
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_runtime_directory(service: &Directory, create: bool) -> Result<Directory, String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = service.0.metadata().map_err(io)?;
+    let key = digest(format!("{}:{}:{}:{:?}", meta.uid(), meta.dev(), meta.ino(), service.path()?).as_bytes());
+    let base = PathBuf::from(format!("/private/tmp/d2c-{}", meta.uid()));
+    if create {
+        Directory::open_root(&base)?.directory(&key[..32], true)
+    } else {
+        Directory::existing_root(&base)?.existing_dir(&key[..32])
+    }
+}
+
 pub struct Gate(File);
 impl Drop for Gate {
     fn drop(&mut self) {
@@ -242,11 +314,11 @@ impl Service {
         if !metadata.is_file() || metadata.uid()!=unsafe{libc::geteuid()} || metadata.nlink()!=1{return Err("Unsafe native index cache".into());}
         // Hold both owned directory descriptors and the database descriptor while
         // opening SQLite. The service gate excludes Deck maintenance/replacement.
-        let source_path=source.path().join("scope-repo.db");
+        let source_path=source.path()?.join("scope-repo.db");
         let src=rusqlite::Connection::open_with_flags(&source_path,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|_|"Cannot read previous code index")?;
         let destination=self.directory.directory("state",false)?.directory("cache",true)?;
-        let mut dest=rusqlite::Connection::open(destination.path().join("scope-repo.db")).map_err(|_|"Cannot seed code index")?;
-        std::fs::set_permissions(destination.path().join("scope-repo.db"),std::os::unix::fs::PermissionsExt::from_mode(0o600)).map_err(io)?;
+        let mut dest=rusqlite::Connection::open(destination.path()?.join("scope-repo.db")).map_err(|_|"Cannot seed code index")?;
+        std::fs::set_permissions(destination.path()?.join("scope-repo.db"),std::os::unix::fs::PermissionsExt::from_mode(0o600)).map_err(io)?;
         let backup=rusqlite::backup::Backup::new(&src,&mut dest).map_err(|_|"Cannot snapshot previous code index")?;
         loop {check()?;match backup.step(128).map_err(|_|"Cannot snapshot previous code index")? {rusqlite::backup::StepResult::Done=>break,rusqlite::backup::StepResult::More=>{},_=>return Err("Code index cache busy".into())}}
         check()?;
@@ -262,7 +334,7 @@ impl Service {
         let s = Self::open_mode(root, &id, true)?;
         let _gate = s.gate()?;
         if s.directory
-            .path()
+            .path()?
             .join("record.json")
             .symlink_metadata()
             .is_ok()
@@ -323,7 +395,7 @@ impl Service {
                 .map_err(io)?;
             f.sync_all().map_err(io)
         }
-        seal(&source.path(),&check)?;
+        seal(&source.path()?,&check)?;
         for name in ["state", "runtime", "evidence"] {
             s.directory.directory(name, true)?;
         }
@@ -381,7 +453,7 @@ impl Service {
         let store_identity = format!("{}:{}:{}", m.uid(), m.dev(), m.ino());
         let parent = if create { root.directory("cbm-services", true)? } else { root.existing_dir("cbm-services")? };
         let directory = if create { parent.directory(id, true)? } else { parent.existing_dir(id)? };
-        let path = std::fs::canonicalize(directory.path()).map_err(io)?;
+        let path = std::fs::canonicalize(directory.path()?).map_err(io)?;
         Ok(Self {
             store_identity,
             id: id.into(),
@@ -390,26 +462,20 @@ impl Service {
         })
     }
     pub fn check_supervisor(&self) -> Result<(), String> {
-        let r = self.record()?;
-        let identity = r.supervisor.ok_or("Managed supervisor was not prepared")?;
-        let parts: Vec<_> = identity.split(':').collect();
-        if parts.len() != 3 {
-            return Err("Supervisor identity uncertain; explicit preparation required".into());
-        }
-        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-            .map_err(|_| "Cannot inspect supervisor boot identity")?;
-        let stat = std::fs::read_to_string(format!("/proc/{}/stat", parts[1]))
+        use crate::platform::{PLATFORM, process};
+        let record = self.record()?;
+        let identity = record.supervisor.ok_or("Managed supervisor was not prepared")?;
+        let (_, boot, pid, starttime) = identity.parts()
+            .filter(|(platform, _, _, _)| *platform == PLATFORM)
+            .ok_or("Supervisor identity uncertain; explicit preparation required")?;
+        let current_boot = process::boot_id()
+            .ok()
+            .and_then(|boot| uuid::Uuid::parse_str(boot.trim()).ok())
+            .ok_or("Cannot inspect supervisor boot identity")?;
+        let stat = process::stat(pid)
             .map_err(|_| "Managed supervisor lost; explicit reconciliation/preparation required")?;
-        let start = stat
-            .rsplit_once(')')
-            .ok_or("Supervisor identity unavailable")?
-            .1
-            .split_whitespace()
-            .nth(19)
-            .ok_or("Supervisor start identity unavailable")?;
         let lock = self.directory.file("supervisor.lock", false)?;
-        if boot.trim() != parts[0]
-            || start != parts[2]
+        if current_boot != boot || stat.zombie || stat.starttime != starttime
             || fs2::FileExt::try_lock_shared(&lock).is_ok()
         {
             return Err(
@@ -606,6 +672,38 @@ mod automatic_seed_tests {
     // including WAL writes, without changing the prior service or snapshot.
     // Protects consistent incremental cache seeding and immutable prior source.
     #[test]
+    fn cbm_supervisor_identity_round_trips_linux_and_darwin() {
+        let boot = "12345678-1234-1234-1234-123456789abc";
+        for (platform, value) in [
+            ("linux", serde_json::json!(format!("{boot}:123:987654321"))),
+            ("linux", serde_json::json!({"platform":"linux","boot":boot,"pid":123,"starttime":"987654321"})),
+            ("darwin", serde_json::json!({"platform":"darwin","boot":boot,"pid":123,"starttime":"987654321"})),
+        ] {
+            let identity: SupervisorIdentity = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(identity.parts(), Some((platform, uuid::Uuid::parse_str(boot).unwrap(), 123, 987654321)));
+            assert_eq!(serde_json::to_value(&identity).unwrap(), value);
+        }
+        assert!(SupervisorIdentity::LegacyLinux(format!("{boot}:0:1")).parts().is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cbm_current_identity_uses_darwin_kernel_starttime() {
+        let identity = SupervisorIdentity::current().unwrap();
+        let (platform, boot, pid, start) = identity.parts().unwrap();
+        assert_eq!(platform, "darwin");
+        assert_eq!(pid, std::process::id() as libc::pid_t);
+        let pid_info = unsafe {
+            let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+            let size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
+            assert_eq!(libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, info.as_mut_ptr().cast(), size), size);
+            info.assume_init()
+        };
+        assert_eq!(start, pid_info.pbi_start_tvsec * 1_000_000 + pid_info.pbi_start_tvusec);
+        assert_eq!(boot, uuid::Uuid::parse_str(crate::platform::process::boot_id().unwrap().trim()).unwrap());
+    }
+
+    #[test]
     fn settings_model_incremental_seed_preserves_wal_and_project_identity(){
         let d=tempfile::tempdir().unwrap();let project=d.path().join("project");
         std::fs::create_dir(&project).unwrap();let paths=vec!["a.rs".into()];
@@ -614,7 +712,7 @@ mod automatic_seed_tests {
         let first=Service::create(&root,&Snapshot::capture(&project,&paths).unwrap(),"0.12.0").unwrap();
         first.mark_ready().unwrap();
         let cache=first.directory.directory("state",false).unwrap().directory("cache",true).unwrap();
-        let db=rusqlite::Connection::open(cache.path().join("scope-repo.db")).unwrap();
+        let db=rusqlite::Connection::open(cache.path().unwrap().join("scope-repo.db")).unwrap();
         db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE probe(value TEXT); INSERT INTO probe VALUES('committed in WAL');").unwrap();
         std::fs::write(project.join("a.rs"),"fn changed() {}\n").unwrap();
         let second=Service::create(&root,&Snapshot::capture(&project,&paths).unwrap(),"0.12.0").unwrap();

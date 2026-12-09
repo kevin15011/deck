@@ -23,7 +23,7 @@ async function stop(){if(!host)return;host.kill('SIGINT');await Promise.race([ne
  fs.writeFileSync(path.join(root,'whisper-cli'),`#!/usr/bin/python3
 import sys,json,pathlib,os
 if '-h' in sys.argv:
- print('-m -f -l -t -nt -np -mc -sns -oj -of');sys.exit(0)
+ print('-m -f -l -t -bs -bo -ac -nt -np -mc -sns -oj -of');sys.exit(0)
 m=pathlib.Path(sys.argv[sys.argv.index('-m')+1]);s=m.stat()
 pathlib.Path(__file__).with_name('observed.json').write_text(json.dumps({'ino':s.st_ino,'dev':s.st_dev,'bytes':s.st_size,'language':sys.argv[sys.argv.index('-l')+1]}))
 pathlib.Path(sys.argv[sys.argv.index('-of')+1]+'.json').write_text(json.dumps({'transcription':[{'text':'fixture transcript'}]}))

@@ -1,3 +1,5 @@
+#![cfg(target_os = "linux")]
+
 use super::probes::{reap_orphaned_zombies, zombie_starttime};
 use super::*;
 

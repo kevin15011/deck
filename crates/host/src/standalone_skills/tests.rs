@@ -236,6 +236,7 @@ fn deck1_uninstall_uses_full_payload_or_receipt_and_preserves_external_skills() 
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn collisions_and_partial_failures_leave_other_destinations_usable() {
     let (_temp, layout) = fixture();

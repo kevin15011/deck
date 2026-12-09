@@ -8,14 +8,15 @@ use deck2_shared::HelperSelection;
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use std::{
-    os::fd::AsRawFd,
-    process::Stdio,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
+#[cfg(target_os = "linux")]
+use std::{os::fd::AsRawFd, process::Stdio};
+#[cfg(target_os = "linux")]
 use tokio::{io::AsyncReadExt, process::Command};
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Snapshot {
@@ -337,6 +338,7 @@ fn prepare(a: &Artifacts, s: &Snapshot) -> Result<(std::fs::File, Directory), St
     }
     Ok((f, d))
 }
+#[cfg(target_os = "linux")]
 async fn pipe(mut stream: impl tokio::io::AsyncRead + Unpin) -> Result<Vec<u8>, String> {
     let mut b = vec![];
     stream
@@ -359,6 +361,18 @@ async fn pipe(mut stream: impl tokio::io::AsyncRead + Unpin) -> Result<Vec<u8>, 
     }
     Ok(b)
 }
+#[cfg(target_os = "macos")]
+#[allow(unused_variables)]
+async fn execute(
+    file: std::fs::File,
+    d: Directory,
+    helpers: Arc<Helpers>,
+    live: &impl Fn() -> bool,
+) -> Result<Result<String, String>, String> {
+    Err(format!("RTK snapshot execution is unavailable on {}", crate::platform::catalog_key()))
+}
+
+#[cfg(target_os = "linux")]
 async fn execute(
     file: std::fs::File,
     d: Directory,
@@ -367,10 +381,14 @@ async fn execute(
 ) -> Result<Result<String, String>, String> {
     let fd = file.as_raw_fd();
     let dirfd = d.0.as_raw_fd();
-    let path = d.path();
+    let path = d.path()?;
     let guard = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
         .map_err(|_| "Invalid helper scratch")?;
-    let mut cmd = Command::new(format!("/proc/self/fd/{fd}"));
+    let verified_path = crate::platform::fs::real_path(&file)
+        .map_err(|_| "Invalid pinned helper path")?;
+    let executable = crate::platform::fs::exec_path(&file, &verified_path)
+        .map_err(|_| "Invalid pinned helper path")?;
+    let mut cmd = Command::new(executable);
     cmd.args(["read", "--level", "minimal"])
         .arg(path.join("snapshot.rs"))
         .current_dir(&path)
@@ -396,10 +414,10 @@ async fn execute(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    crate::platform::child::own(cmd.as_std_mut(), libc::SIGKILL)
+        .map_err(|_| "Cannot establish helper ownership")?;
     unsafe {
         cmd.pre_exec(move || {
-            libc::setpgid(0, 0);
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
             if libc::fcntl(fd, libc::F_SETFD, 0) < 0 || libc::fcntl(dirfd, libc::F_SETFD, 0) < 0 {
                 return Err(std::io::Error::last_os_error());
             }
@@ -417,7 +435,7 @@ async fn execute(
             pid: None,
             settled: true,
         };
-        let child = match cmd.spawn() {
+        let child = match crate::platform::child::spawn_async(&mut cmd) {
             Ok(c) => c,
             Err(_) => {
                 drop(pids);
@@ -524,6 +542,7 @@ mod tests {
     }
     use std::fs::File;
     // External fake process only; same Rust supervision/confinement used in production.
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn bounded_helper_success_faults_and_cancellation_settle() {
         for (script, ok) in [
@@ -549,6 +568,16 @@ mod tests {
         .await;
         assert!(result.is_err());
         h.settle().await.unwrap();
+    }
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn snapshot_helper_fails_closed_on_macos() {
+        let (_tmp, file, directory) = helper("touch snapshot-helper-started");
+        let path = directory.path().unwrap();
+        let helpers = Arc::new(Helpers::default());
+        assert!(execute(file, directory, helpers.clone(), &|| true).await.is_err());
+        assert!(!path.join("snapshot-helper-started").exists());
+        assert_eq!(helpers.active.load(Ordering::SeqCst), 0);
     }
     // Lossy delivery must not silently include the full source payload; the exact
     // source is available only through the explicit retained snapshot route.
@@ -583,6 +612,7 @@ mod tests {
         );
     }
     // A dropped request cannot silently release helper/process ownership.
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn interrupted_helper_future_retains_cleanup_uncertainty() {
         let (_tmp, file, directory) = helper("printf started; sleep 5");

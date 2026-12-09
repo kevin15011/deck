@@ -56,14 +56,19 @@ async fn fixture() -> (tempfile::TempDir, App, Arc<Service>) {
 import sys,json,pathlib,os,time,subprocess
 root=pathlib.Path(__file__).parent
 if '-h' in sys.argv:
- print('-m -f -l -t -nt -np -mc -sns -oj -of',file=sys.stderr);sys.exit(0)
+ print('-m -f -l -t -bs -bo -ac -nt -np -mc -sns -oj -of',file=sys.stderr);sys.exit(0)
 (root/'entered').write_text(str(os.getpid()))
-(root/'invocation.json').write_text(json.dumps({'language':sys.argv[sys.argv.index('-l')+1], 'model':pathlib.Path(sys.argv[sys.argv.index('-m')+1]).read_bytes().decode(), 'audio':sys.argv[sys.argv.index('-f')+1]}))
+(root/'invocation.json').write_text(json.dumps({'language':sys.argv[sys.argv.index('-l')+1], 'model':pathlib.Path(sys.argv[sys.argv.index('-m')+1]).read_bytes().decode(), 'audio':sys.argv[sys.argv.index('-f')+1], 'prompt':sys.argv[sys.argv.index('--prompt')+1] if '--prompt' in sys.argv else None, 'context':int(sys.argv[sys.argv.index('-mc')+1])}))
 if (root/'hold').exists():
  child=subprocess.Popen(['/bin/sleep','600']);(root/'descendant.tmp').write_text(str(child.pid));os.replace(root/'descendant.tmp',root/'descendant')
  while (root/'hold').exists():time.sleep(.01)
 out=sys.argv[sys.argv.index('-of')+1]+'.json'
-pathlib.Path(out).write_text(json.dumps({'transcription':[{'text':' local speech '}]}))
+text = ' local speech '
+if (root/'repeat-reduced').exists():
+ text = ' Una frase bastante clara.'
+ if sys.argv[sys.argv.index('-ac')+1] != '0':
+  text += ' Una frase bastante clara.'
+pathlib.Path(out).write_text(json.dumps({'transcription':[{'text':text}]}))
 "#,
     )
     .unwrap();
@@ -126,6 +131,60 @@ async fn call(
     (code, serde_json::from_slice(&bytes).unwrap())
 }
 #[tokio::test]
+async fn retries_a_duplicated_transcript_with_full_audio_context() {
+    let (temp, app, service) = fixture().await;
+    std::fs::write(temp.path().join("repeat-reduced"), "").unwrap();
+    let c = cookie(&app).await;
+    let (status, result) = call(
+        &app, &c, "POST", "/api/dictation/transcriptions", "audio/wav", wav(16000),
+    ).await;
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(result["text"], "Una frase bastante clara.");
+    assert_eq!(std::fs::read_dir(service.tmp.path().unwrap()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn authenticated_phrase_preserves_sequence_and_enables_the_whisper_prompt() {
+    let (temp, app, service) = fixture().await;
+    let c = cookie(&app).await;
+    let prompt = "Texto previo: cañón y árbol.";
+    let router = crate::server::router(app.clone());
+    for (sequence, encoded) in [(0, String::new()), (1, STANDARD.encode(prompt))] {
+        let response = router.clone().oneshot(
+            HttpRequest::builder()
+                .method("POST")
+                .uri("/api/dictation/transcriptions")
+                .header("host", &app.host)
+                .header("origin", format!("http://{}", app.host))
+                .header("cookie", &c)
+                .header("content-type", "audio/wav")
+                .header("x-deck-dictation-sequence", sequence)
+                .header("x-deck-dictation-prompt", &encoded)
+                .body(Body::from(wav(16000)))
+                .unwrap(),
+        ).await.unwrap();
+        assert_eq!(response.status(), 200);
+        let payload = to_bytes(response.into_body(), 4096).await.unwrap();
+        let result: Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(result["sequence"], sequence);
+        assert_eq!(result["text"], "local speech");
+        let invocation: Value = serde_json::from_slice(
+            &std::fs::read(temp.path().join("invocation.json")).unwrap(),
+        ).unwrap();
+        if sequence == 0 {
+            assert!(invocation["prompt"].is_null());
+        } else {
+            assert_eq!(invocation["prompt"], prompt);
+            assert!(invocation["context"].as_u64().unwrap() > 0);
+        }
+        let pid: libc::pid_t = std::fs::read_to_string(temp.path().join("entered"))
+            .unwrap().parse().unwrap();
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        assert_eq!(std::fs::read_dir(service.tmp.path().unwrap()).unwrap().count(), 0);
+    }
+}
+
+#[tokio::test]
 async fn default_router_auth_settings_and_transcription() {
     let (_temp, app, s) = fixture().await;
     let c = cookie(&app).await;
@@ -148,7 +207,7 @@ async fn default_router_auth_settings_and_transcription() {
     assert_eq!(status, 200, "{result}");
     assert_eq!(result["text"], "local speech");
     assert_eq!(result["audioMs"], 1000);
-    assert_eq!(std::fs::read_dir(s.tmp.path()).unwrap().count(), 0);
+    assert_eq!(std::fs::read_dir(s.tmp.path().unwrap()).unwrap().count(), 0);
     assert_eq!(
         call(
             &app,
@@ -203,7 +262,7 @@ async fn default_router_auth_settings_and_transcription() {
         .0,
         200
     );
-    std::fs::write(s.models.path().join(MODEL), b"other").unwrap();
+    std::fs::write(s.models.path().unwrap().join(MODEL), b"other").unwrap();
     assert!(s.verify().await.is_err());
     assert_eq!(
         call(
@@ -296,7 +355,7 @@ async fn http_abort_owns_cleanup_and_cross_host_exclusion() {
         "HTTP abort must retain model/process ownership during cleanup"
     );
     assert_eq!(
-        std::fs::read_dir(s.tmp.path()).unwrap().count(),
+        std::fs::read_dir(s.tmp.path().unwrap()).unwrap().count(),
         1,
         "Audio is retained until cleanup confirms settlement"
     );
@@ -313,7 +372,7 @@ async fn http_abort_owns_cleanup_and_cross_host_exclusion() {
     .await
     .unwrap();
     assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
-    assert_eq!(std::fs::read_dir(s.tmp.path()).unwrap().count(), 0);
+    assert_eq!(std::fs::read_dir(s.tmp.path().unwrap()).unwrap().count(), 0);
     assert!(Service::open(&temp.path().join("dictation"), s.artifact.clone()).is_ok());
 }
 #[tokio::test]
@@ -386,10 +445,10 @@ async fn model_download_integrity_atomicity_and_cancel() {
     })
     .await
     .unwrap();
-    assert_eq!(std::fs::read_dir(s.models.path()).unwrap().count(), 2);
+    assert_eq!(std::fs::read_dir(s.models.path().unwrap()).unwrap().count(), 2);
     tx.send(true).unwrap();
     assert_eq!(task.await.unwrap(), Err("dictation-cancelled"));
-    assert_eq!(std::fs::read_dir(s.models.path()).unwrap().count(), 1);
+    assert_eq!(std::fs::read_dir(s.models.path().unwrap()).unwrap().count(), 1);
     server.abort();
     let _ = server.await;
 }
@@ -434,7 +493,7 @@ async fn engine_output_and_timeout_are_bounded() {
 #[tokio::test]
 async fn failed_temp_removal_retains_ownership_until_confirmed() {
     let (_temp, _app, s) = fixture().await;
-    let path = s.tmp.path().join("blocked");
+    let path = s.tmp.path().unwrap().join("blocked");
     std::fs::create_dir(&path).unwrap();
     std::fs::write(path.join("audio.wav"), b"private audio fixture").unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o0)).unwrap();
@@ -501,12 +560,12 @@ async fn readiness_reuses_verified_model_without_blocking_on_hash_work() {
         resume.notify_one();
         assert_eq!(verification.await.0, 200);
     }
-    std::fs::write(s.models.path().join(MODEL), b"other").unwrap();
+    std::fs::write(s.models.path().unwrap().join(MODEL), b"other").unwrap();
     assert_eq!(
         s.summary(&app, &mut cancel).await.unwrap()["models"][0]["state"],
         "corrupt"
     );
-    std::fs::remove_file(s.models.path().join(MODEL)).unwrap();
+    std::fs::remove_file(s.models.path().unwrap().join(MODEL)).unwrap();
     assert_eq!(
         s.summary(&app, &mut cancel).await.unwrap()["models"][0]["state"],
         "absent"
@@ -524,7 +583,7 @@ async fn readiness_reuses_engine_probe_and_invalidates_replacement_and_mode() {
     let engine = temp.path().join("whisper-cli");
     let marker = temp.path().join("probed");
     let script = format!(
-        "#!/bin/sh\n[ -e '{}' ] && exit 1\ntouch '{}'\necho '-m -f -l -t -nt -np -mc -sns -oj -of'\n",
+        "#!/bin/sh\n[ -e '{}' ] && exit 1\ntouch '{}'\necho '-m -f -l -t -bs -bo -ac -nt -np -mc -sns -oj -of'\n",
         marker.display(),
         marker.display()
     );
@@ -589,7 +648,7 @@ async fn real_http_disconnect_and_shutdown_settle_descendants_and_audio() {
         });
         let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
         let b = wav(16000);
-        socket.write_all(format!("POST /api/dictation/transcriptions HTTP/1.1\r\nHost: {}\r\nOrigin: http://{}\r\nCookie: {}\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\n\r\n",app.host,app.host,c,b.len()).as_bytes()).await.unwrap();
+        socket.write_all(format!("POST /api/dictation/transcriptions HTTP/1.1\r\nHost: {}\r\nOrigin: http://{}\r\nCookie: {}\r\nContent-Type: audio/wav\r\nX-Deck-Dictation-Sequence: 0\r\nContent-Length: {}\r\n\r\n",app.host,app.host,c,b.len()).as_bytes()).await.unwrap();
         socket.write_all(&b).await.unwrap();
         // HTTP admission, body collection and model verification precede the
         // engine's cancellation fixture. Synchronize with engine entry first;
@@ -653,7 +712,7 @@ async fn real_http_disconnect_and_shutdown_settle_descendants_and_audio() {
             "Socket disconnect must cancel owned transcription"
         );
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
-        assert_eq!(std::fs::read_dir(s.tmp.path()).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(s.tmp.path().unwrap()).unwrap().count(), 0);
     }
 }
 
@@ -687,4 +746,52 @@ async fn settled_lease_releases_inherited_description() {
         "settled lease retained by inherited descriptor"
     );
     drop(inherited);
+}
+
+// Protects whisper thread sizing: SMT siblings share a core, so two logical CPUs with the
+// same (physical id, core id) count once; missing topology falls back to the logical rule.
+#[cfg(target_os = "linux")]
+#[test]
+fn physical_cores_counts_distinct_cores_not_smt_siblings() {
+    let cpu = |n: u32, socket: u32, core: u32| {
+        format!("processor\t: {n}\nphysical id\t: {socket}\ncore id\t\t: {core}\n")
+    };
+    let smt = [cpu(0, 0, 0), cpu(1, 0, 0), cpu(2, 0, 1), cpu(3, 0, 1)].join("\n");
+    assert_eq!(super::physical_cores(&smt), Some(2));
+    let two_sockets = [cpu(0, 0, 0), cpu(1, 1, 0)].join("\n");
+    assert_eq!(super::physical_cores(&two_sockets), Some(2));
+    assert_eq!(super::physical_cores("processor\t: 0\nmodel name\t: vm\n"), None);
+    assert!((1..=8).contains(&super::dictation_threads()));
+}
+
+// Protects encoder sizing: short clips get a window covering the audio plus margin (never
+// below the floor), and clips near or past whisper's 30 s window keep the full default (0).
+#[test]
+fn audio_context_covers_the_clip_and_keeps_full_window_for_long_audio() {
+    use super::audio_context;
+    assert_eq!(audio_context(1_000), 384);
+    let five = audio_context(5_000);
+    assert!(five * 20 >= 5_000 && five < 1500, "{five}");
+    let fifteen = audio_context(15_000);
+    assert!(fifteen * 20 >= 15_000 + 2_000 && fifteen < 1500, "{fifteen}");
+    assert_eq!(audio_context(28_000), 0);
+    assert_eq!(audio_context(60_000), 0);
+}
+
+#[test]
+fn dictation_target_selects_the_correct_engine() {
+    use crate::whisper_assets::engine_asset;
+    assert_eq!(engine_asset("linux-x64", false), Some("whisper-cli-portable"));
+    assert_eq!(engine_asset("linux-x64", true), Some("whisper-cli-avx2"));
+    assert_eq!(engine_asset("darwin-arm64", false), Some("whisper-cli-metal"));
+    assert_eq!(engine_asset("darwin-arm64", true), Some("whisper-cli-metal"));
+    assert_eq!(engine_asset("unsupported", false), None);
+}
+
+#[test]
+fn dictation_threads_prefer_physical_cores_and_cap_parallelism() {
+    assert_eq!(super::threads_for(Some(4), 16), 4);
+    assert_eq!(super::threads_for(Some(12), 24), 8);
+    assert_eq!(super::threads_for(None, 4), 3);
+    assert_eq!(super::threads_for(None, 1), 1);
 }

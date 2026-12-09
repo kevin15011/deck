@@ -92,32 +92,39 @@ fn reject(error: Error) -> Response {
 }
 
 #[derive(Clone)]
-struct Caller {
+pub(crate) struct Caller {
     authority: Option<RequestAuthority>,
     device: Option<String>,
+    remote: bool,
     changes: watch::Receiver<()>,
 }
 
 impl Caller {
-    fn current(&self) -> bool {
+    pub(crate) fn remote_device(&self) -> Option<&str> {
+        self.device.as_deref().filter(|_| self.remote)
+    }
+
+    pub(crate) fn current(&self) -> bool {
         self.authority
             .as_ref()
             .is_none_or(RequestAuthority::current)
     }
 }
 
-fn caller(app: &App, headers: HeaderMap, method: &Method, peer: Peer) -> Result<Caller, Response> {
+pub(crate) fn caller(app: &App, headers: HeaderMap, method: &Method, peer: Peer) -> Result<Caller, Response> {
     if funnel(&headers) {
         return Err(reject(Error::Denied));
     }
     let peer = peer.map(|p| p.0.0);
     let identity = app.web_identity.lock().unwrap().identity.clone();
     let changes = identity.remote.subscribe();
-    let access = if direct_local(&headers, method, &app.host, peer.map(|p| p.ip())).is_some() {
+    let local = direct_local(&headers, method, &app.host, peer.map(|p| p.ip())).is_some();
+    let access = if local {
         if app.browser_session(&headers) && web_identity::cookie(&headers).is_none() {
             return Ok(Caller {
                 authority: None,
                 device: None,
+                remote: false,
                 changes,
             });
         }
@@ -131,6 +138,7 @@ fn caller(app: &App, headers: HeaderMap, method: &Method, peer: Peer) -> Result<
     Ok(Caller {
         authority,
         device,
+        remote: !local,
         changes,
     })
 }

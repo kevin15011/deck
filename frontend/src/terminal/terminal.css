@@ -1,6 +1,6 @@
 @import "@xterm/xterm/css/xterm.css";
 
-.terminal-nav { width:100%; text-align:start; margin-bottom:12px; }
+.terminal-nav { display:flex; align-items:center; justify-content:space-between; width:100%; text-align:start; margin-bottom:12px; }
 .terminal-nav[aria-current="page"], .terminal-list button[aria-pressed="true"], .terminal-keys button[aria-pressed="true"] {
   border-color:var(--accent); color:var(--accent);
 }
@@ -59,7 +59,8 @@
 .terminal-list .terminal-badge, .terminal-badge { color:#bd8037; }
 .terminal-list .terminal-badge[data-state="success"], .terminal-badge[data-state="success"] { color:light-dark(#236242, #88cda4); }
 .terminal-list .terminal-badge[data-state="failure"], .terminal-badge[data-state="failure"] { color:light-dark(#a72536, #f28482); }
-.session-terminal-toggle { display:inline-flex; align-items:center; }
+.session-terminal-toggle { display:inline-flex; align-items:center; gap:.2rem; }
+.terminal-nav small, .session-terminal-toggle small { color:var(--muted); font-size:10px; font-variant-numeric:tabular-nums; }
 .workspace-dialog.saved-terminal-actions {
  width:min(35rem, calc(100% - 2rem));
  max-width:none;

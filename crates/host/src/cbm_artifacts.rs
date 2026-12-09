@@ -9,7 +9,12 @@ use std::{
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::Path,
 };
-const CATALOG: &str = include_str!("../resources/cbm/catalog.json");
+const LINUX_CATALOG: &str = include_str!("../resources/cbm/catalog.json");
+const DARWIN_CATALOG: &str = include_str!("../resources/cbm/catalog.darwin-arm64.json");
+
+fn catalog_for(platform: &str) -> Result<&'static str, crate::managed_tools::CatalogUnavailable<'_>> {
+    crate::managed_tools::platform_catalog("CBM", platform, LINUX_CATALOG, Some(DARWIN_CATALOG))
+}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Release {
     pub version: String,
@@ -24,7 +29,12 @@ pub struct Release {
     pub notices: BTreeMap<String, String>,
 }
 pub fn release(version: &str) -> Result<Release, String> {
-    let c: serde_json::Value = serde_json::from_str(CATALOG).map_err(|_| "Invalid CBM catalog")?;
+    release_for_platform(crate::platform::catalog_key(), version)
+}
+
+fn release_for_platform(platform: &str, version: &str) -> Result<Release, String> {
+    let catalog = catalog_for(platform).map_err(|error| error.to_string())?;
+    let c: serde_json::Value = serde_json::from_str(catalog).map_err(|_| "Invalid CBM catalog")?;
     let v = &c[version];
     if v.is_null() {
         return Err("CBM version outside qualified catalog".into());
@@ -68,7 +78,7 @@ pub fn release(version: &str) -> Result<Release, String> {
             .as_str()
             .ok_or("Missing verification timestamp")?
             .into(),
-        catalog: digest(CATALOG.as_bytes()),
+        catalog: digest(catalog.as_bytes()),
         members: v["members"]
             .as_array()
             .ok_or("Missing inventory")?
@@ -181,7 +191,7 @@ impl Artifacts {
         }
         let _lock = self.root.existing_dir("cbm-locks")?.lock(&r.executable)?;
         let parent = self.root.existing_dir("cbm-artifacts")?;
-        if parent.path().join(&r.executable).symlink_metadata().is_ok() {
+        if parent.path()?.join(&r.executable).symlink_metadata().is_ok() {
             return self.verify(r).map(|_| ());
         }
         if archive.len() as u64 != r.archive_bytes || digest(archive) != r.archive_sha256 {
@@ -262,23 +272,27 @@ impl Artifacts {
         d.0.set_permissions(std::fs::Permissions::from_mode(0o500))
             .map_err(io)?;
         // Publication lock serializes owned writers; NOREPLACE also preserves foreign entries.
-        use std::os::fd::AsRawFd;
         let from = std::ffi::CString::new(id).unwrap();
         let to = std::ffi::CString::new(r.executable.clone()).unwrap();
-        if unsafe {
-            libc::syscall(
-                libc::SYS_renameat2,
-                parent.0.as_raw_fd(),
-                from.as_ptr(),
-                parent.0.as_raw_fd(),
-                to.as_ptr(),
-                libc::RENAME_NOREPLACE,
-            )
-        } < 0
-        {
-            return Err(io(std::io::Error::last_os_error()));
-        }
+        crate::platform::fs::rename_noreplace(&parent.0, &from, &parent.0, &to).map_err(io)?;
         parent.0.sync_all().map_err(io)?;
         self.verify(r).map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cbm_catalog_selects_verified_artifacts_and_preserves_linux_digest() {
+        for version in ["0.12.0", "0.12.1"] {
+            let linux = release_for_platform("linux-x64", version).unwrap();
+            let darwin = release_for_platform("darwin-arm64", version).unwrap();
+            assert_eq!(linux.catalog, "bdbdd8d161e7562f66e35c65e7af686c696ae15a9444ffdb8cc440146a1a2bf3");
+            assert!(darwin.url.ends_with("/codebase-memory-mcp-darwin-arm64.tar.gz"));
+            assert_ne!(linux.executable, darwin.executable);
+            assert_ne!(linux.catalog, darwin.catalog);
+        }
     }
 }

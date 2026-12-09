@@ -1,4 +1,4 @@
-//! Linux-only, packaged supervisor. No shell, interpreter, user daemon or runner profile.
+//! Packaged supervisor with platform-specific containment. No shell, interpreter, user daemon or runner profile.
 use crate::{
     cbm_artifacts::{Artifacts, release},
     cbm_service::Service,
@@ -18,10 +18,19 @@ use std::{
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio},
     time::{Duration, Instant},
 };
+#[cfg(target_os = "macos")]
+#[path = "cbm_runtime_macos.rs"]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::supervisor;
+#[cfg(target_os = "macos")]
+use macos::{configure, settled};
+
 const FRAME: usize = 1024 * 1024;
 fn io(e: std::io::Error) -> String {
     format!("CBM runtime IO: {e}")
 }
+#[cfg(target_os = "linux")]
 fn c(p: &Path) -> Result<std::ffi::CString, String> {
     std::ffi::CString::new(p.as_os_str().as_encoded_bytes())
         .map_err(|_| "Invalid runtime path".into())
@@ -33,6 +42,7 @@ fn syscall(n: i32) -> Result<(), String> {
         Ok(())
     }
 }
+#[cfg(target_os = "linux")]
 fn mount(
     source: Option<&Path>,
     target: &Path,
@@ -61,6 +71,7 @@ fn mount(
         )
     })
 }
+#[cfg(target_os = "linux")]
 fn bind(source: &Path, target: &Path, readonly: bool) -> Result<(), String> {
     mount(Some(source), target, None, libc::MS_BIND, None)?;
     if readonly {
@@ -108,9 +119,20 @@ fn line(stream: &mut impl Read, cap: usize) -> Result<Vec<u8>, String> {
         }
     }
 }
+pub(crate) fn control_address(
+    directory: &crate::managed_tools::Directory,
+    _create: bool,
+) -> Result<PathBuf, String> {
+    #[cfg(target_os = "linux")]
+    let runtime = directory.path()?;
+    #[cfg(target_os = "macos")]
+    let runtime = crate::cbm_service::macos_runtime_directory(directory, _create)?.path()?;
+    Ok(runtime.join("control.sock"))
+}
+
 pub fn control(path: &Path, request: &Value) -> Result<Value, String> {
     let directory = crate::managed_tools::Directory::open_root(path)?;
-    let mut s = UnixStream::connect(directory.path().join("control.sock"))
+    let mut s = UnixStream::connect(control_address(&directory, false)?)
         .map_err(|_| "Managed supervisor unavailable; reconcile and explicitly reprepare")?;
     s.set_read_timeout(Some(Duration::from_secs(120)))
         .map_err(io)?;
@@ -130,6 +152,7 @@ pub fn control(path: &Path, request: &Value) -> Result<Value, String> {
     Ok(v)
 }
 // All descriptors except stdio, the singleton lock and the control listener are closed.
+#[cfg(target_os = "linux")]
 fn close_others(keep: &[RawFd]) -> Result<(), String> {
     let entries = fs::read_dir("/proc/self/fd")
         .map_err(io)?
@@ -144,18 +167,6 @@ fn close_others(keep: &[RawFd]) -> Result<(), String> {
         }
     }
     Ok(())
-}
-fn identity() -> Result<String, String> {
-    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").map_err(io)?;
-    let stat = fs::read_to_string("/proc/self/stat").map_err(io)?;
-    let start = stat
-        .rsplit_once(')')
-        .ok_or("Invalid process identity")?
-        .1
-        .split_whitespace()
-        .nth(19)
-        .ok_or("Missing process identity")?;
-    Ok(format!("{}:{}:{}", boot.trim(), std::process::id(), start))
 }
 /// Must be invoked before starting the multithreaded host runtime.
 // Explicit CLI-only fixture scheduling. Normal web launches never set this.
@@ -177,6 +188,7 @@ fn diagnostic(event: Value) {
         let _ = log.sync_data();
     }
 }
+#[cfg(target_os = "linux")]
 pub fn supervisor(
     root: &Path,
     id: &str,
@@ -200,7 +212,7 @@ pub fn supervisor(
         }
         fs::remove_file(&socket).map_err(io)?;
     }
-    let listener = UnixListener::bind(service.directory.path().join("control.sock")).map_err(io)?;
+    let listener = UnixListener::bind(service.directory.path()?.join("control.sock")).map_err(io)?;
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).map_err(io)?;
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -208,7 +220,7 @@ pub fn supervisor(
     if !home.starts_with("/home") || home == Path::new("/home") {
         return Err("Unsupported home identity for managed namespace".into());
     }
-    let outer_identity = identity()?;
+    let outer_identity = crate::cbm_service::SupervisorIdentity::current()?;
     {
         let _g = service.gate()?;
         let mut r = service.record()?;
@@ -387,6 +399,7 @@ pub fn supervisor(
     }
     unsafe { libc::_exit(if result.is_ok() { 0 } else { 1 }) }
 }
+#[cfg(target_os = "linux")]
 fn cleanup() {
     unsafe {
         libc::kill(-1, libc::SIGCONT);
@@ -458,6 +471,9 @@ impl Process {
                 || (unsafe { libc::kill(-group, 0) } < 0
                     && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH));
             if exited && group_gone {
+                if self.owned_group {
+                    crate::platform::child::untrack(group);
+                }
                 self.confirmed.store(true, Ordering::SeqCst);
                 return Ok(());
             }
@@ -505,10 +521,20 @@ pub(crate) struct Client {
     version: String,
 }
 impl Client {
+    #[cfg(target_os = "linux")]
     fn start(exe: &str, home: &Path) -> Result<Self, String> {
         Self::from_command(
             command(exe, home),
             false,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        )
+    }
+    #[cfg(target_os = "macos")]
+    fn start(exe: &str, _home: &Path) -> Result<Self, String> {
+        macos::ensure_daemon(exe)?;
+        Self::from_command(
+            macos::command(exe, false)?,
+            true,
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
         )
     }
@@ -520,32 +546,32 @@ impl Client {
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
         )
     }
+    #[cfg(all(target_os = "macos", not(test)))]
+    pub(crate) fn native_tracked(
+        _spec: &Value,
+        _environment: &Environment,
+        _confirmed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Self, String> {
+        // The packaged supervisor can own its pinned foreground daemon. User
+        // installations can detach their own daemon and use a shared host cache.
+        Err("External CBM connections on macOS require separate confinement; use a managed index".into())
+    }
+
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn native_tracked(
         spec: &Value,
         environment: &Environment,
         confirmed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<Self, String> {
-        use std::os::unix::process::CommandExt;
-        if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) } != 0 {
-            return Err("CBM ownership unavailable".into());
-        }
         let mut c = Command::new(spec["command"].as_str().ok_or("CBM command missing")?);
         if let Some(args) = spec["args"].as_array() {
             for a in args {
                 c.arg(a.as_str().ok_or("CBM argument invalid")?);
             }
         }
-        c.current_dir(spec["cwd"].as_str().ok_or("CBM cwd missing")?)
-            .process_group(0);
+        c.current_dir(spec["cwd"].as_str().ok_or("CBM cwd missing")?);
         c.env_clear().envs(environment);
-        unsafe {
-            c.pre_exec(|| {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        crate::platform::child::own(&mut c, libc::SIGKILL).map_err(io)?;
         Self::from_command(c, true, confirmed)
     }
     fn from_command(
@@ -554,12 +580,8 @@ impl Client {
         confirmed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<Self, String> {
         let exe = command.get_program().to_string_lossy().into_owned();
-        let child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(io)?;
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let child = crate::platform::child::spawn(&mut command).map_err(io)?;
         let mut child = Process::new(child, owned_group, confirmed);
         let input = child.stdin.take();
         if let Some(input) = &input {
@@ -734,6 +756,7 @@ impl Drop for Client {
         // Process::drop confirms group settlement even on partial construction/handshake errors.
     }
 }
+#[cfg(target_os = "linux")]
 fn command(exe: &str, home: &Path) -> Command {
     use std::os::unix::process::CommandExt;
     let mut c = Command::new(exe);
@@ -784,6 +807,7 @@ fn command(exe: &str, home: &Path) -> Command {
         .env("TMPDIR", "/tmp");
     c
 }
+#[cfg(target_os = "linux")]
 fn configure(home: &Path, version: &str) -> Result<(), String> {
     mkdir(Path::new("/state/cache"))?;
     mkdir(Path::new("/state/config"))?;
@@ -904,6 +928,8 @@ fn handle(
                 s.save(&r)?;
                 r
             };
+            #[cfg(target_os = "macos")]
+            macos::verify_source(&s.snapshot()?)?;
             // Preparation and admissions share the same durable gate. Keep it
             // closed across index work without holding the file lock over IO.
             if let Some(mut prior) = client.take() {
@@ -912,7 +938,7 @@ fn handle(
             configure(home, &r.version)?;
             configuration()?;
             let mut c = Client::start(exe_for(&r.version), home)?;
-            let index = c.tool("index_repository", json!({"repo_path":"/scope/repo"}))?;
+            let index = c.tool("index_repository", index_arguments())?;
             if c.version != r.version {
                 return Err("CBM prepared build differs from selected artifact".into());
             }
@@ -958,6 +984,8 @@ fn handle(
             let _gate=s.gate()?;let mut r=s.record()?;
             if r.admission_open || !r.reservations.is_empty() || r.operation.is_some(){return Err("Service still admits or retains work".into());}
             if let Some(mut c)=client.take(){c.close()?;}
+            #[cfg(target_os = "macos")]
+            macos::settled()?;
             r.phase="retired".into();s.save(&r)?;
             Ok(json!({"retired":true}))
         }
@@ -1036,7 +1064,7 @@ fn durable(s: &Service, name: &str, value: &Maintenance) -> Result<(), String> {
         &tmp,
         &serde_json::to_vec(value).map_err(|_| "Cannot encode maintenance journal")?,
     )?;
-    fs::rename(dir.path().join(&tmp), dir.path().join(name)).map_err(io)?;
+    fs::rename(dir.path()?.join(&tmp), dir.path()?.join(name)).map_err(io)?;
     dir.0.sync_all().map_err(io)?;
     checkpoint(s, value)
 }
@@ -1151,6 +1179,7 @@ fn copy_tree(source: &Path, dest: &Path) -> Result<(), String> {
         .sync_all()
         .map_err(io)
 }
+#[cfg(target_os = "linux")]
 fn settled() -> Result<(), String> {
     let until = Instant::now() + Duration::from_secs(15);
     loop {
@@ -1170,10 +1199,28 @@ fn settled() -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+fn index_arguments() -> Value {
+    #[cfg(target_os = "linux")]
+    return json!({"repo_path":"/scope/repo"});
+    #[cfg(target_os = "macos")]
+    return json!({"repo_path":macos::source(), "name":"scope-repo"});
+}
+
+fn state_path(suffix: &str) -> PathBuf {
+    #[cfg(target_os = "linux")]
+    let state = Path::new("/state");
+    #[cfg(target_os = "macos")]
+    let state = macos::state();
+    state.join(suffix)
+}
+
 fn upstream() -> Result<Vec<File>, String> {
     use fs2::FileExt;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let base = Path::new("/runtime/cbm-daemon-0");
+    #[cfg(target_os = "linux")]
+    let (base, uid) = (PathBuf::from("/runtime/cbm-daemon-0"), 0);
+    #[cfg(target_os = "macos")]
+    let (base, uid) = (macos::rendezvous(), unsafe { libc::geteuid() });
     let mut held = vec![];
     for name in [
         "cbm-version-cohort-maintenance-v1.lock",
@@ -1188,7 +1235,7 @@ fn upstream() -> Result<Vec<File>, String> {
             .open(base.join(name))
             .map_err(io)?;
         let m = f.metadata().map_err(io)?;
-        if !m.is_file() || m.nlink() != 1 || m.mode() & 0o777 != 0o600 || m.uid() != 0 {
+        if !m.is_file() || m.nlink() != 1 || m.mode() & 0o777 != 0o600 || m.uid() != uid {
             return Err("Unexpected upstream lock ownership".into());
         }
         f.try_lock_exclusive()
@@ -1199,7 +1246,7 @@ fn upstream() -> Result<Vec<File>, String> {
 }
 fn database_health(format: i64) -> Result<(), String> {
     let mut seen = 0;
-    for e in fs::read_dir("/state/cache").map_err(io)? {
+    for e in fs::read_dir(state_path("cache")).map_err(io)? {
         let e = e.map_err(io)?;
         if e.path().extension().and_then(|x| x.to_str()) != Some("db") {
             continue;
@@ -1247,7 +1294,7 @@ fn health(version: &str, home: &Path, rebuild: bool) -> Result<Client, String> {
         return Err("CBM health tools missing".into());
     }
     if rebuild {
-        c.tool("index_repository", json!({"repo_path":"/scope/repo"}))?;
+        c.tool("index_repository", index_arguments())?;
     }
     c.tool(
         "search_graph",
@@ -1276,7 +1323,7 @@ fn maintenance(
         Some(j.clone())
     } else {
         // Read-only compatibility for previously published service journals.
-        match fs::symlink_metadata(s.directory.path().join(&journal_name)) {
+        match fs::symlink_metadata(s.directory.path()?.join(&journal_name)) {
             Ok(_) => Some(
                 serde_json::from_slice::<Maintenance>(
                     &s.directory.bytes(&journal_name, 1024 * 1024)?,
@@ -1415,7 +1462,7 @@ fn maintenance(
         return Err("Recovery snapshot manifest missing; admission remains closed".into());
     }
     if !recover {
-        copy_tree(Path::new("/state"), &backup)?;
+        copy_tree(&state_path(""), &backup)?;
         j.manifest = inventory(&backup)?;
         j.phase = "prepared".into();
         durable(s, &journal_name, &j)?;
@@ -1430,9 +1477,9 @@ fn maintenance(
                 s.path.join(format!("original-{operation}-{name}")),
             )
             .map_err(io)?;
-            File::open("/state").map_err(io)?.sync_all().map_err(io)?;
+            File::open(state_path("")).map_err(io)?.sync_all().map_err(io)?;
             fs::rename(stage.join(name), s.path.join("state").join(name)).map_err(io)?;
-            File::open("/state").map_err(io)?.sync_all().map_err(io)?;
+            File::open(state_path("")).map_err(io)?.sync_all().map_err(io)?;
         }
         j.phase = "candidate-selected".into();
         durable(s, &journal_name, &j)?;
@@ -1442,7 +1489,7 @@ fn maintenance(
         }
         let attempt = uuid::Uuid::new_v4().to_string();
         let failed = s.path.join(format!("failed-{operation}-{attempt}"));
-        copy_tree(Path::new("/state"), &failed)?;
+        copy_tree(&state_path(""), &failed)?;
         let stage = s.path.join(format!("restore-{operation}-{attempt}"));
         copy_tree(&backup, &stage)?;
         if inventory(&stage)? != j.manifest {
@@ -1459,10 +1506,10 @@ fn maintenance(
                         .join(format!("displaced-{operation}-{attempt}-{name}")),
                 )
                 .map_err(io)?;
-                File::open("/state").map_err(io)?.sync_all().map_err(io)?;
+                File::open(state_path("")).map_err(io)?.sync_all().map_err(io)?;
             }
             fs::rename(stage.join(name), p).map_err(io)?;
-            File::open("/state").map_err(io)?.sync_all().map_err(io)?;
+            File::open(state_path("")).map_err(io)?.sync_all().map_err(io)?;
             j.phase = format!("restored-{name}");
             durable(s, &journal_name, &j)?;
         }
@@ -1494,7 +1541,7 @@ fn maintenance(
             return Err("CBM configuration/ADR changed during activation".into());
         }
         if !recover {
-            let repeat = c.tool("index_repository", json!({"repo_path":"/scope/repo"}))?;
+            let repeat = c.tool("index_repository", index_arguments())?;
             if repeat.to_string().contains("format_migration") {
                 return Err("CBM format migration repeated during health".into());
             }
@@ -1556,7 +1603,7 @@ fn maintenance(
 
 fn configuration() -> Result<std::collections::BTreeMap<String, String>, String> {
     let c = rusqlite::Connection::open_with_flags(
-        "/state/cache/_config.db",
+        state_path("cache/_config.db"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .map_err(|_| "Owned CBM configuration unavailable")?;
@@ -1652,6 +1699,7 @@ mod tests {
     // A real stopped foreign consumer must survive refusal; only this fixture
     // subsequently stops its own child. No account daemon or host mount is used.
     #[test]
+    #[cfg(target_os = "linux")]
     #[ignore = "explicit Linux namespace process qualification"]
     fn stopped_unknown_consumer_defers_without_termination() {
         if std::env::var("DECK2_CBM_NAMESPACE_PROBE").as_deref() == Ok("inner") {

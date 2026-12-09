@@ -18,8 +18,7 @@ use std::{
     fs::{self, File},
     io::ErrorKind,
     net::IpAddr,
-    os::fd::AsRawFd,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, Mutex},
 };
 use tokio::sync::watch;
@@ -225,7 +224,7 @@ fn valid_node(node: &str) -> bool {
 }
 
 fn read_or_default<T: DeserializeOwned + Default>(dir: &File, name: &str) -> Result<T> {
-    let path = PathBuf::from(format!("/proc/self/fd/{}/{name}", dir.as_raw_fd()));
+    let path = crate::platform::fs::child_path(dir, name).map_err(|_| STORE)?;
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(T::default()),
         Err(_) => Err(STORE),
@@ -299,7 +298,7 @@ pub(crate) struct Pairing {
     qr_svg_data_url: String,
 }
 
-fn pairing_qr(url: &str) -> Result<String> {
+pub(crate) fn pairing_qr(url: &str) -> Result<String> {
     let qr = qrcode::QrCode::new(url).map_err(|_| UNAVAILABLE)?;
     // Four modules of quiet zone on every side, independent of the page theme.
     let size = qr.width() + 8;
@@ -434,6 +433,16 @@ impl RemoteAccess {
     /// since watch notifications can be coalesced.
     pub fn subscribe(&self) -> watch::Receiver<()> {
         self.0.changes.subscribe()
+    }
+
+    pub(crate) fn preview_gate(&self) -> Option<u64> {
+        let live = self.0.live.lock().unwrap();
+        live.proxy().map(|_| live.gate)
+    }
+
+    fn preview_transport(&self) -> Option<(u64, Option<watch::Receiver<system::LeaseState>>)> {
+        let live = self.0.live.lock().unwrap();
+        live.proxy().map(|_| (live.gate, live.lease.clone()))
     }
 
     fn notify(&self) {

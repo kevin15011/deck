@@ -7,7 +7,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
     os::{
-        fd::{AsRawFd, OwnedFd},
+        fd::OwnedFd,
         unix::{
             fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
             net::UnixStream,
@@ -103,7 +103,7 @@ pub fn restart(
     let (reader, mut writer) = UnixStream::pair().map_err(io_error)?;
     writer.write_all(cookie).map_err(io_error)?;
     drop(writer);
-    let error = Command::new(format!("/proc/self/fd/{}", binary.as_raw_fd()))
+    let error = Command::new(deck2::platform::fs::exec_path(binary, launcher).map_err(io_error)?)
         .arg0(launcher)
         .args(args)
         .arg("--restart-child")
@@ -122,7 +122,7 @@ pub async fn activate(
     schema_revision: u32,
     transition: Result<File, String>,
 ) -> Result<(), String> {
-    let previous = File::open("/proc/self/exe").map_err(io_error)?;
+    let previous = deck2::platform::process::current_exe_pinned().map_err(io_error)?;
     let result = match transition {
         Ok(_transition) => {
             install_and_start(
@@ -145,7 +145,7 @@ pub async fn activate(
             Ok(())
         }
         Err((error, backup)) => {
-            let recovery = match backup {
+            let recovery = match &backup {
                 Some(path) => format!("Deck is restarting the previous build. Restore the installed binary from {} before the next ordinary restart.", path.display()),
                 None => "Deck restored the previous build. Check the release or retry when you are ready.".into(),
             };
@@ -153,7 +153,7 @@ pub async fn activate(
                 eprintln!("deck: {error}");
             }
             eprintln!("deck update: {error}");
-            restart(launcher, &previous, args, cookie)
+            restart(backup.as_deref().unwrap_or(launcher), &previous, args, cookie)
         }
     }
 }
@@ -196,6 +196,8 @@ async fn install_and_start(
             "The installed binary changed while this host was running.".into(),
         ));
     }
+    // Persist renames a fresh inode on the same filesystem. Writing over the
+    // running inode can invalidate its cached code signature on macOS.
     let mut next = tempfile::NamedTempFile::new_in(directory)
         .map_err(io_error)
         .map_err(before_swap)?;
@@ -217,8 +219,18 @@ async fn install_and_start(
     fs::hard_link(&target, &backup)
         .map_err(io_error)
         .map_err(before_swap)?;
+    let verify_backup = || -> io::Result<()> {
+        let backup_identity = fs::symlink_metadata(&backup)?;
+        if !backup_identity.is_file()
+            || (backup_identity.dev(), backup_identity.ino()) != (running.dev(), running.ino())
+        {
+            return Err(io::Error::from_raw_os_error(libc::ESTALE));
+        }
+        Ok(())
+    };
     if let Err(error) = parent
         .sync_all()
+        .and_then(|()| verify_backup())
         .and_then(|()| next.persist(&target).map(|_| ()).map_err(|e| e.error))
     {
         let _ = fs::remove_file(&backup);
@@ -243,7 +255,7 @@ async fn install_and_start(
         Err(error) => Err(io_error(error)),
     };
     if let Err(error) = result {
-        if let Err(restore) = fs::rename(&backup, &target) {
+        if let Err(restore) = verify_backup().and_then(|()| fs::rename(&backup, &target)) {
             return Err((
                 format!("{error} Automatic binary restore failed: {restore}."),
                 Some(backup),

@@ -172,7 +172,8 @@ fn within(root: &Path, cwd: &Path, dir: &str) -> bool {
 /// in a command, including inside quotes, substitutions and interpreter code.
 /// False positives only cost a fresh prompt; hidden spellings remain a known gap.
 pub(super) fn visible_protected_git(command: &str, root: &Path, cwd: &Path) -> bool {
-    let words: Vec<_> = command
+    let command_folded = command.to_ascii_lowercase();
+    let words: Vec<_> = command_folded
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
         .filter(|word| !word.is_empty())
         .collect();
@@ -221,27 +222,27 @@ pub(super) fn simple_command(words: &[&str], root: &Path, cwd: &Path) -> bool {
     let [head, args @ ..] = words else {
         return false;
     };
-    if *head == "git" {
+    if head.eq_ignore_ascii_case("git") {
         return git_words(args, root, cwd).is_some_and(git_reusable);
     }
     // RTK's Claude hook rewrites `git status` to `rtk git status`; RTK runs the
     // wrapped command, so classify that command itself.
-    if *head == "rtk" && !args.is_empty() {
+    if head.eq_ignore_ascii_case("rtk") && !args.is_empty() {
         return simple_command(args, root, cwd);
     }
-    if *head == "printf" && args.first() == Some(&"-v") {
+    if head.eq_ignore_ascii_case("printf") && args.first() == Some(&"-v") {
         return false;
     }
     // Changing into a project directory keeps later segments classifiable.
-    if *head == "cd" {
+    if head.eq_ignore_ascii_case("cd") {
         return matches!(args, [dir] if within(root, cwd, dir));
     }
     // Read-only forms of tools that can otherwise write files or run programs.
-    if *head == "sed" {
+    if head.eq_ignore_ascii_case("sed") {
         return matches!(args, ["-n", script, files @ ..]
             if print_range(script) && files.iter().all(|file| !file.starts_with('-')));
     }
-    if *head == "find"
+    if head.eq_ignore_ascii_case("find")
         && args.iter().any(|arg| {
             matches!(
                 *arg,
@@ -258,11 +259,12 @@ pub(super) fn simple_command(words: &[&str], root: &Path, cwd: &Path) -> bool {
         "git", "sh", "bash", "dash", "zsh", "ksh", "fish", "tcsh", "ash", "busybox", "env",
         "sudo", "su", "doas", "pkexec", "xargs", "nice", "nohup", "timeout", "exec", "eval",
         "command", "builtin", "rm", "rmdir", "shred", "truncate", "unlink", "python",
-        "python3", "perl", "ruby", "node",
+        "python3", "perl", "ruby", "node", "launchctl", "osascript", "open", "sandbox-exec",
     ];
     if args.iter().any(|arg| {
         let name = Path::new(arg).file_name().and_then(|name| name.to_str()).unwrap_or(arg);
-        launched.contains(&name) || name.starts_with("git-")
+        launched.iter().any(|protected| name.eq_ignore_ascii_case(protected))
+            || is_git_helper(name)
     }) {
         return false;
     }
@@ -356,6 +358,11 @@ pub(super) fn simple_command(words: &[&str], root: &Path, cwd: &Path) -> bool {
         "stdbuf",
         "strace",
         "systemd-run",
+        "launchctl",
+        "osascript",
+        // Even a prefix containing only open can dispatch an application.
+        "open",
+        "sandbox-exec",
         "taskset",
         "unbuffer",
         "unshare",
@@ -365,8 +372,12 @@ pub(super) fn simple_command(words: &[&str], root: &Path, cwd: &Path) -> bool {
         && head
             .bytes()
             .all(|ch| ch.is_ascii_alphanumeric() || b"_-".contains(&ch))
-        && !head.starts_with("git-")
-        && !dispatches.contains(head)
+        && !is_git_helper(head)
+        && !dispatches.iter().any(|protected| head.eq_ignore_ascii_case(protected))
+}
+
+fn is_git_helper(name: &str) -> bool {
+    name.get(..4).is_some_and(|prefix| prefix.eq_ignore_ascii_case("git-"))
 }
 
 // `N`, `N,M` or `$` ranges followed by `p`: prints lines and nothing else.
@@ -411,5 +422,43 @@ fn git_reusable(words: &[&str]) -> bool {
         // Bare stash defaults to push and changes the working tree.
         "stash" => matches!(rest, ["list" | "show", ..]),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reusable;
+    use std::path::Path;
+
+    #[test]
+    fn macos_host_dispatch_requires_fresh_permission() {
+        let root = Path::new("/project");
+        for command in [
+            "launchctl bootstrap gui/501 service.plist",
+            "osascript script.scpt",
+            "sandbox-exec -n no-network tool",
+            "open -a TextEdit source.txt",
+            "open -na TextEdit",
+            "/usr/bin/open -n document",
+            "rtk open -a Terminal",
+            "wrapper /bin/launchctl list",
+            "wrapper osascript script.scpt",
+            "wrapper open -n document",
+            "cat source.txt && open -a Terminal",
+            "OPEN -a TextEdit source.txt",
+            "LaunchCtl list",
+            "OSAScript script.scpt",
+            "Sandbox-Exec -n no-network tool",
+            "RTK OPEN -a Terminal",
+            "wrapper /bin/LaunchCtl list",
+            "wrapper OSAScript script.scpt",
+            "wrapper /usr/bin/Sandbox-Exec tool",
+            "GIT reset --hard",
+            "SED -i 1d source.txt",
+            "FIND . -delete",
+        ] {
+            assert!(!reusable(command, root, root), "{command}");
+        }
+        assert!(reusable("cat source.txt", root, root));
     }
 }

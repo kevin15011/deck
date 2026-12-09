@@ -13,6 +13,7 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-24.04
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
@@ -29,4 +30,50 @@ jobs:
       - run: cargo check --locked -p deck2
       - name: Allow unprivileged user namespaces for sandbox tests
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: cargo test --locked -p deck2
+
+  verify-macos:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Use OpenSSL 3 for the release metadata tests
+        run: printf '%s\n' "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
+      - run: python3 -m unittest discover -s scripts -p 'test_*.py'
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.0'
+      - run: bun install --frozen-lockfile --omit optional
+      - run: bun run build
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Select the packaged Apple Git toolchain
+        # The runner's Xcode apps are unpacked by the image builder. Deck
+        # requires Git and its parent directories to be protected and root-owned.
+        run: sudo xcode-select --switch /Library/Developer/CommandLineTools
+      - name: Prepare a short canonical test directory
+        run: |
+          mkdir -m 0700 -p /tmp/dk
+          # Project identities require a canonical path. /tmp is a symlink on macOS.
+          printf '%s\n' 'TMPDIR=/private/tmp/dk' 'RUST_TEST_THREADS=6' >> "$GITHUB_ENV"
+      - name: Smoke-test macOS platform adapters
+        run: 'cargo test --locked -p deck2 --lib platform:: -- --nocapture'
+      - name: Diagnose Seatbelt denials on failure
+        if: failure()
+        run: |
+          log show --last 2m --style compact --predicate 'eventMessage CONTAINS "Sandbox:" OR eventMessage CONTAINS "deny("' 2>/dev/null | tail -n 60 || true
+          ls -lt ~/Library/Logs/DiagnosticReports /Library/Logs/DiagnosticReports 2>/dev/null | head -n 10 || true
+      - name: Smoke-test read-only Apple Git
+        run: cargo test --locked -p deck2 --lib git_review::tests::git_sections_raw_bases_and_nonmutation -- --exact --nocapture
+      - name: Smoke-test Antigravity quota PTY settlement
+        run: >-
+          cargo test --locked -p deck2 --lib
+          quota::native_tests::agy_refresh_persists_five_hour_and_weekly_and_settles_process
+          -- --exact --nocapture
       - run: cargo test --locked -p deck2

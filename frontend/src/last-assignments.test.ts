@@ -1,5 +1,5 @@
 import {expect, test} from 'bun:test';
-import {mergeAssignments, restoreAssignments} from './last-assignments';
+import {restoreAssignments} from './last-assignments';
 
 const runners = [
   {runnerId: 'claude', available: true, models: [{modelId: 'opus', thinkingLevels: ['high', 'max']}]},
@@ -21,8 +21,9 @@ test('restores the last assignments that are still offered', () => {
     lead: {runnerId: 'claude', modelId: 'opus', thinking: 'high'},
     'apply-deep': {runnerId: 'codex', modelId: 'gpt-6.2-sol'},
   });
-  expect(restoreAssignments(JSON.stringify({investigate: {runnerId: 'codex', modelId: 'gpt-6.2-sol'}}), runners)).toBeUndefined();
-  expect(restoreAssignments('', runners)).toBeUndefined();
-  expect(JSON.parse(mergeAssignments(saved, 'lead', {runnerId: 'codex', modelId: 'gpt-6.2-sol'})).lead.runnerId).toBe('codex');
-  expect(JSON.parse(mergeAssignments('not json', 'lead', {runnerId: 'codex', modelId: 'gpt-6.2-sol'}))).toEqual({lead: {runnerId: 'codex', modelId: 'gpt-6.2-sol'}});
+  expect(restoreAssignments(JSON.stringify({
+    lead: {runnerId: 'opencode', modelId: 'x'},
+    investigate: {runnerId: 'codex', modelId: 'gpt-6.2-sol'},
+  }), runners)).toEqual({investigate: {runnerId: 'codex', modelId: 'gpt-6.2-sol'}});
+  expect(restoreAssignments('', runners)).toEqual({});
 });

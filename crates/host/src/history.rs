@@ -95,6 +95,7 @@ fn open_root(path: &FsPath) -> Result<File> {
     if !path.is_absolute() {
         return Err(error("source root must be absolute"));
     }
+    let path = crate::platform::fs::resolve_system_prefix(path);
     let mut dir = File::open("/").map_err(|_| error("source unavailable"))?;
     for part in path.components() {
         match part {
@@ -126,7 +127,7 @@ pub(crate) fn root(path: &FsPath) -> Result<File> {
 fn names(dir: &File, max: usize) -> Result<Vec<String>> {
     // Linux descriptor namespace keeps directory replacement from redirecting reads.
     let mut names = Vec::new();
-    for item in std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+    for item in crate::platform::fs::read_dir_fd(dir)
         .map_err(|_| error("cannot list source"))?
     {
         if names.len() >= max {

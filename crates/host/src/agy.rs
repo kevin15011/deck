@@ -28,7 +28,8 @@ use crate::{
 
 #[path = "agy_member.rs"]
 pub(crate) mod member;
-#[path = "agy_sandbox.rs"]
+#[cfg_attr(target_os = "linux", path = "agy_sandbox.rs")]
+#[cfg_attr(target_os = "macos", path = "agy_sandbox_macos.rs")]
 mod sandbox;
 
 pub(crate) const RUNNER: &str = "agy";
@@ -1129,5 +1130,5 @@ fn activity(
 }
 
 #[cfg(test)]
-#[path = "agy_tests.rs"]
+#[path = "agy_test.rs"]
 mod tests;

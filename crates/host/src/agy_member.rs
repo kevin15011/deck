@@ -515,6 +515,12 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
     } else {
         None
     };
+    #[cfg(target_os = "macos")]
+    let bridge_port = reqwest::Url::parse(bridge.config["url"].as_str().ok_or("Missing member MCP URL")?)
+        .ok()
+        .filter(|url| url.host_str() == Some("127.0.0.1"))
+        .and_then(|url| url.port())
+        .ok_or("Member MCP must use a dedicated loopback port")?;
     let sandbox = sandbox::Sandbox::prepare(
         &sandbox::Sandbox::state_root(app)?,
         &state_owner(&task, attempt),
@@ -523,15 +529,27 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
         cwd,
         project_mount,
         &external,
+        #[cfg(target_os = "macos")]
+        bridge_port,
     )?;
+    #[cfg(target_os = "macos")]
+    let mac_cwd = sandbox.cwd().to_owned();
+    #[cfg(target_os = "macos")]
+    let cwd = mac_cwd.as_path();
     let mcp = Mcp::new(
         &bridge.config,
         &bridge.config["http_headers"]["Authorization"],
         &external,
+        #[cfg(target_os = "linux")]
         Some(Path::new(sandbox::SCRATCH)),
+        #[cfg(target_os = "macos")]
+        Some(sandbox.scratch()),
     )?;
     let tools = mcp.tools(&bridge);
+    #[cfg(target_os = "linux")]
     let mut client = Client::spawn_member(binary, |command| sandbox.apply(command))?;
+    #[cfg(target_os = "macos")]
+    let mut client = Client::spawn_member(sandbox.command()?)?;
     client.hold_cleanup(sandbox);
     let pid = client.pid();
     let mut thread = None;

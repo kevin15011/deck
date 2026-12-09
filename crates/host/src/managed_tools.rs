@@ -1,4 +1,5 @@
 //! Fixed reviewed artifacts. Publication is shared; activation belongs to one Store.
+use crate::platform::fs as platform;
 use crate::tasks::digest;
 use deck2_shared::HelperSelection;
 use fs2::FileExt;
@@ -25,7 +26,40 @@ impl Drop for OwnedLock {
     }
 }
 
-const CATALOG: &str = include_str!("../resources/rtk/catalog.json");
+const LINUX_CATALOG: &str = include_str!("../resources/rtk/catalog.json");
+const DARWIN_CATALOG: &str = include_str!("../resources/rtk/catalog.darwin-arm64.json");
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CatalogUnavailable<'a> {
+    tool: &'static str,
+    platform: &'a str,
+}
+
+impl std::fmt::Display for CatalogUnavailable<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{} is unavailable on {}", self.tool, self.platform)
+    }
+}
+
+impl std::error::Error for CatalogUnavailable<'_> {}
+
+pub(crate) fn platform_catalog<'a>(
+    tool: &'static str,
+    platform: &'a str,
+    linux: &'static str,
+    darwin: Option<&'static str>,
+) -> Result<&'static str, CatalogUnavailable<'a>> {
+    match platform {
+        "linux-x64" => Some(linux),
+        "darwin-arm64" => darwin,
+        _ => None,
+    }
+    .ok_or(CatalogUnavailable { tool, platform })
+}
+
+fn rtk_catalog(platform: &str) -> Result<&'static str, CatalogUnavailable<'_>> {
+    platform_catalog("RTK", platform, LINUX_CATALOG, Some(DARWIN_CATALOG))
+}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Notice {
     pub member: String,
@@ -45,13 +79,18 @@ pub struct Release {
     pub notices: Vec<Notice>,
 }
 pub fn catalog_digest() -> String {
-    digest(CATALOG.as_bytes())
+    digest(rtk_catalog(crate::platform::catalog_key()).expect("catalog for supported host").as_bytes())
 }
 pub fn release(version: &str) -> Result<Release, String> {
-    let catalog: Value = serde_json::from_str(CATALOG).map_err(|_| "Invalid embedded catalog")?;
+    release_for_platform(crate::platform::catalog_key(), version)
+}
+
+fn release_for_platform(platform: &str, version: &str) -> Result<Release, String> {
+    let catalog_bytes = rtk_catalog(platform).map_err(|error| error.to_string())?;
+    let catalog: Value = serde_json::from_str(catalog_bytes).map_err(|_| "Invalid embedded catalog")?;
     let d = &catalog["versions"][version];
     if d.is_null() {
-        return Err("Version is outside the reviewed Linux x86_64 musl catalog".into());
+        return Err(format!("Version is outside the reviewed {platform} RTK catalog"));
     }
     let notice_bytes = |file: &str| -> Result<&'static str, String> {
         match file {
@@ -83,7 +122,7 @@ pub fn release(version: &str) -> Result<Release, String> {
         selection: HelperSelection {
             version: version.into(),
             executable: d["binary"]["sha256"].as_str().unwrap().into(),
-            catalog: catalog_digest(),
+            catalog: digest(catalog_bytes.as_bytes()),
         },
         url: d["archive"]["url"].as_str().unwrap().into(),
         archive_bytes: d["archive"]["bytes"].as_u64().unwrap(),
@@ -139,6 +178,7 @@ impl Directory {
         if !path.is_absolute() {
             return Err("Artifact root must be absolute".into());
         }
+        let path = platform::resolve_system_prefix(path);
         let mut dir = Self(File::open("/").map_err(io)?);
         let parts: Vec<_> = path
             .components()
@@ -278,8 +318,8 @@ impl Directory {
         Self(f.try_clone().map_err(io)?).check(false)?;
         Ok(f)
     }
-    pub fn path(&self) -> PathBuf {
-        PathBuf::from(format!("/proc/self/fd/{}", self.0.as_raw_fd()))
+    pub fn path(&self) -> Result<PathBuf, String> {
+        platform::current_path(&self.0).map_err(io)
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -445,19 +485,7 @@ impl Artifacts {
         d.0.set_permissions(std::fs::Permissions::from_mode(0o500))
             .map_err(io)?;
         let from = cstr(&id)?;
-        let result = unsafe {
-            libc::syscall(
-                libc::SYS_renameat2,
-                staging.0.as_raw_fd(),
-                from.as_ptr(),
-                artifacts.0.as_raw_fd(),
-                name.as_ptr(),
-                libc::RENAME_NOREPLACE,
-            )
-        };
-        if result < 0 {
-            return Err(io(std::io::Error::last_os_error()));
-        }
+        platform::rename_noreplace(&staging.0, &from, &artifacts.0, &name).map_err(io)?;
         artifacts.0.sync_all().map_err(io)?;
         self.pin(&r.selection).map(|_| ())
     }
@@ -611,7 +639,8 @@ impl Store {
         }
         let selected = if r.version == "off" { None } else {
             let version = if r.version == "latest" {
-                let catalog: Value = serde_json::from_str(CATALOG).map_err(|_| "Invalid reviewed catalog")?;
+                let text = rtk_catalog(crate::platform::catalog_key()).map_err(|error| error.to_string())?;
+                let catalog: Value = serde_json::from_str(text).map_err(|_| "Invalid reviewed catalog")?;
                 catalog["versions"].as_object().ok_or("Missing reviewed versions")?.keys()
                     .max_by_key(|v| v.split('.').map(|p| p.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>())
                     .ok_or("No reviewed versions")?.clone()
@@ -914,7 +943,7 @@ async fn worker<F: std::future::Future<Output = Result<Vec<u8>, String>>>(
     let exists = artifacts
         .root
         .existing_dir("artifacts")?
-        .path()
+        .path()?
         .join(&r.selection.executable)
         .symlink_metadata()
         .is_ok();
@@ -985,6 +1014,30 @@ async fn activate_published(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rtk_linux_catalog_preserves_persisted_selection() {
+        let digest = "55e234610b7c041af39b5d7d86256bf410f35490d2cc9d51970c6e72278a33f4";
+        assert_eq!(release_for_platform("linux-x64", "1.2.0").unwrap().selection.catalog, digest);
+        if crate::platform::catalog_key() == "linux-x64" {
+            assert_eq!(catalog_digest(), digest);
+        }
+    }
+
+    #[test]
+    fn rtk_catalog_selects_verified_artifacts_by_platform() {
+        for version in ["0.50.0", "1.2.0"] {
+            let linux = release_for_platform("linux-x64", version).unwrap();
+            let darwin = release_for_platform("darwin-arm64", version).unwrap();
+            assert!(darwin.url.ends_with("/rtk-aarch64-apple-darwin.tar.gz"));
+            assert_ne!(linux.selection.executable, darwin.selection.executable);
+            assert_ne!(linux.selection.catalog, darwin.selection.catalog);
+        }
+        let error = platform_catalog("Example", "darwin-arm64", LINUX_CATALOG, None).unwrap_err();
+        assert_eq!(error, CatalogUnavailable { tool: "Example", platform: "darwin-arm64" });
+        assert_eq!(error.to_string(), "Example is unavailable on darwin-arm64");
+    }
+
     fn fixture_archive(entries: &[(&str, &[u8], tar::EntryType)]) -> Vec<u8> {
         let enc = flate2::write::GzEncoder::new(vec![], flate2::Compression::default());
         let mut t = tar::Builder::new(enc);

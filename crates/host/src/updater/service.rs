@@ -25,11 +25,6 @@ use std::{
 const MANIFEST_LIMIT: usize = 16 * 1024;
 const BINARY_LIMIT: u64 = 512 * 1024 * 1024;
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
-const OFFICIAL_FEED: &str = concat!(
-    "https://github.com/kevin15011/deck/releases/latest/download/deck-update-",
-    env!("DECK_BUILD_TARGET"),
-    ".json"
-);
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Release {
@@ -69,10 +64,14 @@ impl Feed {
             return Ok(None);
         };
         let url = std::env::var("DECK_UPDATE_FEED_URL").ok();
+        let official_feed = format!(
+            "https://github.com/kevin15011/deck/releases/latest/download/deck-update-{}.json",
+            crate::platform::release_target()
+        );
         let url = url
             .as_deref()
             .or(option_env!("DECK_UPDATE_FEED_URL"))
-            .unwrap_or(OFFICIAL_FEED);
+            .unwrap_or(&official_feed);
         let bytes = key.as_bytes();
         if bytes.len() != 64 || !bytes.iter().all(u8::is_ascii_hexdigit) {
             return Err(

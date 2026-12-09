@@ -23,6 +23,7 @@ async function run() {
             host_id: 'assignment-fixture', queue_paused: false, steering_unavailable: '', sessions: [session],
             tasks: [], team_availability: null, receipts: [], projects: [project]};
         const calls = [];
+        const creations = [];
         let reject = 'architect';
         let loseReply = false;
         let externalChange;
@@ -50,6 +51,15 @@ async function run() {
                     {modelId: 'google-test', label: 'Google test model', thinkingLevels: ['high']},
                 ]},
             ]});
+            if (endpoint === '/api/sessions' && route.request().method() === 'POST') {
+                const input = route.request().postDataJSON();
+                creations.push(input);
+                const created = {...session, id: input.id, title: input.title, contract: {
+                    ...contract, revision: 1, members: {setup: assignment('b', 'low'), ...input.members},
+                }};
+                workspace.sessions.push(created);
+                return json(created);
+            }
             if (endpoint === '/api/sessions/assign/assignments') {
                 const input = route.request().postDataJSON();
                 calls.push([input.memberId, input.expectedRevision]);
@@ -71,12 +81,17 @@ async function run() {
             }
             return route.fulfill({status: 404, body: ''});
         });
+        await page.addInitScript(() => localStorage.setItem('deck2.session.last-assignments', JSON.stringify({
+            lead: {runnerId: 'codex', modelId: 'b'},
+        })));
         await page.goto(origin);
-        await page.getByRole('button', {name: 'Session', exact: true}).press('Enter');
-        await page.getByRole('button', {name: 'Session assignments', exact: true}).click();
+        const openAssignments = async () => {
+            await page.getByRole('button', {name: 'Session', exact: true}).press('Enter');
+            await page.getByRole('button', {name: 'Session assignments', exact: true}).click();
+        };
+        await openAssignments();
         const modal = page.getByRole('dialog', {name: 'Session assignments'});
         const save = modal.getByRole('button', {name: 'Save', exact: true});
-        const saved = save.and(modal.locator('button:disabled'));
         const model = role => modal.getByLabel('Model for ' + role, {exact: true});
         const reasoning = role => modal.getByLabel('Reasoning level for ' + role, {exact: true});
         await model('Lead').waitFor();
@@ -99,12 +114,15 @@ async function run() {
         assert.equal(contract.members.lead.thinking, 'high');
         assert.equal(await model('architect').inputValue(), 'b');
         assert.equal(await model('quality').inputValue(), 'b');
+        const remembered = await page.evaluate(() => JSON.parse(localStorage.getItem('deck2.session.last-assignments')));
+        assert.deepEqual(remembered, JSON.parse(JSON.stringify(contract.members)), 'remember the confirmed contract, including unchanged roles');
         reject = '';
         await save.click();
-        await saved.waitFor();
+        await modal.waitFor({state: 'hidden'});
         assert.deepEqual(calls, [['lead', 1], ['architect', 2], ['architect', 2], ['quality', 3]]);
         assert.equal(contract.revision, 4);
 
+        await openAssignments();
         await reasoning('Lead').selectOption('low');
         await model('architect').selectOption('a');
         externalChange = () => {
@@ -118,10 +136,11 @@ async function run() {
         assert.equal(await reasoning('Lead').inputValue(), 'low');
         await modal.getByRole('button', {name: 'Keep my draft for Lead'}).click();
         await save.click();
-        await saved.waitFor();
+        await modal.waitFor({state: 'hidden'});
         assert.deepEqual(calls.slice(4), [['lead', 4], ['lead', 5], ['architect', 6]]);
         assert.equal(contract.members.lead.thinking, 'low');
 
+        await openAssignments();
         const desktop = await reasoning('Lead').boundingBox();
         const modelBox = await model('Lead').boundingBox();
         const roleBox = await modal.getByRole('heading', {name: 'Lead', exact: true}).boundingBox();
@@ -140,10 +159,11 @@ async function run() {
         const rememberedLead = await page.evaluate(() => JSON.parse(localStorage.getItem('deck2.session.last-assignments')).lead);
         assert.deepEqual(rememberedLead, assignment('a', 'high'), 'a reconciled save is remembered');
         await save.click();
-        await saved.waitFor();
+        await modal.waitFor({state: 'hidden'});
         assert.deepEqual(calls.slice(7), [['lead', 7], ['quality', 8]]);
 
         // Accepting latest clears the dirty row and does not send a replacement.
+        await openAssignments();
         await model('Lead').selectOption('b');
         externalChange = () => { contract.members.lead = assignment('a', 'low'); };
         await save.click();
@@ -158,11 +178,9 @@ async function run() {
         await model('architect').selectOption('sonnet');
         await reasoning('architect').selectOption('high');
         await save.click();
-        await saved.waitFor();
+        await modal.waitFor({state: 'hidden'});
         assert.deepEqual(contract.members.architect, {runnerId: 'claude', modelId: 'sonnet', thinking: 'high'});
-        await modal.getByRole('button', {name: 'Done', exact: true}).click();
-        await page.getByRole('button', {name: 'Session', exact: true}).press('Enter');
-        await page.getByRole('button', {name: 'Session assignments', exact: true}).click();
+        await openAssignments();
         assert.equal(await runner.inputValue(), 'claude');
         assert.equal(await model('architect').inputValue(), 'sonnet');
         assert.equal(await reasoning('architect').inputValue(), 'high');
@@ -173,15 +191,44 @@ async function run() {
         await leadRunner.selectOption('agy');
         await reasoning('Lead').selectOption('high');
         await save.click();
-        await saved.waitFor();
+        await modal.waitFor({state: 'hidden'});
         assert.deepEqual(contract.members.lead, {runnerId: 'agy', modelId: 'google-test', thinking: 'high'});
         assert.deepEqual(contract.members.architect, {runnerId: 'agy', modelId: 'google-test', thinking: 'high'});
 
+        await openAssignments();
         await page.setViewportSize({width: 320, height: 780});
         assert(await modal.evaluate(node => node.scrollWidth <= node.clientWidth));
         await modal.getByRole('button', {name: 'Done', exact: true}).click();
         await modal.waitFor({state: 'hidden'});
-        console.log('Assignment dialog revision, retries, conflicts, Claude member model and effort, and responsive layout passed');
+
+        await page.setViewportSize({width: 1280, height: 900});
+        const createModal = page.getByRole('dialog', {name: 'New session'});
+        const openCreation = async () => {
+            const sidebar = page.getByRole('button', {name: /^Open projects and sessions/, expanded: false});
+            if (await sidebar.isVisible()) await sidebar.click();
+            await page.getByRole('button', {name: 'New session in fixture', exact: true}).press('Enter');
+            await createModal.getByLabel('Runner', {exact: true}).waitFor();
+        };
+        const createSession = async title => {
+            await createModal.getByLabel('Session name').fill(title);
+            await createModal.getByRole('button', {name: 'Create session', exact: true}).click();
+            await createModal.waitFor({state: 'hidden'});
+        };
+        await openCreation();
+        assert.equal(await createModal.getByLabel('Runner', {exact: true}).inputValue(), 'agy');
+        assert.equal(await createModal.getByLabel('Model', {exact: true}).inputValue(), 'google-test');
+        assert.equal(await createModal.getByLabel('Reasoning level', {exact: true}).inputValue(), 'high');
+        await createModal.getByLabel('Runner', {exact: true}).selectOption('codex');
+        await createModal.getByLabel('Model', {exact: true}).selectOption('b');
+        await createModal.getByLabel('Reasoning level', {exact: true}).selectOption('low');
+        await createSession('First creation');
+        assert.deepEqual(creations[0].members, {...contract.members, lead: assignment('b', 'low')});
+        await openCreation();
+        assert.equal(await createModal.getByLabel('Model', {exact: true}).inputValue(), 'b');
+        assert.equal(await createModal.getByLabel('Reasoning level', {exact: true}).inputValue(), 'low');
+        await createSession('Second creation');
+        assert.deepEqual(creations[1].members, {setup: assignment('b', 'low'), ...creations[0].members});
+        console.log('Assignment saves, retries, conflicts, dialog closure, and new-session defaults passed');
     } finally {
         await browser?.close();
         fs.rmSync(assets, {recursive: true, force: true});

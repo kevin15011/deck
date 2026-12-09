@@ -20,6 +20,7 @@ type SessionComposerProps = {
  connected: boolean;
  busy: boolean;
  quota: ReturnType<typeof useQuota>;
+ statusLine?: React.ReactNode;
  original: ReturnType<typeof useOriginalHistory>;
  draft: string;
  setDraft: React.Dispatch<React.SetStateAction<string>>;
@@ -80,6 +81,7 @@ export function SessionComposer({
  connected,
  busy,
  quota,
+ statusLine,
  original,
  draft,
  setDraft,
@@ -131,6 +133,13 @@ export function SessionComposer({
  send,
  queueControl,
 }: SessionComposerProps) {
+ const [dictationPreview, setDictationPreview] = React.useState('');
+ const dictationPreviewNode = React.useRef<HTMLOutputElement>(null);
+ React.useLayoutEffect(() => {
+  const node = dictationPreviewNode.current;
+  if (node) node.scrollTop = node.scrollHeight;
+ }, [dictationPreview]);
+
  return (
   <div ref={composerDock} className="composer-dock">
    {mode === 'session_v1' && (
@@ -262,6 +271,7 @@ export function SessionComposer({
       )}
      </p>
     )}
+    {statusLine}
     <form
      className="composer"
      onSubmit={(e) => {
@@ -326,8 +336,13 @@ export function SessionComposer({
        }
       }}
      />
+     {dictationPreview && (
+      <output ref={dictationPreviewNode} className="dictation-preview" aria-live="off" aria-label="Dictation in progress" dir="auto">
+       {dictationPreview}
+      </output>
+     )}
      <div className="composer-footer">
-      <ComposerQuota quota={quota} connected={connected} />
+      {!statusLine && <ComposerQuota quota={quota} connected={connected} />}
       <div className="composer-actions">
        <ImagePicker
         owner={scope.current + '|' + selected}
@@ -346,6 +361,7 @@ export function SessionComposer({
        <DictationControl
         sessionId={selected}
         drafts={dictationDrafts}
+        onPreview={setDictationPreview}
         navigationKey={Number(
          !!original.selection ||
           settingsOpen ||
@@ -359,7 +375,7 @@ export function SessionComposer({
          setDictationSettings(true);
         }}
        />
-       <span id="composer-help">{composerHelp}</span>
+       <span id="composer-help" className={statusLine ? "sr-only" : undefined}>{composerHelp}</span>
        <ComposerAction
         stop={stopMode}
         stopping={stopMode && stopping}

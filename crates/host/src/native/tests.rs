@@ -2,7 +2,10 @@ use super::*;
 use super::prepare::acknowledged_reasoning;
 use super::runtime::request_rejection;
 use super::dispatch::run_inner;
-use super::probes::{CLAUDE_CATALOG_TIMEOUT, IMAGE_CLEANUP_GATES, PROBE_TIMEOUT, ProbeExit, probe};
+use super::probes::{CLAUDE_CATALOG_TIMEOUT, IMAGE_CLEANUP_GATES, PROBE_TIMEOUT};
+#[cfg(target_os = "linux")]
+use super::probes::{ProbeExit, probe};
+#[cfg(target_os = "linux")]
 use tokio::process::Command;
 
 #[test]
@@ -34,6 +37,7 @@ fn claude_catalog_probe_has_a_longer_deadline() {
     assert_eq!(CLAUDE_CATALOG_TIMEOUT, Duration::from_secs(20));
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn stalled_claude_catalog_probe_times_out_and_reaps_its_group() {
     let dir = tempfile::tempdir().unwrap();

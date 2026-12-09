@@ -56,7 +56,16 @@ jobs:
   build:
     needs: [validate, verify]
     if: needs.validate.outputs.should_release == 'true'
-    runs-on: ubuntu-22.04
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            catalog-key: linux-x64
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            catalog-key: darwin-arm64
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -66,24 +75,42 @@ jobs:
           bun-version: '1.4.0'
       - run: bun install --frozen-lockfile --omit optional
       - run: bun run build
-      - name: Build and probe the Linux x86-64 binary
+      - name: Build and probe the release binary
         env:
           DECK_UPDATE_PUBLIC_KEY: ${{ vars.DECK_UPDATE_PUBLIC_KEY }}
           RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
+          RELEASE_TARGET: ${{ matrix.target }}
+          CATALOG_KEY: ${{ matrix.catalog-key }}
         run: |
           if [[ ! "$DECK_UPDATE_PUBLIC_KEY" =~ ^[0-9a-fA-F]{64}$ ]]; then
             printf 'Set the DECK_UPDATE_PUBLIC_KEY repository variable to the 64-character Ed25519 public key.\n' >&2
             exit 1
           fi
-          cargo build --locked -p deck2 --release --bin deck --target x86_64-unknown-linux-gnu
+          export DECK_BUNDLED_WHISPER_DIR="$RUNNER_TEMP/deck-whisper"
+          bash scripts/build-dictation-engine.sh "$DECK_BUNDLED_WHISPER_DIR"
+          cargo build --locked -p deck2 --release --bin deck --target "$RELEASE_TARGET"
           mkdir -p release-assets
-          binary="release-assets/deck_${RELEASE_TAG}_linux-x64"
-          cp target/x86_64-unknown-linux-gnu/release/deck "$binary"
-          "$binary" build-info > release-assets/build-info.json
-          printf '%s\n' "$DECK_UPDATE_PUBLIC_KEY" > release-assets/build-public-key.txt
+          binary="release-assets/deck_${RELEASE_TAG}_${CATALOG_KEY}"
+          cp "target/$RELEASE_TARGET/release/deck" "$binary"
+          if [[ "$CATALOG_KEY" == "darwin-arm64" ]]; then
+            codesign --verify --strict "$binary"
+          fi
+          build_info="release-assets/build-info-${RELEASE_TARGET}.json"
+          "$binary" build-info > "$build_info"
+          python3 - "$RELEASE_TARGET" "$build_info" <<'PY'
+          import json
+          import sys
+
+          expected, path = sys.argv[1:]
+          with open(path, encoding="utf-8") as metadata:
+              actual = json.load(metadata)["target"]
+          if actual != expected:
+              sys.exit(f"Expected release target {expected}, got {actual}.")
+          PY
+          printf '%s\n' "$DECK_UPDATE_PUBLIC_KEY" > "release-assets/build-public-key-${RELEASE_TARGET}.txt"
       - uses: actions/upload-artifact@v4
         with:
-          name: deck-linux-x64
+          name: deck-${{ matrix.catalog-key }}
           path: release-assets/
           if-no-files-found: error
 
@@ -99,16 +126,21 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: deck-linux-x64
+          pattern: deck-*
           path: release-assets/
+          merge-multiple: true
       - name: Sign release metadata and write checksums
         env:
           DECK_RELEASE_SIGNING_KEY: ${{ secrets.DECK_RELEASE_SIGNING_KEY }}
           RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
         run: |
-          export DECK_UPDATE_PUBLIC_KEY="$(cat release-assets/build-public-key.txt)"
-          python3 scripts/release-manifest.py package "$RELEASE_TAG" "$(git rev-parse HEAD)" \
-            release-assets/build-info.json release-assets
+          commit="$(git rev-parse HEAD)"
+          for target in x86_64-unknown-linux-gnu aarch64-apple-darwin; do
+            export DECK_UPDATE_PUBLIC_KEY="$(cat "release-assets/build-public-key-${target}.txt")"
+            python3 scripts/release-manifest.py package --target "$target" "$RELEASE_TAG" "$commit" \
+              "release-assets/build-info-${target}.json" release-assets
+          done
+          python3 scripts/release-manifest.py checksums "$RELEASE_TAG" release-assets
       - name: Publish Deck
         env:
           GH_TOKEN: ${{ github.token }}
@@ -121,6 +153,8 @@ jobs:
           fi
           gh release create "$RELEASE_TAG" \
             "release-assets/deck_${RELEASE_TAG}_linux-x64" \
+            "release-assets/deck_${RELEASE_TAG}_darwin-arm64" \
             release-assets/deck-update-x86_64-unknown-linux-gnu.json{,.sig} \
+            release-assets/deck-update-aarch64-apple-darwin.json{,.sig} \
             release-assets/checksums.txt \
             "${extra_args[@]}" --title "Deck $RELEASE_TAG" --generate-notes --latest

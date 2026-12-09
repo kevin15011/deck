@@ -11,7 +11,6 @@ use serde_json::json;
 use std::{
     collections::HashMap,
     fs::File,
-    os::fd::AsRawFd,
     path::PathBuf,
     sync::{Mutex, OnceLock, atomic::Ordering},
 };
@@ -264,8 +263,17 @@ pub(crate) async fn restart(State(app): State<App>, Json(body): Json<Request>) -
             );
         }
     };
-    // Pin the tested inode even if another update replaces its pathname before exec.
-    let probe = tokio::process::Command::new(format!("/proc/self/fd/{}", candidate.as_raw_fd()))
+    let executable = match crate::platform::fs::exec_path(&candidate, path) {
+        Ok(executable) => executable,
+        Err(e) => {
+            return problem(
+                StatusCode::CONFLICT,
+                "restart_binary",
+                format!("Cannot verify installed Deck binary: {e}"),
+            );
+        }
+    };
+    let probe = tokio::process::Command::new(executable)
         .arg("--version")
         .kill_on_drop(true)
         .output();

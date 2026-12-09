@@ -1,6 +1,7 @@
 //! Rotation is coordinated by the host lock and a lease on the active log
 //! inherited by stdout and stderr. Only a closed, recorded inode can become
 //! an archive. The archive directory is private to the daemon user.
+use crate::platform::fs as platform;
 use crate::migration::fs as safe;
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -9,7 +10,6 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     os::{
-        fd::AsRawFd,
         unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     },
     path::Path,
@@ -77,7 +77,7 @@ fn identity(dir: &File, name: &OsStr) -> Option<Identity> {
 }
 
 fn record(dir: &File, name: &OsStr, id: Identity) -> io::Result<()> {
-    let path = safe::fd_path(dir);
+    let path = platform::current_path(dir)?;
     let mut temp = tempfile::NamedTempFile::new_in(&path)?;
     serde_json::to_writer(&mut temp, &id)?;
     temp.flush()?;
@@ -88,18 +88,7 @@ fn record(dir: &File, name: &OsStr, id: Identity) -> io::Result<()> {
 
 fn rename_archive(state: &File, archives: &File, name: &str) -> io::Result<()> {
     let name = CString::new(name)?;
-    if unsafe {
-        libc::renameat2(
-            state.as_raw_fd(),
-            c"host.log".as_ptr(),
-            archives.as_raw_fd(),
-            name.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    } != 0
-    {
-        return Err(io::Error::last_os_error());
-    }
+    platform::rename_noreplace(state, c"host.log", archives, &name)?;
     archives.sync_all()?;
     state.sync_all()
 }
@@ -110,7 +99,7 @@ pub(crate) fn prepare(state: &Path) -> io::Result<File> {
 
 pub(super) fn prepare_at_size(state: &Path, threshold: u64) -> io::Result<File> {
     let dir = directory(state)?;
-    let path = safe::fd_path(&dir).join(ACTIVE);
+    let path = platform::child_path(&dir, ACTIVE)?;
     let existing = OpenOptions::new()
         .append(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -130,15 +119,18 @@ pub(super) fn prepare_at_size(state: &Path, threshold: u64) -> io::Result<File> 
             }
             match fs::DirBuilder::new()
                 .mode(0o700)
-                .create(safe::fd_path(&dir).join(ARCHIVES))
+                .create(platform::child_path(&dir, ARCHIVES)?)
             {
                 Ok(()) => {}
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(err) => return Err(err),
             }
             let archives = archive_directory(&dir)?;
-            let current = safe::open(&dir, OsStr::new(ACTIVE), libc::O_PATH, true)?.metadata()?;
-            if Identity::of(&current) != id || current.nlink() != 1 {
+            let current = platform::probe_entry(&dir, OsStr::new(ACTIVE), true)?;
+            if (current.dev, current.ino, current.uid, current.mode)
+                != (id.dev, id.ino, id.uid, id.mode)
+                || current.links != 1
+            {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
             let name = format!("{}-{}", crate::now(), uuid::Uuid::new_v4());
@@ -194,7 +186,7 @@ pub(super) fn eligible(state: &Path) -> io::Result<Vec<Archive>> {
     };
     let dir_id = safe::Stamp::of(&archives.metadata()?).identity();
     let mut found = Vec::new();
-    for entry in fs::read_dir(safe::fd_path(&archives))? {
+    for entry in platform::read_dir_fd(&archives)? {
         let name = entry?.file_name();
         let Some(stem) = name.to_str().and_then(|n| n.strip_suffix(".json")) else {
             continue;
@@ -258,9 +250,8 @@ pub(super) fn clear(state: &Path, eligible: &[Archive]) -> Cleared {
             continue;
         };
         // Check the directory entry again while holding the archive lease.
-        let still_current = safe::open(&archives, entry, libc::O_PATH, true)
-            .and_then(|entry| entry.metadata())
-            .is_ok_and(|meta| safe::Stamp::of(&meta) == stamp);
+        let still_current = platform::probe_entry(&archives, entry, true)
+            .is_ok_and(|meta| safe::Stamp::of_entry(&meta) == stamp);
         if !still_current || safe::unlink_entry(&archives, entry, false).is_err() {
             result.skipped_count += 1;
             continue;

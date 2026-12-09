@@ -7,7 +7,6 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     os::{
-        fd::AsRawFd,
         unix::{
             ffi::OsStrExt,
             fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -31,7 +30,7 @@ pub(super) fn root(path: &Path, create: bool) -> io::Result<File> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             let parent = root(path.parent().ok_or(io::ErrorKind::InvalidInput)?, true)?;
             let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-            match fs::create_dir(safe::fd_path(&parent).join(name)) {
+            match fs::create_dir(safe::fd_path(&parent)?.join(name)) {
                 Ok(()) => parent.sync_all()?,
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error),
@@ -58,7 +57,7 @@ impl Snapshot {
     }
 
     fn walk(&mut self, dir: &File, prefix: &Path, budget: &mut u64) -> io::Result<()> {
-        for entry in fs::read_dir(safe::fd_path(dir))? {
+        for entry in crate::platform::fs::read_dir_fd(dir)? {
             let name = entry?.file_name();
             let path = prefix.join(&name);
             if self.files.len() + self.directories.len() >= 2048 || path.components().count() > 32 {
@@ -195,19 +194,7 @@ pub(super) fn rename(from: &File, source: &OsStr, to: &File, target: &OsStr) -> 
         |value: &OsStr| CString::new(value.as_bytes()).map_err(|_| io::ErrorKind::InvalidInput);
     let source = name(source)?;
     let target = name(target)?;
-    let renamed = unsafe {
-        libc::renameat2(
-            from.as_raw_fd(),
-            source.as_ptr(),
-            to.as_raw_fd(),
-            target.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    if renamed != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    crate::platform::fs::rename_noreplace(from, &source, to, &target)
 }
 
 pub(super) fn quarantine_remove(
@@ -216,7 +203,7 @@ pub(super) fn quarantine_remove(
     expected: &Snapshot,
     quarantine_name: &str,
 ) -> io::Result<()> {
-    let quarantine = safe::fd_path(parent).join(quarantine_name);
+    let quarantine = safe::fd_path(parent)?.join(quarantine_name);
     match fs::DirBuilder::new().mode(0o700).create(&quarantine) {
         Ok(()) => parent.sync_all()?,
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -258,6 +245,6 @@ pub(super) fn quarantine_remove(
     }
     held.sync_all()?;
     parent.sync_all()?;
-    fs::remove_dir_all(safe::fd_path(&held).join(payload))?;
+    fs::remove_dir_all(safe::fd_path(&held)?.join(payload))?;
     safe::unlink(parent, quarantine_name.as_ref(), true)
 }

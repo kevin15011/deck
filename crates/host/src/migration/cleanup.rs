@@ -1,5 +1,6 @@
 //! Persist confirmed work before touching any source. A restart can finish only
 //! the exact reclamation set that passed both destination and runner verification.
+use crate::platform::fs as platform;
 use super::{
     fs::{self as safe, Stamp},
     import::{import_selected, verify_selected},
@@ -556,21 +557,21 @@ fn check_sources(plan: &Plan, deletions: &[Deletion]) -> Result<(), String> {
         return Err("Deck 1 may be running; source files retained".into());
     }
     for (path, expected) in &plan.directories {
-        let current = safe::entry(path, libc::O_PATH).and_then(|fd| fd.metadata());
-        if !current.is_ok_and(|m| Stamp::of(&m) == *expected) {
+        let current = safe::probe(path);
+        if !current.is_ok_and(|m| Stamp::of_entry(&m) == *expected) {
             return Err("A Deck 1 directory changed after preview; source files retained".into());
         }
     }
     for item in deletions.iter().filter(|item| item.kind != Kind::Directory) {
-        let current = safe::entry(&item.path, libc::O_PATH).and_then(|fd| fd.metadata());
-        if !current.is_ok_and(|m| Stamp::of(&m) == item.stamp) {
+        let current = safe::probe(&item.path);
+        if !current.is_ok_and(|m| Stamp::of_entry(&m) == item.stamp) {
             return Err("A Deck 1 file changed after preview; source files retained".into());
         }
     }
     for name in preview::ADOPTED {
         let path = plan.destination.join(name);
         let existed = deletions.iter().any(|item| item.path == path);
-        match safe::entry(&path, libc::O_PATH) {
+        match safe::probe(&path) {
             Ok(_) if existed => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound && !existed => {}
             _ => return Err("Adopted history sidecars changed after preview".into()),
@@ -652,10 +653,14 @@ fn open_parent(plan: &Plan, item: &Deletion) -> Result<File, String> {
         {
             return Err("Legacy directory changed after verification".into());
         }
-        let descriptor = safe::fd_path(dir);
-        if descriptor.join(".git").symlink_metadata().is_ok()
-            || (descriptor.join("HEAD").symlink_metadata().is_ok()
-                && descriptor.join("objects").symlink_metadata().is_ok())
+        let exists = |name| {
+            platform::child_path(dir, name)
+                .and_then(fs::symlink_metadata)
+                .is_ok()
+        };
+        if exists(".git")
+            || (exists("HEAD")
+                && exists("objects"))
         {
             return Err("Git project directory is protected".into());
         }
@@ -717,9 +722,8 @@ fn delete_one(
         .file_name()
         .ok_or("Deletion has no file name")?;
     let inspect = || -> io::Result<Stamp> {
-        safe::open(&parent, name, libc::O_PATH, true)
-            .and_then(|fd| fd.metadata())
-            .map(|meta| Stamp::of(&meta))
+        platform::probe_entry(&parent, name, true)
+            .map(|meta| Stamp::of_entry(&meta))
     };
     let before = match inspect() {
         Err(error) if error.kind() == io::ErrorKind::NotFound && item.attempted => {

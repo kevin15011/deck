@@ -2,9 +2,10 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
-use tokio::io::{BufReader, AsyncWriteExt};
-use tokio::process::Command;
-use super::{DISABLED, Native, ProcessOwner, handoff, process, transport};
+use tokio::io::AsyncWriteExt;
+use tokio::{io::BufReader, process::Command};
+use super::DISABLED;
+use super::{Native, ProcessOwner, handoff, process, transport};
 
 tokio::task_local! {
     pub(super) static PREPARATION_STOP: std::sync::Arc<std::sync::atomic::AtomicBool>;
@@ -56,7 +57,7 @@ impl Native {
     pub(crate) async fn start_account(binary: &Path, cwd: &Path) -> Result<Self, String> {
         Self::start_policy_at(binary, None, false, false, false, None, None, Some(cwd)).await
     }
-    #[allow(clippy::too_many_arguments)] // Keeps the existing execution policy unchanged; account reads supply only an isolated cwd.
+        #[allow(clippy::too_many_arguments)] // Keeps the existing execution policy unchanged; account reads supply only an isolated cwd.
     pub(super) async fn start_policy_at(
         binary: &Path,
         tools: Option<Value>,
@@ -196,15 +197,9 @@ impl Native {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setpgid(0, 0);
-                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-                Ok(())
-            });
-        }
-        let mut child = cmd
-            .spawn()
+        crate::platform::child::own(cmd.as_std_mut(), libc::SIGKILL)
+            .map_err(|_| "Cannot establish native process ownership")?;
+        let mut child = crate::platform::child::spawn_async(&mut cmd)
             .map_err(|_| "Native spawn failed. Check --codex path and executable permissions.")?;
         let input = child.stdin.take().ok_or("Native stdin unavailable")?;
         let lines = BufReader::new(child.stdout.take().ok_or("Native stdout unavailable")?);

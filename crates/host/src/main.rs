@@ -210,7 +210,7 @@ fn open_browser(p: &std::path::Path) -> Result<(), String> {
 // Keep the launch path across atomic installs, including a symlink to a versioned binary.
 fn installed_executable() -> Result<PathBuf, String> {
     let running = std::env::current_exe().map_err(|e| e.to_string())?;
-    let running_identity = fs::metadata("/proc/self/exe").map_err(|e| e.to_string())?;
+    let running_identity = deck2::platform::process::current_exe_metadata().map_err(|e| e.to_string())?;
     if let Some(name) = std::env::args_os().next() {
         let name = PathBuf::from(name);
         let paths: Vec<_> = if name.components().count() == 1 {
@@ -280,6 +280,11 @@ struct DeferredRestart {
 }
 
 fn main() {
+    #[cfg(target_os = "macos")]
+    if let Err(error) = deck2::platform::process::pin_startup_exe() {
+        eprintln!("deck: cannot pin the startup executable: {error}");
+        std::process::exit(1);
+    }
     let cli = Cli::parse();
     if matches!(&cli.command, Cmd::Serve { history_root: Some(_), background_child: false, restart_child: false, .. }) {
         eprintln!("--history-root is no longer used by serve. Use explicit Deck 1 migration to import history when available.");
@@ -294,6 +299,10 @@ fn main() {
     {
         deck2::cbm_runtime::supervisor(store, service, verification_pause_after.as_deref())
     } else {
+        if let Err(error) = deck2::platform::child::init() {
+            eprintln!("deck: cannot start process lifeline: {error}");
+            std::process::exit(1);
+        }
         let mut deferred = None;
         let runtime = tokio::runtime::Runtime::new().expect("host runtime");
         let result = runtime.block_on(run(cli, &mut deferred));
@@ -639,6 +648,7 @@ async fn run(cli: Cli, deferred: &mut Option<DeferredRestart>) -> Result<(), Str
                 });
             }
             deck2::web_push::start(app.clone(),p.clone());
+            #[cfg(target_os = "linux")]
             deck2::native::start_zombie_reaper(app.clone());
             if let Ok(update) = app.update.get_or_init(|| deck2::updater::Update::open(&p, boot_id)) {
                 update.start_background();

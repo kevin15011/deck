@@ -1,0 +1,107 @@
+{
+  "created_at": "2026-12-08T04:35:21.097693+00:00",
+  "versions": {
+    "0.50.0": {
+      "tag": "v0.50.0",
+      "platform": "aarch64-apple-darwin",
+      "variant": "regular",
+      "archive": {
+        "url": "https://github.com/rtk-ai/rtk/releases/download/v0.50.0/rtk-aarch64-apple-darwin.tar.gz",
+        "bytes": 4122143,
+        "sha256": "fe54761a9950266e3a78ddb66a8af5e067251169da306a288e0751de63d836fe",
+        "members": [
+          {
+            "name": "rtk",
+            "size": 8458000,
+            "type": "0"
+          }
+        ]
+      },
+      "binary": {
+        "bytes": 8458000,
+        "sha256": "09aa3e6f79f994235f9ad86bc5c290ce04a663e73c6d018e00deac96475c786e"
+      },
+      "notices": [
+        {
+          "version": "0.50.0",
+          "tag": "v0.50.0",
+          "member": "LICENSE",
+          "url": "https://raw.githubusercontent.com/rtk-ai/rtk/v0.50.0/LICENSE",
+          "fetched_at": "2026-11-11T09:35:42.377293+00:00",
+          "status": "ok",
+          "bytes": 10767,
+          "sha256": "4044ade9c21d8b084d3d16a03375cf3b7e166b946a327bb37a3fbbdb53287cfd",
+          "file": "0.50.0/tag-LICENSE",
+          "origin": "exact-tag source"
+        }
+      ]
+    },
+    "1.2.0": {
+      "tag": "v1.2.0",
+      "platform": "aarch64-apple-darwin",
+      "variant": "regular",
+      "archive": {
+        "url": "https://github.com/rtk-ai/rtk/releases/download/v1.2.0/rtk-aarch64-apple-darwin.tar.gz",
+        "bytes": 5995007,
+        "sha256": "a2c411ffa49a8595b408c151ea47c9a812268924a76eaeecbc3a5065b02207ff",
+        "members": [
+          {
+            "name": "rtk",
+            "size": 12708640,
+            "type": "0"
+          },
+          {
+            "name": "LICENSE",
+            "size": 10756,
+            "type": "0"
+          },
+          {
+            "name": "LICENSE-ENGINE",
+            "size": 4273,
+            "type": "0"
+          }
+        ]
+      },
+      "binary": {
+        "bytes": 12708640,
+        "sha256": "6af6d83005a46b9258f65d835cc793abf87ffe4d7d8e8ec6201d026fd0bad6b9"
+      },
+      "notices": [
+        {
+          "version": "1.2.0",
+          "tag": "v1.2.0",
+          "member": "LICENSE",
+          "url": "https://raw.githubusercontent.com/rtk-ai/rtk/v1.2.0/LICENSE",
+          "fetched_at": "2026-11-11T09:35:43.288720+00:00",
+          "status": "ok",
+          "bytes": 10756,
+          "sha256": "33f694a31d9f9df3e292a9413a3cdb0113fa72698e2c719f657ff6b53165dcc4",
+          "file": "1.2.0/tag-LICENSE",
+          "origin": "exact-tag source"
+        },
+        {
+          "version": "1.2.0",
+          "tag": "v1.2.0",
+          "member": "LICENSE",
+          "url": "https://github.com/rtk-ai/rtk/releases/download/v1.2.0/rtk-aarch64-apple-darwin.tar.gz",
+          "status": "ok",
+          "bytes": 10756,
+          "sha256": "33f694a31d9f9df3e292a9413a3cdb0113fa72698e2c719f657ff6b53165dcc4",
+          "file": "1.2.0/archive-LICENSE",
+          "origin": "verified release archive"
+        },
+        {
+          "version": "1.2.0",
+          "tag": "v1.2.0",
+          "member": "LICENSE-ENGINE",
+          "url": "https://github.com/rtk-ai/rtk/releases/download/v1.2.0/rtk-aarch64-apple-darwin.tar.gz",
+          "status": "ok",
+          "bytes": 4273,
+          "sha256": "4e3d24d5ae066274a03b82b400b31ad057628c40911cd08aa5a19ff31787dc98",
+          "file": "1.2.0/archive-LICENSE-ENGINE",
+          "origin": "verified release archive"
+        }
+      ]
+    }
+  }
+}

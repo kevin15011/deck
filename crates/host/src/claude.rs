@@ -331,39 +331,17 @@ fn absent(pid: i32) -> bool {
 // supervisor may retain those PIDs, but a zombie cannot own a native turn.
 // An unreadable procfs or a live member leaves ownership unresolved.
 pub(crate) fn process_group_stopped(pid: i32) -> bool {
+    use crate::platform::process::{group_members, stat};
     if absent(pid) && absent(-pid) {
         return true;
     }
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return false;
-    };
-    for entry in entries {
-        let Ok(entry) = entry else {
-            return false;
-        };
-        let Ok(process) = entry.file_name().to_string_lossy().parse::<i32>() else {
-            continue;
-        };
-        let stat = match std::fs::read_to_string(entry.path().join("stat")) {
-            Ok(stat) => stat,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return false,
-        };
-        let Some((_, fields)) = stat.rsplit_once(") ") else {
-            return false;
-        };
-        let mut fields = fields.split_whitespace();
-        let Some(state) = fields.next() else {
-            return false;
-        };
-        let Some(group) = fields.nth(1).and_then(|v| v.parse::<i32>().ok()) else {
-            return false;
-        };
-        if (pid == process || pid == group) && !matches!(state, "Z" | "X") {
-            return false;
-        }
+    // Inspect the original PID separately in case it now belongs to another group.
+    match stat(pid) {
+        Ok(stat) if !stat.zombie => return false,
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return false,
+        _ => {}
     }
-    true
+    group_members(pid).is_ok_and(|members| members.iter().all(|member| member.zombie))
 }
 
 pub(crate) fn settle_recovered(store: &mut Store, live: &HashSet<String>) -> Result<bool, String> {
@@ -471,8 +449,9 @@ fn spawn_sdk(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    crate::native::own_child(&mut command)?;
-    command.spawn().map_err(|_| "Could not start the Claude Agent SDK bridge".into())
+    crate::platform::child::own(command.as_std_mut(), libc::SIGKILL)
+        .map_err(|_| "Cannot establish Claude process ownership")?;
+    crate::platform::child::spawn_async(&mut command).map_err(|_| "Could not start the Claude Agent SDK bridge".into())
 }
 
 fn bootstrap(bridge: &crate::session_mcp::Bridge, instructions: String, trusted: bool, can_write: bool, allow_bash: bool, yolo: bool) -> Value {
@@ -1133,6 +1112,363 @@ async fn frame(
         .map_err(|_| "Malformed Claude bridge event".into())
 }
 
+async fn poll_stream_steering(
+    app: &App,
+    id: &str,
+    thread: &str,
+    stdin: &mut ChildStdin,
+    receipt: &deck2_shared::Receipt,
+    initialized: bool,
+    live: &mut Option<(String, Instant)>,
+    write_failure_deadline: &mut Option<Instant>,
+) -> Result<(), String> {
+    if let Some((id_, deadline)) = live.as_ref()
+        && Instant::now() >= *deadline
+    {
+        steering::settle(app, id, id_, SteeringState::Uncertain)?;
+        *live = None;
+    }
+    if live.is_none()
+        && initialized
+        && receipt.can_steer
+        && receipt
+            .steering
+            .iter()
+            .any(|input| input.state == SteeringState::Pending)
+    {
+        app.check_original_context(&receipt.session)?;
+        let turn = receipt.turn.clone().unwrap_or_default();
+        if let Some(input) = steering::claim_input(app, id, thread, &turn)? {
+            let command = &input.command;
+            match steering::queued_images(app, &input) {
+                Ok(images) => {
+                    let mut request = json!({"type":"steer", "id":command.id, "text":command.text});
+                    if !images.is_empty() {
+                        request["images"] = json!(image_parts(&images));
+                    }
+                    if send(stdin, request).await.is_ok() {
+                        *live =
+                            Some((command.id.clone(), Instant::now() + Duration::from_secs(60)));
+                    } else {
+                        // A close can race the write. Read the bridge's
+                        // terminal evidence before classifying delivery.
+                        *write_failure_deadline = Some(Instant::now() + Duration::from_secs(3));
+                    }
+                }
+                // Nothing was written, so this is a definite non-delivery.
+                Err(_) => steering::settle(app, id, &command.id, SteeringState::Rejected)?,
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn deliver_stream_approvals(
+    app: &App,
+    id: &str,
+    project: &ProjectBinding,
+    stdin: &mut ChildStdin,
+    cancel: &watch::Receiver<bool>,
+    pending: &mut HashMap<String, (String, Instant)>,
+) -> Result<(), String> {
+    let replies = {
+        if !app.persistence_available()
+            || app
+                .shutdown_requested
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err("Deck approval authority unavailable".into());
+        }
+        let mut store = app.store.lock().map_err(|_| "State lock failed")?;
+        let receipt = store.get(id)?.ok_or("Claude receipt missing")?;
+        if !approval::project_current(&store, &receipt, project)? {
+            return Err("Claude project authority changed".into());
+        }
+        let mut replies = Vec::new();
+        for (request, (decision, deadline)) in pending.iter() {
+            if Instant::now() >= *deadline {
+                return Err("Claude permission request timed out".into());
+            }
+            match receipt
+                .decisions
+                .iter()
+                .find(|d| d.id == *decision)
+                .map(|d| &d.state)
+            {
+                Some(DecisionState::Responded) => {
+                    if let Some(d) = store.authorize_response(id, decision, &receipt.generation)? {
+                        let session_grant = d
+                            .resolution
+                            .as_ref()
+                            .is_some_and(|r| r.response == DecisionResponse::AllowSession);
+                        replies.push((
+                            request.clone(),
+                            Some(d.id.clone()),
+                            approval::release(&d, project),
+                            session_grant,
+                        ));
+                    }
+                }
+                Some(DecisionState::Invalidated) => {
+                    replies.push((request.clone(), None, None, false));
+                }
+                _ => {}
+            }
+        }
+        replies
+    };
+    for (request, decision, permit, session_grant) in replies {
+        if *cancel.borrow() {
+            break;
+        }
+        let allowed = permit.is_some();
+        send(stdin, json!({"type": "permission_reply", "request": request, "allowed": allowed, "permit": permit})).await?;
+        if let Some(decision) = decision {
+            app.change(id, |receipt| {
+                approval::delivered(receipt, &decision, allowed)
+            })?;
+        }
+        pending.remove(&request);
+        if allowed && session_grant && !pending.is_empty() {
+            let mut store = app.store.lock().map_err(|_| "State lock failed")?;
+            for (waiting, _) in pending.values() {
+                store.reconsider_permission(id, waiting)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn accept_stream_permission(
+    event: &Value,
+    stdin: &mut ChildStdin,
+    native_requests: &mut HashSet<String>,
+    tool_uses: &mut HashSet<String>,
+) -> Result<bool, String> {
+    if matches!(
+        event["type"].as_str(),
+        Some(
+            "yolo_permission"
+                | "permission"
+                | "workspace_write"
+                | "workspace_bash"
+                | "mcp_permission"
+        )
+    ) {
+        let request = event["request"]
+            .as_str()
+            .filter(|id| Uuid::parse_str(id).is_ok())
+            .ok_or("Invalid Claude bridge permission request ID")?;
+        let fresh = if let Some(native) = event["native_request_id"]
+            .as_str()
+            .filter(|id| !id.is_empty() && id.len() <= 128)
+            && let Some(item) = approval::tool_use_id(event)
+        {
+            // Keep both identities for the turn, including after the SDK callback settles.
+            let new_request = native_requests.insert(native.to_owned());
+            let new_item = tool_uses.insert(item.to_owned());
+            new_request && new_item
+        } else {
+            false
+        };
+        if !fresh {
+            send(
+                stdin,
+                json!({"type": "permission_reply", "request": request, "allowed": false}),
+            )
+            .await?;
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+async fn read_stream_delta(
+    event: &Value,
+    thread: &str,
+    stdout: &mut BufReader<tokio::process::ChildStdout>,
+    partial: &mut Vec<u8>,
+    cancel: &mut watch::Receiver<bool>,
+    stopping: bool,
+    first_delta: bool,
+    total: usize,
+    deferred: &mut Option<Result<Value, String>>,
+) -> Result<(String, Option<u64>), String> {
+    let text = event["text"].as_str().ok_or("Missing Claude text delta")?;
+    if total + text.len() > MAX_TEXT {
+        return Err("Claude output exceeded the text limit".into());
+    }
+    let mut batch = text.to_owned();
+    let mut sdk_received_ms = event["sdk_received_ms"].as_u64();
+    // Flush the first delta immediately for time-to-first-token, then coalesce
+    // consecutive deltas like Codex (50 ms / 16 KiB) so slow fsyncs never build lag.
+    if !first_delta {
+        let deadline = Instant::now() + DELTA_BATCH_WINDOW;
+        while batch.len() < DELTA_BATCH_BYTES && Instant::now() < deadline {
+            let next = tokio::select! {
+                biased;
+                _ = async { let _ = cancel.wait_for(|requested| *requested).await; }, if !stopping => break,
+                next = tokio::time::timeout_at(deadline, frame(stdout, partial)) => match next {
+                    Ok(result) => result,
+                    Err(_) => break,
+                },
+            };
+            if let Ok(next_event) = &next
+                && next_event["session_id"].as_str() == Some(thread)
+                && next_event["type"].as_str() == Some("delta")
+                && let Some(more) = next_event["text"].as_str()
+                && total + batch.len() + more.len() <= MAX_TEXT
+            {
+                if sdk_received_ms.is_none() {
+                    sdk_received_ms = next_event["sdk_received_ms"].as_u64();
+                }
+                batch.push_str(more);
+            } else {
+                *deferred = Some(next);
+                break;
+            }
+        }
+    }
+    Ok((batch, sdk_received_ms))
+}
+
+async fn reply_to_stream_yolo(
+    app: &App,
+    id: &str,
+    event: &Value,
+    stdin: &mut ChildStdin,
+    cancel: &watch::Receiver<bool>,
+    project: Option<&ProjectBinding>,
+    stopping: bool,
+    thread: &str,
+    confirmed_attempt: &str,
+    confirmed_turn: Option<&str>,
+    yolo_requests: &mut HashSet<Uuid>,
+) -> Result<(), String> {
+    let request = event["request"]
+        .as_str()
+        .ok_or("Missing Claude YOLO request ID")?;
+    let allowed = if let Some(project) = project
+        && !stopping
+        && !*cancel.borrow()
+        && app.persistence_available()
+        && !app
+            .shutdown_requested
+            .load(std::sync::atomic::Ordering::SeqCst)
+        && let Ok(request_id) = Uuid::parse_str(request)
+        && approval::is_yolo_tool(event)
+    {
+        let store = app.store.lock().map_err(|_| "State lock failed")?;
+        let receipt = store.get(id)?.ok_or("Claude receipt missing")?;
+        receipt.attempt == confirmed_attempt
+            && receipt.thread.as_deref() == Some(thread)
+            && receipt.turn.as_deref() == confirmed_turn
+            && approval::lead_yolo_current(&store, &receipt, project)?
+            && yolo_requests.insert(request_id)
+    } else {
+        false
+    };
+    let allowed = allowed && !*cancel.borrow();
+    send(
+        stdin,
+        json!({
+            "type": "permission_reply", "request": request, "allowed": allowed,
+            "permit": allowed.then(|| json!({})),
+        }),
+    )
+    .await?;
+    Ok(())
+}
+
+async fn handle_stream_approval(
+    app: &App,
+    id: &str,
+    event: &Value,
+    stdin: &mut ChildStdin,
+    cancel: &watch::Receiver<bool>,
+    project: Option<&ProjectBinding>,
+    stopping: bool,
+    pending: &mut HashMap<String, (String, Instant)>,
+) -> Result<(), String> {
+    let request = event["request"]
+        .as_str()
+        .filter(|id| Uuid::parse_str(id).is_ok())
+        .ok_or("Invalid Claude permission request ID")?;
+    if stopping || *cancel.borrow() {
+        return Ok(());
+    }
+    let permission = if let Some(project) = project
+        && app.persistence_available()
+        && !app
+            .shutdown_requested
+            .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        let mut store = app.store.lock().map_err(|_| "State lock failed")?;
+        let mut r = store.get(id)?.ok_or("Claude receipt missing")?;
+        approval::record(&mut store, &mut r, project, event, request)?
+    } else {
+        approval::Permission::Denied
+    };
+    if let approval::Permission::Review(decision) = permission {
+        pending.insert(
+            request.into(),
+            (decision, Instant::now() + Duration::from_secs(15 * 60)),
+        );
+    } else {
+        let permit = match permission {
+            approval::Permission::Allowed(permit) if !*cancel.borrow() => Some(permit),
+            _ => None,
+        };
+        send(
+            stdin,
+            json!({"type":"permission_reply","request":request,"allowed":permit.is_some(),"permit":permit}),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn reply_to_stream_write(
+    app: &App,
+    id: &str,
+    event: &Value,
+    stdin: &mut ChildStdin,
+    cancel: &watch::Receiver<bool>,
+    project: Option<&ProjectBinding>,
+    stopping: bool,
+) -> Result<(), String> {
+    let request = event["request"]
+        .as_str()
+        .filter(|id| Uuid::parse_str(id).is_ok())
+        .ok_or("Invalid Claude write request ID")?;
+    let allowed = if let Some(project) = project
+        && !stopping
+        && !*cancel.borrow()
+        && app.persistence_available()
+        && !app
+            .shutdown_requested
+            .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        let store = app.store.lock().map_err(|_| "State lock failed")?;
+        let receipt = store.get(id)?.ok_or("Claude receipt missing")?;
+        approval::lead_permission_current(&store, &receipt)?
+            && approval::project_current(&store, &receipt, project)?
+            && approval::workspace_write_target(event, project)
+    } else {
+        false
+    };
+    let allowed = allowed && !*cancel.borrow();
+    send(
+        stdin,
+        json!({
+            "type": "permission_reply", "request": request, "allowed": allowed,
+            "permit": allowed.then(|| json!({})),
+        }),
+    )
+    .await?;
+    Ok(())
+}
+
 async fn stream(
     app: &App,
     id: &str,
@@ -1188,87 +1524,15 @@ async fn stream(
                         stop = Some(Instant::now() + Duration::from_secs(3));
                         continue;
                     }
-                    if let Some((id_, deadline)) = &live && Instant::now() >= *deadline {
-                        steering::settle(app, id, id_, SteeringState::Uncertain)?;
-                        live = None;
-                    }
-                    if live.is_none()
-                        && initialized
-                        && receipt.can_steer
-                        && receipt.steering.iter().any(|input| input.state == SteeringState::Pending)
-                    {
-                        app.check_original_context(&receipt.session)?;
-                        let turn = receipt.turn.clone().unwrap_or_default();
-                        if let Some(input) = steering::claim_input(app, id, thread, &turn)? {
-                            let command = &input.command;
-                            match steering::queued_images(app, &input) {
-                                Ok(images) => {
-                                    let mut request = json!({"type":"steer", "id":command.id, "text":command.text});
-                                    if !images.is_empty() {
-                                        request["images"] = json!(image_parts(&images));
-                                    }
-                                    if send(stdin, request).await.is_ok() {
-                                        live = Some((command.id.clone(), Instant::now() + Duration::from_secs(60)));
-                                    } else {
-                                        // A close can race the write. Read the bridge's
-                                        // terminal evidence before classifying delivery.
-                                        write_failure_deadline = Some(Instant::now() + Duration::from_secs(3));
-                                    }
-                                }
-                                // Nothing was written, so this is a definite non-delivery.
-                                Err(_) => steering::settle(app, id, &command.id, SteeringState::Rejected)?,
-                            }
-                        }
-                    }
+                    poll_stream_steering(
+                        app, id, thread, stdin, &receipt, initialized, &mut live,
+                        &mut write_failure_deadline,
+                    ).await?;
                     if pending.is_empty() || write_failure_deadline.is_some() {
                         continue;
                     }
                     let project = project.ok_or("Claude permission project missing")?;
-                    let replies = {
-                        if !app.persistence_available() || app.shutdown_requested.load(std::sync::atomic::Ordering::SeqCst) {
-                            return Err("Deck approval authority unavailable".into());
-                        }
-                        let mut store = app.store.lock().map_err(|_| "State lock failed")?;
-                        let receipt = store.get(id)?.ok_or("Claude receipt missing")?;
-                        if !approval::project_current(&store, &receipt, project)? {
-                            return Err("Claude project authority changed".into());
-                        }
-                        let mut replies = Vec::new();
-                        for (request, (decision, deadline)) in &pending {
-                            if Instant::now() >= *deadline {
-                                return Err("Claude permission request timed out".into());
-                            }
-                            match receipt.decisions.iter().find(|d| d.id == *decision).map(|d| &d.state) {
-                                Some(DecisionState::Responded) => {
-                                    if let Some(d) = store.authorize_response(id, decision, &receipt.generation)? {
-                                        let session_grant = d.resolution.as_ref()
-                                            .is_some_and(|r| r.response == DecisionResponse::AllowSession);
-                                        replies.push((request.clone(), Some(d.id.clone()), approval::release(&d, project), session_grant));
-                                    }
-                                }
-                                Some(DecisionState::Invalidated) => {
-                                    replies.push((request.clone(), None, None, false));
-                                }
-                                _ => {}
-                            }
-                        }
-                        replies
-                    };
-                    for (request, decision, permit, session_grant) in replies {
-                        if *cancel.borrow() { break; }
-                        let allowed = permit.is_some();
-                        send(stdin, json!({"type": "permission_reply", "request": request, "allowed": allowed, "permit": permit})).await?;
-                        if let Some(decision) = decision {
-                            app.change(id, |receipt| approval::delivered(receipt, &decision, allowed))?;
-                        }
-                        pending.remove(&request);
-                        if allowed && session_grant && !pending.is_empty() {
-                            let mut store = app.store.lock().map_err(|_| "State lock failed")?;
-                            for (waiting, _) in pending.values() {
-                                store.reconsider_permission(id, waiting)?;
-                            }
-                        }
-                    }
+                    deliver_stream_approvals(app, id, project, stdin, cancel, &mut pending).await?;
                     continue;
                 }
                 (request, result) = relay_decisions.next(), if stop.is_none() && write_failure_deadline.is_none() => {
@@ -1283,42 +1547,10 @@ async fn stream(
             return Err("Claude bridge did not confirm the requested native session ID.".into());
         }
         let kind = event["type"].as_str();
-        if initialized
-            && matches!(
-                kind,
-                Some(
-                    "yolo_permission"
-                        | "permission"
-                        | "workspace_write"
-                        | "workspace_bash"
-                        | "mcp_permission"
-                )
-            )
-        {
-            let request = event["request"]
-                .as_str()
-                .filter(|id| Uuid::parse_str(id).is_ok())
-                .ok_or("Invalid Claude bridge permission request ID")?;
-            let fresh = if let Some(native) = event["native_request_id"]
-                .as_str()
-                .filter(|id| !id.is_empty() && id.len() <= 128)
-                && let Some(item) = approval::tool_use_id(&event)
-            {
-                // Keep both identities for the turn, including after the SDK callback settles.
-                let new_request = native_requests.insert(native.to_owned());
-                let new_item = tool_uses.insert(item.to_owned());
-                new_request && new_item
-            } else {
-                false
-            };
-            if !fresh {
-                send(
-                    stdin,
-                    json!({"type": "permission_reply", "request": request, "allowed": false}),
-                )
-                .await?;
-                continue;
-            }
+        if initialized && !accept_stream_permission(
+            &event, stdin, &mut native_requests, &mut tool_uses,
+        ).await? {
+            continue;
         }
         match kind {
             Some("init") if !initialized => {
@@ -1378,114 +1610,24 @@ async fn stream(
             }
             Some("text_start") if initialized => { new_segment = true; }
             Some("delta") if initialized => {
-                let text = event["text"].as_str().ok_or("Missing Claude text delta")?;
-                if total + text.len() > MAX_TEXT {
-                    return Err("Claude output exceeded the text limit".into());
-                }
-                let mut batch = text.to_owned();
-                let mut sdk_received_ms = event["sdk_received_ms"].as_u64();
-                // Flush the first delta immediately for time-to-first-token, then coalesce
-                // consecutive deltas like Codex (50 ms / 16 KiB) so slow fsyncs never build lag.
-                if !first_delta {
-                    let deadline = Instant::now() + DELTA_BATCH_WINDOW;
-                    while batch.len() < DELTA_BATCH_BYTES && Instant::now() < deadline {
-                        let next = tokio::select! {
-                            biased;
-                            _ = async { let _ = cancel.wait_for(|requested| *requested).await; }, if stop.is_none() => break,
-                            next = tokio::time::timeout_at(deadline, frame(stdout, partial)) => match next {
-                                Ok(result) => result,
-                                Err(_) => break,
-                            },
-                        };
-                        if let Ok(next_event) = &next
-                            && next_event["session_id"].as_str() == Some(thread)
-                            && next_event["type"].as_str() == Some("delta")
-                            && let Some(more) = next_event["text"].as_str()
-                            && total + batch.len() + more.len() <= MAX_TEXT
-                        {
-                            if sdk_received_ms.is_none() {
-                                sdk_received_ms = next_event["sdk_received_ms"].as_u64();
-                            }
-                            batch.push_str(more);
-                        } else {
-                            deferred = Some(next);
-                            break;
-                        }
-                    }
-                }
+                let (batch, sdk_received_ms) = read_stream_delta(
+                    &event, thread, stdout, partial, cancel, stop.is_some(), first_delta,
+                    total, &mut deferred,
+                ).await?;
                 first_delta = false;
                 total += batch.len();
                 app.append_claude_delta(id, &batch, sdk_received_ms, new_segment)?;
                 if !batch.is_empty() { new_segment = false; }
             }
             Some("yolo_permission") if initialized => {
-                let request = event["request"]
-                    .as_str()
-                    .ok_or("Missing Claude YOLO request ID")?;
-                let allowed = if let Some(project) = project
-                    && stop.is_none()
-                    && !*cancel.borrow()
-                    && app.persistence_available()
-                    && !app
-                        .shutdown_requested
-                        .load(std::sync::atomic::Ordering::SeqCst)
-                    && let Ok(request_id) = Uuid::parse_str(request)
-                    && approval::is_yolo_tool(&event)
-                {
-                    let store = app.store.lock().map_err(|_| "State lock failed")?;
-                    let receipt = store.get(id)?.ok_or("Claude receipt missing")?;
-                    receipt.attempt == confirmed_attempt
-                        && receipt.thread.as_deref() == Some(thread)
-                        && receipt.turn.as_deref() == confirmed_turn.as_deref()
-                        && approval::lead_yolo_current(&store, &receipt, project)?
-                        && yolo_requests.insert(request_id)
-                } else {
-                    false
-                };
-                let allowed = allowed && !*cancel.borrow();
-                send(
-                    stdin,
-                    json!({
-                        "type": "permission_reply", "request": request, "allowed": allowed,
-                        "permit": allowed.then(|| json!({})),
-                    }),
-                )
-                .await?;
+                reply_to_stream_yolo(
+                    app, id, &event, stdin, cancel, project, stop.is_some(), thread, &confirmed_attempt, confirmed_turn.as_deref(), &mut yolo_requests,
+                ).await?;
             }
             Some("permission") if initialized => {
-                let request = event["request"]
-                    .as_str()
-                    .filter(|id| Uuid::parse_str(id).is_ok())
-                    .ok_or("Invalid Claude permission request ID")?;
-                if stop.is_some() || *cancel.borrow() {
-                    continue;
-                }
-                let permission = if let Some(project) = project
-                    && app.persistence_available()
-                    && !app.shutdown_requested.load(std::sync::atomic::Ordering::SeqCst)
-                {
-                    let mut store = app.store.lock().map_err(|_| "State lock failed")?;
-                    let mut r = store.get(id)?.ok_or("Claude receipt missing")?;
-                    approval::record(&mut store, &mut r, project, &event, request)?
-                } else {
-                    approval::Permission::Denied
-                };
-                if let approval::Permission::Review(decision) = permission {
-                    pending.insert(
-                        request.into(),
-                        (decision, Instant::now() + Duration::from_secs(15 * 60)),
-                    );
-                } else {
-                    let permit = match permission {
-                        approval::Permission::Allowed(permit) if !*cancel.borrow() => Some(permit),
-                        _ => None,
-                    };
-                    send(
-                        stdin,
-                        json!({"type":"permission_reply","request":request,"allowed":permit.is_some(),"permit":permit}),
-                    )
-                    .await?;
-                }
+                handle_stream_approval(
+                    app, id, &event, stdin, cancel, project, stop.is_some(), &mut pending,
+                ).await?;
             }
             Some("workspace_bash" | "mcp_permission") if initialized => {
                 if stop.is_none() && !*cancel.borrow() {
@@ -1494,35 +1636,9 @@ async fn stream(
             }
             Some("workspace_bash_closed" | "mcp_permission_closed") if initialized => relay_decisions.withdraw(&event),
             Some("workspace_write") if initialized => {
-                let request = event["request"]
-                    .as_str()
-                    .filter(|id| Uuid::parse_str(id).is_ok())
-                    .ok_or("Invalid Claude write request ID")?;
-                let allowed = if let Some(project) = project
-                    && stop.is_none()
-                    && !*cancel.borrow()
-                    && app.persistence_available()
-                    && !app
-                        .shutdown_requested
-                        .load(std::sync::atomic::Ordering::SeqCst)
-                {
-                    let store = app.store.lock().map_err(|_| "State lock failed")?;
-                    let receipt = store.get(id)?.ok_or("Claude receipt missing")?;
-                    approval::lead_permission_current(&store, &receipt)?
-                        && approval::project_current(&store, &receipt, project)?
-                        && approval::workspace_write_target(&event, project)
-                } else {
-                    false
-                };
-                let allowed = allowed && !*cancel.borrow();
-                send(
-                    stdin,
-                    json!({
-                        "type": "permission_reply", "request": request, "allowed": allowed,
-                        "permit": allowed.then(|| json!({})),
-                    }),
-                )
-                .await?;
+                reply_to_stream_write(
+                    app, id, &event, stdin, cancel, project, stop.is_some(),
+                ).await?;
             }
             Some("permission_closed") if initialized => {
                 let request = event["request"]
@@ -1643,5 +1759,5 @@ pub(crate) fn confirm_context(
 }
 
 #[cfg(test)]
-#[path = "claude_tests.rs"]
+#[path = "claude_test.rs"]
 mod tests;

@@ -1,7 +1,5 @@
 use std::{
-    os::fd::{AsRawFd, FromRawFd, OwnedFd},
     path::Path,
-    process::Stdio,
     sync::{Arc, LazyLock},
     time::Duration,
 };
@@ -9,16 +7,18 @@ use std::{
 use axum::Json;
 use serde_json::{Value, json};
 use tokio::{
-    process::Command,
     sync::{Mutex, watch},
     time::{Instant, timeout},
 };
 
-use crate::agy_acp::{Client, Error, ProcessGroup, STARTUP_TIMEOUT};
+use crate::agy_acp::{Client, Error, STARTUP_TIMEOUT};
+use crate::agy_acp::ProcessGroup;
+use std::{os::fd::{AsRawFd, OwnedFd}, process::Stdio};
+use tokio::process::Command;
 
 const QUOTA_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_QUOTA_BYTES: usize = 256 * 1024;
-const QUOTA_CAPTURE_COMMAND: &str = r#"tmp="${DECK_AGY_QUOTA_OUT}.tmp.$$"; head -c 262144 > "$tmp" && mv -f "$tmp" "$DECK_AGY_QUOTA_OUT""#;
+const QUOTA_CAPTURE_COMMAND: &str = r#"tmp="${DECK_AGY_QUOTA_OUT}.tmp.$$"; /usr/bin/head -c 262144 > "$tmp" && /bin/mv -f "$tmp" "$DECK_AGY_QUOTA_OUT""#;
 
 type Probe = Result<Value, &'static str>;
 struct Entry {
@@ -70,6 +70,7 @@ pub(crate) async fn inventory() -> Value {
             view["reason"] = json!(match code {
                 "not_installed" => "Install Antigravity on the Deck host and add agy to PATH.",
                 "signed_out" => "Sign in with agy acp --login on the Deck host, then try again.",
+                "seatbelt_unavailable" => "The macOS Seatbelt startup check failed.",
                 "catalog_unavailable" => "Check that the Antigravity account offers ACP models.",
                 "incompatible" =>
                     "Update Antigravity to a version that supports ACP sessions and model discovery.",
@@ -86,6 +87,11 @@ pub(crate) async fn readiness() -> Json<Value> {
 }
 
 pub(super) async fn probe(binary: &Path) -> Probe {
+    #[cfg(target_os = "macos")]
+    tokio::task::spawn_blocking(crate::platform::sandbox::available)
+        .await
+        .map_err(|_| "seatbelt_unavailable")?
+        .map_err(|_| "seatbelt_unavailable")?;
     let slot = PROBE_SLOT.clone().lock_owned().await;
     let dir = tempfile::tempdir().map_err(|_| "probe_unavailable")?;
     let cwd = dir.path().to_owned();
@@ -196,10 +202,6 @@ pub(crate) async fn read_quota_from(
     );
     let stderr = Stdio::from(slave);
 
-    if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) } != 0 {
-        return Err("Cannot establish native process ownership".into());
-    }
-    let parent = std::process::id() as i32;
     let mut command = Command::new(binary);
     command
         .arg("--settings")
@@ -211,26 +213,33 @@ pub(crate) async fn read_quota_from(
         .stdout(stdout)
         .stderr(stderr)
         .kill_on_drop(true);
+    crate::platform::child::own_session(
+        command.as_std_mut(),
+        libc::SIGKILL,
+        crate::platform::child::SessionOrder::BeforeDeathSignal,
+    )
+    .map_err(|_| "Cannot establish native process ownership")?;
     unsafe {
-        command.pre_exec(move || {
-            if libc::setsid() < 0 || libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+        command.pre_exec(|| {
+            if libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, 0) < 0 {
                 return Err(std::io::Error::last_os_error());
-            }
-            let _ = libc::ioctl(0, libc::TIOCSCTTY as _, 0);
-            if libc::getppid() != parent {
-                return Err(std::io::Error::other("Native process parent exited"));
             }
             Ok(())
         });
     }
-    let child = command
-        .spawn()
+    let child = crate::platform::child::spawn_async(&mut command)
         .map_err(|_| "Could not start Antigravity to check subscription quota.")?;
+    // The command retains its copies of the slave descriptors after spawning.
+    drop(command);
     let pid = child
         .id()
         .ok_or("Antigravity quota process PID unavailable")?;
     let mut guard = ProcessGroup::new(child, pid);
     guard.hold_cleanup(dir);
+    let master_fd = master.as_raw_fd();
+    // Darwin may need the master flushed while the controlling process exits.
+    // Give it to the reaper before the first await, including on cancellation.
+    guard.hold_pty(master);
 
     let mut result = Err("Antigravity did not report subscription quota.".into());
     let deadline = Instant::now() + QUOTA_TIMEOUT;
@@ -238,13 +247,7 @@ pub(crate) async fn read_quota_from(
     loop {
         // Keep the PTY master drained so interactive rendering never blocks on a full buffer.
         for _ in 0..16 {
-            let n = unsafe {
-                libc::read(
-                    master.as_raw_fd(),
-                    scratch.as_mut_ptr().cast(),
-                    scratch.len(),
-                )
-            };
+            let n = unsafe { libc::read(master_fd, scratch.as_mut_ptr().cast(), scratch.len()) };
             if n <= 0 {
                 break;
             }
@@ -277,7 +280,6 @@ pub(crate) async fn read_quota_from(
         }
     }
 
-    drop(master);
     guard.stop().await?;
     result
 }
@@ -289,7 +291,7 @@ fn read_quota_payload(path: &Path) -> Option<Value> {
     }
     let parsed: Value = serde_json::from_slice(&bytes).ok()?;
     let quota = parsed.get("quota")?.as_object()?;
-    if quota.contains_key("gemini-5h") || quota.contains_key("gemini-weekly") {
+    if crate::quota::agy_has_quota_buckets(quota) {
         Some(parsed)
     } else {
         None
@@ -297,40 +299,14 @@ fn read_quota_payload(path: &Path) -> Option<Value> {
 }
 
 fn open_pty() -> Result<(OwnedFd, OwnedFd), String> {
-    let master = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
-    if master < 0 {
-        return Err("Could not allocate terminal for Antigravity quota check.".into());
-    }
-    let master = unsafe { OwnedFd::from_raw_fd(master) };
-    if unsafe { libc::grantpt(master.as_raw_fd()) } != 0
-        || unsafe { libc::unlockpt(master.as_raw_fd()) } != 0
-    {
-        return Err("Could not prepare terminal for Antigravity quota check.".into());
-    }
-    let mut name = [0 as libc::c_char; 128];
-    if unsafe { libc::ptsname_r(master.as_raw_fd(), name.as_mut_ptr(), name.len()) } != 0 {
-        return Err("Could not resolve terminal for Antigravity quota check.".into());
-    }
-    let slave = unsafe {
-        libc::open(
-            name.as_ptr(),
-            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
-        )
-    };
-    if slave < 0 {
-        return Err("Could not open terminal for Antigravity quota check.".into());
-    }
-    let slave = unsafe { OwnedFd::from_raw_fd(slave) };
+    let (master, slave) = crate::terminal::pty::open_pty()
+        .map_err(|_| "Could not allocate terminal for Antigravity quota check.")?;
     let winsize = libc::winsize {
         ws_row: 40,
         ws_col: 120,
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
-    let _ = unsafe { libc::ioctl(slave.as_raw_fd(), libc::TIOCSWINSZ, &winsize) };
-    let flags = unsafe { libc::fcntl(master.as_raw_fd(), libc::F_GETFL) };
-    if flags >= 0 {
-        let _ = unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) };
-    }
+    let _ = unsafe { libc::ioctl(slave.as_raw_fd(), libc::TIOCSWINSZ as _, &winsize) };
     Ok((master, slave))
 }

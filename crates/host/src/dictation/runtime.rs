@@ -4,6 +4,7 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt},
     process::Command,
 };
+
 async fn bounded(reader: impl AsyncRead + Unpin, limit: usize) -> Result<Vec<u8>> {
     let mut b = vec![];
     reader
@@ -31,25 +32,16 @@ pub(super) async fn run(
     if *cancel.borrow() {
         return Err("dictation-cancelled");
     }
-    if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) } != 0 {
-        return Err("dictation-engine-unavailable");
-    }
     let mut cmd = Command::new(path);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setpgid(0, 0) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-            Ok(())
-        });
-    }
-    let mut child = cmd.spawn().map_err(|_| "dictation-engine-unavailable")?;
+    crate::platform::child::own(cmd.as_std_mut(), libc::SIGKILL)
+        .map_err(|_| "dictation-engine-unavailable")?;
+    let mut child = crate::platform::child::spawn_async(&mut cmd)
+        .map_err(|_| "dictation-engine-unavailable")?;
     let pid = child.id().ok_or("dictation-engine-unavailable")?;
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
@@ -110,12 +102,144 @@ pub(super) async fn run(
     }
     result
 }
+pub(super) struct Engine {
+    path: PathBuf,
+    pinned: Option<File>,
+}
+impl Engine {
+    pub(super) fn command_path(&self) -> Result<PathBuf> {
+        match &self.pinned {
+            Some(file) => crate::platform::fs::exec_path(file, &self.path)
+                .map_err(|_| "dictation-engine-unavailable"),
+            None => Ok(self.path.clone()),
+        }
+    }
+    pub(super) fn summary(&self) -> Value {
+        let source = if self.pinned.is_some() {
+            "managed"
+        } else {
+            "external"
+        };
+        json!({"state": "ready", "path": self.path, "source": source})
+    }
+}
+
+fn publish_file(dir: &Directory, name: &str, bytes: &[u8], mode: u32) -> Result<()> {
+    let stage = tempfile::NamedTempFile::new_in(dir.path().map_err(|_| "dictation-disk-full")?)
+        .map_err(|_| "dictation-disk-full")?;
+    stage
+        .as_file()
+        .write_all(bytes)
+        .map_err(|_| "dictation-disk-full")?;
+    stage
+        .as_file()
+        .set_permissions(std::fs::Permissions::from_mode(mode))
+        .map_err(|_| "dictation-unsafe-path")?;
+    stage
+        .as_file()
+        .sync_all()
+        .map_err(|_| "dictation-disk-full")?;
+    // Publish a fresh inode so the Apple Silicon executable retains its signature.
+    stage
+        .persist(dir.path().map_err(|_| "dictation-disk-full")?.join(name))
+        .map_err(|_| "dictation-unsafe-path")?;
+    dir.0.sync_all().map_err(|_| "dictation-disk-full")?;
+    Ok(())
+}
+
+fn verified_binary(dir: &Directory, name: &str, expected: &[u8]) -> Option<File> {
+    let file = dir.file(name, false).ok()?;
+    let meta = file.metadata().ok()?;
+    if meta.len() != expected.len() as u64 || meta.mode() & 0o700 != 0o700 {
+        return None;
+    }
+    let mut actual = Vec::with_capacity(expected.len());
+    (&file)
+        .take(expected.len() as u64 + 1)
+        .read_to_end(&mut actual)
+        .ok()?;
+    (actual == expected).then_some(file)
+}
+
+// Share the target-to-asset mapping with build.rs.
+use crate::whisper_assets::engine_asset;
+
+fn supports_avx2() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return std::arch::is_x86_feature_detected!("sse4.2")
+        && std::arch::is_x86_feature_detected!("avx")
+        && std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("bmi2")
+        && std::arch::is_x86_feature_detected!("fma")
+        && std::arch::is_x86_feature_detected!("f16c");
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
+fn bundled_engine(root: &Directory) -> Result<Option<Engine>> {
+    const LICENSE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/whisper-license"));
+    let bytes: &[u8] = match engine_asset(crate::platform::catalog_key(), supports_avx2()) {
+        #[cfg(target_os = "linux")]
+        Some("whisper-cli-portable") => {
+            include_bytes!(concat!(env!("OUT_DIR"), "/whisper-cli-portable"))
+        }
+        #[cfg(target_os = "linux")]
+        Some("whisper-cli-avx2") => {
+            let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/whisper-cli-avx2"));
+            if bytes.is_empty() {
+                include_bytes!(concat!(env!("OUT_DIR"), "/whisper-cli-portable"))
+            } else {
+                bytes
+            }
+        }
+        #[cfg(target_os = "macos")]
+        Some("whisper-cli-metal") => include_bytes!(concat!(env!("OUT_DIR"), "/whisper-cli-metal")),
+        _ => return Ok(None),
+    };
+    if bytes.is_empty() || LICENSE.is_empty() {
+        return Ok(None);
+    }
+    let dir = root
+        .directory("engine", true)
+        .map_err(|_| "dictation-unsafe-path")?;
+    let license_name = "LICENSE.whisper.cpp";
+    if dir
+        .bytes(license_name, LICENSE.len() as u64)
+        .ok()
+        .as_deref()
+        != Some(LICENSE)
+    {
+        publish_file(&dir, license_name, LICENSE, 0o600)?;
+    }
+    let name = "whisper-cli";
+    let file = match verified_binary(&dir, name, bytes) {
+        Some(file) => file,
+        None => {
+            publish_file(&dir, name, bytes, 0o700)?;
+            verified_binary(&dir, name, bytes).ok_or("dictation-engine-unavailable")?
+        }
+    };
+    let path = crate::platform::fs::real_path(&dir.0)
+        .map_err(|_| "dictation-unsafe-path")?
+        .join(name);
+    Ok(Some(Engine {
+        path,
+        pinned: Some(file),
+    }))
+}
+
 pub(super) async fn resolve(
     app: &App,
     cancel: &mut watch::Receiver<bool>,
+    root: &Directory,
     override_path: Option<&FsPath>,
     cache: &Mutex<Option<(PathBuf, Identity)>>,
-) -> Result<Option<PathBuf>> {
+) -> Result<Option<Engine>> {
+    if override_path.is_none() {
+        if let Some(engine) = bundled_engine(root)? {
+            return Ok(Some(engine));
+        }
+    }
     let candidates = if let Some(p) = override_path {
         vec![p.to_path_buf()]
     } else {
@@ -148,7 +272,7 @@ pub(super) async fn resolve(
         }
         let identity = Identity::of(&meta);
         if cache.lock().unwrap().as_ref() == Some(&(path.clone(), identity.clone())) {
-            return Ok(Some(path));
+            return Ok(Some(Engine { path, pinned: None }));
         }
         let help = run(
             app,
@@ -171,7 +295,8 @@ pub(super) async fn resolve(
                 .map(|s| s.trim_end_matches(','))
                 .collect::<Vec<_>>();
             if [
-                "-m", "-f", "-l", "-t", "-nt", "-np", "-mc", "-sns", "-oj", "-of",
+                "-m", "-f", "-l", "-t", "-bs", "-bo", "-ac", "-nt", "-np", "-mc", "-sns", "-oj",
+                "-of",
             ]
             .iter()
             .all(|f| words.contains(f))
@@ -181,7 +306,7 @@ pub(super) async fn resolve(
                     continue;
                 }
                 *cache.lock().unwrap() = Some((path.clone(), identity));
-                return Ok(Some(path));
+                return Ok(Some(Engine { path, pinned: None }));
             }
         }
     }

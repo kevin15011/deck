@@ -77,7 +77,7 @@ export function useTerminalBridge({
  narrow,
 }: UseTerminalBridgeOptions) {
  const terminalProject = w?.sessions.find((session) => session.id === selected)?.project;
- const terminalInventory = useTerminalInventory(connected && !!terminalProject, w?.host_id);
+ const terminalInventory = useTerminalInventory(connected, w?.host_id);
  const terminalScope = globalTerminals ? '*' : terminalProject?.id;
  useEffect(() => {
   if (globalTerminals || original.selection) setTerminalPaste(undefined);
@@ -113,12 +113,14 @@ export function useTerminalBridge({
 }
 
 type HostTerminalsProps = {
+ mobile: boolean;
  sidebarMeta: Navigation;
  w: Workspace | undefined;
  opener: React.ReactNode;
+ terminalInventory: ReturnType<typeof useTerminalInventory>;
 };
 
-export function HostTerminals({ sidebarMeta, w, opener }: HostTerminalsProps) {
+export function HostTerminals({ sidebarMeta, w, opener, terminalInventory, mobile }: HostTerminalsProps) {
  return (
   <div id="host-terminals" className="app-body">
    <header className="app-header">
@@ -133,6 +135,8 @@ export function HostTerminals({ sidebarMeta, w, opener }: HostTerminalsProps) {
     }
    >
     <TerminalView
+     inventory={terminalInventory}
+     mobile={mobile ? {active: true} : undefined}
      projects={
       new Map(w?.projects?.map((project) => [project.id, sidebarMeta.projects[project.id]?.title ?? project.root]))
      }
@@ -148,6 +152,7 @@ type SessionTerminalDockProps = {
  setTerminalPaste: React.Dispatch<React.SetStateAction<(PasteRequest & { session: string }) | undefined>>;
  terminalSelections: Record<string, string | undefined>;
  setTerminalSelections: React.Dispatch<React.SetStateAction<Record<string, string | undefined>>>;
+ mobile?: { active: boolean };
  terminalHeight: number;
  setTerminalHeight: React.Dispatch<React.SetStateAction<number>>;
  terminalInventory: ReturnType<typeof useTerminalInventory>;
@@ -162,6 +167,7 @@ export function SessionTerminalDock({
  terminalSelections,
  setTerminalSelections,
  terminalHeight,
+ mobile,
  setTerminalHeight,
  terminalInventory,
  copyTerminalOutput,
@@ -169,8 +175,8 @@ export function SessionTerminalDock({
 }: SessionTerminalDockProps) {
  return (
   <>
-   <PaneDivider horizontal hidden={false} value={terminalHeight} onChange={setTerminalHeight} />
-   <div id="session-terminal-dock" className="terminal-dock" style={{ height: terminalHeight + '%' }}>
+   {!mobile && <PaneDivider horizontal hidden={false} value={terminalHeight} onChange={setTerminalHeight} />}
+   <div id="session-terminal-dock" className="terminal-dock" hidden={!!mobile && !mobile.active} style={mobile ? undefined : { height: terminalHeight + '%' }}>
     <React.Suspense
      fallback={
       <p className="terminal-notice" role="status">
@@ -182,6 +188,7 @@ export function SessionTerminalDock({
       key={selectedProject.id}
       project={selectedProject}
       inventory={terminalInventory}
+      mobile={mobile}
       selection={{
        id: terminalSelections[selectedProject.id],
        set: (id) => setTerminalSelections((current) => ({ ...current, [selectedProject.id]: id })),

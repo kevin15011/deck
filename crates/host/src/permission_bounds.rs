@@ -25,8 +25,8 @@ pub(crate) fn codex_native_prefix_reusable(request: &Value, prefix: &[&str]) -> 
     let [head, args @ ..] = prefix else { return false };
     let executable = Path::new(head).file_name().and_then(|name| name.to_str());
     // Codex applies persistent prefixes without Deck checking the wrapped command.
-    if executable == Some("rtk") { return false; }
-    if executable == Some("git") {
+    if executable.is_some_and(|name| name.eq_ignore_ascii_case("rtk")) { return false; }
+    if executable.is_some_and(|name| name.eq_ignore_ascii_case("git")) {
         // Codex can apply a persisted prefix without consulting Deck. Each
         // argument after a permitted Git read verb stays part of that verb.
         return bash::git_words(args, cwd, cwd).is_some_and(|args| {
@@ -730,6 +730,24 @@ pub(crate) fn contains(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_reusable_prefixes_reject_mixed_case_host_dispatch() {
+        let request = json!({"command": "cat source.txt", "cwd": "/project"});
+        assert!(codex_native_prefix_reusable(&request, &["cat"]));
+        for prefix in [
+            &["OPEN"][..],
+            &["/usr/bin/LaunchCtl"],
+            &["OSAScript"],
+            &["Sandbox-Exec"],
+            &["wrapper", "/usr/bin/OPEN"],
+            &["RTK", "cat"],
+        ] {
+            assert!(!codex_native_prefix_reusable(&request, prefix), "{prefix:?}");
+        }
+        let root = Path::new("/project");
+        assert!(protected_git_requires_fresh_review("GIT reset --hard", root, root));
+    }
     fn scope(tool: &str, input: Value, target: &str) -> PermissionScope {
         PermissionScope {
             options: vec![],

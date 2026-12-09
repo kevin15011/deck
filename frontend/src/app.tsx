@@ -1,4 +1,5 @@
 import './terminal/terminal.css';
+import {countOpenTerminals} from './terminal/inventory';
 // Preserve the existing stylesheet cascade across component modules.
 import './activity.css';
 import './indicators.css';
@@ -11,6 +12,7 @@ import './style.css';
 import './themes.css';
 import './slice.css';
 import './calm-workspace.css';
+import './mobile-workspace.css';
 import type {Navigation} from './sidebar';
 import {usePushNotifications} from './push-notifications';
 import {useOriginalHistory,OriginalConversation} from './history';
@@ -18,7 +20,8 @@ import {SessionLoading} from './session-loading';
 import {useConversationScroll} from './use-conversation-scroll';
 import {useAutoCompact} from './auto-compact';
 import {SecondaryInfoProvider} from './secondary-info';
-import {useQuota} from './quota';
+import {MobileComposerStatus,useQuota} from './quota';
+import {contextCompactLimit} from './context-window';
 import {useInstallDeck} from './install-settings';
 import {BrowserDeviceOffer} from './browser-device';
 import {readPreference,resolveChatWidth} from './preferences';
@@ -30,11 +33,13 @@ import {useSessionSwitchState,createSessionNavigation,useSessionAvailability,cre
 import {useDraftSelection,useComposerDraftState,useComposerMode,useComposerElements,useComposerStorage,pendingInputCallbacks} from './app-composer-state';
 import {useTerminalDockState,useTerminalBridge,HostTerminals,SessionTerminalDock} from './app-terminal';
 import {useAppLayout,useLayoutMotion,useTranscriptTransition,useLayoutPreferences,useSidebarLayout} from './app-layout';
-import {useTranscriptPresence,SessionTranscript,ConversationFeedback} from './app-transcript';
+import {useTranscriptPresence,SessionTranscript,ConversationFeedback,JumpToLatest} from './app-transcript';
 import {useInspector,WorkspaceTabs,SessionSettings,SessionInspector} from './app-inspector';
 import {useComposerActions} from './app-composer-actions';
 import {useAppSidebar,SettingsButton,SessionSidebar} from './app-sidebar';
-import {SessionHeader} from './app-header';
+import {projectTerminalSummary,SessionHeader} from './app-header';
+import {MobileNavigation,mobileInspectorTab,type MobileView} from './app-mobile';
+import {PreviewControl} from './previews';
 import {SessionComposer} from './app-composer';
 import {AppDialogs,useAppDialogSettings,useSessionDialogState} from './app-dialogs';
 import {bootstrapApp} from './app-bootstrap';
@@ -75,8 +80,19 @@ function App({authError='',offerRemember=false,pairingFailed=false}:{authError?:
  settingsOpen, setSettingsOpen, font, setFont, split, theme, setTheme, tab, setTab, nav, setNav,
  sidebarPinned, setSidebarPinned, contentMode, setContentMode, reveal,
  }=useAppLayout();
+ const {narrow, sidebarDocked, toggleSidebarPin}=useSidebarLayout({setNav, sidebarPinned, setSidebarPinned});
+ const [mobileNavigation,setMobileNavigation]=useState<{session:string;view:MobileView}>();
+ const mobileView=mobileNavigation?.session===selected ? mobileNavigation.view : 'chat';
+ const mobileChat=!narrow||mobileView==='chat';
+ const inspectorTab=narrow ? mobileInspectorTab(mobileView) : undefined;
+ const activeTab=narrow ? inspectorTab??(mobileChat?'conversation':mobileView) : tab;
+ const [previewCount,setPreviewCount]=useState<{projectId:string;count:number}>();
+ function selectMobileView(view:MobileView) {
+  setMobileNavigation({session:selected,view});
+  if(view==='terminals')setTerminalDock(true);
+ }
  const {composerDock, permissionDock, conversationFloat, composerWrap, composerInput, bindComposerInput}=useComposerElements();
- const {root, tabsRef}=useLayoutMotion({chatWidth, tab});
+ const {root, tabsRef}=useLayoutMotion({chatWidth, tab:activeTab});
  const feed=useWorkspaceFeedState();
  const {refreshWorkspace}=feed;
  const {sendFlight,sendError,draftRef,pendingRef,sending,dictationDrafts,store}=useComposerStorage({w, draft, setDraft, pending, selected, scope, selectedRef, volatileDrafts});
@@ -101,9 +117,8 @@ function App({authError='',offerRemember=false,pairingFailed=false}:{authError?:
 });
  const {jumpToken,awayFromLatest,followTranscript,onNewest,onGap,jumpToLatest}=useConversationScroll({
   transcript,following,composerDock,composerWrap,conversationFloat,permissionDock,
-  selected,w,tab,contentMode,settingsOpen,historyReady,
+  selected,w,tab:activeTab,contentMode,settingsOpen,historyReady,
  });
- const {narrow, sidebarDocked, toggleSidebarPin}=useSidebarLayout({setNav, sidebarPinned, setSidebarPinned});
  const receipts=w?.receipts.filter(r=>r.session===selected)||[];
  const memberDecisions=useMemo(()=>w?.receipts.filter(r=>r.session===selected).flatMap(r=>r.decisions)??[],[w,selected]);
  const notificationSession=original.selection?.session||selected;
@@ -122,16 +137,17 @@ function App({authError='',offerRemember=false,pairingFailed=false}:{authError?:
  const {
  contextReceipt, leadContext, subagentErrors, activeSubagents, inspectorOpen, setInspectorOpen,
  activityVisible, activity, memberActivity, inspectorTrigger, permissionRows,
- }=useInspector({w, connected, selected, tab, content, receipts});
+ }=useInspector({w, connected, selected, tab:activeTab, content, receipts, openOverride:narrow ? !!inspectorTab : undefined});
  const conversation=w?.sessions.find(s=>s.id===selected);
  const retainedHistory=!!(conversation?.original||conversation?.imported_history);
  const selectedProject=conversation?.project;
+ const terminalSummary=projectTerminalSummary(terminalInventory.items,selectedProject?.id);
  const claudeLead=mode==='session_v1'&&conversation?.contract?.members.lead?.runnerId==='claude';
  const {
  currentFolder, previousFolder, reviewVisible, reviewScope, reviewStore, changedFiles, reviewLoaded,
  selectedAvailability, selectedTeamAvailability, projectTrusted, working, selectedWorking,
  }=useSessionAvailability({
- w, connected, original, selected, settingsOpen, tab, denied, receipts, inspectorOpen, conversation,
+ w, connected, original, selected, settingsOpen, tab:activeTab, denied, receipts, inspectorOpen, conversation,
  selectedProject,
 });
  const {
@@ -184,38 +200,46 @@ function App({authError='',offerRemember=false,pairingFailed=false}:{authError?:
  setGlobalTerminals, nav, setNav, drawer, backdropPressed, narrow, sidebarDocked, toggleSidebarPin,
  sidebarChanged, createConversation, settingsButton, attention, hoverSidebar, sidebarHidden,
  openLiveFromSidebar, openHistoryFromSidebar,
+ terminalCount: countOpenTerminals(terminalInventory.items),
  }}/>
- {globalTerminals&&<HostTerminals {...{sidebarMeta,w,opener}}/>}
+ {globalTerminals&&<HostTerminals {...{sidebarMeta,w,opener,terminalInventory,mobile:narrow}}/>}
  {original.selection&&!globalTerminals&&<OriginalConversation key={original.selection.session} name={original.pages[original.selection.project]?.sessions.find(s=>s.sessionId===original.selection?.session)?.title} selection={original.selection} continuationIssue={continuationIssue} navigationOpen={nav} navigationOpener={opener} attentionBubbles={attentionBubbles}/>}
- <div hidden={globalTerminals||!!original.selection&&!openingSession} data-live-session-opening={openingSession?true:undefined} className={'app-body'+(retainedHistory&&!historyReady?' session-opening':'')+' content-both'} style={{'--pane-split':split+'%'} as React.CSSProperties}><SessionHeader {...{
+ <div hidden={globalTerminals||!!original.selection&&!openingSession} data-live-session-opening={openingSession?true:undefined} data-mobile-workspace={narrow?'':undefined} className={'app-body'+(retainedHistory&&!historyReady?' session-opening':'')+' content-both'} style={{'--pane-split':split+'%'} as React.CSSProperties}><SessionHeader {...{
  w, connected, busy, pending, selected, mode, setUpdateSettings, updates, setTerminalPaste, terminalDock,
  setTerminalDock, setSettingsOpen, tab, setTab, refreshWorkspace, activeSubagents, inspectorOpen,
  setInspectorOpen, inspectorTrigger, permissionRows, conversation, selectedProject,
- terminalInventory, receipts, changedFiles, selectedWorking, openSessionDialog, opener,
+ terminalSummary, receipts, changedFiles, selectedWorking, openSessionDialog, opener,
+ mobile:narrow ? {switchSession:()=>setNav(true),openActivity:()=>selectMobileView('activity')} : undefined,
  }}/>
  {!original.selection&&attentionBubbles}
  {offerRemember&&w&&<BrowserDeviceOffer connected={connected}/>}
  {conversation&&selectedAvailability&&<div className="error app-error" role="alert">{selectedAvailability}{previousFolder&&currentFolder&&<button type="button" className="quiet" disabled={!connected||busy} onClick={()=>void createConversation(currentFolder.id)}>Start a session in the current folder</button>}</div>}
  
- <div className="session-panes">
+ <div className="session-panes" data-mobile-view={narrow ? mobileView : undefined}>
 <WorkspaceNotice {...{
  authError, pairingRequired, setPairingRequired, error, setError, setRetry,
  ...feed, denied,
  }}/>
- <div ref={content} inert={!!openingSession} className={'panes slice-panes '+(tab!=='conversation'?'activity-selected':'')}>
- <main className="chat-pane" id="panel-conversation" aria-label="Conversation"><SessionTranscript {...{
- setHistoryReady, positionedHistoryTarget, setPositionedHistoryTarget, w, setError, connected, original,
+ <div ref={content} inert={!!openingSession} className={'panes slice-panes '+(activeTab!=='conversation'?'activity-selected':'')}>
+ <main className="chat-pane" id="panel-conversation" aria-label="Conversation" hidden={!mobileChat}><SessionTranscript {...{
+ mobile:narrow, setHistoryReady, positionedHistoryTarget, setPositionedHistoryTarget, w, setError, connected, original,
  selected, scope, setPreview, mode, transcript, following, jumpToken, followTranscript, onNewest, onGap,
- receipts, terminalInventory, runSnippet, notificationVisible, liveChatVisible, newLiveSnapshot,
+ receipts, terminalInventory, runSnippet:(snippet:string)=>{if(narrow)selectMobileView('terminals');runSnippet(snippet);}, notificationVisible:mobileChat&&notificationVisible, liveChatVisible:mobileChat&&liveChatVisible, newLiveSnapshot,
  displayReplies, visibleReplyTarget, replyCommand, memberActivity, conversation, retainedHistory,
  selectedProject, previousFolder, claudeLead,
  }}/><ConversationFeedback {...{
- connected, busy, autoCompact, pending, selected, conversationFloat, awayFromLatest, jumpToLatest,
+ connected, mobile:narrow, busy, autoCompact, pending, selected, conversationFloat, awayFromLatest, jumpToLatest,
  receipts, contextReceipt, leadContext, conversation,
  }}/><PermissionDock key={selected} dockRef={permissionDock} rows={permissionRows} connected={connected} storageScope={scope.current} composer={composerInput} onError={setError}/><SessionComposer {...{
  decisionSelection, selectDecision, w, setError, connected, busy, quota, original, draft, setDraft,
+ statusLine:narrow?<div className="mobile-composer-status-row">
+  <MobileComposerStatus key={selected} quota={quota} connected={connected} observation={leadContext}
+   compactLimit={contextCompactLimit(leadContext,autoCompact.data)}
+   resetKey={String(contextReceipt ? receipts.indexOf(contextReceipt)+1 : 1)}/>
+  {awayFromLatest&&<JumpToLatest onClick={jumpToLatest}/>}
+ </div>:undefined,
  pending, selected, scope, selectedRef, removeImageMotion, images, setPreview, legacy, setLegacy,
- sessionDialog, mode, setDictationSettings, settingsOpen, setSettingsOpen, tab, nav, setRetry, contentMode,
+ sessionDialog, mode, setDictationSettings, settingsOpen, setSettingsOpen, tab:activeTab, nav, setRetry, contentMode,
  composerDock, composerWrap, bindComposerInput, draftRef, following, dictationDrafts, store, narrow,
  receipts, activity, conversation, liveTarget, live, stopping, claudeLead, blocked, imageDrafts, stopMode,
  composerLabel, composerTitle, composerDisabled, touchEnter, composerHelp, keyboardStatus, statusRef,
@@ -223,17 +247,32 @@ function App({authError='',offerRemember=false,pairingFailed=false}:{authError?:
  }}/></main>
  <SessionInspector {...{
  selectDecision, w, setError, connected, busy, autoCompact, pending, selected, scope, sessionDialog,
- setSessionDialog, mode, settingsOpen, tab, nav, setRetry, narrow, receipts, memberDecisions,
+ setSessionDialog, mode, settingsOpen, tab:activeTab, nav, setRetry, narrow, mobile:narrow, receipts, memberDecisions,
  inspectorOpen, activityVisible, activity, memberActivity, inspectorTrigger, conversation, retainedHistory,
  previousFolder, reviewVisible, reviewScope, reviewStore, reviewLoaded, selectedWorking, cancel,
  sessionAction, tabs, sessionSettings,
  }}/>
+ {narrow&&selectedProject&&<PreviewControl key={selectedProject.id} projectId={selectedProject.id}
+  connected={connected} previewRevision={w?.preview_revision} onOpenSettings={()=>setSettingsOpen(true)}
+  embedded={{active:mobileView==='previews'}} onCount={setPreviewCount}/>}
  </div>
  {terminalDock&&selectedProject&&!globalTerminals&&(!original.selection||openingSession)&&<SessionTerminalDock {...{
  selected, terminalPaste, setTerminalPaste, terminalSelections, setTerminalSelections, terminalHeight,
- setTerminalHeight, terminalInventory, copyTerminalOutput, selectedProject,
+ setTerminalHeight, terminalInventory, selectedProject,
+ mobile:narrow?{active:mobileView==='terminals'}:undefined,
+ copyTerminalOutput:(output:string)=>{if(narrow)selectMobileView('chat');copyTerminalOutput(output);},
  }}/>}
- {openingSession&&<SessionLoading name={openingSession.name} error={openingSession.error} onRetry={()=>selectLiveSession(openingSession.id)}/>}</div></div> <AppDialogs {...{
+ {openingSession&&<SessionLoading name={openingSession.name} error={openingSession.error} onRetry={()=>selectLiveSession(openingSession.id)}/>}</div>
+ {narrow&&<MobileNavigation view={mobileView} onSelect={selectMobileView} hasProject={!!selectedProject}
+  counts={{
+   terminals:terminalSummary.terminalCount,
+   previews:previewCount&&previewCount.projectId===selectedProject?.id ? previewCount.count : 0,
+   files:changedFiles,
+   team:activeSubagents,
+  }}
+  terminalStatus={terminalSummary.projectTerminalStatus}
+  terminalBadges={terminalSummary.projectTerminalStatuses.map(status=><span key={status.state} aria-hidden="true" className="terminal-badge" data-state={status.state}>{status.mark}</span>)}/>}
+ </div> <AppDialogs {...{
  installDeck, w, connected, autoCompact, notifications, notificationsOpen, setNotificationsOpen, selected,
  preview, setPreview, creationProject, sessionDialog, setSessionDialog, dictationSettings,
  setDictationSettings, updateSettings, setUpdateSettings, updates, chatWidth, setChatWidth, settingsOpen,
