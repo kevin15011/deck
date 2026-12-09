@@ -29,7 +29,7 @@ if command -v sha256sum >/dev/null; then
 else
   hash_command=(shasum -a 256)
 fi
-printf '%s  %s\n' "$checksum" "$work/source.tar.gz" | "${hash_command[@]}" --check
+printf '%s  %s\n' "$checksum" "$work/source.tar.gz" | "${hash_command[@]}" -c
 mkdir "$work/source"
 tar -xzf "$work/source.tar.gz" --strip-components=1 -C "$work/source"
 
