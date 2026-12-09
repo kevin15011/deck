@@ -97,11 +97,11 @@ pub(crate) mod seatbelt {
         }
 
         pub(crate) fn loopback_connect(&mut self, port: u16) {
-            writeln!(self.0, "(allow system-socket (socket-domain AF_INET))\n(allow network-outbound (remote tcp4 \"127.0.0.1:{port}\"))").unwrap();
+            writeln!(self.0, "(allow system-socket (socket-domain AF_INET))\n(allow network-outbound (remote tcp4 \"localhost:{port}\"))").unwrap();
         }
 
         pub(crate) fn loopback_listen(&mut self) {
-            self.0.push_str("(allow system-socket (socket-domain AF_INET))\n(allow network-bind network-inbound (local tcp4 \"127.0.0.1:*\"))\n");
+            self.0.push_str("(allow system-socket (socket-domain AF_INET))\n(allow network-bind network-inbound (local tcp4 \"localhost:*\"))\n");
         }
 
         pub(crate) fn provider_egress(&mut self) -> io::Result<()> {
@@ -295,7 +295,7 @@ pub(crate) mod seatbelt {
             assert!(
                 loopback
                     .render()
-                    .contains(r#"(remote tcp4 "127.0.0.1:12345")"#)
+                    .contains(r#"(remote tcp4 "localhost:12345")"#)
             );
             assert!(!loopback.render().contains("network-bind"));
         }
