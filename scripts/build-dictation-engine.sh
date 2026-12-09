@@ -29,7 +29,11 @@ if command -v sha256sum >/dev/null; then
 else
   hash_command=(shasum -a 256)
 fi
-printf '%s  %s\n' "$checksum" "$work/source.tar.gz" | "${hash_command[@]}" -c
+actual=$("${hash_command[@]}" "$work/source.tar.gz" | awk '{print $1}')
+if [[ "$actual" != "$checksum" ]]; then
+  echo "Unexpected whisper.cpp checksum: $actual" >&2
+  exit 1
+fi
 mkdir "$work/source"
 tar -xzf "$work/source.tar.gz" --strip-components=1 -C "$work/source"
 
