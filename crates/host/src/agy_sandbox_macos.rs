@@ -100,10 +100,23 @@ impl Sandbox {
             let prefix = std::env::var_os("DECK2_AGY_FIXTURE_PYTHON_PREFIX")
                 .ok_or("Antigravity fixture interpreter libraries unavailable")?;
             profile.execute(Path::new(&python)).map_err(io)?;
-            profile
-                .execute(&Path::new(&python).canonicalize().map_err(io)?)
-                .map_err(io)?;
+            let canonical_python = Path::new(&python).canonicalize().map_err(io)?;
+            profile.execute(&canonical_python).map_err(io)?;
             profile.read_test_runtime(Path::new(&prefix)).map_err(io)?;
+            for extra in [
+                Path::new(&python).parent().and_then(Path::parent),
+                canonical_python.parent().and_then(Path::parent),
+                Some(Path::new("/opt/homebrew")),
+                Some(Path::new("/usr/local")),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if extra.is_dir() {
+                    profile.read_test_runtime(&extra.canonicalize().map_err(io)?).map_err(io)?;
+                }
+            }
+            profile.execute(Path::new("/bin/sleep")).map_err(io)?;
         }
         for tool in [
             "/bin/sh",
@@ -269,7 +282,20 @@ impl Sandbox {
             .env("LANG", "C.UTF-8")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr({
+                #[cfg(test)]
+                {
+                    if std::env::var_os("DECK2_AGY_FIXTURE").is_some() {
+                        Stdio::inherit()
+                    } else {
+                        Stdio::null()
+                    }
+                }
+                #[cfg(not(test))]
+                {
+                    Stdio::null()
+                }
+            });
         for name in ["GEMINI_API_KEY", "GOOGLE_API_KEY"] {
             if let Some(value) = std::env::var_os(name) {
                 command.env(name, value);
