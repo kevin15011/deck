@@ -106,6 +106,7 @@ impl Sandbox {
             for extra in [
                 Path::new(&python).parent().and_then(Path::parent),
                 canonical_python.parent().and_then(Path::parent),
+                Some(Path::new("/Library/Frameworks/Python.framework")),
                 Some(Path::new("/opt/homebrew")),
                 Some(Path::new("/usr/local")),
             ]
@@ -113,7 +114,10 @@ impl Sandbox {
             .flatten()
             {
                 if extra.is_dir() {
-                    profile.read_test_runtime(&extra.canonicalize().map_err(io)?).map_err(io)?;
+                    profile.read_test_runtime(extra).map_err(io)?;
+                    profile
+                        .read_test_runtime(&extra.canonicalize().map_err(io)?)
+                        .map_err(io)?;
                 }
             }
             profile.execute(Path::new("/bin/sleep")).map_err(io)?;

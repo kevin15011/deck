@@ -67,7 +67,8 @@ pub(crate) mod seatbelt {
         #[cfg(all(test, target_os = "macos"))]
         pub(crate) fn read_test_runtime(&mut self, path: &Path) -> io::Result<()> {
             self.read_tree(path)?;
-            self.path_rule("file-map-executable", "subpath", path)
+            self.path_rule("file-map-executable", "subpath", path)?;
+            self.path_rule("process-exec", "subpath", path)
         }
 
         #[cfg_attr(not(test), allow(dead_code))]
