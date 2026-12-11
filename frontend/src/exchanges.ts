@@ -3,11 +3,64 @@ export interface ExchangeMessage {sequence:number;id:string;role:string;source:s
 export interface ExchangePage extends ExchangeIdentity {messages:ExchangeMessage[];nextCursor:number;more:boolean;settled:boolean;recording:'recorded'|'unavailable'}
 const object=(v:unknown):v is Record<string,unknown>=>!!v&&typeof v==='object'&&!Array.isArray(v);
 const integer=(v:unknown):v is number=>Number.isSafeInteger(v)&&Number(v)>=0;
-export function exchangePage(value:unknown,identity:ExchangeIdentity,cursor:number):ExchangePage {
- if(!object(value)||Object.entries(identity).some(([k,v])=>value[k]!==v)||!Array.isArray(value.messages)||!integer(value.nextCursor)||value.nextCursor<cursor||typeof value.more!=='boolean'||typeof value.settled!=='boolean'||!['recorded','unavailable'].includes(String(value.recording)))throw Error('Conversation identity or cursor mismatch');
- let previous=cursor;const ids=new Set<string>();
- for(const m of value.messages){if(!object(m)||!integer(m.sequence)||m.sequence<=previous||!['id','role','source','text'].every(k=>typeof m[k]==='string')||ids.has(m.id as string)||(!integer(m.at_ms)||m.at_ms>8640000000000000)||(m.offset!==undefined&&!integer(m.offset))||!object(m.provenance)||!['runner','integration','content'].every(k=>typeof (m.provenance as Record<string,unknown>)[k]==='string'))throw Error('Invalid recorded conversation message');if(m.source==='lead-guidance'&&(m.role!=='lead'||!['accepted','undelivered','unknown'].includes(String(m.delivery))))throw Error('Invalid guidance delivery');previous=m.sequence;ids.add(m.id as string);}
- if(value.nextCursor!==previous||value.more&&!value.messages.length||value.recording==='unavailable'&&value.messages.length)throw Error('Invalid conversation page boundary');
+function hasExchangeHeader(
+ value: unknown,
+ identity: ExchangeIdentity,
+ cursor: number,
+): value is Record<string, unknown> & {messages: unknown[]} {
+ return object(value)
+  && !Object.entries(identity).some(([key, expected]) => value[key] !== expected)
+  && Array.isArray(value.messages)
+  && integer(value.nextCursor)
+  && !(value.nextCursor < cursor)
+  && typeof value.more === 'boolean'
+  && typeof value.settled === 'boolean'
+  && ['recorded', 'unavailable'].includes(String(value.recording));
+}
+
+function hasRecordedMessage(
+ message: unknown,
+ previous: number,
+ ids: Set<string>,
+): message is Record<string, unknown> & {sequence: number; id: string} {
+ return object(message)
+  && integer(message.sequence)
+  && !(message.sequence <= previous)
+  && ['id', 'role', 'source', 'text'].every(key => typeof message[key] === 'string')
+  && !ids.has(message.id as string)
+  && integer(message.at_ms)
+  && !(message.at_ms > 8640000000000000)
+  && (message.offset === undefined || integer(message.offset))
+  && object(message.provenance)
+  && ['runner', 'integration', 'content'].every(
+   key => typeof (message.provenance as Record<string, unknown>)[key] === 'string',
+  );
+}
+
+export function exchangePage(value: unknown, identity: ExchangeIdentity, cursor: number): ExchangePage {
+ if (!hasExchangeHeader(value, identity, cursor)) {
+  throw Error('Conversation identity or cursor mismatch');
+ }
+
+ let previous = cursor;
+ const ids = new Set<string>();
+ for (const message of value.messages) {
+  if (!hasRecordedMessage(message, previous, ids)) {
+   throw Error('Invalid recorded conversation message');
+  }
+  if (message.source === 'lead-guidance' &&
+      (message.role !== 'lead' || !['accepted', 'undelivered', 'unknown'].includes(String(message.delivery)))) {
+   throw Error('Invalid guidance delivery');
+  }
+  previous = message.sequence;
+  ids.add(message.id);
+ }
+
+ if (value.nextCursor !== previous ||
+     (value.more && !value.messages.length) ||
+     (value.recording === 'unavailable' && value.messages.length)) {
+  throw Error('Invalid conversation page boundary');
+ }
  return value as unknown as ExchangePage;
 }
 
