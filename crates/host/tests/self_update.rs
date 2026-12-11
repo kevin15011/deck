@@ -372,24 +372,23 @@ fn signed(
     }
 }
 
-fn candidate(build: &str, version: &str, behavior: &str) -> Vec<u8> {
+fn candidate(build: &str, version: &str, schema_revision: u32, behavior: &str) -> Vec<u8> {
     format!(
         r#"#!/usr/bin/python3
-import json, os, pathlib, socket, sqlite3, sys, uuid
-if {behavior:?} == "crash":
-    sys.exit(42)
+import json, pathlib, socket, sys, uuid
 channel = socket.socket(fileno=0)
 wire = channel.makefile("rw")
 challenge, cookie = wire.readline().strip(), wire.readline().strip()
+if {behavior:?} == "incomplete frame":
+    wire.write("{{")
+    wire.flush()
+    sys.exit(0)
 state = sys.argv[sys.argv.index("--state-dir") + 1]
-with sqlite3.connect(f"file:{{state}}/state.db?mode=ro", uri=True) as db:
-    revision = db.execute("SELECT value FROM meta WHERE key='schema_revision'").fetchone()
-schema_revision = int(revision[0]) if revision else 0
 identity = {build:?} if {behavior:?} != "bad readiness" else str(uuid.uuid4())
 proof = dict(challenge=challenge, build_id=identity, boot_id=str(uuid.uuid4()),
-    state_dir=state, version={version:?}, target={target:?}, schema={schema}, schema_revision=schema_revision,
+    state_dir=state, version={version:?}, target={target:?}, schema={schema}, schema_revision={schema_revision},
     queue_ready=True, embedded_ui=True, embedded_bridge=True)
-wire.write(json.dumps(proof) + "\n")
+wire.write(("{{" if {behavior:?} == "malformed readiness" else json.dumps(proof)) + "\n")
 wire.flush()
 commit = json.loads(wire.readline())
 assert commit == {{k: proof[k] for k in ("challenge", "build_id", "boot_id", "state_dir")}}
@@ -528,7 +527,7 @@ async fn supervised_activation_refuses_busy_work_and_rolls_back_crashes_and_bad_
     let next_v1 = next_minor_version(1);
     *artifacts.lock().unwrap() = signed(
         &origin,
-        candidate(&build, &next_v1, "crash"),
+        b"#!/usr/bin/python3\nraise SystemExit(42)\n".to_vec(),
         &build,
         &next_v1,
         &key,
@@ -563,6 +562,17 @@ async fn supervised_activation_refuses_busy_work_and_rolls_back_crashes_and_bad_
     );
     connection
         .execute("DELETE FROM receipts WHERE id='fixture'", [])
+        .unwrap();
+    // Capture the current revision before shutdown. The protocol fixture should
+    // not need a platform Python SQLite reader during the host handoff.
+    let schema_revision: u32 = connection
+        .query_row(
+            "SELECT COALESCE((SELECT value FROM meta WHERE key='schema_revision'), '0')",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap()
+        .parse()
         .unwrap();
     drop(connection);
 
@@ -638,39 +648,55 @@ async fn supervised_activation_refuses_busy_work_and_rolls_back_crashes_and_bad_
     );
     assert!(no_backup(&deck.executable));
 
-    let build = uuid::Uuid::new_v4().to_string();
-    let next_v2 = next_minor_version(2);
-    *artifacts.lock().unwrap() = signed(
-        &origin,
-        candidate(&build, &next_v2, "bad readiness"),
-        &build,
-        &next_v2,
-        &key,
-    );
-    deck.act("check").await;
-    deck.wait(|status| status["available"]["build_id"] == build && status["status"] != "checking")
+    let marker = deck.state.join("candidate-committed");
+    let mut prior_boot = crash["boot_id"].clone();
+    for (behavior, expected_error) in [
+        (
+            "incomplete frame",
+            "Incomplete or oversized activation frame",
+        ),
+        ("malformed readiness", "malformed readiness"),
+        ("bad readiness", "readiness did not match"),
+    ] {
+        let build = uuid::Uuid::new_v4().to_string();
+        let version = next_minor_version(2);
+        *artifacts.lock().unwrap() = signed(
+            &origin,
+            candidate(&build, &version, schema_revision, behavior),
+            &build,
+            &version,
+            &key,
+        );
+        deck.act("check").await;
+        deck.wait(|status| {
+            status["available"]["build_id"] == build && status["status"] != "checking"
+        })
         .await;
-    deck.act("stage").await;
-    deck.wait(|status| status["status"] == "staged" && status["staged"]["build_id"] == build)
-        .await;
-    deck.act("activate").await;
-    let bad = deck
-        .wait(|status| status["status"] == "failed" && status["boot_id"] != crash["boot_id"])
-        .await;
-    assert_eq!(bad["build_id"], BUILD.build_id);
-    assert!(
-        bad["last_error"].as_str().unwrap().contains("readiness"),
-        "{bad}"
-    );
-    assert_eq!(
-        fs::metadata(&deck.executable).unwrap().ino(),
-        deck.previous_inode
-    );
-    assert!(no_backup(&deck.executable));
+        deck.act("stage").await;
+        deck.wait(|status| status["status"] == "staged" && status["staged"]["build_id"] == build)
+            .await;
+        deck.act("activate").await;
+        let bad = deck
+            .wait(|status| status["status"] == "failed" && status["boot_id"] != prior_boot)
+            .await;
+        assert_eq!(bad["build_id"], BUILD.build_id);
+        assert!(
+            bad["last_error"].as_str().unwrap().contains(expected_error),
+            "{behavior}: {bad}"
+        );
+        assert!(bad["recovery"].as_str().unwrap().contains("restored"));
+        assert_eq!(
+            fs::metadata(&deck.executable).unwrap().ino(),
+            deck.previous_inode
+        );
+        assert!(no_backup(&deck.executable));
+        assert!(!marker.exists());
+        prior_boot = bad["boot_id"].clone();
+    }
 
     let build = uuid::Uuid::new_v4().to_string();
     let next_v3 = next_minor_version(3);
-    let binary = candidate(&build, &next_v3, "ready");
+    let binary = candidate(&build, &next_v3, schema_revision, "ready");
     *artifacts.lock().unwrap() = signed(&origin, binary.clone(), &build, &next_v3, &key);
     deck.act("check").await;
     deck.wait(|status| status["available"]["build_id"] == build && status["status"] != "checking")
@@ -690,7 +716,6 @@ async fn supervised_activation_refuses_busy_work_and_rolls_back_crashes_and_bad_
     .await
     .unwrap();
     assert!(exit.success());
-    let marker = deck.state.join("candidate-committed");
     let deadline = Instant::now() + Duration::from_secs(3);
     while !marker.exists() && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(20)).await;
