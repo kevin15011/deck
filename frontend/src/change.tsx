@@ -7,12 +7,54 @@ type Check={item:string;command:string;cwd:string;exit_code:number;duration_ms:n
 type Review={id:string;owner:string;phase:string;candidate:{id:string;inputs:Record<string,string>};native_session:string|null;native_turn:string|null;model:string|null;commands:Check[];report:string;treatment:string|null;delivery:string;prompt:string};
 type Change={completions?:{root:string;candidate:string;review:string;completed_ms:number}[];request:{id:string;session:string;intent:string;acceptance:string;scope:string[];check:string;command_source:string};revision:number;owner:string;roots:string[];completion:string;reviews:Review[];findings:{id:string;severity:string;text:string;resolved_by:string|null}[];artifacts:{operation:string;name:string;phase:string;body:string}[];gaps?:string[]};
 const obj=(v:unknown):v is Record<string,unknown>=>!!v&&typeof v==='object'&&!Array.isArray(v);
+function hasValidChangeRequest(change:Record<string,unknown>):boolean{
+ return obj(change.request)
+  && ['id','session','intent','acceptance','check','command_source'].every(
+   key=>typeof change.request![key as never]==='string',
+  )
+  && Array.isArray(change.request.scope)
+  && change.request.scope.every(path=>typeof path==='string');
+}
+
+function hasValidCommandEvidence(command:unknown):boolean{
+ return obj(command)
+  && ['item','command','cwd','thread','turn'].every(key=>typeof command[key]==='string')
+  && Number.isSafeInteger(command.exit_code)
+  && Number.isSafeInteger(command.duration_ms);
+}
+
+function hasValidReviewEvidence(review:unknown):boolean{
+ return obj(review)
+  && ['id','owner','phase','report','delivery','prompt'].every(key=>typeof review[key]==='string')
+  && ['native_session','native_turn','model','treatment'].every(
+   key=>review[key]===null||typeof review[key]==='string',
+  )
+  && obj(review.candidate)
+  && typeof review.candidate.id==='string'
+  && obj(review.candidate.inputs)
+  && Object.values(review.candidate.inputs).every(input=>typeof input==='string')
+  && Array.isArray(review.commands)
+  && !review.commands.some(command=>!hasValidCommandEvidence(command));
+}
+
 export function changes(v:unknown):Change[]{
  if(!obj(v)||v.api!==API||!Array.isArray(v.changes))throw new Error('Incompatible change projection');
- for(const c of v.changes){if(!obj(c)||!obj(c.request)||!['id','session','intent','acceptance','check','command_source'].every(k=>typeof c.request![k as never]==='string')||!Array.isArray(c.request.scope)||!c.request.scope.every(x=>typeof x==='string')||!Number.isSafeInteger(c.revision)||typeof c.owner!=='string'||typeof c.completion!=='string'||!Array.isArray(c.roots)||!c.roots.every(x=>typeof x==='string')||(c.gaps!==undefined&&(!Array.isArray(c.gaps)||!c.gaps.every(x=>typeof x==='string')))||!Array.isArray(c.reviews)||!Array.isArray(c.findings)||!Array.isArray(c.artifacts)||(c.completions!==undefined&&!Array.isArray(c.completions)))throw new Error('Invalid change ownership or evidence');
- for(const r of c.reviews){if(!obj(r)||!['id','owner','phase','report','delivery','prompt'].every(k=>typeof r[k]==='string')||!['native_session','native_turn','model','treatment'].every(k=>r[k]===null||typeof r[k]==='string')||!obj(r.candidate)||typeof r.candidate.id!=='string'||!obj(r.candidate.inputs)||!Object.values(r.candidate.inputs).every(x=>typeof x==='string')||!Array.isArray(r.commands)||r.commands.some(e=>!obj(e)||!['item','command','cwd','thread','turn'].every(k=>typeof e[k]==='string')||!Number.isSafeInteger(e.exit_code)||!Number.isSafeInteger(e.duration_ms)))throw new Error('Invalid review or native check evidence');}
- for(const f of c.findings)if(!obj(f)||!['id','severity','text'].every(k=>typeof f[k]==='string')||!(f.resolved_by===null||typeof f.resolved_by==='string'))throw new Error('Invalid finding');
- for(const a of c.artifacts)if(!obj(a)||!['operation','name','phase','body'].every(k=>typeof a[k]==='string'))throw new Error('Invalid artifact');
+
+ for(const c of v.changes){
+  if(
+   !obj(c)||!hasValidChangeRequest(c)
+   || !Number.isSafeInteger(c.revision)||typeof c.owner!=='string'||typeof c.completion!=='string'
+   || !Array.isArray(c.roots)||!c.roots.every(root=>typeof root==='string')
+   || (c.gaps!==undefined&&(!Array.isArray(c.gaps)||!c.gaps.every(gap=>typeof gap==='string')))
+   || !Array.isArray(c.reviews)||!Array.isArray(c.findings)||!Array.isArray(c.artifacts)
+   || (c.completions!==undefined&&!Array.isArray(c.completions))
+  )throw new Error('Invalid change ownership or evidence');
+
+  for(const review of c.reviews){
+   if(!hasValidReviewEvidence(review))throw new Error('Invalid review or native check evidence');
+  }
+  for(const f of c.findings)if(!obj(f)||!['id','severity','text'].every(k=>typeof f[k]==='string')||!(f.resolved_by===null||typeof f.resolved_by==='string'))throw new Error('Invalid finding');
+  for(const a of c.artifacts)if(!obj(a)||!['operation','name','phase','body'].every(k=>typeof a[k]==='string'))throw new Error('Invalid artifact');
  }
  return v.changes as Change[];
 }
