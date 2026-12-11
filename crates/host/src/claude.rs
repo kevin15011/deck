@@ -1469,6 +1469,20 @@ async fn reply_to_stream_write(
     Ok(())
 }
 
+pub(crate) fn provider_retry(event: &Value) -> Option<deck2_shared::ProviderRetry> {
+    if event["type"] != "provider_retry" {
+        return None;
+    }
+    Some(deck2_shared::ProviderRetry {
+        runner: NativeRunner::Claude,
+        http_status: event["http_status"].as_u64()
+            .and_then(|status| u16::try_from(status).ok())
+            .filter(|status| (100..=599).contains(status)),
+        retry_at_ms: event["retry_at_ms"].as_u64()
+            .filter(|ms| *ms <= 8_640_000_000_000_000),
+    })
+}
+
 async fn stream(
     app: &App,
     id: &str,
@@ -1607,6 +1621,13 @@ async fn stream(
                 {
                     app.record_activity(id, "", &confirmed_attempt, thread, turn, &value);
                 }
+            }
+            Some("provider_retry" | "provider_resumed") if initialized => {
+                app.change(id, |r| {
+                    if r.phase == Phase::Running && !r.cancel_requested {
+                        r.context.provider_retry = provider_retry(&event);
+                    }
+                })?;
             }
             Some("text_start") if initialized => { new_segment = true; }
             Some("delta") if initialized => {

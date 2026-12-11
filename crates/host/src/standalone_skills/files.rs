@@ -138,6 +138,7 @@ pub(super) fn write_skill(target: &Path, id: &str, bundle: &Bundle) -> io::Resul
     sync_directories(target)
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub(super) fn copy_snapshot(
     parent: &File,
     id: &OsStr,

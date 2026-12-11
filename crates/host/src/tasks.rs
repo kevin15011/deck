@@ -389,6 +389,7 @@ impl Store {
                     dispatch_ms: None,
                     acknowledgment_ms: None,
                     first_output_ms: None,
+                    first_activity_ms: None,
                     settled_ms: None,
                     cancel_requested: false,
                     report: None,

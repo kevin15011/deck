@@ -37,14 +37,29 @@ pub(super) struct Client {
 
 impl Client {
     pub(super) fn spawn(binary: &Path, cwd: &Path, sandbox: bool) -> Result<Self, Error> {
-        let mut command = Self::command(binary, cwd, sandbox)?;
+        let mut command = Self::command(binary, cwd, sandbox, false)?;
         Self::start(&mut command).map_err(|_| Error::Transport)
     }
 
     #[cfg(target_os = "macos")]
-    pub(super) fn spawn_member(mut command: Command) -> Result<Self, String> {
-        Self::start(&mut command)
-            .map_err(|error| format!("Cannot launch Antigravity under Seatbelt: {error}"))
+    pub(super) fn spawn_host_context_member(binary: &Path, cwd: &Path) -> Result<Self, Error> {
+        let customizations = tempfile::Builder::new().prefix("deck2-agy-")
+            .tempdir().map_err(|_| Error::Transport)?;
+        let mut command = Self::command(binary, cwd, true, true)?;
+        command.env_clear();
+        for key in [
+            "HOME", "USER", "LOGNAME", "PATH", "SHELL", "LANG", "TMPDIR",
+            "GEMINI_API_KEY", "GOOGLE_API_KEY",
+        ] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+        command.args(["--include-default-customizations=false", "--gemini-dir"])
+            .arg(customizations.path());
+        let mut client = Self::start(&mut command).map_err(|_| Error::Transport)?;
+        client.hold_cleanup(customizations);
+        Ok(client)
     }
 
     #[cfg(target_os = "linux")]
@@ -52,7 +67,7 @@ impl Client {
         binary: &Path,
         configure: impl FnOnce(&mut Command),
     ) -> Result<Self, String> {
-        let mut command = Self::command(binary, Path::new("/"), true)?;
+        let mut command = Self::command(binary, Path::new("/"), true, false)?;
         configure(&mut command);
         Self::start(&mut command).map_err(|error| {
             format!(
@@ -61,8 +76,12 @@ impl Client {
         })
     }
 
-    fn command(binary: &Path, cwd: &Path, sandbox: bool) -> Result<Command, Error> {
+    fn command(binary: &Path, cwd: &Path, sandbox: bool, host_context_member: bool) -> Result<Command, Error> {
         let mut command = Command::new(binary);
+        if host_context_member {
+            // This override belongs before the ACP subcommand. It is never persisted.
+            command.args(["--settings", r#"{"toolPermission":"strict"}"#]);
+        }
         command
             .args(["acp", "--stdio", "--disable-telemetry"])
             .current_dir(cwd)

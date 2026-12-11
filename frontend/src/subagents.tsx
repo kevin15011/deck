@@ -1,3 +1,4 @@
+import {ProviderRetry} from './provider-retry';
 import {LiveStep} from './activity';
 import {memberStepLabel,type Step} from './activity-model';
 import {AttemptElapsed} from './attempt-elapsed';
@@ -114,7 +115,9 @@ function TaskCard({task,a,decisions,visible,detail=false,children}:{task:Display
   return()=>{observer.disconnect();media.removeEventListener('change',update);document.removeEventListener('visibilitychange',update);tween?.kill();gsap.killTweensOf(trace);};
  },[activity,visible]);
  return <article ref={ref} className={'task-card '+(detail?'detail-card':'task-card--compact')} data-activity={activity} data-phase={a.phase}>
- {['working','waiting'].includes(activity)&&<svg className="task-active-trace" aria-hidden="true"><rect x="1" y="1" pathLength="100"/></svg>}{children}</article>;
+ {['working','waiting'].includes(activity)&&<svg className="task-active-trace" aria-hidden="true"><rect x="1" y="1" pathLength="100"/></svg>}{children}{!a.original&&a.phase==='running'&&!a.cancel_requested&&<ProviderRetry key={a.id} context={a.context}
+  acknowledgedMs={a.acknowledgment_ms} firstActivityMs={a.first_activity_ms}
+  awaitingCodexOutput={a.provenance.runner==='codex'&&a.first_output_ms==null&&pending.length===0}/>}</article>;
 }
 function Transcript({session,task,attempt,visible,owner,active}:{session:string;task:string;attempt:string;visible:boolean;owner:string;active:boolean}){
  const [messages,setMessages]=useState({prompt:'',text:''}),[error,setError]=useState(''),[behind,setBehind]=useState(false);const ref=useRef<HTMLDivElement>(null),following=useRef(true),lastTop=useRef(0),activeNow=useRef(active);

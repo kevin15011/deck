@@ -19,7 +19,7 @@ export function ConfigurationView({w,connected,project,onChanged}:{w:Workspace;c
    try {
     await onChanged();
    } catch {
-    setError('Trust was saved. Deck could not refresh project settings.');
+    setError('Setting saved. Reopen Project settings to refresh.');
    }
   } catch(e) {
    setError((e as Error).message);
@@ -32,9 +32,9 @@ export function ConfigurationView({w,connected,project,onChanged}:{w:Workspace;c
   <div className="settings-row"><div>
    <label className="project-trust-control"><input type="checkbox" checked={trusted} disabled={!connected||saving} aria-describedby={hint} onChange={e=>void changeTrust(e.target.checked)}/>Trust this project</label>
    <p id={hint}>Allows Code Map to index this folder and enables reviewed editing when selected. File changes still require approval in reviewed editing modes.</p>
-   {saving&&<p role="status">Saving project trust…</p>}
-   {error&&<p role="alert" className="error">{error}</p>}
   </div></div>
+  {saving&&<p role="status">Saving project settings…</p>}
+  {error&&<p role="alert" className="error">{error}</p>}
   <CodebaseMemory key={String(trusted)} w={w} connected={connected} projectId={project.id} trusted={trusted} trustSaving={saving}/>
  </div></div>;
 }

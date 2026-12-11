@@ -1066,6 +1066,14 @@ async fn claude_sdk_startup_retries_and_recovers_undelivered_input() {
 }
 
 #[tokio::test]
+async fn claude_sdk_provider_retry_is_visible_until_output_resumes() {
+    if !BRIDGE.is_empty() {
+        let dir = sdk_fixture();
+        run_sdk_case(dir.path(), "provider-retry").await;
+    }
+}
+
+#[tokio::test]
 async fn claude_sdk_lead_activity_streams() {
     if BRIDGE.is_empty() {
         return;
@@ -1171,6 +1179,30 @@ async fn claude_sdk_normal_entrypoint_streams_stops_and_resumes_once() {
     }
     if action == "startup-restart" {
         verify_startup_restart(host, &dir).await;
+        return;
+    }
+    if action == "provider-retry" {
+        let browser = Browser::open(&host).await;
+        browser.request("POST", "/api/sessions", json!({
+            "api": API, "id": SESSION, "title": "Claude retry",
+            "members": {"lead": {"runnerId": "claude", "modelId": "default"}}
+        })).await;
+        let id = "provider-retry";
+        browser.request("POST", "/api/commands", send_command(id, "Provider retry fixture")).await;
+        let waiting = wait_for(&host, id, |r| r.context.provider_retry.is_some()).await;
+        assert_eq!(waiting.phase, Phase::Running);
+        let retry = waiting.context.provider_retry.unwrap();
+        assert_eq!(retry.http_status, Some(429));
+        assert!(retry.retry_at_ms.is_some_and(|time| time > now()));
+        std::fs::write(dir.join("provider-retry-resume"), "").unwrap();
+        let active = wait_for(&host, id, |r| r.context.provider_retry.is_none()).await;
+        assert_eq!(active.phase, Phase::Running);
+        std::fs::write(dir.join("provider-retry-answer"), "").unwrap();
+        let resumed = wait_for(&host, id, |r| r.text.contains("Resumed")).await;
+        assert_eq!(resumed.phase, Phase::Running);
+        assert!(resumed.context.provider_retry.is_none());
+        std::fs::write(dir.join("provider-retry-finish"), "").unwrap();
+        wait_for(&host, id, |r| r.phase == Phase::Completed).await;
         return;
     }
     if action == "lead-activity" {

@@ -1290,6 +1290,7 @@ impl Store {
             dispatch_ms: None,
             acknowledgment_ms: None,
             first_output_ms: None,
+            first_activity_ms: None,
             message_times: Vec::new(),
             revision: 0,
             policy: if c.mode == deck2_shared::Mode::SessionV1 {

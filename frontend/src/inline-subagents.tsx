@@ -1,3 +1,4 @@
+import {ProviderRetry,retryState} from './provider-retry';
 import React,{useRef,useState} from 'react';
 import type {Phase,Task,TaskAttempt} from './api';
 import {memberStepLabel,type Step} from './activity-model';
@@ -23,10 +24,12 @@ export function InlineSubagent({task,attempt:a,step,connected}:{task:Task;attemp
  useDisclosureMotion(detail,open);useDisclosureMotion(technicalBody,technical);
  const active=connected&&working(a);
  const activity=active&&a.phase==='running'?memberStepLabel(step,{task:task.id,attempt:a.id}):undefined;
- const status=activity??statuses[a.phase];
+ const retry=a.phase==='running'&&!a.cancel_requested?retryState(a.context):undefined;
+ const status=retry?`Waiting for ${retry.runner} to retry`:activity??statuses[a.phase];
  return <div className="inline-agents" aria-label="Subagent progress"><div className="inline-agent">
-  <button type="button" className="quiet inline-agent-button" aria-expanded={open} aria-controls={`inline-${a.id}`} onClick={()=>setOpen(v=>!v)}><RunnerMark runner={a.provenance.runner}/><strong>{names[task.owner]??task.owner}</strong><span className="inline-agent-status">{active&&!activity&&<WorkingMark/>}<span className="inline-agent-label" title={activity}>{status}</span></span><AttemptElapsed className="inline-agent-elapsed" attempt={a}/><span aria-hidden="true">{open?'−':'+'}</span></button>
+  <button type="button" className="quiet inline-agent-button" aria-expanded={open} aria-controls={`inline-${a.id}`} onClick={()=>setOpen(v=>!v)}><RunnerMark runner={a.provenance.runner}/><strong>{names[task.owner]??task.owner}</strong><span className="inline-agent-status">{active&&!activity&&!retry&&<WorkingMark/>}<span className="inline-agent-label" title={retry?status:activity}>{status}</span></span><AttemptElapsed className="inline-agent-elapsed" attempt={a}/><span aria-hidden="true">{open?'−':'+'}</span></button>
   <div id={`inline-${a.id}`} ref={detail} hidden={!open} className="inline-agent-detail">
+   {a.phase==='running'&&!a.cancel_requested&&<ProviderRetry context={a.context}/>}
    {a.report?.text?<Markdown text={a.report.text}/>:<p>{a.detail||status}</p>}
    <button type="button" className="quiet inline-agent-technical" aria-expanded={technical} aria-controls={`inline-technical-${a.id}`} onClick={()=>setTechnical(v=>!v)}>Technical details</button>
    <div id={`inline-technical-${a.id}`} ref={technicalBody} hidden={!technical}>

@@ -434,6 +434,9 @@ impl App {
             if !r.phase.active() {
                 r.context.compacting = None;
             }
+            if r.phase != deck2_shared::Phase::Running {
+                r.context.provider_retry = None;
+            }
             s.save(&mut r)?;
             if let Some(received) = sdk_received_ms {
                 self.workspace_updates.record_claude_append(

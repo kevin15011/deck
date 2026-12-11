@@ -1,4 +1,5 @@
 //! Dedicated Antigravity processes for delegated work.
+#[cfg(target_os = "linux")]
 use super::sandbox;
 use super::*;
 use crate::session_tasks::{handoff, update, validate_authority, validate_original_task};
@@ -21,10 +22,7 @@ pub(crate) fn bind(
     trusted: bool,
 ) -> Result<NativeProvenance, String> {
     let instructions = instructions(role)?;
-    let storage = digest(
-        &serde_json::to_vec(&(profile_key()?, &snapshot.project, trusted))
-            .map_err(|_| "Invalid Antigravity member profile")?,
-    );
+    let storage = storage_binding(&snapshot.project, trusted)?;
     let native = native_binding(
         assignment,
         MEMBER_QUALIFICATION,
@@ -37,10 +35,35 @@ pub(crate) fn bind(
     snapshot.cbm = None;
     snapshot.helper = None;
     snapshot.investigator = None;
-    snapshot.exclusions = vec![
-        "Antigravity members use workspace-bounded ACP and cannot receive live steering.".into(),
-    ];
+    snapshot.exclusions = vec![if cfg!(target_os = "macos") {
+        "Antigravity member uses the signed-in provider context with native terminal restrictions and cannot receive live steering."
+    } else {
+        "Antigravity members use workspace-bounded ACP and cannot receive live steering."
+    }.into()];
     Ok(provenance)
+}
+
+fn storage_binding(project: &ProjectBinding, trusted: bool) -> Result<String, String> {
+    let profile = profile_key()?;
+    #[cfg(target_os = "macos")]
+    let bytes = serde_json::to_vec(&(profile, project, trusted, "macos-host-context"));
+    #[cfg(target_os = "linux")]
+    let bytes = serde_json::to_vec(&(profile, project, trusted));
+    Ok(digest(&bytes.map_err(|_| "Invalid Antigravity member profile")?))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn binding_current(
+    store: &Store,
+    project: &ProjectBinding,
+    attempt: &TaskAttempt,
+) -> bool {
+    attempt.configuration.as_ref().is_some_and(|snapshot| {
+        snapshot.project == *project
+            && store.trusted_project(&project.root).is_ok_and(|trusted| {
+                storage_binding(project, trusted).is_ok_and(|key| key == attempt.provenance.storage)
+            })
+    })
 }
 
 fn instructions(role: &str) -> Result<String, String> {
@@ -113,6 +136,7 @@ pub(crate) fn compatible_predecessor(task: &Task, prior: &TaskAttempt, next: &Ta
             .is_some_and(|id| valid_id(id, 200))
 }
 
+#[cfg(target_os = "linux")]
 fn state_owner(task: &Task, attempt: &TaskAttempt) -> String {
     digest(
         format!(
@@ -127,6 +151,17 @@ fn state_owner(task: &Task, attempt: &TaskAttempt) -> String {
     )
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn has_native_state(app: &App, task: &Task, attempt: &TaskAttempt) -> bool {
+    // The provider confirms session availability via session/resume at launch.
+    attempt.native_session.as_deref().is_some_and(|id| valid_id(id, 200))
+        && app.store.lock().is_ok_and(|store| {
+            store.execution_project(&task.session)
+                .is_ok_and(|project| binding_current(&store, &project, attempt))
+        })
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn has_native_state(app: &App, task: &Task, attempt: &TaskAttempt) -> bool {
     app.artifact_root()
         .and_then(|path| crate::managed_tools::Directory::existing_root(&path))
@@ -244,13 +279,18 @@ impl Member<'_> {
 
     fn check_live(&self) -> Result<(), String> {
         let store = self.app.store.lock().map_err(|_| "State lock failed")?;
+        self.current_attempt(&store).map(|_| ())
+    }
+
+    fn current_attempt(&self, store: &Store) -> Result<Phase, String> {
         let task = store.task(&self.task.id)?;
         let attempt = task
             .attempts
             .iter()
             .find(|a| a.id == self.attempt.id)
             .ok_or("Member attempt missing")?;
-        self.current(&store, &task, attempt)
+        self.current(store, &task, attempt)?;
+        Ok(attempt.phase.clone())
     }
 
     fn stream_delta(&self, batch: &mut String) -> Result<(), String> {
@@ -281,7 +321,7 @@ impl Member<'_> {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let can_write = !matches!(self.task.owner.as_str(), "investigate" | "quality");
         let can_shell = self.can_shell();
-        let yolo = self.attempt.configuration.as_ref()
+        let yolo = cfg!(target_os = "linux") && self.attempt.configuration.as_ref()
             .and_then(|snapshot| snapshot.session_contract.as_ref())
             .is_some_and(|contract| contract.approvals == "yolo");
         let bearer = bridge.config["http_headers"]["Authorization"]
@@ -366,7 +406,13 @@ impl Member<'_> {
                         pending.insert(wire.into(), ShellReview { item: item.into(), options: options.clone(), abort });
                         let wire = wire.to_owned();
                         replies.push(Box::pin(async move {
-                            let review = bridge.approve_claude_bash(self.app, self.project, &args);
+                            let review = async {
+                                if cfg!(target_os = "macos") {
+                                    bridge.approve_bash_once(self.app, self.project, &args).await
+                                } else {
+                                    bridge.approve_claude_bash(self.app, self.project, &args).await
+                                }
+                            };
                             let allow = Abortable::new(review, registration).await.is_ok_and(|result| result.is_ok());
                             (wire, allow)
                         }));
@@ -507,35 +553,25 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
         Path::new("/")
     };
     let instructions = instructions(&task.owner)?;
-    let root = Path::new(&project.root);
-    let read_only = matches!(task.owner.as_str(), "investigate" | "quality");
-    let project_mount = if trusted {
-        let identity = sandbox::parse_identity(project.identity.as_deref())?;
-        Some((root, identity, read_only))
-    } else {
-        None
+    #[cfg(target_os = "linux")]
+    let sandbox = {
+        let project_mount = if trusted {
+            let identity = sandbox::parse_identity(project.identity.as_deref())?;
+            let read_only = matches!(task.owner.as_str(), "investigate" | "quality");
+            Some((Path::new(&project.root), identity, read_only))
+        } else {
+            None
+        };
+        sandbox::Sandbox::prepare(
+            &sandbox::Sandbox::state_root(app)?,
+            &state_owner(&task, attempt),
+            &profile_path()?,
+            binary,
+            cwd,
+            project_mount,
+            &external,
+        )?
     };
-    #[cfg(target_os = "macos")]
-    let bridge_port = reqwest::Url::parse(bridge.config["url"].as_str().ok_or("Missing member MCP URL")?)
-        .ok()
-        .filter(|url| url.host_str() == Some("127.0.0.1"))
-        .and_then(|url| url.port())
-        .ok_or("Member MCP must use a dedicated loopback port")?;
-    let sandbox = sandbox::Sandbox::prepare(
-        &sandbox::Sandbox::state_root(app)?,
-        &state_owner(&task, attempt),
-        &profile_path()?,
-        binary,
-        cwd,
-        project_mount,
-        &external,
-        #[cfg(target_os = "macos")]
-        bridge_port,
-    )?;
-    #[cfg(target_os = "macos")]
-    let mac_cwd = sandbox.cwd().to_owned();
-    #[cfg(target_os = "macos")]
-    let cwd = mac_cwd.as_path();
     let mcp = Mcp::new(
         &bridge.config,
         &bridge.config["http_headers"]["Authorization"],
@@ -543,29 +579,52 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
         #[cfg(target_os = "linux")]
         Some(Path::new(sandbox::SCRATCH)),
         #[cfg(target_os = "macos")]
-        Some(sandbox.scratch()),
+        None,
     )?;
     let tools = mcp.tools(&bridge);
     #[cfg(target_os = "linux")]
     let mut client = Client::spawn_member(binary, |command| sandbox.apply(command))?;
     #[cfg(target_os = "macos")]
-    let mut client = Client::spawn_member(sandbox.command()?)?;
+    let mut client = {
+        let store = app.store.lock().map_err(|_| "State lock failed")?;
+        if member.current_attempt(&store)? != Phase::Preparing {
+            return Err("Antigravity member preparation lease revoked.".into());
+        }
+        Client::spawn_host_context_member(binary, cwd)?
+    };
+    #[cfg(target_os = "linux")]
     client.hold_cleanup(sandbox);
     let pid = client.pid();
     let mut thread = None;
     let result = async {
+        let mut replaced = false;
+        let fallback = cfg!(target_os = "macos").then_some(&mut replaced);
         update(app, &task.id, &attempt.id, |a| a.native_pid = Some(pid))?;
         app.history.lock().map_err(|_| "Original ownership unavailable")?.track_process(pid)?;
         tokio::select! {
             biased;
-            _ = crate::session_tasks::cancelled(app, &task.id, &attempt.id) => return Err("Antigravity member stopped during initialization.".into()),
-            result = timeout(STARTUP_TIMEOUT, open_session(&mut client, cwd, &mcp, resume, &instructions, assignment, &mut thread, None)) => result.map_err(|_| Error::Timeout)??,
+            _ = async {
+                while member.check_live().is_ok() {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            } => return Err("Antigravity member stopped during initialization.".into()),
+            result = timeout(STARTUP_TIMEOUT, open_session(&mut client, cwd, &mcp, resume, &instructions, assignment, &mut thread, fallback)) => result.map_err(|_| Error::Timeout)??,
         };
         let thread = thread.as_deref().ok_or(Error::Protocol)?;
         if file_digest(binary).map_err(|_| "Antigravity executable unavailable")? != binding.executable.executable {
             return Err("Antigravity member executable changed before dispatch.".into());
         }
-        let text = member.dispatch(thread, resume.is_none(), started)?;
+        if replaced {
+            state["selection"]["continuity"] = json!("reseeded");
+            state["selection"]["reason"] = json!("native-session-rejected");
+            if state["continuity"] == "native" {
+                state["selection"]["override"] = json!("refused");
+            }
+            update(app, &task.id, &attempt.id, |a| {
+                a.structured = Some(state.to_string())
+            })?;
+        }
+        let text = member.dispatch(thread, resume.is_none() || replaced, started)?;
         let request = client.request("session/prompt", json!({"sessionId":thread,"prompt":[{"type":"text","text":text}]})).await?;
         update(app, &task.id, &attempt.id, |a| {
             a.phase = Phase::Running;

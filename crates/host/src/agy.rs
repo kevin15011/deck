@@ -28,8 +28,8 @@ use crate::{
 
 #[path = "agy_member.rs"]
 pub(crate) mod member;
-#[cfg_attr(target_os = "linux", path = "agy_sandbox.rs")]
-#[cfg_attr(target_os = "macos", path = "agy_sandbox_macos.rs")]
+#[cfg(target_os = "linux")]
+#[path = "agy_sandbox.rs"]
 mod sandbox;
 
 pub(crate) const RUNNER: &str = "agy";

@@ -78,6 +78,9 @@ impl NativeTurn<'_> {
         controls.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut control = TurnControls::default();
         let mut proposals = FileProposals::default();
+        let current = app.receipt(id)?;
+        let mut provider_retry = current.context.provider_retry;
+        let mut first_activity_ms = current.first_activity_ms;
         let mut output = TurnOutput {
             deferred: None,
             written,
@@ -145,6 +148,21 @@ impl NativeTurn<'_> {
                 continue;
             }
             app.observe_quota(&value)?;
+            if !control.cancelling
+                && let Some(next) = crate::codex_protocol::provider_retry_event(&value, thread, turn_id)
+                && (provider_retry != next || next.is_none() && first_activity_ms.is_none())
+            {
+                if next.is_none() {
+                    first_activity_ms.get_or_insert_with(crate::now);
+                }
+                app.change(id, |r| {
+                    if r.phase == Phase::Running && !r.cancel_requested && r.attempt == attempt {
+                        r.context.provider_retry.clone_from(&next);
+                        r.first_activity_ms = first_activity_ms;
+                    }
+                })?;
+                provider_retry = next;
+            }
             if crate::observations::handles(&value) {
                 if !control.cancelling {
                     app.change(id, |r| {
@@ -1212,6 +1230,84 @@ mod tests {
         store.save(&mut receipt).unwrap();
         drop(store);
         (dir, app, receipt)
+    }
+
+    #[tokio::test]
+    async fn provider_retry_is_visible_until_codex_output_resumes() {
+        let (_dir, app, receipt) = fixture(
+            false,
+            r#"#!/bin/sh
+printf '%s\n' '{"method":"error","params":{"threadId":"thread","turnId":"turn","willRetry":true,"error":{"codexErrorInfo":{"responseTooManyFailedAttempts":{"httpStatusCode":429}}}}}'
+while [ ! -f "$(dirname "$0")/resume" ]; do sleep 0.02; done
+printf '%s\n' '{"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"turn","itemId":"message","delta":"Resumed"}}'
+sleep 5
+"#,
+        );
+        let turn = native_turn(&app, &receipt);
+        let mut native = Native::start(&app.binary).await.unwrap();
+        let (_tx, mut rx) = watch::channel(false);
+        let receive = turn.receive(&mut native, None, &receipt.attempt, receipt.text.len(), false, &mut rx);
+        tokio::pin!(receive);
+        let observe = async {
+            loop {
+                let current = app.receipt(turn.id).unwrap();
+                if serde_json::to_value(&current.context).unwrap()["provider_retry"]["http_status"] == 429 {
+                    assert_eq!(current.phase, Phase::Running);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            std::fs::write(_dir.path().join("resume"), "").unwrap();
+            loop {
+                let current = app.receipt(turn.id).unwrap();
+                if current.text.ends_with("Resumed") {
+                    assert!(serde_json::to_value(&current.context).unwrap()["provider_retry"].is_null());
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            result = &mut receive => panic!("Runner exited before observation: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(3), observe) => result.unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_retry_clears_on_reasoning_after_receive_restarts() {
+        let (_dir, app, receipt) = fixture(
+            false,
+            r#"#!/bin/sh
+printf '%s\n' '{"method":"item/reasoning/textDelta","params":{"threadId":"thread","turnId":"turn","itemId":"reasoning","delta":"Thinking"}}'
+sleep 5
+"#,
+        );
+        app.change(&receipt.id, |r| {
+            r.context.provider_retry = Some(deck2_shared::ProviderRetry {
+                runner: deck2_shared::NativeRunner::Codex,
+                http_status: Some(429),
+                retry_at_ms: None,
+            });
+        }).unwrap();
+        let turn = native_turn(&app, &receipt);
+        let mut native = Native::start(&app.binary).await.unwrap();
+        let (_tx, mut rx) = watch::channel(false);
+        let observe = async {
+            loop {
+                let current = app.receipt(turn.id).unwrap();
+                if current.context.provider_retry.is_none() {
+                    assert!(current.first_output_ms.is_none());
+                    assert!(current.first_activity_ms.is_some());
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            result = turn.receive(&mut native, None, &receipt.attempt, receipt.text.len(), false, &mut rx) =>
+                panic!("Runner exited before observation: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(2), observe) => result.unwrap(),
+        }
     }
 
     fn native_turn<'a>(app: &'a App, receipt: &'a Receipt) -> NativeTurn<'a> {

@@ -1,3 +1,4 @@
+import {retryState} from './provider-retry';
 import React,{useLayoutEffect,useRef} from 'react';
 import {gsap} from 'gsap';
 import {active,type Receipt} from './api';
@@ -11,6 +12,8 @@ export function processingState(rows:Receipt[],connected:boolean,sending:boolean
  const decisions=r.decisions.filter(d=>!d.task||d.task==='lead').filter(d=>['pending','responded','dispatching','uncertain'].includes(d.state));
  if(decisions.some(d=>d.questions.length))return {phase:'question',label:'Waiting for your answer'};
  if(decisions.length)return {phase:'approval',label:'Waiting for your approval'};
+ const retry=r.phase==='running'&&!r.cancel_requested?retryState(r.context):undefined;
+ if(retry)return {phase:'waiting',label:`Waiting for ${retry.runner} to retry…`};
  if(r.context&&typeof r.context==='object'&&'compacting' in r.context&&r.context.compacting)return {phase:'compacting',label:'Compacting context…'};
  if(r.phase==='queued'){
   if(r.claude_startup_retry)return {phase:'waiting',label:'Claude startup retry queued'};

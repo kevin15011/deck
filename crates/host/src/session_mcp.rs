@@ -81,7 +81,18 @@ impl Bridge {
         project: &deck2_shared::ProjectBinding,
         args: &Value,
     ) -> Result<(), String> {
-        let reply = relay_approval(&self.scope, app, args, ClaudeRelay::Bash(project)).await
+        self.approve_bash(app, args, ClaudeRelay::Bash(project)).await
+    }
+    pub(crate) async fn approve_bash_once(
+        &self,
+        app: &App,
+        project: &deck2_shared::ProjectBinding,
+        args: &Value,
+    ) -> Result<(), String> {
+        self.approve_bash(app, args, ClaudeRelay::BashOnce(project)).await
+    }
+    async fn approve_bash(&self, app: &App, args: &Value, relay: ClaudeRelay<'_>) -> Result<(), String> {
+        let reply = relay_approval(&self.scope, app, args, relay).await
             .map_err(|_| "Deck could not record or deliver the Bash permission for this project and attempt")?;
         if reply["behavior"] == "allow" {
             return Ok(());
@@ -366,7 +377,18 @@ fn live(s: &Scope, store: &crate::Store) -> bool {
     let admitted=r.configuration.as_ref().and_then(|s|s.session_contract.as_ref());
     if r.session!=s.session || r.cancel_requested || current.as_ref().zip(admitted).is_none_or(|(now,then)|(s.agy && now.revision!=then.revision) || now.lead_task!=then.lead_task || now.generation!=then.generation || now.grants_revoked_at>then.grants_revoked_at) {return false;}
     if let Some(task)=&s.member_task {
-        store.task(task).is_ok_and(|t|t.session==s.session && t.attempts.iter().any(|a|a.id==s.attempt && a.phase.active() && !a.cancel_requested && t.authority_root(a)==s.root))
+        store.task(task).is_ok_and(|t| t.session == s.session && t.attempts.iter().any(|a| {
+            if a.id != s.attempt || !a.phase.active() || a.cancel_requested || t.authority_root(a) != s.root {
+                return false;
+            }
+            #[cfg(target_os = "macos")]
+            if s.agy {
+                return store.execution_project(&t.session).is_ok_and(|project| {
+                    crate::agy::member::binding_current(store, &project, a)
+                });
+            }
+            true
+        }))
     } else {r.attempt==s.attempt && r.phase.active()}
 
 }
@@ -963,6 +985,7 @@ async fn approve(s: &Scope, app: &App, args: &Value) -> Result<Value, String> {
 enum ClaudeRelay<'a> {
     General,
     Bash(&'a deck2_shared::ProjectBinding),
+    BashOnce(&'a deck2_shared::ProjectBinding),
     Mcp(Option<&'a deck2_shared::ProjectBinding>),
 }
 
@@ -974,13 +997,14 @@ async fn relay_approval(
 ) -> Result<Value, String> {
     let bash_project = validate_relay_request(args, &adapter)?;
     let trusted_project = match adapter {
-        ClaudeRelay::Bash(project) => Some(project),
+        ClaudeRelay::Bash(project) | ClaudeRelay::BashOnce(project) => Some(project),
         ClaudeRelay::Mcp(project) if s.member_task.is_none() => project,
         _ => None,
     };
     let authority = RelayAuthority {
         scope: s,
         trusted_project,
+        once: matches!(adapter, ClaudeRelay::BashOnce(_)),
         claude_lead: !matches!(adapter, ClaudeRelay::General) && s.member_task.is_none(),
     };
     let id = match admit_relay_decision(&authority, app, args, bash_project)? {
@@ -1005,6 +1029,7 @@ struct RelayAuthority<'a> {
     scope: &'a Scope,
     trusted_project: Option<&'a deck2_shared::ProjectBinding>,
     claude_lead: bool,
+    once: bool,
 }
 
 impl RelayAuthority<'_> {
@@ -1024,7 +1049,7 @@ fn validate_relay_request<'a>(
     adapter: &ClaudeRelay<'a>,
 ) -> Result<Option<&'a deck2_shared::ProjectBinding>, String> {
     let bash_project = match adapter {
-        ClaudeRelay::Bash(project) => Some(*project),
+        ClaudeRelay::Bash(project) | ClaudeRelay::BashOnce(project) => Some(*project),
         _ => None,
     };
     if !crate::session_decisions::keys(args, &["tool_name", "input", "tool_use_id"])
@@ -1145,7 +1170,7 @@ fn admit_relay_decision(
         if caller.phase != Phase::Running {
             return Err("Claude Bash attempt inactive".into());
         }
-        if args["input"]["command"].as_str().is_some_and(|command| {
+        if !authority.once && args["input"]["command"].as_str().is_some_and(|command| {
             !crate::permission_bounds::claude_bash_requires_fresh_review(command, root)
                 && crate::permission_bounds::bash_reusable(command, root, root)
         }) {
@@ -1178,8 +1203,8 @@ fn admit_relay_decision(
     // Every relay keeps the material its session scope is built from. Bash
     // with visible protected Git gets no scope (fresh_command_required) and
     // therefore needs a fresh decision.
-    d.native.as_mut().unwrap().identity =
-        Some(json!({"relay":args["tool_name"],"input":args["input"]}).to_string());
+    d.native.as_mut().unwrap().identity = (!authority.once)
+        .then(|| json!({"relay":args["tool_name"],"input":args["input"]}).to_string());
     if args["tool_name"] == "AskUserQuestion" {
         d.questions = parse_relay_questions(&args["input"])?;
         d.native.as_mut().unwrap().identity = None;

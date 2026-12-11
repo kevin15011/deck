@@ -398,6 +398,7 @@ fn prepare_delegation(
         dispatch_ms: None,
         acknowledgment_ms: None,
         first_output_ms: None,
+        first_activity_ms: None,
         settled_ms: None,
         cancel_requested: false,
         report: None,
@@ -663,6 +664,9 @@ pub(crate) fn update(
     f(a);
     if !a.phase.active() {
         a.context.compacting = None;
+    }
+    if a.phase != Phase::Running {
+        a.context.provider_retry = None;
     }
     store.save_normal_task(&task)
 }

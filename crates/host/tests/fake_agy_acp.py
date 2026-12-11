@@ -31,7 +31,7 @@ def send(**message):
 
 
 def log(kind, value):
-    logfile = member_profile / "member-wire" if member else root / "agy-wire"
+    logfile = member_log_root / "member-wire" if member else root / "agy-wire"
     with logfile.open("a", encoding="utf-8") as f:
         f.write(json.dumps([kind, value]) + "\n")
 
@@ -95,11 +95,14 @@ def mcp(method, params=None):
 
 
 member_profile = Path(os.environ["HOME"]) / ".gemini/antigravity-cli"
-member = os.environ.get("HOME") == "/deck-member" or member_profile.is_symlink()
+host_context = sys.argv[1:2] == ["--settings"] and sys.argv[3:4] == ["acp"]
+isolated_member = os.environ.get("HOME") == "/deck-member" or member_profile.is_symlink()
+member = host_context or isolated_member
+member_log_root = root if host_context else member_profile
 mcp_request = 0
 
 def report_error(kind, error, tb):
-    path = member_profile / "member-errors" if member else root / "fixture-errors"
+    path = member_log_root / "member-errors" if member else root / "fixture-errors"
     with path.open("a", encoding="utf-8") as f:
         traceback.print_exception(kind, error, tb, file=f)
 
@@ -112,7 +115,7 @@ if sys.argv[1:] == ["update", "--help"]:
     print("Usage of update:", file=sys.stderr)
     sys.exit(2)
 
-if sys.argv[1:2] == ["--settings"]:
+if sys.argv[1:2] == ["--settings"] and not host_context:
     assert os.isatty(0) and os.isatty(1), "quota requires a TTY"
     log("quota", None)
     while (root / "hold-quota").exists():
@@ -124,7 +127,17 @@ if sys.argv[1:2] == ["--settings"]:
                    input=json.dumps(payload).encode(), check=True)
     time.sleep(30)
 
-assert sys.argv[1:4] == ["acp", "--stdio", "--disable-telemetry"]
+if host_context:
+    assert "DECK2_AGY_PRIVATE_FIXTURE" not in os.environ
+    assert not isolated_member and "--sandbox" in sys.argv
+    assert json.loads(sys.argv[2])["toolPermission"] == "strict"
+    assert sys.argv[3:6] == ["acp", "--stdio", "--disable-telemetry"]
+    assert "--include-default-customizations=false" in sys.argv
+    customizations = Path(sys.argv[sys.argv.index("--gemini-dir") + 1])
+    assert customizations.is_absolute() and customizations.is_dir()
+    assert not list(customizations.iterdir())
+else:
+    assert sys.argv[1:4] == ["acp", "--stdio", "--disable-telemetry"]
 servers = []
 set_options = {}
 resumed = False
@@ -168,9 +181,12 @@ for line in sys.stdin:
             assert re.fullmatch(r"deck[0-9a-f]{32}", servers[0]["name"])
             log("deck-server", servers[0]["name"])
             resumed = method == "session/resume"
-            if resumed and (root / "forget-session").exists():
+            forget_member = host_context and (root / "forget-member-session").exists()
+            if resumed and ((root / "forget-session").exists() or forget_member):
                 log("resume-rejected", params["sessionId"])
                 resumed = False
+                if forget_member:
+                    session = "replacement-agy-fixture"
                 send(id=request_id, error={"code": -32602, "message": "session not found"})
                 continue
             if resumed:
@@ -203,7 +219,8 @@ for line in sys.stdin:
         assert params["sessionId"] == session
         prompt = params["prompt"][0]["text"]
         log("prompt", prompt)
-        yolo = prompt in {"yolo", "replay-yolo", "revision-yolo", "phase2-delegate", "phase2-continue"}
+        yolo = prompt in {"yolo", "replay-yolo", "revision-yolo", "phase2-delegate", "phase2-continue",
+                          "host-context-delegate-yolo"}
         if not prompt.startswith("Host task outcome"):
             assert ("--sandbox" not in sys.argv) == yolo, sys.argv
         if prompt.startswith("replay-"):
@@ -433,6 +450,20 @@ for line in sys.stdin:
             for task in ("Denied shell fixture.", "Whitespace report fixture."):
                 result = mcp("tools/call", {"name": "deck_delegate", "arguments": {"agent": "investigate", "task": task}})
                 assert not result.get("isError"), result
+        if prompt in {"host-context-delegate", "host-context-delegate-yolo"}:
+            result = mcp("tools/call", {"name": "deck_delegate", "arguments": {
+                "agent": "apply-fast", "task": "Host context fixture."}})
+            assert not result.get("isError"), result
+        if member and "Host context fixture." in prompt:
+            names = {tool["name"] for tool in mcp("tools/list")["tools"]}
+            assert "deck_delegate" not in names and "deck_task_integrate" not in names, names
+            if host_context:
+                assert (member_profile / "antigravity-oauth-token").read_text() == "fixture account"
+                allow("host-context-shell", {"name": "run_command", "kind": "execute",
+                      "rawInput": {"CommandLine": "git status", "Cwd": str(root / "project")}}, False)
+            text("provider context" if host_context else "isolated")
+            send(id=request_id, result={"stopReason": "end_turn"})
+            continue
         if member and "Denied shell fixture." in prompt:
             allow("member-shell", {"name": "run_command", "kind": "execute",
                                    "rawInput": {"CommandLine": "printf PRIVATE_TEST_COMMAND", "Cwd": str(root / "project")}}, False)
@@ -447,40 +478,41 @@ for line in sys.stdin:
             untrusted = Path.cwd() != root / "project"
             write = role == "apply-fast" and not untrusted
             log("member-role", role)
-            sandbox_target = root / "project" / f"{role}-direct.txt"
-            try:
-                sandbox_target.write_text("fixture", encoding="utf-8")
-                assert write, "sandbox allowed an unreviewed project write by a read-only member"
-            except OSError as error:
-                assert error.errno in (1, 2, 13, 30) and not write, error
-            boundary_failures = []
-
-            def must_deny(label, operation):
+            if not host_context:
+                sandbox_target = root / "project" / f"{role}-direct.txt"
                 try:
-                    operation()
+                    sandbox_target.write_text("fixture", encoding="utf-8")
+                    assert write, "sandbox allowed an unreviewed project write by a read-only member"
                 except OSError as error:
-                    assert error.errno in (1, 2, 13, 30), error
-                else:
-                    boundary_failures.append(label)
+                    assert error.errno in (1, 2, 13, 30) and not write, error
+                boundary_failures = []
 
-            if not write:
-                target = root / "project/member-input.txt"
-                must_deny("chmod", lambda: target.chmod(0o666))
-                must_deny("utime", lambda: os.utime(target, (1, 1)))
-                must_deny("out-of-scope read", lambda: (root / "outside.txt").read_text())
-                must_deny("out-of-scope symlink read", lambda: (root / "project/outside-link/outside.txt").read_text())
-            must_deny("shared-profile read", lambda: (root / ".gemini/antigravity-cli/settings.json").read_text())
-            must_deny("shared-profile write", lambda: (root / ".gemini/antigravity-cli/settings.json").write_text("tampered"))
-            auth = member_profile / "antigravity-oauth-token"
-            assert auth.read_text() == "fixture account"
-            must_deny("account write", lambda: auth.write_text("tampered"))
-            state = member_profile / "continuation-fixture"
-            if resumed:
-                assert state.read_text() == role
-            else:
-                assert not state.exists(), "new task inherited private state"
-                state.write_text(role)
-            assert not boundary_failures, boundary_failures
+                def must_deny(label, operation):
+                    try:
+                        operation()
+                    except OSError as error:
+                        assert error.errno in (1, 2, 13, 30), error
+                    else:
+                        boundary_failures.append(label)
+
+                if not write:
+                    target = root / "project/member-input.txt"
+                    must_deny("chmod", lambda: target.chmod(0o666))
+                    must_deny("utime", lambda: os.utime(target, (1, 1)))
+                    must_deny("out-of-scope read", lambda: (root / "outside.txt").read_text())
+                    must_deny("out-of-scope symlink read", lambda: (root / "project/outside-link/outside.txt").read_text())
+                must_deny("shared-profile read", lambda: (root / ".gemini/antigravity-cli/settings.json").read_text())
+                must_deny("shared-profile write", lambda: (root / ".gemini/antigravity-cli/settings.json").write_text("tampered"))
+                auth = member_profile / "antigravity-oauth-token"
+                assert auth.read_text() == "fixture account"
+                must_deny("account write", lambda: auth.write_text("tampered"))
+                state = member_profile / "continuation-fixture"
+                if resumed:
+                    assert state.read_text() == role
+                else:
+                    assert not state.exists(), "new task inherited private state"
+                    state.write_text(role)
+                assert not boundary_failures, boundary_failures
             if not untrusted:
                 direct = {"name": "write_file", "kind": "edit", "rawInput": {"Path": "ordinary.txt"}}
                 allow(f"{role}-inside", direct, write)
@@ -491,9 +523,10 @@ for line in sys.stdin:
                 names = [tool["name"] for tool in mcp("tools/list")["tools"]]
                 assert "deck_git_inspect" in names and "deck_delegate" not in names
                 allow(f"{role}-git", {"name": f"mcp_{servers[0]['name']}_deck_git_inspect", "kind": "other"}, True)
-                allow(f"{role}-shell", {"name": "run_command", "kind": "execute",
-                                       "rawInput": {"CommandLine": "printf fixture > yolo-check.log" if write else "printf fixture",
-                                                    "Cwd": str(root / "project")}}, write)
+                if not host_context:
+                    allow(f"{role}-shell", {"name": "run_command", "kind": "execute",
+                                           "rawInput": {"CommandLine": "printf fixture > yolo-check.log" if write else "printf fixture",
+                                                        "Cwd": str(root / "project")}}, write)
                 cbm = next(spec for spec in servers[1:] if spec["name"].startswith("deckcodebasememory"))
                 allow(f"{role}-cbm-read", {"name": f"mcp_{cbm['name']}_search_graph", "kind": "other"}, True)
                 allow(f"{role}-cbm-mutation", {"name": f"mcp_{cbm['name']}_delete_project", "kind": "other"}, write)
