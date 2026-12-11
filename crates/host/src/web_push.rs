@@ -796,8 +796,7 @@ fn payload(a: &Value) -> String {
     ) {
         return json!({"kind": a["kind"]}).to_string();
     }
-    // Never include prompt, command, file, error or arbitrary native text. Prose
-    // summaries remain generic until the original redaction parser is ported.
+    // The enrolled browser resolves notification text directly from the host.
     let mut v = json!({"sessionId":a["sessionId"],"seq":a["seq"],"kind":if a["kind"]=="decision"{"question"}else{a["kind"].as_str().unwrap_or("failure")},"attention":a["kind"],"lookupSessionName":true});
     for k in ["replyId", "approvalId", "tool", "risk"] {
         if let Some(x) = a.get(k) {
@@ -1278,6 +1277,134 @@ fn project(app: &App, s: &mut Storage) -> Result<()> {
     }
     result
 }
+// Deck 1 also extracts prose from parsed Markdown. Keep unsafe paragraphs
+// whole until classification so trimming cannot turn a credential into prose.
+fn preview_control(c: char) -> bool {
+    (c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
+        || matches!(c, '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2069}' | '\u{feff}')
+}
+
+fn reply_preview(text: &str) -> Option<String> {
+    use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
+
+    if text.len() >= 8192 || text.chars().any(preview_control) {
+        return None;
+    }
+    let mut block = String::new();
+    let mut unsafe_inline = false;
+    let mut skip = 0;
+    for event in Parser::new_ext(text, Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH) {
+        if skip > 0 {
+            match event {
+                Event::Start(_) => skip += 1,
+                Event::End(_) => skip -= 1,
+                _ => {}
+            }
+            continue;
+        }
+        match event {
+            Event::Text(text) => block.push_str(&text),
+            Event::SoftBreak | Event::HardBreak => block.push('\n'),
+            Event::Code(_) | Event::InlineHtml(_) | Event::Html(_) => unsafe_inline = true,
+            Event::Start(Tag::Link {
+                link_type: LinkType::Autolink | LinkType::Email,
+                ..
+            })
+            | Event::Start(Tag::Image { .. } | Tag::Strikethrough) => {
+                unsafe_inline = true;
+                skip = 1;
+            }
+            Event::Start(Tag::Emphasis | Tag::Strong | Tag::Link { .. })
+            | Event::End(TagEnd::Emphasis | TagEnd::Strong | TagEnd::Link) => {}
+            boundary => {
+                if !unsafe_inline && let Some(preview) = bounded_reply_prose(&block) {
+                    return Some(preview);
+                }
+                block.clear();
+                unsafe_inline = false;
+                if matches!(boundary, Event::Start(ref tag) if !matches!(tag,
+                    Tag::Paragraph | Tag::BlockQuote(_) | Tag::List(_) | Tag::Item))
+                {
+                    skip = 1;
+                }
+            }
+        }
+    }
+    (!unsafe_inline)
+        .then(|| bounded_reply_prose(&block))
+        .flatten()
+}
+
+fn bounded_reply_prose(block: &str) -> Option<String> {
+    let prose = block.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lower = prose.to_lowercase();
+    if !prose.chars().any(char::is_alphabetic)
+        || crate::execution_view::sensitive_text(&prose)
+        || lower.contains("[redacted")
+        || lower.contains("[sensitive")
+        || prose.contains(['/', '\\', '=', '@', '$', '|', '<', '>', '{', '}', '`'])
+        || lower.contains("--")
+        || lower.contains("mcp__")
+        || lower.contains("contraseña")
+        || lower.contains("clave:")
+        || lower.contains("token ")
+        || lower.contains("secret:")
+        || lower.contains("tool output")
+        || lower.contains("tool result")
+        || lower.contains("stdout:")
+        || lower.contains("stderr:")
+        || block.chars().any(preview_control)
+        || block.lines().any(|line| {
+            let line = line.trim().to_ascii_lowercase();
+            let line = line
+                .split_once([' ', ':'])
+                .filter(|(verb, _)| matches!(*verb, "run" | "use" | "execute" | "ejecuta" | "ejecute"))
+                .map_or(line.as_str(), |(_, args)| args.trim_start());
+            line.starts_with(['%', '#', '$', '>', '.'])
+                || line.split_whitespace().next().is_some_and(|word| {
+                    matches!(word, "sudo" | "curl" | "wget" | "git" | "npm" | "npx" | "pnpm"
+                        | "yarn" | "bun" | "cargo" | "rustc" | "python" | "python3" | "node"
+                        | "bash" | "sh" | "zsh" | "pwsh" | "powershell" | "cmd" | "docker"
+                        | "kubectl" | "ssh" | "scp" | "echo" | "cat" | "cd" | "chmod" | "rm"
+                        | "mv" | "cp" | "ls" | "grep" | "rg" | "sed" | "awk" | "export" | "pip"
+                        | "apt" | "apt-get" | "gh" | "systemctl" | "journalctl")
+                })
+        })
+        || prose.split_whitespace().any(|word| {
+            if word.strip_prefix('.').is_some_and(|tail| tail.starts_with(char::is_alphabetic)) {
+                return true;
+            }
+            let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+            word.chars().count() > 40
+                || word.contains('_')
+                || ["gho_", "ghu_", "ghs_", "ghr_", "xox", "eyJ", "AKIA", "ASIA", "AIza", "sk_live_", "whsec_"].iter().any(|prefix| word.starts_with(prefix))
+                || word.len() >= 20 && word.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                || word.split('.').zip(word.split('.').skip(1)).any(|(a, b)| !a.is_empty() && !b.is_empty())
+        })
+    {
+        return None;
+    }
+    if prose.len() <= 480 && prose.chars().count() <= 160 {
+        return Some(prose);
+    }
+    let mut end = 0;
+    let mut word_end = 0;
+    for (index, ch) in prose.char_indices().take(159) {
+        if ch.is_whitespace() {
+            word_end = index;
+        }
+        end = index + ch.len_utf8();
+        if end > 477 {
+            end = index;
+            break;
+        }
+    }
+    Some(format!(
+        "{}…",
+        &prose[..if word_end > 0 { word_end } else { end }]
+    ))
+}
 impl crate::Store {
     pub(crate) fn notification_message(
         &self,
@@ -1303,7 +1430,14 @@ impl crate::Store {
             .as_str()
             .and_then(|text| r.text.strip_suffix(text))
             .map(|prefix| prefix.encode_utf16().count());
-        self.conn.execute("INSERT OR IGNORE INTO session_events(session,task,attempt,kind,body) VALUES (?1,?2,?3,?4,?5)",params![r.session,c.lead_task,r.attempt,format!("notification:message:{id}"),json!({"final":final_message,"receiptId":r.id,"displayStart":display_start}).to_string()]).map_err(failure)?;
+        let mut body = json!({"final":final_message,"receiptId":r.id,"displayStart":display_start});
+        if final_message
+            && item["internal"] != true
+            && let Some(preview) = item["text"].as_str().and_then(reply_preview)
+        {
+            body["preview"] = json!(preview);
+        }
+        self.conn.execute("INSERT OR IGNORE INTO session_events(session,task,attempt,kind,body) VALUES (?1,?2,?3,?4,?5)",params![r.session,c.lead_task,r.attempt,format!("notification:message:{id}"),body.to_string()]).map_err(failure)?;
         Ok(())
     }
 }
@@ -1400,11 +1534,87 @@ async fn status(
         })(),
     )
 }
-// Resolve the current title only on the authenticated origin. The push service
-// and an old browser enrollment do not receive session titles.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NotificationLookup {
+    reply_id: Option<String>,
+    seq: Option<u64>,
+}
+
+impl NotificationLookup {
+    fn reply(&self) -> Option<(&str, u64)> {
+        let id = self.reply_id.as_deref()?;
+        if id.len() > 48 {
+            return None;
+        }
+        let (completed, message) = id.strip_prefix("reply-")?.split_once('-')?;
+        let positive_seq = |s: &str| {
+            if s.starts_with('0') || !s.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            s.parse::<u64>().ok().filter(|&n| n > 0 && n <= MAX_SAFE)
+        };
+        let completed = positive_seq(completed)?;
+        (self.seq == Some(completed) && positive_seq(message)? < completed)
+            .then_some((id, completed))
+    }
+}
+
+fn notification_preview(
+    store: &crate::Store,
+    storage: &Storage,
+    session: &str,
+    id: &str,
+    completed: u64,
+    offset: u64,
+) -> Result<Option<String>> {
+    let Some(reply) = storage
+        .reply(session, id)?
+        .filter(|r| r["completedSeq"] == completed)
+    else {
+        return Ok(None);
+    };
+    let Some(message) = reply["messageSeq"].as_u64().filter(|&seq| seq < completed) else {
+        return Ok(None);
+    };
+    if message <= offset {
+        // Imported Deck 1 rows have a precomputed summary. Apply current
+        // privacy rules before displaying it on the OS.
+        return Ok(reply["summary"]
+            .as_str()
+            .filter(|s| *s != "Lead reply available.")
+            .and_then(reply_preview));
+    }
+    // The projected identity points at the first item of the trailing final
+    // segment. Consider later parts of that same receipt before completion.
+    store
+        .conn
+        .query_row(
+            "SELECT preview FROM (
+               SELECT json_extract(body,'$.preview') AS preview
+               FROM session_events
+               WHERE session=?1 AND seq>=?2 AND seq<?3
+                 AND kind>='notification:message:' AND kind<'notification:message;'
+                 AND json_extract(body,'$.final')=1
+                 AND json_extract(body,'$.receiptId')=(
+                   SELECT json_extract(body,'$.receiptId') FROM session_events
+                   WHERE seq=?2 AND session=?1 AND kind>='notification:message:'
+                     AND kind<'notification:message;' AND json_extract(body,'$.final')=1
+                 )
+               ORDER BY seq LIMIT 32
+             ) WHERE preview IS NOT NULL LIMIT 1",
+            params![session, message - offset, completed - offset],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(failure)
+}
+
+// Resolve private notification text only on the authenticated origin.
 async fn session_name(
     State(app): State<App>,
     Path(session): Path<String>,
+    Query(lookup): Query<NotificationLookup>,
     headers: HeaderMap,
     peer: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
 ) -> Response {
@@ -1422,17 +1632,30 @@ async fn session_name(
             return Err("device-required".into());
         }
         crate::web_identity::admit().map_err(String::from)?;
-        let name = safe(&session)
-            .then(|| app.store.lock().unwrap().session_by_id(&session).ok())
+        let exact_reply = lookup.reply();
+        let history = exact_reply.map(|_| app.history.lock().unwrap());
+        let store = app.store.lock().unwrap();
+        let visible = safe(&session)
+            .then(|| store.session_by_id(&session).ok())
             .flatten()
-            .filter(|s| !s.imported_history.as_ref().is_some_and(|h| h.hidden))
-            .map(|s| s.title)
-            .filter(|title| {
-                title.len() <= 640
-                    && title.trim() != session
-                    && !crate::execution_view::sensitive_text(title)
-            });
-        Ok(json!({"name":name}))
+            .filter(|s| !s.imported_history.as_ref().is_some_and(|h| h.hidden));
+        let mut details = json!({"name": visible.as_ref().map(|s| &s.title).filter(|title| {
+            title.len() <= 640
+                && title.trim() != session
+                && !crate::execution_view::sensitive_text(title)
+        })});
+        if let (Some((id, completed)), Some(history), Some(_)) = (exact_reply, history, visible) {
+            let offset = history.notification_boundary(&session)?;
+            details["preview"] = json!(notification_preview(
+                &store,
+                runtime.storage.as_ref().unwrap(),
+                &session,
+                id,
+                completed,
+                offset
+            )?);
+        }
+        Ok(details)
     })();
     let mut response = response_for(&app, result);
     response.headers_mut().insert(
@@ -2030,7 +2253,15 @@ mod tests {
             json!([{"id":"browser","name":"Fixture","createdAt":"2026-01-01T00:00:00Z","hash":crate::web_identity::local_digest(&token, "127.0.0.1:32123")}]),
         );
         let fake = t.path().join("codex");
-        let script=include_str!("../tests/fake_session_native.py").replace("  out({'method':'item/agentMessage/delta','params':{'threadId':thread,'turnId':turn,'delta':'Connected reply'}})","  out({'method':'item/agentMessage/delta','params':{'threadId':thread,'turnId':turn,'delta':'Connected reply'}})\n  out({'method':'item/completed','params':{'threadId':thread,'turnId':turn,'item':{'type':'agentMessage','id':'final-message','phase':'final_answer','text':'Connected reply'}}})");
+        let script = include_str!("../tests/fake_session_native.py").replace(
+            "  out({'method':'item/agentMessage/delta','params':{'threadId':thread,'turnId':turn,'delta':'Connected reply'}})",
+            r#"  final = {
+    'Preview in Spanish': 'Arreglé la entrega.',
+    'Sensitive-only preview': '**password**: DEMO_SECRET_42\n\n> ```sh\n> curl https://example.test/private\n> ```',
+  }.get(text, 'Connected **reply**')
+  out({'method':'item/agentMessage/delta','params':{'threadId':thread,'turnId':turn,'delta':final}})
+  out({'method':'item/completed','params':{'threadId':thread,'turnId':turn,'item':{'type':'agentMessage','id':'final-message','phase':'final_answer','text':final}}})"#,
+        );
         std::fs::write(&fake, script).unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
         let app = App::with_browser_cookie(
@@ -2492,6 +2723,46 @@ mod tests {
         }
     }
 
+    fn preview_url(push: &Value) -> String {
+        format!(
+            "/api/push/session-name/{}?replyId={}&seq={}",
+            push["sessionId"].as_str().unwrap(),
+            push["replyId"].as_str().unwrap(),
+            push["seq"].as_u64().unwrap(),
+        )
+    }
+
+    #[test]
+    fn reply_preview_uses_only_bounded_safe_markdown_prose() {
+        for input in [
+            "> - ````sh\n>   ```\n>   PRIVATE_CODE_42\n>   ````\n\n- **Arreglé** la [entrega](https://example.test/private).",
+            "Header | Value\n--- | ---\nToken | DEMO_SECRET_42\n\nArreglé la entrega.",
+            "    PRIVATE_CODE_42\n\nArreglé la entrega.",
+        ] {
+            assert_eq!(reply_preview(input).as_deref(), Some("Arreglé la entrega."));
+        }
+        for input in [
+            "git status",
+            "**password**: DEMO_SECRET_42",
+            "CONTRASEÑA: demopassword",
+            "Execute: curl example",
+            "Run `cargo test`.",
+            "See ~/.local/credentials",
+            "See credentials.json",
+            "See .env",
+            "The update is ~~not~~ ready.",
+            "ghp_synthetic",
+            "PRIVATE_CODE_42",
+            "{\"output\": \"fixture\"}",
+            "<https://example.test/private>",
+        ] {
+            assert!(reply_preview(input).is_none(), "{input}");
+        }
+        let long = reply_preview(&"Arreglé la entrega. ".repeat(50)).unwrap();
+        assert!(long.ends_with('…') && long.chars().count() <= 160 && long.len() <= 480);
+        assert!(reply_preview(&"a ".repeat(4096)).is_none());
+    }
+
     // Oracle: a real normal-session native final (not commentary) projects one
     // stable reply through default App/HTTP composition into library-encrypted
     // injected transport, and exact display suppresses only that occurrence.
@@ -2531,6 +2802,26 @@ mod tests {
             .next(&app, crate::now())
             .unwrap()
             .expect("new final reply must be eligible");
+        let push: Value = serde_json::from_str(&payload(&job.item)).unwrap();
+        assert!(push.get("summary").is_none());
+        assert!(!push.to_string().contains("Connected"));
+        let lookup = preview_url(&push);
+        let (status, details) = call(&app, &token, "GET", &lookup, Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(details["preview"], "Connected reply");
+        let mut other = push.clone();
+        other["seq"] = json!(push["seq"].as_u64().unwrap() + 1);
+        assert!(
+            call(&app, &token, "GET", &preview_url(&other), Value::Null)
+                .await
+                .1["preview"]
+                .is_null()
+        );
+        assert_eq!(
+            call(&app, &"B".repeat(43), "GET", &lookup, Value::Null).await.0,
+            StatusCode::FORBIDDEN
+        );
+        let mut browser_cases = vec![json!({"push":push,"details":details})];
         let private =
             app.web_push.lock().unwrap().storage.as_ref().unwrap().push["keys"]["privateKey"]
                 .as_str()
@@ -2606,6 +2897,80 @@ mod tests {
                 .0,
             StatusCode::FORBIDDEN
         );
+        assert_eq!(
+            call(
+                &app,
+                &token,
+                "POST",
+                "/api/sessions/notification-session/rename",
+                json!({"api":deck2_shared::API,"title":"notification-session"})
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        for (command, prompt, expected) in [
+            (
+                "preview-spanish",
+                "Preview in Spanish",
+                Some("Arreglé la entrega."),
+            ),
+            ("preview-sensitive", "Sensitive-only preview", None),
+        ] {
+            let submit: deck2_shared::ScopedSubmit = serde_json::from_value(json!({
+                "api":deck2_shared::API,"id":command,"session":"notification-session",
+                "prompt":prompt,"mode":"session_v1","fresh":false,
+            }))
+            .unwrap();
+            app.store.lock().unwrap().admit(&submit).unwrap();
+            let (_tx, rx) = tokio::sync::watch::channel(false);
+            crate::native::run(app.clone(), submit.id.clone(), app.binary.clone(), rx).await;
+            assert_eq!(
+                app.receipt(command).unwrap().phase,
+                deck2_shared::Phase::Completed
+            );
+            let job = app
+                .web_push
+                .lock()
+                .unwrap()
+                .next(&app, crate::now())
+                .unwrap()
+                .unwrap();
+            let push: Value = serde_json::from_str(&payload(&job.item)).unwrap();
+            assert!(push.get("summary").is_none() && push.get("preview").is_none());
+            let (status, details) =
+                call(&app, &token, "GET", &preview_url(&push), Value::Null).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(details["name"], Value::Null);
+            assert_eq!(details["preview"].as_str(), expected);
+            browser_cases.push(json!({"push":push,"details":details}));
+            app.web_push
+                .lock()
+                .unwrap()
+                .complete(&app, job, Ok(201), crate::now())
+                .unwrap();
+        }
+        assert_eq!(
+            call(&app, &token, "GET", &lookup, Value::Null).await.1["preview"],
+            "Connected reply",
+        );
+        {
+            let store = app.store.lock().unwrap();
+            let mut hidden =
+                serde_json::to_value(store.session_by_id("notification-session").unwrap()).unwrap();
+            hidden["imported_history"] = json!({"hidden":true,"lifecycle":"running","order":null});
+            store
+                .conn
+                .execute(
+                    "UPDATE sessions SET body=?1 WHERE id='notification-session'",
+                    [hidden.to_string()],
+                )
+                .unwrap();
+        }
+        assert!(call(&app, &token, "GET", &lookup, Value::Null).await.1["preview"].is_null());
+        if let Some(path) = std::env::var_os("DECK2_TEST_REPLY_PREVIEWS") {
+            write(std::path::Path::new(&path), json!(browser_cases));
+        }
         app.shutdown();
     }
     async fn waiting_reply(app: &App, token: &str) -> (String, u64) {
@@ -3048,8 +3413,8 @@ mod tests {
         {
             let store = app.store.lock().unwrap();
             for (seq, kind, body) in [
-                (100, "notification:message:first", json!({"final":true})),
-                (101, "notification:message:second", json!({"final":true})),
+                (100, "notification:message:first", json!({"final":true,"receiptId":"trailing"})),
+                (101, "notification:message:second", json!({"final":true,"receiptId":"trailing"})),
                 (
                     102,
                     "receipt:terminal",
@@ -3074,6 +3439,18 @@ mod tests {
                 .is_none()
         );
         drop(runtime);
+        let url = "/api/push/session-name/notification-waiting?replyId=reply-102-100&seq=102";
+        let (status, details) = call(&app, &token, "GET", url, Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(details["preview"].is_null());
+        app.store.lock().unwrap().conn.execute(
+            "UPDATE session_events SET body=json_set(body,'$.preview','The delivery passed.') WHERE seq=101",
+            [],
+        ).unwrap();
+        assert_eq!(
+            call(&app, &token, "GET", url, Value::Null).await.1["preview"],
+            "The delivery passed.",
+        );
         app.shutdown();
     }
     #[tokio::test]

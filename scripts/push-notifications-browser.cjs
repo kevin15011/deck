@@ -6,7 +6,7 @@ const { createHash } = require('node:crypto');
 const { createServer } = require('node:http');
 const { spawnSync } = require('node:child_process');
 
-async function checkWorker(page, base, rename, denyLookup) {
+async function checkWorker(page, base, rename, denyLookup, generated) {
     await page.bringToFront();
     assert.equal(await page.evaluate(() => document.visibilityState), 'visible');
     const cdp = await page.context().newCDPSession(page);
@@ -20,9 +20,11 @@ async function checkWorker(page, base, rename, denyLookup) {
     const {registrationId} = registrations.find(r => r.scopeURL === base + '/');
     const worker = page.context().serviceWorkers().find(w => w.url() === base + '/service-worker.js');
     assert(worker);
-    // The OS notification backend is outside this test. Observe the actual
-    // installed worker's display request after Chromium dispatches a push.
+    // Observe requests from the installed worker without using the OS
+    // notification or badge backends.
     await worker.evaluate(() => {
+        self.navigator.setAppBadge = async () => {};
+        self.navigator.clearAppBadge = async () => {};
         self.registration.showNotification = async (title, options) => {
             self.testDisplay = {title, options};
             self.displayed ??= new Map();
@@ -76,29 +78,66 @@ async function checkWorker(page, base, rename, denyLookup) {
             }
         });
     });
-    await worker.evaluate(async () => {
+    await worker.evaluate(() => {
         const matchAll = self.clients.matchAll.bind(self.clients);
         self.clients.matchAll = async options => {
             const windows = await matchAll(options);
             for (const window of windows) window.focus = async () => window;
             return windows;
         };
+    });
+    const clickReply = sessionId => worker.evaluate(async sessionId => {
         const [notification] = (await self.registration.getNotifications())
-            .filter(n => n.tag.endsWith(':replies'));
+            .filter(n => n.tag === `deck:${sessionId}:replies`);
         const event = new Event('notificationclick');
         let complete;
         Object.assign(event, {notification, waitUntil: promise => { complete = promise; }});
         self.dispatchEvent(event);
         await complete;
-    });
+    }, sessionId);
+    await clickReply(sessionId);
     assert.deepEqual(await page.evaluate(() => window.notificationTarget),
         {type: 'deck.open-session', sessionId, replyId: 'reply-12-1'});
     const defaultTitle = await deliver({...reply, seq: 13, sessionName: sessionId, summary: sessionId});
     console.log('Legacy default title:', defaultTitle.title, '|', defaultTitle.options.body);
     assert(!defaultTitle.title.includes(sessionId) && !defaultTitle.options.body.includes(sessionId));
+    if (generated.length) {
+        const [english, spanish, sensitive] = generated.map(c => c.push);
+        const first = await deliver(english);
+        assert.equal(first.title, '1 new reply · Session');
+        assert.equal(first.options.body, 'Connected reply');
+        const second = await deliver(spanish);
+        assert.equal(second.title, '2 new replies');
+        assert.equal(second.options.body, 'Arreglé la entrega.');
+        const late = await deliver(english);
+        assert.equal(late.options.body, second.options.body);
+        assert.equal(late.options.data.count, 2);
+        assert.equal(late.options.renotify, false);
+        assert.equal(late.options.data.replyId, spanish.replyId);
+        await clickReply(spanish.sessionId);
+        assert.deepEqual(await page.evaluate(() => window.notificationTarget),
+            {type: 'deck.open-session', sessionId: spanish.sessionId, replyId: spanish.replyId});
+        const generic = await deliver(sensitive);
+        assert.equal(generic.title, '1 new reply');
+        assert.equal(generic.options.body, 'The Lead replied.');
+        const stale = await deliver(spanish);
+        assert.equal(stale.title, '2 new replies');
+        assert.equal(stale.options.body, generic.options.body);
+        assert.equal(stale.options.data.replyId, sensitive.replyId);
+        console.log('Generated reply:', first.title, '|', first.options.body);
+        console.log('Generated grouped reply:', second.title, '|', second.options.body);
+        console.log('Generated sensitive-only reply:', generic.title, '|', generic.options.body);
+        await clickReply(sensitive.sessionId);
+    }
     denyLookup();
     const unavailable = await deliver({...reply, seq: 17, lookupSessionName: true});
     assert(!unavailable.title.includes(sessionId) && !unavailable.title.includes('Renamed delivery'));
+    if (generated.length) {
+        const denied = await deliver(generated[1].push);
+        assert.equal(denied.title, '1 new reply');
+        assert.equal(denied.options.body, 'The Lead replied.');
+        console.log('Generated reply with unavailable lookup:', denied.title, '|', denied.options.body);
+    }
     const decision = await deliver({sessionId, seq: 14, kind: 'question', attention: 'decision',
         sessionName: 'Delivery work', summary: 'Choose a release window.'});
     assert(decision.title.includes('Delivery work'));
@@ -115,7 +154,9 @@ async function check() {
     let build;
     if (!workerOnly) build = buildFixture();
     const browser = await chromium.launch({executablePath: process.env.DECK2_CHROMIUM});
-    const run = await startFixtureServer(build);
+    const generated = process.env.DECK2_TEST_REPLY_PREVIEWS
+        ? JSON.parse(readFileSync(process.env.DECK2_TEST_REPLY_PREVIEWS, 'utf8')) : [];
+    const run = await startFixtureServer(build, generated);
     try {
         const page = await browser.newPage({permissions:['notifications']});
         page.setDefaultTimeout(8000);
@@ -125,7 +166,7 @@ async function check() {
         } else {
             await checkSettings(page, run.base);
         }
-        await checkWorker(page, run.base, run.rename, run.denyLookup);
+        await checkWorker(page, run.base, run.rename, run.denyLookup, generated);
     } finally {
         await browser.close();
         await run.close();
@@ -162,7 +203,7 @@ function buildFixture() {
     return build;
 }
 
-async function startFixtureServer(build) {
+async function startFixtureServer(build, generated) {
     let sessionName = 'Delivery work';
     let titleLookupAllowed = true;
     const server = createServer((request, response) => {
@@ -176,7 +217,19 @@ async function startFixtureServer(build) {
             response.end(build.stdout);
             return;
         }
-        if (request.url === '/api/push/session-name/4d0cca21-b715-4122-afd0-cc204dbbbd20') {
+        // Replay the exact HTTP responses and push metadata captured by the
+        // native Rust fixture. Only Web Push transport and OS display are faked.
+        const url = new URL(request.url, 'http://localhost');
+        if (generated.some(({push}) => url.pathname === `/api/push/session-name/${push.sessionId}`)) {
+            const exact = generated.find(({push}) => url.searchParams.get('replyId') === push.replyId
+                && url.searchParams.get('seq') === String(push.seq));
+            response.writeHead(titleLookupAllowed ? 200 : 403, {
+                'Content-Type': 'application/json', 'Cache-Control': 'no-store',
+            });
+            response.end(JSON.stringify(titleLookupAllowed ? exact?.details ?? {name: null} : {}));
+            return;
+        }
+        if (url.pathname === '/api/push/session-name/4d0cca21-b715-4122-afd0-cc204dbbbd20') {
             response.writeHead(titleLookupAllowed ? 200 : 403, {
                 'Content-Type': 'application/json', 'Cache-Control': 'no-store',
             });

@@ -55,15 +55,18 @@ const displayText = (value, bytes, id) => {
   const text = plainText(value, bytes);
   return text === id ? '' : text;
 };
-const notificationSessionName = async id => {
+const exactReplyId = value => typeof value === 'string' && value.length <= 48
+  && /^reply-[1-9][0-9]*-[1-9][0-9]*$/.test(value) ? value : '';
+const notificationDetails = async (id, replyId, seq) => {
+  const query = replyId ? '?' + new URLSearchParams({replyId, seq}) : '';
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 750);
   try {
-    const response = await fetch(`/api/push/session-name/${encodeURIComponent(id)}`, {
+    const response = await fetch(`/api/push/session-name/${encodeURIComponent(id)}${query}`, {
       credentials: 'same-origin', redirect: 'error', cache: 'no-store', signal: controller.signal,
     });
-    return response.ok ? (await response.json()).name : '';
-  } catch { return ''; }
+    return response.ok ? (await response.json()) ?? {} : {};
+  } catch { return {}; }
   finally { clearTimeout(timer); }
 };
 const attentionTitles = {
@@ -129,20 +132,28 @@ self.addEventListener('push', (event) => {
       const pending = await notifications(), previous = pending.find(n => n.tag === tag);
       const seqs = isReply ? [...new Set([...(previous?.data?.replySeqs ?? []), data.seq])] : [];
       const duplicate = isReply ? previous?.data?.replySeqs?.includes(data.seq) : previous?.data?.seq === data.seq;
-      const latest = isReply && previous?.data?.seq > data.seq;
+      const previousSeq = previous?.data?.seq;
+      const keepPrevious = isReply && (previousSeq > data.seq
+        || (attention === 'finished' && previousSeq === data.seq));
       const count = seqs.length;
-      const rawName = data.lookupSessionName === true
-        ? await notificationSessionName(data.sessionId)
-        : latest ? previous.title.match(/^\d+ new repl(?:y|ies) · (.+)$/)?.[1] : data.sessionName;
+      const lookupPreview = attention === 'finished' && data.lookupSessionName === true;
+      const candidateReplyId = exactReplyId(data.replyId);
+      const replyId = lookupPreview && !candidateReplyId.startsWith(`reply-${data.seq}-`) ? '' : candidateReplyId;
+      const details = data.lookupSessionName === true
+        ? await notificationDetails(data.sessionId, lookupPreview && !keepPrevious ? replyId : '', data.seq)
+        : {};
+      const rawName = data.lookupSessionName === true ? details.name
+        : keepPrevious ? previous.title.match(/^\d+ new repl(?:y|ies) · (.+)$/)?.[1] : data.sessionName;
       const name = displayText(rawName, 640, data.sessionId);
       const title = canAnswer ? `Allow ${tool} once?`
         : isReply ? `${count} new ${count === 1 ? 'reply' : 'replies'}` : attentionTitles[attention];
-      const identity = latest ? previous.data : {
-        sessionId: data.sessionId, seq: data.seq,
-        ...(typeof data.replyId==='string'&&/^reply-[1-9][0-9]*-[1-9][0-9]*$/.test(data.replyId)&&data.replyId.length<=48?{replyId:data.replyId}:{})
+      const identity = keepPrevious ? previous.data : {
+        sessionId: data.sessionId, seq: data.seq, ...(replyId ? {replyId} : {}),
       };
+      const body = keepPrevious ? displayText(previous.body, 480, data.sessionId)
+        : lookupPreview ? displayText(details.preview, 480, data.sessionId) : summary;
       await self.registration.showNotification(name ? `${title} · ${name}` : title, {
-        body: (latest ? displayText(previous.body, 480, data.sessionId) : summary) || bodies[attention],
+        body: body || bodies[attention],
         tag,
         data: {...identity, ...(isReply ? { count, replySeqs: seqs } : {}), ...(canAnswer ? {approvalId:data.approvalId,risk:'normal',approvalActions:true} : {})},
         ...(canAnswer ? {actions:[{action:'allow',title:'Allow once'},{action:'deny',title:'Deny'}]} : {}),
@@ -218,8 +229,7 @@ self.addEventListener('notificationclick', (event) => {
     })());
     return;
   }
-  const replyId=event.notification.data?.replyId;
-  const reply=typeof replyId==='string'&&/^reply-[1-9][0-9]*-[1-9][0-9]*$/.test(replyId)&&replyId.length<=48?replyId:'';
+  const reply = exactReplyId(event.notification.data?.replyId);
   event.waitUntil(
     (async () => {
       await enqueueNotifications(() => closeSessionNotifications(id));
