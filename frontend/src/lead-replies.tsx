@@ -10,6 +10,7 @@ type LeadReplyDisplay=LeadReply&{displayMessageSeq:number;commandId?:string;disp
 const validReplyId=(v:unknown):v is string=>typeof v==='string'&&/^reply-[1-9][0-9]*-[1-9][0-9]*$/.test(v)&&v.length<=48;
 type Api=(path:string,init?:RequestInit)=>Promise<any>;
 export { validReplyId };
+export const replyDisplayedEvent='deck:reply-displayed';
 /** Exact display receipts suppress push alerts for replies already seen on this device.
  * No global unread inbox is fetched or presented. Navigation alone is not a receipt. */
 export function useDisplayedReplies(api:Api,enabled:boolean,sessionId:string,messageSeqs:(number|string)[],revision:number){
@@ -18,16 +19,28 @@ export function useDisplayedReplies(api:Api,enabled:boolean,sessionId:string,mes
   useEffect(()=>{
     setVisibleReplies([]);if(!enabled||!sessionId||!messageSeqs.length)return;
     const controller=new AbortController();let busy=false;
+    // The endpoint accepts 120 keys per request. Start at the latest
+    // messages, while keeping older messages eligible when scrolled into view.
+    const keys=[...messageSeqs].reverse();
     const load=async()=>{if(busy||document.visibilityState!=='visible')return;busy=true;try{
-      const query=new URLSearchParams();messageSeqs.slice(0,120).forEach(seq=>query.append(typeof seq==='number'?'messageSeq':'commandId',String(seq)));
-      const data=await api(`/api/sessions/${encodeURIComponent(sessionId)}/replies?${query}`,{signal:controller.signal});
-      if(!controller.signal.aborted&&owner.current===sessionId)setVisibleReplies(data.replies);
+      const replies:LeadReplyDisplay[]=[];
+      for(let start=0;start<keys.length;start+=120){
+        const query=new URLSearchParams();
+        for(const key of keys.slice(start,start+120)){
+          query.append(typeof key==='number'?'messageSeq':'commandId',String(key));
+        }
+        const data=await api(`/api/sessions/${encodeURIComponent(sessionId)}/replies?${query}`,{signal:controller.signal});
+        if(controller.signal.aborted||owner.current!==sessionId)return;
+        replies.push(...data.replies);
+      }
+      setVisibleReplies(replies);
     }catch{/* Never infer a receipt from errors; retry on the next poll. */}finally{busy=false;}};
     void load();const timer=setInterval(load,1500);window.addEventListener('focus',load);
     return()=>{controller.abort();clearInterval(timer);window.removeEventListener('focus',load);};
   },[api,enabled,sessionId,seqKey,refresh,revision]);
   const displayed=async(reply:LeadReply)=>{
     await api(`/api/sessions/${encodeURIComponent(reply.sessionId)}/replies/${encodeURIComponent(reply.replyId)}`,{method:'POST',body:JSON.stringify({displayed:true})});
+    window.dispatchEvent(new Event(replyDisplayedEvent));
     setRefresh(x=>x+1);
   };
   return{visibleReplies:visibleReplies.filter(reply=>reply.sessionId===sessionId),displayed};

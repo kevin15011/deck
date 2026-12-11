@@ -24,12 +24,11 @@ pub(crate) fn lead_instructions(body: &str, contract: &deck2_shared::SessionCont
     for id in members {
         let assignment = &contract.members[id];
         let purpose = match id {
-            "investigate" => "Find causes and trace unfamiliar behavior",
+            "investigate" => "Find causes, including unclear readiness failures, and trace unfamiliar behavior",
             "architect" => "Resolve contracts, design choices, and sequencing",
-            "apply-fast" => "Implement work with a known project pattern",
+            "apply-fast" => "Implement work with a known project pattern and repair identified readiness issues",
             "apply-deep" => "Implement complex systems or algorithms",
             "quality" => "Review an existing candidate independently",
-            "setup" => "Repair identified readiness issues",
             _ => unreachable!("configured member IDs are canonical specialist roles"),
         };
         let runner_model = serde_json::json!(format!(
@@ -271,14 +270,6 @@ mod tests {
             for id in ids {
                 crate::session_skills::call("deck_skill_load", &serde_json::json!({"skill":id}))
                     .unwrap_or_else(|error| panic!("{member} references {id}: {error}"));
-            }
-            if member == "setup" {
-                assert!(!instructions.lines().any(|line| {
-                    line.contains("`deck-setup`")
-                        && line
-                            .split_whitespace()
-                            .any(|word| word.eq_ignore_ascii_case("load"))
-                }));
             }
         }
     }

@@ -410,21 +410,64 @@ struct TrustedTools {
 
 impl TrustedTools {
     fn identity(&self, tool: &Value) -> approval::ToolIdentity {
+        use approval::ToolIdentity;
+
         let name = tool["name"].as_str().unwrap_or_default();
-        if tool["kind"] == "other" && self.session.contains(name) {
-            approval::ToolIdentity::Session
-        } else if tool["kind"] == "other"
-            && (self.external.contains(name)
-                || self.external_namespaces.iter().any(|namespace| {
-                    name.strip_prefix(namespace)
-                        .is_some_and(|tool| valid_id(tool, 64))
-                }))
-        {
-            approval::ToolIdentity::External
+        let flattened;
+        let name = if name == "call_mcp_tool" {
+            let Some(target) = lazy_mcp_name(tool) else {
+                return ToolIdentity::UnrecognizedMcp;
+            };
+            flattened = target;
+            &flattened
+        } else if !name.starts_with("mcp_") {
+            return ToolIdentity::Native;
+        } else if tool["kind"] == "other" {
+            name
         } else {
-            approval::ToolIdentity::Native
+            return ToolIdentity::UnrecognizedMcp;
+        };
+
+        if self.session.contains(name) {
+            ToolIdentity::Session
+        } else if self.external.contains(name)
+            || self
+                .external_namespaces
+                .iter()
+                .any(|namespace| name.strip_prefix(namespace).is_some_and(mcp_tool_name))
+        {
+            ToolIdentity::External
+        } else {
+            ToolIdentity::UnrecognizedMcp
         }
     }
+}
+
+fn mcp_tool_name(name: &str) -> bool {
+    valid_id(name, 64) && !name.contains([':', '/'])
+}
+
+// Agy 1.5.27 reports lazy MCP calls as an execute tool with the wrapper
+// arguments copied into args and rawInput. Classify the exact configured
+// alias and tool using the same inventory as eagerly loaded MCP tools.
+fn lazy_mcp_name(tool: &Value) -> Option<String> {
+    let input = tool.get("rawInput")?;
+    if tool["kind"] != "execute"
+        || input.as_object()?.len() != 3
+        || !input["Arguments"].is_object()
+        || tool.get("args").is_some_and(|args| args != input)
+    {
+        return None;
+    }
+    let server = input["ServerName"].as_str()?;
+    let name = input["ToolName"].as_str()?;
+    // Our ACP aliases contain no underscores, so flattening cannot splice a
+    // tool name into the server component or vice versa.
+    (!server.is_empty()
+        && server.len() <= 64
+        && server.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        && mcp_tool_name(name))
+    .then(|| format!("mcp_{server}_{name}"))
 }
 
 async fn open_session(

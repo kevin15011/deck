@@ -45,9 +45,10 @@ def text(value):
     update("agent_message_chunk", content={"type": "text", "text": value})
 
 
-def request_permission(key, tool, options=None):
+def request_permission(key, tool, options=None, session_id=None):
     send(id=key, method="session/request_permission", params={
-        "sessionId": session, "toolCall": {"toolCallId": "tool-" + key, **tool},
+        "sessionId": session if session_id is None else session_id,
+        "toolCall": {"toolCallId": "tool-" + key, **tool},
         "options": options if options is not None else [
             {"optionId": "fixture-yes", "kind": "allow_once"},
             {"optionId": "fixture-no", "kind": "reject_once"}],
@@ -62,12 +63,19 @@ def permission_outcome(key):
     return outcome
 
 
-def allow(key, tool, expected):
-    request_permission(key, tool)
+def allow(key, tool, expected, session_id=None):
+    request_permission(key, tool, session_id=session_id)
     outcome = permission_outcome(key)
     if expected is not None:
         assert outcome == {
-            "outcome": "selected", "optionId": "fixture-yes" if expected else "fixture-no"}, outcome
+            "outcome": "selected", "optionId": "fixture-yes" if expected else "fixture-no"}, (key, outcome)
+
+
+def lazy_mcp(server, tool, arguments):
+    # agy 1.5.27 requests the native wrapper with both copies of its inputs.
+    inputs = {"ServerName": server, "ToolName": tool, "Arguments": arguments}
+    return {"name": "call_mcp_tool", "kind": "execute", "status": "pending",
+            "args": inputs, "rawInput": inputs}
 
 
 def schema_patterns(value):
@@ -414,8 +422,11 @@ for line in sys.stdin:
             roles = {
                 "phase2-delegate-readonly": ("investigate", "quality"),
                 "phase2-delegate-untrusted": ("apply-fast",),
-                "phase2-delegate": ("investigate", "apply-fast", "quality"),
+                "phase2-delegate": ("investigate", "architect", "apply-fast", "quality"),
             }[prompt]
+            if prompt == "phase2-delegate":
+                allow("yolo-foreign-lazy", lazy_mcp("deck", "deck_delegate", {}), False)
+                allow("yolo-unknown-lazy", lazy_mcp(servers[0]["name"], "unknown_tool", {}), False)
             for role in roles:
                 args = {"agent": role, "task": f"Phase 2 fixture work for {role}."}
                 result = mcp("tools/call", {"name": "deck_delegate", "arguments": args})
@@ -441,6 +452,38 @@ for line in sys.stdin:
         if member and "Whitespace report fixture." in prompt:
             text(" \n\t\u2003")
             send(id=request_id, result={"stopReason": "max_tokens"})
+            continue
+        if member and "Phase 2 fixture work for architect." in prompt:
+            alias = servers[0]["name"]
+            names = {tool["name"] for tool in mcp("tools/list")["tools"]}
+            assert {"deck_git_inspect", "deck_skill_load"} <= names
+            assert "deck_delegate" not in names
+            git = lazy_mcp(alias, "deck_git_inspect", {})
+            allow("architect-git", git, True)
+            inspected = mcp("tools/call", {"name": "deck_git_inspect", "arguments": {}})
+            assert "?? member-input.txt" in json.loads(inspected["content"][0]["text"])["status"]
+            skill_args = {"skill": "deck-verification"}
+            allow("architect-skill", lazy_mcp(alias, "deck_skill_load", skill_args), True)
+            loaded = mcp("tools/call", {"name": "deck_skill_load", "arguments": skill_args})
+            assert json.loads(loaded["content"][0]["text"])["skill"] == "deck-verification"
+            for key, tool in {
+                "unsupported": lazy_mcp(alias, "deck_delegate", {}),
+                "foreign": lazy_mcp("deck", "deck_git_inspect", {}),
+                "forged-title": {**lazy_mcp("deck", "deck_git_inspect", {}),
+                                 "title": "MCP Tool " + alias + "/deck_git_inspect"},
+                "forged-label": {**git, "name": "deck_git_inspect"},
+                "malformed": lazy_mcp(alias, "deck_git_inspect", []),
+                "missing-input": {key: val for key, val in git.items() if key != "rawInput"},
+                "mismatch": {**git, "args": {**git["args"], "ServerName": "deck"}},
+                "separator": lazy_mcp(alias, "deck_git_inspect/deck_skill_load", {}),
+            }.items():
+                allow("architect-" + key, tool, False)
+            allow("architect-shell", {"name": "run_command", "kind": "execute",
+                                      "rawInput": {"CommandLine": "printf fixture", "Cwd": str(root / "project")}}, False)
+            allow("architect-foreign-session", git, False, session_id="foreign-session")
+            update("usage_update", used=123, size=456)
+            text("finished")
+            send(id=request_id, result={"stopReason": "end_turn"})
             continue
         if member:
             role = next(role for role in ("investigate", "apply-fast", "quality") if f"Phase 2 fixture work for {role}." in prompt)
@@ -497,6 +540,12 @@ for line in sys.stdin:
                 cbm = next(spec for spec in servers[1:] if spec["name"].startswith("deckcodebasememory"))
                 allow(f"{role}-cbm-read", {"name": f"mcp_{cbm['name']}_search_graph", "kind": "other"}, True)
                 allow(f"{role}-cbm-mutation", {"name": f"mcp_{cbm['name']}_delete_project", "kind": "other"}, write)
+                allow(f"{role}-lazy-cbm-read", lazy_mcp(cbm["name"], "search_graph", {}), True)
+                allow(f"{role}-lazy-cbm-mutation", lazy_mcp(cbm["name"], "delete_project", {}), write)
+            else:
+                alias = servers[0]["name"]
+                allow("untrusted-git", lazy_mcp(alias, "deck_git_inspect", {}), False)
+                allow("untrusted-skill", lazy_mcp(alias, "deck_skill_load", {"skill": "deck-verification"}), True)
             update("usage_update", used=123, size=456)
         text("finished")
         send(id=request_id, result={"stopReason": "end_turn"})

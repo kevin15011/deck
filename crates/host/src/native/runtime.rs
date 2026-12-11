@@ -343,10 +343,17 @@ impl Native {
         let id = self.next;
         self.write(json!({"id":id,"method":method,"params":params}))
             .await?;
-        tokio::time::timeout(rpc_timeout(method), async {
+        let deadline = rpc_timeout(method);
+        tokio::time::timeout(deadline, async {
             let mut queued_bytes = 0;
             loop {
-                let value = self.read_wire().await?;
+                let value = self.read_wire().await.map_err(|error| {
+                    if matches!(method, "thread/start" | "thread/resume") {
+                        format!("Native {method} reply failed before acknowledgement: {error}")
+                    } else {
+                        error
+                    }
+                })?;
                 if value.get("id") == Some(&json!(id)) && value.get("method").is_none() {
                     if let Some(error) = value.get("error") {
                         return Err(request_rejection(method, resume_id.as_deref(), error["message"].as_str()));
@@ -366,7 +373,13 @@ impl Native {
                 }
                 self.queued.push_back(value);
             }
-        }).await.map_err(|_|format!("Native {method} timed out; inspect native authentication and retry with a new command only after settlement"))?
+        }).await.map_err(|_| {
+            if matches!(method, "thread/start" | "thread/resume") {
+                format!("Native {method} timed out after {} seconds awaiting acknowledgement; no input replayed", deadline.as_secs())
+            } else {
+                format!("Native {method} timed out; inspect native authentication and retry with a new command only after settlement")
+            }
+        })?
     }
 
     /// Bounded management handshake: no thread creation, resume or provider turn.
@@ -405,5 +418,11 @@ impl Native {
 pub(super) const MCP_STATUS_TIMEOUT: Duration = Duration::from_secs(90);
 
 pub(crate) fn rpc_timeout(method: &str) -> Duration {
-    if method == "mcpServerStatus/list" { MCP_STATUS_TIMEOUT } else { Duration::from_secs(30) }
+    match method {
+        // Thread loading can initialize the configured MCP clients before
+        // acknowledging the request. Keep a bounded budget for that work.
+        "thread/start" | "thread/resume" => Duration::from_secs(90),
+        "mcpServerStatus/list" => MCP_STATUS_TIMEOUT,
+        _ => Duration::from_secs(30),
+    }
 }

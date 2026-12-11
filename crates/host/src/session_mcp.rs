@@ -1392,6 +1392,14 @@ pub(crate) mod tests {
                 let contract = snapshot.session_contract.as_mut().unwrap();
                 contract.members.retain(|id, _| id == "lead");
                 contract.members.get_mut("lead").unwrap().runner_id = runner.into();
+                contract.members.insert(
+                    "setup".into(),
+                    MemberAssignment {
+                        runner_id: "codex".into(),
+                        model_id: "fixture/retired".into(),
+                        thinking: None,
+                    },
+                );
                 for (idx, &role) in assigned.iter().enumerate() {
                     contract.members.insert(
                         role.into(),
@@ -1425,6 +1433,7 @@ pub(crate) mod tests {
                     }
                 }
                 assert!(!instructions.lines().any(|line| line.starts_with("- lead (")));
+                assert!(!instructions.lines().any(|line| line.starts_with("- setup (")));
                 assert_eq!(
                     instructions.contains("## Configured members for new tasks"),
                     !assigned.is_empty()
@@ -1454,6 +1463,8 @@ pub(crate) mod tests {
                 let schema = &delegate["inputSchema"];
                 let agent = &schema["properties"]["agent"];
                 let description = agent["description"].as_str().unwrap();
+                assert!(!description.split(|c: char| !c.is_ascii_alphabetic() && c != '-')
+                    .any(|word| word == "setup"));
                 for &role in specialists {
                     let advertised = description
                         .split(|c: char| !c.is_ascii_alphabetic() && c != '-')

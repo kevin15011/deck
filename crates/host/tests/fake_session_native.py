@@ -82,9 +82,12 @@ for line in sys.stdin:
    with (root/'journey').open('a') as f:f.write('thread/resume-missing\n')
    out({'id':v['id'],'error':{'code':-32600,'message':'no rollout found for thread id '+p['threadId']}})
    continue
+  already_loaded=thread in loaded_threads
   loaded_threads.add(thread)
   with (root/'wire').open('a') as f:f.write(json.dumps({'method':m,'params':p})+'\n')
-  permissions=p['permissions'];policy=p['approvalPolicy']
+  # Codex 0.174.0 reports the loaded thread's existing policy on resume.
+  if not (m=='thread/resume' and already_loaded and (root/'sticky-thread-policy').exists()):
+   permissions=p['permissions'];policy=p['approvalPolicy']
   assert policy in {
    ':read-only': ('never', 'on-request'),
    ':workspace': ('never', 'on-request'),
@@ -123,7 +126,7 @@ for line in sys.stdin:
   member='deck_delegate' not in [t['name'] for t in mcp('tools/list')['result']['tools']]
   with (root/'policies').open('a') as f:f.write(json.dumps({'member':member,'policy':p['approvalPolicy'],'permissions':p['permissions']})+'\n')
   thread_specs[thread]=spec
-  result(v,{'thread':{'id':thread},'activePermissionProfile':{'id':':read-only' if (root/'wrong-permission-ack').exists() else permissions},'sandbox':{'type':{':read-only':'readOnly',':workspace':'workspaceWrite',':danger-full-access':'dangerFullAccess'}[permissions],'networkAccess':False},'approvalPolicy':p['approvalPolicy'],'approvalsReviewer':'user','cwd':'/foreign-project' if (root/'wrong-member-cwd').exists() else p['cwd'],'model':p['model'],'reasoningEffort':json.loads((root/'reasoning-ack.json').read_text()) if (root/'reasoning-ack.json').exists() else p['config'].get('model_reasoning_effort','high')})
+  result(v,{'thread':{'id':thread},'activePermissionProfile':{'id':':read-only' if (root/'wrong-permission-ack').exists() else permissions},'sandbox':{'type':{':read-only':'readOnly',':workspace':'workspaceWrite',':danger-full-access':'dangerFullAccess'}[permissions],'networkAccess':False},'approvalPolicy':policy,'approvalsReviewer':'user','cwd':'/foreign-project' if (root/'wrong-member-cwd').exists() else p['cwd'],'model':p['model'],'reasoningEffort':json.loads((root/'reasoning-ack.json').read_text()) if (root/'reasoning-ack.json').exists() else p['config'].get('model_reasoning_effort','high')})
  elif m=='thread/unsubscribe':
   loaded_threads.discard(p['threadId'])
   result(v,{'status':'unsubscribed'})

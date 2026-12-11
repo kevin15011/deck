@@ -60,6 +60,7 @@ pub(super) async fn acquire_native(
     id: &str,
     binary: &Path,
     connected: bool,
+    project_trusted: bool,
     inventory_hooks: Option<Value>,
     selected_role: Option<&crate::session_roles::Role>,
 ) -> Result<AcquiredNative, String> {
@@ -71,7 +72,7 @@ pub(super) async fn acquire_native(
     // Hook-enabled Leads are retained too: preparation re-verifies the live
     // hook inventory and a drifted runtime is replaced, never blocking work.
     let mut reuse_key = if connected {
-        Some(reuse::key(app, binary, &receipt)?)
+        Some(reuse::key(app, binary, &receipt, project_trusted)?)
     } else {
         None
     };
@@ -155,6 +156,7 @@ pub(super) async fn attach_native_runtime(
     id: &str,
     bridge: Option<&crate::session_mcp::Bridge>,
     retain: bool,
+    project_trusted: bool,
 ) -> Result<(), String> {
     if let Some(bridge) = bridge {
         if retain {
@@ -175,7 +177,7 @@ pub(super) async fn attach_native_runtime(
         let store = crate::latency::locked(&app.store);
         native.external_tools = Some((
             store.external_settings()?,
-            store.trusted_project(&app.project)?,
+            project_trusted,
             crate::external_tools::home()?,
         ));
     }

@@ -269,13 +269,18 @@ impl Process {
             self.pending.lock().unwrap().remove(&id);
             return Err(e);
         }
-        let result = tokio::time::timeout(crate::native::rpc_timeout(method), rx).await;
+        let deadline = crate::native::rpc_timeout(method);
+        let result = tokio::time::timeout(deadline, rx).await;
         self.pending.lock().unwrap().remove(&id);
         match result {
-            Ok(Ok(v)) => v,
-            _ => {
+            Ok(Ok(Ok(v))) => Ok(v),
+            Ok(_) => {
                 self.fail();
-                Err("Native RPC did not settle; shared process retired without replay".into())
+                Err(format!("Native {method} reply channel closed before acknowledgement; shared process retired without replay"))
+            }
+            Err(_) => {
+                self.fail();
+                Err(format!("Native {method} timed out after {} seconds awaiting acknowledgement; shared process retired without replay", deadline.as_secs()))
             }
         }
     }
@@ -371,7 +376,7 @@ impl Drop for Process {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
-    async fn fixture() -> (tempfile::TempDir, Arc<Process>) {
+    async fn fixture_native() -> (tempfile::TempDir, Native) {
         let dir = tempfile::tempdir().unwrap();
         let binary = dir.path().join("native");
         std::fs::write(&binary, r#"#!/usr/bin/env python3
@@ -380,12 +385,19 @@ for line in sys.stdin:
  v=json.loads(line)
  if 'method' not in v:continue
  p=v.get('params',{})
+ if v['method']=='thread/resume':
+  if p['threadId']=='close':sys.exit(0)
+  if p['threadId']=='stuck':continue
  if v['method']=='flood':
   for i in range(300):print(json.dumps({'method':'item/started','params':{'threadId':p['threadId'],'sequence':i}}),flush=True)
  print(json.dumps({'id':v['id'],'result':p}),flush=True)
 "#).unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let mut native = Native::start(&binary).await.unwrap();
+        let native = Native::start(&binary).await.unwrap();
+        (dir, native)
+    }
+    async fn fixture() -> (tempfile::TempDir, Arc<Process>) {
+        let (dir, mut native) = fixture_native().await;
         let p = Process::start(
             native.child.take().unwrap(),
             native.input.take().unwrap(),
@@ -395,6 +407,48 @@ for line in sys.stdin:
         );
         native.group = None;
         (dir, p)
+    }
+    // Both transports must distinguish process closure from a stuck reply,
+    // and the stuck path must settle within the startup budget.
+    #[tokio::test]
+    async fn thread_resume_reply_is_bounded_and_reports_closure_separately() {
+        use std::time::Duration;
+        use tokio::time::{Instant, pause, resume, timeout};
+
+        for shared in [false, true] {
+            for thread in ["close", "stuck"] {
+                let (_dir, mut native) = fixture_native().await;
+                if shared {
+                    native.transport = Some(Arc::new(transport::Transport::start().await.unwrap()));
+                    native.retain_reader().unwrap();
+                }
+                let params = json!({"threadId": thread});
+                if thread == "stuck" {
+                    pause();
+                }
+                let started = Instant::now();
+                let error = timeout(
+                    Duration::from_secs(if thread == "stuck" { 95 } else { 5 }),
+                    native.request("thread/resume", params),
+                )
+                .await
+                .expect("native request must enforce its own reply deadline")
+                .unwrap_err();
+                let elapsed = started.elapsed();
+                if thread == "stuck" {
+                    resume();
+                    assert!(elapsed > Duration::from_secs(32));
+                    assert!(error.contains("timed out"), "{error}");
+                } else {
+                    assert!(error.contains("closed") || error.contains("exited"), "{error}");
+                }
+                assert!(error.contains("thread/resume"), "{error}");
+                if let Some(process) = &native.shared {
+                    assert!(!process.alive());
+                }
+                native.terminate().await.unwrap();
+            }
+        }
     }
     // Protects last-route retirement against a racing new thread reservation.
     #[tokio::test]

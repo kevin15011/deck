@@ -334,6 +334,102 @@ async fn boundary_send(app: &deck2::server::App, binary: &std::path::Path, id: &
     let (_tx, rx) = tokio::sync::watch::channel(false);
     deck2::native::run(app.clone(), id.into(), binary.into(), rx).await;
 }
+
+// The fake app-server uses the normal thread-load and MCP configuration.
+// Hold only the resume acknowledgement and count actual turn/start requests.
+#[tokio::test]
+async fn codex_resume_can_wait_past_the_generic_rpc_deadline() {
+    use deck2_shared::Phase;
+    let script = include_str!("fake_session_native.py").replace(
+        "  thread_specs[thread]=spec",
+        r#"  saved=root/'saved-native-thread'
+  if m=='thread/start':saved.write_text(thread)
+  else:
+   assert p['threadId']==saved.read_text()
+   time.sleep(32)
+  thread_specs[thread]=spec"#,
+    );
+    let (dir, app, binary) = boundary_fixture_with_script(&script);
+    boundary_send(&app, &binary, "resume-deadline-seed").await;
+    let seed = app.receipt("resume-deadline-seed").unwrap();
+    assert_eq!(seed.phase, Phase::Completed, "{}", seed.detail);
+    app.retire_native().await.unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(50),
+        boundary_send(&app, &binary, "resume-deadline-current"),
+    )
+    .await
+    .expect("resume and turn must settle once the native server is ready");
+
+    let receipt = app.receipt("resume-deadline-current").unwrap();
+    assert_eq!(receipt.phase, Phase::Completed, "{}", receipt.detail);
+    assert_eq!(receipt.thread, seed.thread);
+    assert_ne!(receipt.native_pid, seed.native_pid);
+    assert!(receipt.startup_timing.unwrap().thread_ms >= 32_000);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("journey")).unwrap(),
+        "thread/start\nthread/resume\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("dispatch-count")).unwrap().lines().count(),
+        2,
+        "the seed and resumed input must each be dispatched exactly once"
+    );
+    app.retire_native().await.unwrap();
+}
+
+// Protects persisted Codex context across a project trust change. The native
+// fixture keeps the policy of a loaded thread until Deck unloads it.
+#[tokio::test]
+async fn codex_lead_reloads_same_thread_when_project_trust_changes() {
+    use deck2_shared::Phase;
+    let (dir, app, binary) = boundary_fixture();
+    std::fs::write(dir.path().join("sticky-thread-policy"), "").unwrap();
+    app.store
+        .lock()
+        .unwrap()
+        .set_approvals("session-boundary", "yolo")
+        .unwrap();
+
+    for (id, trusted, permissions, approval) in [
+        ("trust-turn-untrusted", false, ":read-only", "on-request"),
+        ("trust-turn-granted", true, ":danger-full-access", "never"),
+        ("trust-turn-revoked", false, ":read-only", "on-request"),
+    ] {
+        app.store.lock().unwrap().set_trust(&app.project, trusted).unwrap();
+        boundary_send(&app, &binary, id).await;
+        let receipt = app.receipt(id).unwrap();
+        assert_eq!(receipt.phase, Phase::Completed, "{id}: {}", receipt.detail);
+        assert_eq!(receipt.thread.as_deref(), Some("normal-thread"));
+        let wire = std::fs::read_to_string(dir.path().join("wire")).unwrap();
+        let last: serde_json::Value = serde_json::from_str(wire.lines().last().unwrap()).unwrap();
+        assert_eq!(last["method"], "turn/start");
+        assert_eq!(last["params"]["permissions"], permissions);
+        assert_eq!(last["params"]["approvalPolicy"], approval);
+    }
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("journey")).unwrap(),
+        "thread/start\nthread/resume\nthread/resume\n"
+    );
+
+    // Even a fresh load of the same persisted thread must attest its policy
+    // before a provider turn can receive the current input.
+    app.store.lock().unwrap().set_trust(&app.project, true).unwrap();
+    std::fs::write(dir.path().join("wrong-permission-ack"), "").unwrap();
+    boundary_send(&app, &binary, "trust-turn-mismatched").await;
+    let receipt = app.receipt("trust-turn-mismatched").unwrap();
+    assert_eq!(receipt.phase, Phase::Failed);
+    assert!(receipt.dispatch_ms.is_none());
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("dispatch-count"))
+            .unwrap()
+            .lines()
+            .count(),
+        3
+    );
+    app.retire_native().await.unwrap();
+}
+
 #[tokio::test]
 async fn confirmed_missing_history_reseeds_before_one_new_input_dispatch() {
     let script = include_str!("fake_session_native.py").replace(

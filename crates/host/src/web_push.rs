@@ -20,7 +20,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     path::PathBuf,
     sync::atomic::Ordering,
-    time::Duration,
+    time::{Duration, Instant},
 };
 const MAX_SAFE: u64 = 9_007_199_254_740_991;
 fn failure(_: impl std::fmt::Display) -> String {
@@ -148,7 +148,7 @@ struct Job {
     attempts: u8,
 }
 #[cfg(test)]
-type SendOverride = std::sync::Arc<dyn Fn(&Value, &[u8]) -> Result<u16> + Send + Sync>;
+type SendOverride = std::sync::Arc<dyn Fn(&Job, &[u8]) -> Result<u16> + Send + Sync>;
 #[derive(Default)]
 pub struct Runtime {
     storage: Option<Storage>,
@@ -157,6 +157,7 @@ pub struct Runtime {
     tabs: BTreeMap<String, Presence>,
     queue: BTreeMap<String, Job>,
     delivery: BTreeMap<String, Value>,
+    test_cooldowns: BTreeMap<String, Instant>,
     // Known uncertain writes stop all further sends until process restart and repair.
     blocked: bool,
     retry_storage_at: u64,
@@ -607,7 +608,13 @@ fn authorized_job(app: &App, runtime: &Runtime, j: &Job) -> bool {
         .unwrap()
         .identity
         .active_device(j.record["deviceId"].as_str().unwrap());
-    device && current(app, runtime, &j.item)
+    device
+        && if j.item["kind"] == "test" {
+            runtime.latest_record(j).as_ref() == Some(&j.record)
+                && crate::web_identity::authorize().is_ok()
+        } else {
+            current(app, runtime, &j.item)
+        }
 }
 
 fn current(app: &App, runtime: &Runtime, a: &Value) -> bool {
@@ -677,17 +684,7 @@ pub fn start(app: App, state: PathBuf) {
                     .as_str()
                     .unwrap()
                     .to_string();
-            let send = transport(&app, &j, &private);
-            tokio::pin!(send);
-            let deadline = tokio::time::sleep(Duration::from_secs(5));
-            tokio::pin!(deadline);
-            let result = loop {
-                tokio::select! {
-                    result=&mut send=>break result,
-                    _=&mut deadline=>break Err("push-deadline".into()),
-                    _=tick.tick()=>{if !authorized_job(&app,&app.web_push.lock().unwrap(),&j){break Err("push-authorization-ended".into());}}
-                }
-            };
+            let result = send_with_deadline(&app, &j, &private, &mut tick).await;
             let mut r = app.web_push.lock().unwrap();
             if let Err(e) = r.complete(&app, j.clone(), result, crate::now()) {
                 r.blocked = true;
@@ -721,6 +718,28 @@ pub(crate) fn public_ip(ip: IpAddr) -> bool {
         }
     }
 }
+async fn send_with_deadline(
+    app: &App,
+    job: &Job,
+    private: &str,
+    check: &mut tokio::time::Interval,
+) -> Result<u16> {
+    let send = transport(app, job, private);
+    tokio::pin!(send);
+    let deadline = tokio::time::sleep(Duration::from_secs(5));
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            result = &mut send => break result,
+            _ = &mut deadline => break Err("push-deadline".into()),
+            _ = check.tick() => {
+                if !authorized_job(app, &app.web_push.lock().unwrap(), job) {
+                    break Err("push-authorization-ended".into());
+                }
+            }
+        }
+    }
+}
 async fn transport(app: &App, j: &Job, private: &str) -> Result<u16> {
     let info: web_push::SubscriptionInfo = serde_json::from_value(j.record["subscription"].clone())
         .map_err(|_| "push-payload-error")?;
@@ -732,7 +751,10 @@ async fn transport(app: &App, j: &Job, private: &str) -> Result<u16> {
     {
         let send = app.web_push.lock().unwrap().send_override.clone();
         if let Some(send) = send {
-            return send(&j.item, request.body());
+            if j.item["kind"] == "test" && !authorized_job(app, &app.web_push.lock().unwrap(), j) {
+                return Err("push-authorization-ended".into());
+            }
+            return send(j, request.body());
         }
     }
     let addresses = tokio::net::lookup_host((host, 443))
@@ -768,12 +790,14 @@ async fn transport(app: &App, j: &Job, private: &str) -> Result<u16> {
         .as_u16())
 }
 fn payload(a: &Value) -> String {
-    if matches!(a["kind"].as_str(), Some("terminal_waiting" | "terminal_exited")) {
+    if matches!(
+        a["kind"].as_str(),
+        Some("terminal_waiting" | "terminal_exited" | "test")
+    ) {
         return json!({"kind": a["kind"]}).to_string();
     }
-    // Never include prompt, command, file, error or arbitrary native text. Prose
-    // summaries remain generic until the original redaction parser is ported.
-    let mut v = json!({"sessionId":a["sessionId"],"seq":a["seq"],"kind":if a["kind"]=="decision"{"question"}else{a["kind"].as_str().unwrap_or("failure")},"attention":a["kind"]});
+    // The enrolled browser resolves notification text directly from the host.
+    let mut v = json!({"sessionId":a["sessionId"],"seq":a["seq"],"kind":if a["kind"]=="decision"{"question"}else{a["kind"].as_str().unwrap_or("failure")},"attention":a["kind"],"lookupSessionName":true});
     for k in ["replyId", "approvalId", "tool", "risk"] {
         if let Some(x) = a.get(k) {
             v[k] = x.clone();
@@ -1253,6 +1277,134 @@ fn project(app: &App, s: &mut Storage) -> Result<()> {
     }
     result
 }
+// Deck 1 also extracts prose from parsed Markdown. Keep unsafe paragraphs
+// whole until classification so trimming cannot turn a credential into prose.
+fn preview_control(c: char) -> bool {
+    (c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
+        || matches!(c, '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2069}' | '\u{feff}')
+}
+
+fn reply_preview(text: &str) -> Option<String> {
+    use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
+
+    if text.len() >= 8192 || text.chars().any(preview_control) {
+        return None;
+    }
+    let mut block = String::new();
+    let mut unsafe_inline = false;
+    let mut skip = 0;
+    for event in Parser::new_ext(text, Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH) {
+        if skip > 0 {
+            match event {
+                Event::Start(_) => skip += 1,
+                Event::End(_) => skip -= 1,
+                _ => {}
+            }
+            continue;
+        }
+        match event {
+            Event::Text(text) => block.push_str(&text),
+            Event::SoftBreak | Event::HardBreak => block.push('\n'),
+            Event::Code(_) | Event::InlineHtml(_) | Event::Html(_) => unsafe_inline = true,
+            Event::Start(Tag::Link {
+                link_type: LinkType::Autolink | LinkType::Email,
+                ..
+            })
+            | Event::Start(Tag::Image { .. } | Tag::Strikethrough) => {
+                unsafe_inline = true;
+                skip = 1;
+            }
+            Event::Start(Tag::Emphasis | Tag::Strong | Tag::Link { .. })
+            | Event::End(TagEnd::Emphasis | TagEnd::Strong | TagEnd::Link) => {}
+            boundary => {
+                if !unsafe_inline && let Some(preview) = bounded_reply_prose(&block) {
+                    return Some(preview);
+                }
+                block.clear();
+                unsafe_inline = false;
+                if matches!(boundary, Event::Start(ref tag) if !matches!(tag,
+                    Tag::Paragraph | Tag::BlockQuote(_) | Tag::List(_) | Tag::Item))
+                {
+                    skip = 1;
+                }
+            }
+        }
+    }
+    (!unsafe_inline)
+        .then(|| bounded_reply_prose(&block))
+        .flatten()
+}
+
+fn bounded_reply_prose(block: &str) -> Option<String> {
+    let prose = block.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lower = prose.to_lowercase();
+    if !prose.chars().any(char::is_alphabetic)
+        || crate::execution_view::sensitive_text(&prose)
+        || lower.contains("[redacted")
+        || lower.contains("[sensitive")
+        || prose.contains(['/', '\\', '=', '@', '$', '|', '<', '>', '{', '}', '`'])
+        || lower.contains("--")
+        || lower.contains("mcp__")
+        || lower.contains("contraseña")
+        || lower.contains("clave:")
+        || lower.contains("token ")
+        || lower.contains("secret:")
+        || lower.contains("tool output")
+        || lower.contains("tool result")
+        || lower.contains("stdout:")
+        || lower.contains("stderr:")
+        || block.chars().any(preview_control)
+        || block.lines().any(|line| {
+            let line = line.trim().to_ascii_lowercase();
+            let line = line
+                .split_once([' ', ':'])
+                .filter(|(verb, _)| matches!(*verb, "run" | "use" | "execute" | "ejecuta" | "ejecute"))
+                .map_or(line.as_str(), |(_, args)| args.trim_start());
+            line.starts_with(['%', '#', '$', '>', '.'])
+                || line.split_whitespace().next().is_some_and(|word| {
+                    matches!(word, "sudo" | "curl" | "wget" | "git" | "npm" | "npx" | "pnpm"
+                        | "yarn" | "bun" | "cargo" | "rustc" | "python" | "python3" | "node"
+                        | "bash" | "sh" | "zsh" | "pwsh" | "powershell" | "cmd" | "docker"
+                        | "kubectl" | "ssh" | "scp" | "echo" | "cat" | "cd" | "chmod" | "rm"
+                        | "mv" | "cp" | "ls" | "grep" | "rg" | "sed" | "awk" | "export" | "pip"
+                        | "apt" | "apt-get" | "gh" | "systemctl" | "journalctl")
+                })
+        })
+        || prose.split_whitespace().any(|word| {
+            if word.strip_prefix('.').is_some_and(|tail| tail.starts_with(char::is_alphabetic)) {
+                return true;
+            }
+            let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+            word.chars().count() > 40
+                || word.contains('_')
+                || ["gho_", "ghu_", "ghs_", "ghr_", "xox", "eyJ", "AKIA", "ASIA", "AIza", "sk_live_", "whsec_"].iter().any(|prefix| word.starts_with(prefix))
+                || word.len() >= 20 && word.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                || word.split('.').zip(word.split('.').skip(1)).any(|(a, b)| !a.is_empty() && !b.is_empty())
+        })
+    {
+        return None;
+    }
+    if prose.len() <= 480 && prose.chars().count() <= 160 {
+        return Some(prose);
+    }
+    let mut end = 0;
+    let mut word_end = 0;
+    for (index, ch) in prose.char_indices().take(159) {
+        if ch.is_whitespace() {
+            word_end = index;
+        }
+        end = index + ch.len_utf8();
+        if end > 477 {
+            end = index;
+            break;
+        }
+    }
+    Some(format!(
+        "{}…",
+        &prose[..if word_end > 0 { word_end } else { end }]
+    ))
+}
 impl crate::Store {
     pub(crate) fn notification_message(
         &self,
@@ -1278,7 +1430,14 @@ impl crate::Store {
             .as_str()
             .and_then(|text| r.text.strip_suffix(text))
             .map(|prefix| prefix.encode_utf16().count());
-        self.conn.execute("INSERT OR IGNORE INTO session_events(session,task,attempt,kind,body) VALUES (?1,?2,?3,?4,?5)",params![r.session,c.lead_task,r.attempt,format!("notification:message:{id}"),json!({"final":final_message,"receiptId":r.id,"displayStart":display_start}).to_string()]).map_err(failure)?;
+        let mut body = json!({"final":final_message,"receiptId":r.id,"displayStart":display_start});
+        if final_message
+            && item["internal"] != true
+            && let Some(preview) = item["text"].as_str().and_then(reply_preview)
+        {
+            body["preview"] = json!(preview);
+        }
+        self.conn.execute("INSERT OR IGNORE INTO session_events(session,task,attempt,kind,body) VALUES (?1,?2,?3,?4,?5)",params![r.session,c.lead_task,r.attempt,format!("notification:message:{id}"),body.to_string()]).map_err(failure)?;
         Ok(())
     }
 }
@@ -1337,6 +1496,10 @@ fn response(result: Result<Value>) -> Response {
         Err(e) => problem(
             if e == "device-required" || e == "request-forbidden" {
                 StatusCode::FORBIDDEN
+            } else if e == "push-test-reconnect" {
+                StatusCode::CONFLICT
+            } else if e == "push-test-rate-limited" {
+                StatusCode::TOO_MANY_REQUESTS
             } else if e.starts_with("push-subscription")
                 || e == "push-provider-unsupported"
                 || e == "push-presence-invalid"
@@ -1371,6 +1534,222 @@ async fn status(
         })(),
     )
 }
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NotificationLookup {
+    reply_id: Option<String>,
+    seq: Option<u64>,
+}
+
+impl NotificationLookup {
+    fn reply(&self) -> Option<(&str, u64)> {
+        let id = self.reply_id.as_deref()?;
+        if id.len() > 48 {
+            return None;
+        }
+        let (completed, message) = id.strip_prefix("reply-")?.split_once('-')?;
+        let positive_seq = |s: &str| {
+            if s.starts_with('0') || !s.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            s.parse::<u64>().ok().filter(|&n| n > 0 && n <= MAX_SAFE)
+        };
+        let completed = positive_seq(completed)?;
+        (self.seq == Some(completed) && positive_seq(message)? < completed)
+            .then_some((id, completed))
+    }
+}
+
+fn notification_preview(
+    store: &crate::Store,
+    storage: &Storage,
+    session: &str,
+    id: &str,
+    completed: u64,
+    offset: u64,
+) -> Result<Option<String>> {
+    let Some(reply) = storage
+        .reply(session, id)?
+        .filter(|r| r["completedSeq"] == completed)
+    else {
+        return Ok(None);
+    };
+    let Some(message) = reply["messageSeq"].as_u64().filter(|&seq| seq < completed) else {
+        return Ok(None);
+    };
+    if message <= offset {
+        // Imported Deck 1 rows have a precomputed summary. Apply current
+        // privacy rules before displaying it on the OS.
+        return Ok(reply["summary"]
+            .as_str()
+            .filter(|s| *s != "Lead reply available.")
+            .and_then(reply_preview));
+    }
+    // The projected identity points at the first item of the trailing final
+    // segment. Consider later parts of that same receipt before completion.
+    store
+        .conn
+        .query_row(
+            "SELECT preview FROM (
+               SELECT json_extract(body,'$.preview') AS preview
+               FROM session_events
+               WHERE session=?1 AND seq>=?2 AND seq<?3
+                 AND kind>='notification:message:' AND kind<'notification:message;'
+                 AND json_extract(body,'$.final')=1
+                 AND json_extract(body,'$.receiptId')=(
+                   SELECT json_extract(body,'$.receiptId') FROM session_events
+                   WHERE seq=?2 AND session=?1 AND kind>='notification:message:'
+                     AND kind<'notification:message;' AND json_extract(body,'$.final')=1
+                 )
+               ORDER BY seq LIMIT 32
+             ) WHERE preview IS NOT NULL LIMIT 1",
+            params![session, message - offset, completed - offset],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(failure)
+}
+
+// Resolve private notification text only on the authenticated origin.
+async fn session_name(
+    State(app): State<App>,
+    Path(session): Path<String>,
+    Query(lookup): Query<NotificationLookup>,
+    headers: HeaderMap,
+    peer: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
+) -> Response {
+    let result = (|| {
+        let (device, origin) = context(&app, &headers, peer.map(|p| p.0.0))?;
+        let mut runtime = app.web_push.lock().unwrap();
+        runtime.ensure(&app)?;
+        let subscriptions = runtime.storage.as_ref().unwrap().push["subscriptions"]
+            .as_array()
+            .unwrap();
+        if !subscriptions
+            .iter()
+            .any(|r| r["deviceId"] == device && r["origin"] == origin)
+        {
+            return Err("device-required".into());
+        }
+        crate::web_identity::admit().map_err(String::from)?;
+        let exact_reply = lookup.reply();
+        let history = exact_reply.map(|_| app.history.lock().unwrap());
+        let store = app.store.lock().unwrap();
+        let visible = safe(&session)
+            .then(|| store.session_by_id(&session).ok())
+            .flatten()
+            .filter(|s| !s.imported_history.as_ref().is_some_and(|h| h.hidden));
+        let mut details = json!({"name": visible.as_ref().map(|s| &s.title).filter(|title| {
+            title.len() <= 640
+                && title.trim() != session
+                && !crate::execution_view::sensitive_text(title)
+        })});
+        if let (Some((id, completed)), Some(history), Some(_)) = (exact_reply, history, visible) {
+            let offset = history.notification_boundary(&session)?;
+            details["preview"] = json!(notification_preview(
+                &store,
+                runtime.storage.as_ref().unwrap(),
+                &session,
+                id,
+                completed,
+                offset
+            )?);
+        }
+        Ok(details)
+    })();
+    let mut response = response_for(&app, result);
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+// The browser proves it still has the enrolled subscription. The proof is
+// only compared within the requesting device and origin and never routes a send.
+fn subscription_proof(subscription: &Value) -> String {
+    crate::tasks::digest(
+        json!([
+            subscription["endpoint"],
+            subscription["keys"]["p256dh"],
+            subscription["keys"]["auth"]
+        ])
+        .to_string()
+        .as_bytes(),
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TestPushRequest {
+    subscription_proof: String,
+}
+
+async fn test_push(
+    State(app): State<App>,
+    headers: HeaderMap,
+    peer: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
+    Json(body): Json<TestPushRequest>,
+) -> Response {
+    let prepared = (|| {
+        let (device, origin) = context(&app, &headers, peer.map(|p| p.0.0))?;
+        let mut runtime = app.web_push.lock().unwrap();
+        runtime.ensure(&app)?;
+        let store = runtime.storage.as_ref().unwrap();
+        let key = json!([device, origin]).to_string();
+        let record = store.push["subscriptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["deviceId"] == device && r["origin"] == origin)
+            .filter(|r| subscription_proof(&r["subscription"]) == body.subscription_proof)
+            .ok_or("push-test-reconnect")?;
+        // Test pushes use the shared sender without entering the durable
+        // attention queue or acquiring an occurrence or receipt identity.
+        let job = Job {
+            epoch: store.epoch(&key).ok_or("push-test-reconnect")?.into(),
+            item: json!({"kind":"test"}),
+            record: record.clone(),
+            key: String::new(),
+            expires: 0,
+            ack_by: 0,
+            retry_at: 0,
+            attempts: 0,
+        };
+        let private = store.push["keys"]["privateKey"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        if !authorized_job(&app, &runtime, &job) {
+            return Err("device-required".into());
+        }
+        let now = Instant::now();
+        runtime.test_cooldowns.retain(|_, until| *until > now);
+        if runtime.test_cooldowns.contains_key(&key) {
+            return Err("push-test-rate-limited".into());
+        }
+        crate::web_identity::admit().map_err(String::from)?;
+        runtime
+            .test_cooldowns
+            .insert(key, now + Duration::from_secs(10));
+        Ok((job, private))
+    })();
+    let (job, private) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => return response_for(&app, Err(error)),
+    };
+    let mut check = tokio::time::interval(Duration::from_millis(250));
+    let result = send_with_deadline(&app, &job, &private, &mut check).await;
+    response(match result {
+        Ok(404 | 410) => Err("push-test-reconnect".into()),
+        Ok(status) => Ok(json!({
+            "outcome": if (200..300).contains(&status) {"accepted"} else {"rejected"},
+            "status": status,
+        })),
+        Err(error) => Err(error),
+    })
+}
+
 async fn subscribe(
     State(app): State<App>,
     headers: HeaderMap,
@@ -1805,6 +2184,8 @@ pub fn routes() -> Router<App> {
     Router::new()
         .route("/api/push", get(status).post(subscribe).delete(unsubscribe))
         .route("/api/push/presence", post(presence))
+        .route("/api/push/session-name/{session}", get(session_name))
+        .route("/api/push/test", post(test_push))
         .route("/api/replies", get(replies))
         .route("/api/sessions/{session}/replies", get(session_replies))
         .route(
@@ -1824,11 +2205,16 @@ fn encrypted(j: &Job, private: &str) -> Result<web_push::WebPushMessage> {
     let mut builder = web_push::WebPushMessageBuilder::new(&info);
     builder.set_payload(web_push::ContentEncoding::Aes128Gcm, payload.as_bytes());
     builder.set_vapid_signature(sig.build().map_err(|_| "push-payload-error")?);
-    builder.set_ttl(if j.item["kind"] == "finished" || j.item.get("terminalId").is_some() {
-        120
-    } else {
-        600
-    });
+    builder.set_ttl(
+        if j.item["kind"] == "finished"
+            || j.item["kind"] == "test"
+            || j.item.get("terminalId").is_some()
+        {
+            120
+        } else {
+            600
+        },
+    );
     builder.set_urgency(web_push::Urgency::Normal);
     builder.set_topic(
         crate::tasks::digest(
@@ -1867,7 +2253,15 @@ mod tests {
             json!([{"id":"browser","name":"Fixture","createdAt":"2026-01-01T00:00:00Z","hash":crate::web_identity::local_digest(&token, "127.0.0.1:32123")}]),
         );
         let fake = t.path().join("codex");
-        let script=include_str!("../tests/fake_session_native.py").replace("  out({'method':'item/agentMessage/delta','params':{'threadId':thread,'turnId':turn,'delta':'Connected reply'}})","  out({'method':'item/agentMessage/delta','params':{'threadId':thread,'turnId':turn,'delta':'Connected reply'}})\n  out({'method':'item/completed','params':{'threadId':thread,'turnId':turn,'item':{'type':'agentMessage','id':'final-message','phase':'final_answer','text':'Connected reply'}}})");
+        let script = include_str!("../tests/fake_session_native.py").replace(
+            "  out({'method':'item/agentMessage/delta','params':{'threadId':thread,'turnId':turn,'delta':'Connected reply'}})",
+            r#"  final = {
+    'Preview in Spanish': 'Arreglé la entrega.',
+    'Sensitive-only preview': '**password**: DEMO_SECRET_42\n\n> ```sh\n> curl https://example.test/private\n> ```',
+  }.get(text, 'Connected **reply**')
+  out({'method':'item/agentMessage/delta','params':{'threadId':thread,'turnId':turn,'delta':final}})
+  out({'method':'item/completed','params':{'threadId':thread,'turnId':turn,'item':{'type':'agentMessage','id':'final-message','phase':'final_answer','text':final}}})"#,
+        );
         std::fs::write(&fake, script).unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
         let app = App::with_browser_cookie(
@@ -1958,6 +2352,150 @@ mod tests {
             .unwrap();
         (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
     }
+    #[tokio::test]
+    async fn push_title_lookup_resolves_current_name_for_enrolled_device() {
+        let (_dir, app, token, _clock) = fixture().await;
+        let session = "notification-session";
+        let url = "/api/push/session-name/notification-session";
+        let command: deck2_shared::SessionCommand = serde_json::from_value(json!({
+            "api":deck2_shared::API,"id":session,"title":"Delivery work",
+            "members":{"lead":{"runnerId":"codex","modelId":"gpt-6.1-sol"}}
+        }))
+        .unwrap();
+        app.store.lock().unwrap().create_session(&command).unwrap();
+        assert_eq!(
+            call(&app, &token, "GET", url, Value::Null).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(&app, &token, "POST", "/api/push", json!({"subscription":sub()}))
+                .await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(&app, &token, "GET", url, Value::Null).await,
+            (StatusCode::OK, json!({"name":"Delivery work"}))
+        );
+        for (title, expected) in [("Renamed delivery", Some("Renamed delivery")), (session, None)] {
+            assert_eq!(
+                call(&app, &token, "POST", "/api/sessions/notification-session/rename",
+                    json!({"api":deck2_shared::API,"title":title})).await.0,
+                StatusCode::OK
+            );
+            assert_eq!(
+                call(&app, &token, "GET", url, Value::Null).await,
+                (StatusCode::OK, json!({"name":expected}))
+            );
+        }
+        assert_eq!(
+            call(&app, &token, "DELETE", "/api/push", Value::Null).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(&app, &token, "GET", url, Value::Null).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn push_test_uses_only_the_requesting_enrollment_and_preserves_delivery_status() {
+        let (dir, app, token, _clock) = fixture().await;
+        let other_token = "B".repeat(43);
+        let devices = dir.path().join("state/local-devices.json");
+        let mut existing: Value =
+            serde_json::from_slice(&std::fs::read(&devices).unwrap()).unwrap();
+        existing.as_array_mut().unwrap().push(json!({
+            "id":"other-browser","name":"Other fixture","createdAt":"2026-01-01T00:00:00Z",
+            "hash":crate::web_identity::local_digest(&other_token, &app.host)
+        }));
+        write(&devices, existing);
+        let first = sub();
+        let mut second = sub();
+        second["endpoint"] = json!("https://fcm.googleapis.com/fcm/send/another-synthetic-target");
+        for (credential, subscription) in [(&token, &first), (&other_token, &second)] {
+            assert_eq!(
+                call(
+                    &app,
+                    credential,
+                    "POST",
+                    "/api/push",
+                    json!({"subscription":subscription})
+                )
+                .await
+                .0,
+                StatusCode::OK
+            );
+        }
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let capture = sent.clone();
+        app.web_push.lock().unwrap().send_override = Some(std::sync::Arc::new(move |job, body| {
+            assert_eq!(
+                serde_json::from_str::<Value>(&payload(&job.item)).unwrap(),
+                json!({"kind":"test"})
+            );
+            assert!(body.len() > 100);
+            capture
+                .lock()
+                .unwrap()
+                .push(job.record["subscription"]["endpoint"].clone());
+            Ok(if job.record["deviceId"] == "browser" {
+                201
+            } else {
+                410
+            })
+        }));
+        let url = "/api/push/test";
+        let proof = |subscription| json!({"subscriptionProof": subscription_proof(subscription)});
+        let before = call(&app, &token, "GET", "/api/push", Value::Null).await.1;
+        assert_eq!(
+            call(&app, &other_token, "POST", url, proof(&first)).await.0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            call(&app, &"C".repeat(43), "POST", url, proof(&first))
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        let cross_origin = crate::server::router(app.clone())
+            .oneshot(
+                Request::post(url)
+                    .header("host", &app.host)
+                    .header("origin", "https://another-origin.invalid")
+                    .header("cookie", format!("{}={token}", crate::web_identity::PAIRED_COOKIE))
+                    .header("content-type", "application/json")
+                    .body(Body::from(proof(&first).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cross_origin.status(), StatusCode::FORBIDDEN);
+        let forged = json!({"subscriptionProof":subscription_proof(&first),"endpoint":second["endpoint"],"kind":"approval"});
+        assert_eq!(
+            call(&app, &token, "POST", url, forged).await.0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        let (status, body) = call(&app, &token, "POST", url, proof(&first)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({"outcome":"accepted","status":201}));
+        assert_eq!(
+            call(&app, &token, "POST", url, proof(&first)).await.0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        let (status, body) = call(&app, &other_token, "POST", url, proof(&second)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["code"], "push-test-reconnect");
+        assert_eq!(
+            *sent.lock().unwrap(),
+            [first["endpoint"].clone(), second["endpoint"].clone()]
+        );
+        let after = call(&app, &token, "GET", "/api/push", Value::Null).await.1;
+        assert_eq!(after["delivery"], before["delivery"]);
+        assert_eq!(call(&app, &token, "DELETE", "/api/push", Value::Null).await.0, StatusCode::OK);
+        assert_eq!(call(&app, &token, "POST", url, proof(&first)).await.0, StatusCode::CONFLICT);
+        assert_eq!(sent.lock().unwrap().len(), 2);
+    }
+
     #[tokio::test]
     async fn push_status_initializes_with_malformed_legacy_state() {
         let (dir, app, token, _clock) = fixture().await;
@@ -2185,6 +2723,46 @@ mod tests {
         }
     }
 
+    fn preview_url(push: &Value) -> String {
+        format!(
+            "/api/push/session-name/{}?replyId={}&seq={}",
+            push["sessionId"].as_str().unwrap(),
+            push["replyId"].as_str().unwrap(),
+            push["seq"].as_u64().unwrap(),
+        )
+    }
+
+    #[test]
+    fn reply_preview_uses_only_bounded_safe_markdown_prose() {
+        for input in [
+            "> - ````sh\n>   ```\n>   PRIVATE_CODE_42\n>   ````\n\n- **Arreglé** la [entrega](https://example.test/private).",
+            "Header | Value\n--- | ---\nToken | DEMO_SECRET_42\n\nArreglé la entrega.",
+            "    PRIVATE_CODE_42\n\nArreglé la entrega.",
+        ] {
+            assert_eq!(reply_preview(input).as_deref(), Some("Arreglé la entrega."));
+        }
+        for input in [
+            "git status",
+            "**password**: DEMO_SECRET_42",
+            "CONTRASEÑA: demopassword",
+            "Execute: curl example",
+            "Run `cargo test`.",
+            "See ~/.local/credentials",
+            "See credentials.json",
+            "See .env",
+            "The update is ~~not~~ ready.",
+            "ghp_synthetic",
+            "PRIVATE_CODE_42",
+            "{\"output\": \"fixture\"}",
+            "<https://example.test/private>",
+        ] {
+            assert!(reply_preview(input).is_none(), "{input}");
+        }
+        let long = reply_preview(&"Arreglé la entrega. ".repeat(50)).unwrap();
+        assert!(long.ends_with('…') && long.chars().count() <= 160 && long.len() <= 480);
+        assert!(reply_preview(&"a ".repeat(4096)).is_none());
+    }
+
     // Oracle: a real normal-session native final (not commentary) projects one
     // stable reply through default App/HTTP composition into library-encrypted
     // injected transport, and exact display suppresses only that occurrence.
@@ -2224,6 +2802,26 @@ mod tests {
             .next(&app, crate::now())
             .unwrap()
             .expect("new final reply must be eligible");
+        let push: Value = serde_json::from_str(&payload(&job.item)).unwrap();
+        assert!(push.get("summary").is_none());
+        assert!(!push.to_string().contains("Connected"));
+        let lookup = preview_url(&push);
+        let (status, details) = call(&app, &token, "GET", &lookup, Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(details["preview"], "Connected reply");
+        let mut other = push.clone();
+        other["seq"] = json!(push["seq"].as_u64().unwrap() + 1);
+        assert!(
+            call(&app, &token, "GET", &preview_url(&other), Value::Null)
+                .await
+                .1["preview"]
+                .is_null()
+        );
+        assert_eq!(
+            call(&app, &"B".repeat(43), "GET", &lookup, Value::Null).await.0,
+            StatusCode::FORBIDDEN
+        );
+        let mut browser_cases = vec![json!({"push":push,"details":details})];
         let private =
             app.web_push.lock().unwrap().storage.as_ref().unwrap().push["keys"]["privateKey"]
                 .as_str()
@@ -2231,11 +2829,10 @@ mod tests {
                 .to_string();
         let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let out = captured.clone();
-        app.web_push.lock().unwrap().send_override =
-            Some(std::sync::Arc::new(move |payload, body| {
-                out.lock().unwrap().push((payload.clone(), body.to_vec()));
-                Ok(201)
-            }));
+        app.web_push.lock().unwrap().send_override = Some(std::sync::Arc::new(move |job, body| {
+            out.lock().unwrap().push((job.item.clone(), body.to_vec()));
+            Ok(201)
+        }));
         let status = transport(&app, &job, &private).await.unwrap();
         assert_eq!(status, 201);
         app.web_push
@@ -2300,6 +2897,80 @@ mod tests {
                 .0,
             StatusCode::FORBIDDEN
         );
+        assert_eq!(
+            call(
+                &app,
+                &token,
+                "POST",
+                "/api/sessions/notification-session/rename",
+                json!({"api":deck2_shared::API,"title":"notification-session"})
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        for (command, prompt, expected) in [
+            (
+                "preview-spanish",
+                "Preview in Spanish",
+                Some("Arreglé la entrega."),
+            ),
+            ("preview-sensitive", "Sensitive-only preview", None),
+        ] {
+            let submit: deck2_shared::ScopedSubmit = serde_json::from_value(json!({
+                "api":deck2_shared::API,"id":command,"session":"notification-session",
+                "prompt":prompt,"mode":"session_v1","fresh":false,
+            }))
+            .unwrap();
+            app.store.lock().unwrap().admit(&submit).unwrap();
+            let (_tx, rx) = tokio::sync::watch::channel(false);
+            crate::native::run(app.clone(), submit.id.clone(), app.binary.clone(), rx).await;
+            assert_eq!(
+                app.receipt(command).unwrap().phase,
+                deck2_shared::Phase::Completed
+            );
+            let job = app
+                .web_push
+                .lock()
+                .unwrap()
+                .next(&app, crate::now())
+                .unwrap()
+                .unwrap();
+            let push: Value = serde_json::from_str(&payload(&job.item)).unwrap();
+            assert!(push.get("summary").is_none() && push.get("preview").is_none());
+            let (status, details) =
+                call(&app, &token, "GET", &preview_url(&push), Value::Null).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(details["name"], Value::Null);
+            assert_eq!(details["preview"].as_str(), expected);
+            browser_cases.push(json!({"push":push,"details":details}));
+            app.web_push
+                .lock()
+                .unwrap()
+                .complete(&app, job, Ok(201), crate::now())
+                .unwrap();
+        }
+        assert_eq!(
+            call(&app, &token, "GET", &lookup, Value::Null).await.1["preview"],
+            "Connected reply",
+        );
+        {
+            let store = app.store.lock().unwrap();
+            let mut hidden =
+                serde_json::to_value(store.session_by_id("notification-session").unwrap()).unwrap();
+            hidden["imported_history"] = json!({"hidden":true,"lifecycle":"running","order":null});
+            store
+                .conn
+                .execute(
+                    "UPDATE sessions SET body=?1 WHERE id='notification-session'",
+                    [hidden.to_string()],
+                )
+                .unwrap();
+        }
+        assert!(call(&app, &token, "GET", &lookup, Value::Null).await.1["preview"].is_null());
+        if let Some(path) = std::env::var_os("DECK2_TEST_REPLY_PREVIEWS") {
+            write(std::path::Path::new(&path), json!(browser_cases));
+        }
         app.shutdown();
     }
     async fn waiting_reply(app: &App, token: &str) -> (String, u64) {
@@ -2742,8 +3413,8 @@ mod tests {
         {
             let store = app.store.lock().unwrap();
             for (seq, kind, body) in [
-                (100, "notification:message:first", json!({"final":true})),
-                (101, "notification:message:second", json!({"final":true})),
+                (100, "notification:message:first", json!({"final":true,"receiptId":"trailing"})),
+                (101, "notification:message:second", json!({"final":true,"receiptId":"trailing"})),
                 (
                     102,
                     "receipt:terminal",
@@ -2768,6 +3439,18 @@ mod tests {
                 .is_none()
         );
         drop(runtime);
+        let url = "/api/push/session-name/notification-waiting?replyId=reply-102-100&seq=102";
+        let (status, details) = call(&app, &token, "GET", url, Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(details["preview"].is_null());
+        app.store.lock().unwrap().conn.execute(
+            "UPDATE session_events SET body=json_set(body,'$.preview','The delivery passed.') WHERE seq=101",
+            [],
+        ).unwrap();
+        assert_eq!(
+            call(&app, &token, "GET", url, Value::Null).await.1["preview"],
+            "The delivery passed.",
+        );
         app.shutdown();
     }
     #[tokio::test]
