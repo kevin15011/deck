@@ -122,6 +122,12 @@ export function workspace(v:unknown, receiptCache?:WeakMap<object,Receipt>):Work
   receiptCache.set(item,parsed);
   return parsed;
  });
+ const tasks=workspaceTasks(v.tasks,v.sessions as Session[],receipts);
+ for(const s of v.sessions)if(object(s)){sessionContract(s.contract);if(s.project!==undefined&&(!object(s.project)||typeof s.project.id!=='string'||typeof s.project.root!=='string'||!(s.project.identity===null||typeof s.project.identity==='string')))throw Error('Invalid session project');}
+ if(v.projects!==undefined&&(!Array.isArray(v.projects)||v.projects.some(p=>!object(p)||typeof p.id!=='string'||typeof p.root!=='string')))throw Error('Invalid project catalog');
+ return {...v,trusted:v.trusted??false,receipts,tasks} as unknown as Workspace;
+}
+function workspaceTasks(rawTasks:unknown[],sessions:Session[],receipts:Receipt[]):Task[] {
  const roots=new Map(receipts.map(r=>[r.id,r.session]));
  const parentAttempts=new Map<string,Set<string>>();
  for(const r of receipts){
@@ -131,14 +137,12 @@ export function workspace(v:unknown, receiptCache?:WeakMap<object,Receipt>):Work
   parentAttempts.set(r.session,attempts);
  }
  const noAttempts=new Set<string>();
- const tasks=v.tasks.map(t=>task(t,object(t)&&typeof t.session==='string'?(parentAttempts.get(t.session)??noAttempts):noAttempts));
+ const tasks=rawTasks.map(t=>task(t,object(t)&&typeof t.session==='string'?(parentAttempts.get(t.session)??noAttempts):noAttempts));
  if(tasks.some(t=>roots.get(t.root)!==t.session)||new Set(tasks.map(t=>t.id)).size!==tasks.length)throw new Error('Task root ownership mismatch');
- if(receipts.some(r=>!(v.sessions as Session[]).some(s=>s.id===r.session))||new Set((v.sessions as Session[]).map(s=>s.id)).size!==v.sessions.length)throw new Error('Conversation ownership mismatch');
- if(receipts.some(r=>{const owner=(v.sessions as Session[]).find(s=>s.id===r.session)?.project;const admitted=r.configuration?.project;return owner&&admitted&&(owner.id!==admitted.id||owner.root!==admitted.root||owner.identity!==admitted.identity);}))throw Error('Admission project differs from conversation');
+ if(receipts.some(r=>!sessions.some(s=>s.id===r.session))||new Set(sessions.map(s=>s.id)).size!==sessions.length)throw new Error('Conversation ownership mismatch');
+ if(receipts.some(r=>{const owner=sessions.find(s=>s.id===r.session)?.project;const admitted=r.configuration?.project;return owner&&admitted&&(owner.id!==admitted.id||owner.root!==admitted.root||owner.identity!==admitted.identity);}))throw Error('Admission project differs from conversation');
  if(new Set(receipts.map(r=>r.id)).size!==receipts.length) throw new Error('Host returned duplicate receipt identities; dispatch blocked.');
- for(const s of v.sessions)if(object(s)){sessionContract(s.contract);if(s.project!==undefined&&(!object(s.project)||typeof s.project.id!=='string'||typeof s.project.root!=='string'||!(s.project.identity===null||typeof s.project.identity==='string')))throw Error('Invalid session project');}
- if(v.projects!==undefined&&(!Array.isArray(v.projects)||v.projects.some(p=>!object(p)||typeof p.id!=='string'||typeof p.root!=='string')))throw Error('Invalid project catalog');
- return {...v,trusted:v.trusted??false,receipts,tasks} as unknown as Workspace;
+ return tasks;
 }
 export class HttpError extends Error {constructor(public status:number,message:string,public problem:unknown=undefined){super(message)}}
 let projectContext='';

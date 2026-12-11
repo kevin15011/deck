@@ -67,6 +67,14 @@ test('foreign reports and stale Lead treatments are rejected',()=>{
  expect(()=>workspace({...w,tasks:[{...t,root:'foreign'}]})).toThrow();
 });
 
+test('workspace requires a task root receipt in the same session',()=>{
+ const t={id:'task',session:r.session,root:r.id,parent_attempt:'lead',owner:'investigator',scope:['src'],acceptance:'trace',revision:1,attempts:[]};
+ const foreignSession={id:'foreign-session',title:'Foreign session',native:null};
+ const projection={...w,sessions:[...w.sessions,foreignSession],tasks:[t]};
+ expect(workspace(projection).tasks).toEqual([t]);
+ expect(()=>workspace({...projection,receipts:[{...r,session:foreignSession.id}]})).toThrow('Task root ownership mismatch');
+});
+
 // Protects untyped configuration/operation projections and exact-content identity.
 // Oracle: S5a admissions are immutable references; historical absence is unknown.
 test('configuration snapshots reject malformed identity and preserve historical unknowns',async()=>{
