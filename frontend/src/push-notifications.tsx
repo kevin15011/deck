@@ -317,6 +317,8 @@ export function usePushNotifications(api: Api) {
       !hint && Notification.permission === 'denied',
     );
   const [approvalActions,setApprovalActions]=useState(false);
+  const [testing, setTesting] = useState(false);
+  const [testMessage, setTestMessage] = useState('');
   const [statusUnavailable, setStatusUnavailable] = useState(false);
   const operation = useRef(false);
   const refreshVersion = useRef(0);
@@ -378,6 +380,7 @@ export function usePushNotifications(api: Api) {
     refreshVersion.current++;
     setBusy(true);
     setMessage('');
+    setTestMessage('');
   }
   function finishChange() {
     operation.current = false;
@@ -463,6 +466,51 @@ export function usePushNotifications(api: Api) {
       finishChange();
     }
   }
+  async function sendTest() {
+    if (operation.current || busy || !enabled) return;
+    beginChange();
+    setTesting(true);
+    const reconnect = 'Turn notifications off and back on for this browser, then send another test.';
+    try {
+      if (Notification.permission !== 'granted') {
+        setTestMessage('Allow notifications in this site’s browser settings, then try again.');
+        return;
+      }
+      const registration = await worker();
+      const subscription = await registration.pushManager.getSubscription();
+      const data = subscription?.toJSON();
+      if (!data?.endpoint || !data.keys?.p256dh || !data.keys.auth ||
+          (subscription?.expirationTime != null && subscription.expirationTime <= Date.now())) {
+        setTestMessage(reconnect);
+        return;
+      }
+      const bytes = new TextEncoder().encode(JSON.stringify([data.endpoint, data.keys.p256dh, data.keys.auth]));
+      const digest = await crypto.subtle.digest('SHA-256', bytes);
+      const subscriptionProof = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+      const result = await api('/api/push/test', {
+        method: 'POST',
+        body: JSON.stringify({subscriptionProof}),
+        signal: AbortSignal.timeout(12000),
+      });
+      const status = result?.status;
+      if (result?.outcome === 'accepted' && Number.isInteger(status) && status >= 200 && status < 300) {
+        setTestMessage('The push service accepted the test. Look for a Deck test notification on this device to confirm display.');
+      } else if (result?.outcome === 'rejected' && Number.isInteger(status) && status >= 300 && status < 600) {
+        setTestMessage(`The push service rejected the test (HTTP ${status}). Try again in a moment.`);
+      } else {
+        setTestMessage('Deck could not confirm the test result. Check for a test notification before trying again.');
+      }
+    } catch (error) {
+      const code = error instanceof HttpError && (error.problem as {code?: string} | null)?.code;
+      if (code === 'push-test-reconnect') setTestMessage(reconnect);
+      else if (code === 'push-test-rate-limited') setTestMessage('Wait a few seconds before sending another test.');
+      else if (error instanceof HttpError && error.status === 403) setTestMessage(pushFailure(error, 'status'));
+      else setTestMessage('Deck could not confirm the test result. Check your connection and look for a test notification before trying again.');
+    } finally {
+      setTesting(false);
+      finishChange();
+    }
+  }
   async function changeApprovalActions(value: boolean) {
     setBusy(true);
     const previous=approvalActions;
@@ -483,8 +531,18 @@ export function usePushNotifications(api: Api) {
     : enabled ? 'On for this browser'
     : registered ? 'Reconnect needed'
     : 'Off for this browser';
-  return {hint,enabled,registered,busy,loading,message,delivery,denied,statusLabel,enable,disable,refresh,approvalActions,changeApprovalActions};
+  return {hint,enabled,registered,busy,loading,message,delivery,denied,statusLabel,enable,disable,refresh,approvalActions,changeApprovalActions,testing,testMessage,sendTest};
 }
+export function TestNotificationControl({settings}: {settings: ReturnType<typeof usePushNotifications>}) {
+  return <div>
+    <button type="button" className="quiet" disabled={!settings.enabled || settings.busy || settings.loading}
+      onClick={() => void settings.sendTest()}>
+      Send a test notification
+    </button>
+    <p role="status">{settings.testing ? 'Sending a test notification…' : settings.testMessage}</p>
+  </div>;
+}
+
 export function NotificationsDialog({settings,onClose}:{settings:ReturnType<typeof usePushNotifications>;onClose:()=>void}) {
   const {hint,enabled,registered,busy,loading,message,delivery,denied,statusLabel,enable,disable,refresh,approvalActions,changeApprovalActions}=settings;
   const dialog=useRef<HTMLDialogElement>(null);
@@ -515,7 +573,7 @@ export function NotificationsDialog({settings,onClose}:{settings:ReturnType<type
               disabled={busy || loading}
               onClick={() => void (enabled ? disable() : enable())}
             >
-              {busy
+              {busy && !settings.testing
                 ? 'Saving…'
                 : enabled
                   ? 'Disable notifications'
@@ -536,6 +594,7 @@ export function NotificationsDialog({settings,onClose}:{settings:ReturnType<type
                 Allow notifications in this site’s browser settings, then retry.
               </p>
             )}
+            <TestNotificationControl settings={settings}/>
             <label className="approval-checkbox notification-approval-setting">
               <input type="checkbox" checked={approvalActions} disabled={busy || loading} aria-describedby="notification-approvals-help" onChange={event=>void changeApprovalActions(event.currentTarget.checked)}/>
               <span>Answer approvals from notifications</span>

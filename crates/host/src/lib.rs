@@ -868,6 +868,20 @@ impl Store {
         body.map(|body| serde_json::from_str(&body).map_err(|_| "Corrupt prior receipt".into()))
             .transpose()
     }
+    fn settled_native_turn(&self, session: &str, thread: &str, turn: &str) -> Result<bool, String> {
+        self.conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM receipts
+                 WHERE json_extract(body, '$.session')=?1
+                   AND json_extract(body, '$.thread')=?2
+                   AND json_extract(body, '$.turn')=?3
+                   AND json_extract(body, '$.acknowledgment_ms') IS NOT NULL
+                   AND json_extract(body, '$.phase') IN ('completed', 'cancelled', 'failed')
+             )",
+            params![session, thread, turn],
+            |row| row.get(0),
+        ).map_err(|_| "Cannot verify settled native turn".into())
+    }
     pub fn get(&self, id: &str) -> Result<Option<Receipt>, String> {
         let body: Option<String> = self
             .conn

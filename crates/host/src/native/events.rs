@@ -129,10 +129,29 @@ impl NativeTurn<'_> {
                 crate::steering::resolve(app, id, &command, Some(&value))?;
                 continue;
             }
-            output
-                .batch_delta(native, thread, turn_id, &mut value)
-                .await;
-            if value.get("id").is_some() && value.get("method").is_some() {
+            let method = value["method"].as_str().unwrap_or("");
+            let p = &value["params"];
+            let request = value.get("id").is_some() && value.get("method").is_some();
+            let turn_event = matches!(method, "turn/started" | "turn/completed");
+            let item_event = method.starts_with("item/");
+            let event_turn = if turn_event { &p["turn"]["id"] } else { &p["turnId"] };
+            // Codex can finish a background command under its launching turn
+            // after a newer turn has started on the same thread. Only identities
+            // already acknowledged and settled by Deck establish stale traffic.
+            if (request || turn_event || item_event)
+                && p["threadId"] == thread
+                && let Some(other_turn) = event_turn.as_str().filter(|other| {
+                    *other != turn_id && !other.is_empty() && other.len() <= 256
+                })
+                && app.store.lock().unwrap().settled_native_turn(
+                    &self.receipt.session, thread, other_turn,
+                )?
+            {
+                // Codex releases settled-turn requests. Do not reply on an ID
+                // that could now belong to the current turn.
+                continue;
+            }
+            if request {
                 self.handle_request(
                     native,
                     value,
@@ -144,6 +163,30 @@ impl NativeTurn<'_> {
                 .await?;
                 continue;
             }
+            if p.get("threadId").is_some_and(|value| value != thread) {
+                continue;
+            }
+            // Older private app-server clients omitted turnId on text deltas.
+            // The isolated legacy process has only this one turn.
+            let legacy_delta = !self.modes.connected
+                && native.shared.is_none()
+                && method == "item/agentMessage/delta"
+                && p["threadId"] == thread
+                && p.get("turnId").is_none();
+            if (turn_event || item_event)
+                && (p["threadId"] != thread || event_turn != turn_id)
+                && !legacy_delta
+            {
+                let detail = if method == "turn/completed" {
+                    "Native terminal event has a conflicting turn identity; outcome remains uncertain"
+                } else {
+                    "Native event has a conflicting turn identity; outcome remains uncertain"
+                };
+                return Err(detail.into());
+            }
+            output
+                .batch_delta(native, thread, turn_id, &mut value)
+                .await;
             app.observe_quota(&value)?;
             if crate::observations::handles(&value) {
                 if !control.cancelling {
@@ -175,16 +218,6 @@ impl NativeTurn<'_> {
             }
             let method = value["method"].as_str().unwrap_or("");
             let p = &value["params"];
-            if p.get("threadId").is_some_and(|v| v != &json!(thread)) {
-                continue;
-            }
-            if method.starts_with("item/") && p.get("turnId").is_some_and(|v| v != &json!(turn_id))
-            {
-                return Err(
-                    "Native event has a conflicting turn identity; outcome remains uncertain"
-                        .into(),
-                );
-            }
             if matches!(method, "item/started" | "item/completed") {
                 app.record_activity(id, "", attempt, thread, turn_id, &value);
             }
@@ -956,15 +989,7 @@ impl NativeTurn<'_> {
         cancelling: bool,
         retain: bool,
     ) -> Result<bool, String> {
-        let Self {
-            app, id, turn_id, ..
-        } = *self;
-        if p["turn"]["id"] != turn_id {
-            return Err(
-                "Native terminal event has a conflicting turn identity; outcome remains uncertain"
-                    .into(),
-            );
-        }
+        let Self { app, id, .. } = *self;
         let phase = match p["turn"]["status"].as_str() {
             Some("completed") => Phase::Completed,
             Some("interrupted") => Phase::Cancelled,

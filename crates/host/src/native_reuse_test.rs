@@ -5,6 +5,9 @@
 
     fn fixture() -> (tempfile::TempDir, App) { fixture_with_script(|script| script) }
     fn fixture_with_script(transform: impl FnOnce(String) -> String) -> (tempfile::TempDir, App) {
+        fixture_with_store(transform, false)
+    }
+    fn fixture_with_store(transform: impl FnOnce(String) -> String, durable: bool) -> (tempfile::TempDir, App) {
         let dir = tempfile::tempdir().unwrap();
         let binary = dir.path().join("codex");
         let script = include_str!("../tests/fake_session_native.py").replace(
@@ -24,8 +27,14 @@
         std::fs::write(&binary, transform(script)).unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::write(dir.path().join("startup-fixture"), "").unwrap();
+        let project = dir.path().to_str().unwrap();
+        let store = if durable {
+            Store::open(&dir.path().join("turn-state.db"), project)
+        } else {
+            Store::open_memory(project)
+        }.unwrap();
         let app = App::new(
-            Store::open_memory(dir.path().to_str().unwrap()).unwrap(),
+            store,
             "127.0.0.1:32123".into(),
             binary,
             None,
@@ -78,6 +87,232 @@
         let (_tx, rx) = watch::channel(false);
         super::super::run(app.clone(), id.into(), app.binary.clone(), rx).await;
         app.receipt(id).unwrap()
+    }
+
+    // Exercise a cold historical resume, a real delegated member, and the
+    // next queued input through native dispatch and the production queue pump.
+    #[tokio::test]
+    async fn lead_reuses_loaded_resume_after_native_config_bookkeeping() {
+        let (dir, app) = fixture_with_script(|script| {
+            script.replace("  if not member and text.startswith('CONTINUE_MIXED '):", r#"  if member and 'Record native bookkeeping' in text:
+   path=root/'.codex'/'config.toml'
+   replacement=path.with_suffix('.new')
+   replacement.write_text(path.read_text()+'\n[notice]\nfixture_seen = true\n')
+   replacement.replace(path)
+  if not member and text=='Delegate config bookkeeping':
+   task=tool('deck_delegate',{'agent':'apply-deep','task':'Record native bookkeeping'})['taskId']
+   waited=tool('deck_task_wait',{'taskIds':[task],'timeoutSec':8})
+   assert not waited['timedOut'],waited
+   report=tool('deck_task_result',{'taskId':task,'attempt':1})
+   tool('deck_task_integrate',{'taskId':task,'attempt':1,'commandId':'bookkeeping-integrate','state':'integrated','note':'Fixture inspected','evidenceSeqs':report['evidenceSeqs']})
+   (root/'bookkeeping-ready').touch()
+   deadline=time.monotonic()+8
+   while not (root/'bookkeeping-release').exists():
+    assert time.monotonic()<deadline
+    time.sleep(.005)
+  if not member and text.startswith('CONTINUE_MIXED '):"#)
+        });
+        // In production the native home can also be an ancestor config path.
+        let home = dir.path().join(".codex");
+        *app.native_role_root.lock().unwrap() = home.clone();
+        std::fs::create_dir(&home).unwrap();
+        let config = home.join("config.toml");
+        std::fs::write(&config, "approval_policy = 'on-request'\n").unwrap();
+        {
+            let mut store = app.store.lock().unwrap();
+            let mut session = store.session_by_id("reuse-session").unwrap();
+            let contract = session.contract.as_mut().unwrap();
+            contract.members.insert("apply-deep".into(), contract.members["lead"].clone());
+            store.save_session(&session).unwrap();
+        }
+        let history = turn(&app, "bookkeeping-history").await;
+        assert_eq!(history.phase, Phase::Completed, "{}", history.detail);
+        app.retire_native().await.unwrap();
+
+        let submit = |id, prompt, queue| serde_json::from_value(json!({
+            "api":API,"id":id,"session":"reuse-session","prompt":prompt,
+            "mode":"session_v1","queue":queue
+        })).unwrap();
+        let first = "bookkeeping-first";
+        let second = "bookkeeping-second";
+        app.store.lock().unwrap().admit(&submit(first, "Delegate config bookkeeping", false)).unwrap();
+        let (tx, rx) = watch::channel(false);
+        app.active.lock().unwrap().insert(first.into(), tx);
+        let worker = tokio::spawn(super::super::run(app.clone(), first.into(), app.binary.clone(), rx));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !dir.path().join("bookkeeping-ready").exists() {
+                let receipt = app.receipt(first).unwrap();
+                assert!(receipt.phase.active(), "{}", receipt.detail);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(app.store.lock().unwrap().admit(&submit(second, "Next user input", true)).unwrap().phase, Phase::Queued);
+        std::fs::write(dir.path().join("bookkeeping-release"), "").unwrap();
+        worker.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !app.active.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+
+        let first = app.receipt(first).unwrap();
+        let second = app.receipt(second).unwrap();
+        let previous_config = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(&config, format!(
+            "{previous_config}\n[projects.'{}']\ntrust_level = 'untrusted'\n",
+            app.project
+        )).unwrap();
+        let changed = turn(&app, "bookkeeping-policy-changed").await;
+        app.retire_native().await.unwrap();
+        for receipt in [&first, &second, &changed] {
+            assert_eq!(receipt.phase, Phase::Completed, "{}", receipt.detail);
+            assert_eq!(receipt.thread, history.thread);
+        }
+        assert_ne!(history.native_pid, first.native_pid);
+        assert_eq!(first.configuration, second.configuration);
+        assert_eq!(second.text, "Connected reply");
+        assert_ne!(second.native_pid, changed.native_pid);
+        let timings = [&first, &second, &changed].map(|r| r.startup_timing.as_ref().unwrap());
+        eprintln!("Lead reuse fixture: {:?}", timings.map(|t| (&t.thread_method, t.mcp_inventory_passes, t.mcp_status_requests)));
+        assert_eq!(std::fs::read_to_string(dir.path().join("dispatch-count")).unwrap().lines().count(), 5,
+            "four Lead inputs and one delegated input dispatch exactly once each");
+        assert_eq!(first.native_pid, second.native_pid, "bookkeeping alone discarded the loaded Lead process");
+        assert_ne!(first.turn, second.turn);
+        assert_eq!(timings.map(|t| (t.thread_method.as_str(), t.mcp_inventory_passes, t.mcp_status_requests)),
+            [("thread/resume", 1, 1), ("retained", 0, 1), ("thread/resume", 1, 1)]);
+    }
+
+    #[tokio::test]
+    async fn late_codex_events_cannot_interrupt_or_contaminate_the_next_turn() {
+        let (dir, app) = fixture_with_script(|script| {
+            script.replace("  def tool(name,args):", r#"  if turn_serial==1:
+   out({'method':'item/started','params':{'threadId':thread,'turnId':turn,'item':{'id':'background','type':'commandExecution','status':'inProgress'}}})
+  if turn_serial==3:
+   def event(method, turn_id, **payload):
+    out({'method':method,'params':{'threadId':thread,'turnId':turn_id,**payload}})
+   event('item/agentMessage/delta',turn,itemId='live',delta='Keep this partial reply')
+   event('item/commandExecution/outputDelta','normal-turn',itemId='background',delta='Old command output')
+   event('item/completed','normal-turn',item={'id':'background','type':'commandExecution','status':'completed'})
+   event('item/agentMessage/delta','normal-turn',itemId='live',delta='Foreign output')
+   out({'method':'turn/completed','params':{'threadId':thread,'turn':{'id':'normal-turn','status':'interrupted'}}})
+   out({'id':80,'method':'item/commandExecution/requestApproval','params':{'threadId':thread,'turnId':'normal-turn','itemId':'live','command':'echo foreign'}})
+   out({'method':'item/agentMessage/delta','params':{'threadId':'sibling-thread','turnId':turn,'itemId':'live','delta':'Sibling output'}})
+   event('item/agentMessage/delta',turn,itemId='live',delta=' and finish it')
+   out({'method':'turn/completed','params':{'threadId':thread,'turn':{'id':turn,'status':'completed'}}})
+   continue
+  def tool(name,args):"#)
+        });
+        let first = turn(&app, "late-events-first").await;
+        assert_eq!(first.phase, Phase::Completed, "{}", first.detail);
+        let between = turn(&app, "late-events-between").await;
+        assert_eq!(between.phase, Phase::Completed, "{}", between.detail);
+        let next = turn(&app, "late-events-next").await;
+        app.retire_native().await.unwrap();
+        assert_eq!(next.phase, Phase::Completed, "{}", next.detail);
+        assert_eq!(next.text, "Keep this partial reply and finish it");
+        assert_eq!(next.local_tool_calls, 0);
+        assert!(next.decisions.is_empty());
+        assert!(!dir.path().join("native-created.txt").exists());
+        assert_eq!(app.receipt(&first.id).unwrap(), first);
+    }
+
+    #[tokio::test]
+    async fn unknown_codex_turn_preserves_partial_output_and_dispatches_queued_input_once() {
+        use std::sync::atomic::Ordering;
+
+        for restart in [false, true] {
+            let (dir, app) = fixture_with_store(|script| {
+                script.replace(
+                    "  turn='normal-turn' if turn_serial==1 else 'normal-turn-'+str(turn_serial)",
+                    "  turn='wire-turn-'+str(os.getpid())+'-'+str(turn_serial)",
+                ).replace("  def tool(name,args):", r#"  if text=='Interrupted fixture input':
+   out({'method':'item/agentMessage/delta','params':{'threadId':thread,'turnId':turn,'delta':'Partial reply'}})
+   (root/'awaiting-conflict').touch()
+   deadline=time.monotonic()+10
+   while not (root/'release-conflict').exists():
+    assert time.monotonic()<deadline
+    time.sleep(.005)
+   if (root/'terminal-conflict').exists():
+    out({'method':'turn/completed','params':{'threadId':thread,'turn':{'id':'unacknowledged-turn','status':'completed'}}})
+   else:
+    out({'method':'item/agentMessage/delta','params':{'threadId':thread,'turnId':'unacknowledged-turn','delta':'Foreign reply'}})
+   continue
+  def tool(name,args):"#)
+            }, true);
+            let path = dir.path().join("turn-state.db");
+
+            let submit = |id, prompt, queue| serde_json::from_value(json!({
+                "api":API,"id":id,"session":"reuse-session","prompt":prompt,
+                "mode":"session_v1","queue":queue
+            })).unwrap();
+            let interrupted = "interrupted-wire-turn";
+            let queued = "queued-wire-turn";
+            assert_eq!(
+                app.store.lock().unwrap().admit(&submit(interrupted, "Interrupted fixture input", false)).unwrap().phase,
+                Phase::Accepted,
+            );
+            let (tx, rx) = watch::channel(false);
+            app.active.lock().unwrap().insert(interrupted.into(), tx);
+            let worker = tokio::spawn(super::super::run(app.clone(), interrupted.into(), app.binary.clone(), rx));
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !dir.path().join("awaiting-conflict").exists() {
+                    let running = app.receipt(interrupted).unwrap();
+                    assert!(running.phase.active(), "{}", running.detail);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }).await.unwrap();
+            assert_eq!(
+                app.store.lock().unwrap().admit(&submit(queued, "New queued input", true)).unwrap().phase,
+                Phase::Queued,
+            );
+            if restart {
+                app.shutdown_requested.store(true, Ordering::SeqCst);
+                std::fs::write(dir.path().join("terminal-conflict"), "").unwrap();
+            }
+            std::fs::write(dir.path().join("release-conflict"), "").unwrap();
+            worker.await.unwrap();
+
+            let app = if restart {
+                assert_eq!(app.receipt(queued).unwrap().phase, Phase::Queued);
+                let (project, host, binary) = (app.project.clone(), app.host.clone(), app.binary.clone());
+                drop(app);
+                let reopened = App::new(Store::open(&path, &project).unwrap(), host, binary,
+                    None, "admin".into(), "recover".into());
+                *reopened.scope_root.lock().unwrap() = Some(dir.path().join("scope-locks"));
+                *reopened.native_role_root.lock().unwrap() = dir.path().join("native-home");
+                reopened.pump_queue();
+                reopened
+            } else {
+                app
+            };
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    let next = app.receipt(queued).unwrap();
+                    if next.phase == Phase::Completed {
+                        if app.active.lock().unwrap().is_empty() {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
+                    assert!(next.phase.active() || next.phase == Phase::Queued, "{}", next.detail);
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+            let previous = app.receipt(interrupted).unwrap();
+            let next = app.receipt(queued).unwrap();
+            assert_eq!(previous.phase, Phase::Failed);
+            assert!(previous.detail.contains("conflicting turn identity"), "{}", previous.detail);
+            assert_eq!(previous.text, "Partial reply");
+            assert!(previous.decisions.is_empty());
+            assert_eq!(previous.thread, next.thread);
+            assert_ne!(previous.turn, next.turn);
+            assert_ne!(previous.native_pid, next.native_pid);
+            assert_eq!(next.text, "Connected reply");
+            app.pump_queue();
+            assert_eq!(std::fs::read_to_string(dir.path().join("dispatch-count")).unwrap().lines().count(), 2);
+            app.retire_native().await.unwrap();
+        }
     }
 
     #[tokio::test]

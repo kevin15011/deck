@@ -221,7 +221,7 @@ function App({authError='',offerRemember=false,pairingFailed=false}:{authError?:
  ...feed, denied,
  }}/>
  <div ref={content} inert={!!openingSession} className={'panes slice-panes '+(activeTab!=='conversation'?'activity-selected':'')}>
- <main className="chat-pane" id="panel-conversation" aria-label="Conversation" hidden={!mobileChat}><SessionTranscript {...{
+ <main className="chat-pane" id="panel-conversation" aria-label="Conversation" hidden={!mobileChat} data-sidebar-reply-session={mobileChat&&liveChatVisible&&!globalTerminals&&conversation&&(!retainedHistory||historyReady)?selected:undefined}><SessionTranscript {...{
  mobile:narrow, setHistoryReady, positionedHistoryTarget, setPositionedHistoryTarget, w, setError, connected, original,
  selected, scope, setPreview, mode, transcript, following, jumpToken, followTranscript, onNewest, onGap,
  receipts, terminalInventory, runSnippet:(snippet:string)=>{if(narrow)selectMobileView('terminals');runSnippet(snippet);}, notificationVisible:mobileChat&&notificationVisible, liveChatVisible:mobileChat&&liveChatVisible, newLiveSnapshot,

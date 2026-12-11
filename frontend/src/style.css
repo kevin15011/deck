@@ -600,7 +600,7 @@ details > pre { border: 1px solid var(--border); padding: .75rem; background: va
 .markdown ul, .markdown ol { padding-left: 1.5rem; }
 .markdown li { padding-left: .2rem; }
 .markdown li + li { margin-top: .35em; }
-.markdown a, .markdown p, .markdown li { overflow-wrap: anywhere; }
+.markdown :is(a, p, li, h1, h2, h3, h4, h5, h6) { overflow-wrap: anywhere; }
 .markdown code { background: var(--canvas); border: 1px solid var(--border); padding: .1rem .3rem; font-size: .85em; }
 .markdown blockquote { border-left: 3px solid var(--border); color: var(--muted); padding-left: 1rem; margin-left: 0; }
 .markdown hr { border: 0; border-top: 1px solid var(--border); margin: 1.5rem 0; }

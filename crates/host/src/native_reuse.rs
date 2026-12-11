@@ -94,11 +94,12 @@ pub(super) fn key(
     app: &App,
     binary: &Path,
     receipt: &deck2_shared::Receipt,
+    project_trusted: bool,
 ) -> Result<String, String> {
     use std::os::unix::fs::MetadataExt;
     let home = app.native_role_root.lock().unwrap().clone();
+    let user_config = home.join("config.toml");
     let mut paths = vec![
-        home.join("config.toml"),
         home.join("auth.json"),
         home.join("managed_config.toml"),
         home.join("requirements.toml"),
@@ -106,17 +107,23 @@ pub(super) fn key(
         PathBuf::from("/etc/codex/requirements.toml"),
     ];
     for parent in Path::new(&app.project).ancestors() {
-        paths.push(parent.join(".codex/config.toml"));
+        let project_config = parent.join(".codex/config.toml");
+        if project_config != user_config {
+            paths.push(project_config);
+        }
         paths.push(parent.join(crate::session_codebase::PROJECT_INTENT));
     }
+    // A loaded Codex thread keeps its previous permissions on resume.
+    // Retire that load on a trust change before reopening the same history.
     let mut inputs = format!(
-        "{:?}|{}|{}|{:?}|{:?}",
+        "{:?}|{}|{}|{project_trusted}|{:?}|{:?}",
         executable_identity(binary)?,
         app.project,
         receipt.session,
         receipt.configuration,
         crate::runner_compaction::codex_override(crate::runner_compaction::codex_enabled())
     );
+    inputs.push_str(&format!("{user_config:?}:{}", user_config_key(&user_config)?));
     for path in paths {
         inputs.push_str(&format!("{path:?}"));
         match std::fs::metadata(&path) {
@@ -139,6 +146,25 @@ pub(super) fn key(
     let mut env: Vec<_> = std::env::vars_os().collect();
     env.sort();
     inputs.push_str(&format!("{env:?}"));
+    Ok(crate::tasks::digest(inputs.as_bytes()))
+}
+
+fn user_config_key(path: &Path) -> Result<String, String> {
+    let body = match std::fs::symlink_metadata(path) {
+        Ok(_) => crate::session_roles::read(path, 1024 * 1024)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok("absent".into()),
+        Err(_) => return Err("Cannot inspect native config".into()),
+    };
+    // Native can atomically rewrite this file for UI bookkeeping. Preserve
+    // project and hook trust, the plugin catalog, and every execution setting.
+    let inputs = match toml::from_str::<toml::Table>(&body) {
+        Ok(mut config) => {
+            config.remove("notice");
+            config.remove("tui");
+            format!("toml:{config:?}")
+        }
+        Err(_) => format!("raw:{body}"),
+    };
     Ok(crate::tasks::digest(inputs.as_bytes()))
 }
 
@@ -166,12 +192,10 @@ pub(super) fn process_key(app: &App, common: &str) -> Result<String, String> {
     // A running process keeps its startup catalog. New sessions after catalog
     // registration get an up-to-date process without retiring an active sibling.
     let config = home.join("config.toml");
-    if config.try_exists().map_err(|_| "Cannot inspect native config")? {
-        inputs.push_str(&crate::tasks::digest(crate::session_roles::read(&config, 1024 * 1024)?.as_bytes()));
-    }
+    inputs.push_str(&user_config_key(&config)?);
     for parent in Path::new(&app.project).ancestors() {
         for path in [parent.join(".codex/config.toml"), parent.join(crate::session_codebase::PROJECT_INTENT)] {
-            if path == home.join("config.toml") { continue; }
+            if path == config { continue; }
             if !path.try_exists().map_err(|_| "Cannot verify project override")? { continue; }
             let bytes = std::fs::read(&path).map_err(|_| "Cannot read project override")?;
             // This exact Deck-owned switch is thread-local and qualified. All
@@ -306,15 +330,35 @@ pub(super) async fn take(app: &App, key: &str, group_key: &str, common: &str, se
     };
     if changed {
         let idle = std::mem::take(&mut *app.native_reuse.idle.lock().unwrap());
+        if !idle.is_empty() {
+            eprintln!("Codex Lead retention invalidated: shared launch inputs changed");
+        }
         settle(app, idle, state).await?;
         state = app.native_reuse.retirement.clone().lock_owned().await;
     }
     loop {
         let stale = {
             let mut entries = app.native_reuse.idle.lock().unwrap();
-            entries.iter_mut().position(|i| !i.native.alive() || i.expires <= Instant::now()
-                || (i.native.runtime_session.as_deref() == Some(session) && (fresh || i.key != key || i.native.role.as_ref().is_some_and(|r| r.verify().is_err()))))
-                .map(|i| entries.remove(i))
+            entries.iter_mut().position(|i| {
+                let same_session = i.native.runtime_session.as_deref() == Some(session);
+                let reason = if !i.native.alive() {
+                    "parked process or thread closed"
+                } else if i.expires <= Instant::now() {
+                    "parked thread expired"
+                } else if same_session && fresh {
+                    "new execution requested"
+                } else if same_session && i.key != key {
+                    "session launch inputs changed"
+                } else if same_session && i.native.role.as_ref().is_some_and(|r| r.verify().is_err()) {
+                    "role configuration could not be revalidated"
+                } else {
+                    return false;
+                };
+                if same_session {
+                    eprintln!("Codex Lead retention miss: {reason}");
+                }
+                true
+            }).map(|i| entries.remove(i))
         };
         let Some(stale) = stale else { break; };
         settle(app, vec![stale], state).await?;
@@ -373,7 +417,10 @@ pub(super) fn park(app: &App, mut native: Native, key: String, epoch: u64) {
     native.process_owner = None; native.session_mcp = None;
     native.session_authorization = None; native.codebase_slot = None; native.queued.clear();
     let mut entries = app.native_reuse.idle.lock().unwrap();
-    if app.shutdown_requested.load(Ordering::SeqCst) || epoch != app.native_reuse.epoch.load(Ordering::SeqCst) { return; }
+    if app.shutdown_requested.load(Ordering::SeqCst) || epoch != app.native_reuse.epoch.load(Ordering::SeqCst) {
+        eprintln!("Codex Lead retention skipped: retention invalidated before parking");
+        return;
+    }
     let expires = Instant::now() + IDLE_TIMEOUT;
     if let Some(lease) = &native.retained_lease { lease.state(registry::State::Idle); }
     entries.push(Idle { native, key, epoch, expires });

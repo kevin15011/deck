@@ -197,6 +197,7 @@ async fn run_once(
         bridge_start_ms,
         bridge_role_ms,
     } = start_bridge_role(app, id, connected).await?;
+    let project_trusted = crate::latency::locked(&app.store).trusted_project(&app.project)?;
     let AcquiredNative {
         mut native,
         reuse_key,
@@ -209,11 +210,20 @@ async fn run_once(
         id,
         binary,
         connected,
+        project_trusted,
         inventory_hooks,
         selected_role.as_ref(),
     )
     .await?;
-    attach_native_runtime(&mut native, app, id, bridge.as_ref(), reuse_key.is_some()).await?;
+    attach_native_runtime(
+        &mut native,
+        app,
+        id,
+        bridge.as_ref(),
+        reuse_key.is_some(),
+        project_trusted,
+    )
+    .await?;
     let receipt = app.receipt(id)?;
     let modes = configure_native_run(&mut native, &receipt, connected, selected_role)?;
     validate_native_admission(app, &receipt, modes)?;
@@ -263,7 +273,7 @@ async fn run_once(
     if native.timing.process_reused
         && reuse_key
             .as_ref()
-            .is_some_and(|key| reuse::key(app, binary, &receipt).as_ref() != Ok(key))
+            .is_some_and(|key| reuse::key(app, binary, &receipt, project_trusted).as_ref() != Ok(key))
     {
         return Err(
             "Native launch inputs changed during preparation; process retired before dispatch"
@@ -340,13 +350,21 @@ async fn run_once(
             cancel,
         )
         .await?;
-    if detached
+    if let Some(key) = reuse_key
         && app.receipt(id)?.phase == Phase::Completed
-        && let Some(key) =
-            reuse_key.filter(|key| reuse::key(app, binary, &receipt).as_ref() == Ok(key))
     {
-        drop(bridge);
-        reuse::park(app, native, key, reuse_epoch);
+        if detached {
+            match reuse::key(app, binary, &receipt, project_trusted) {
+                Ok(current) if current == key => {
+                    drop(bridge);
+                    reuse::park(app, native, key, reuse_epoch);
+                }
+                Ok(_) => eprintln!("Codex Lead retention skipped: launch inputs changed during the turn"),
+                Err(_) => eprintln!("Codex Lead retention skipped: launch inputs could not be verified"),
+            }
+        } else {
+            eprintln!("Codex Lead retention skipped: completed runtime could not detach");
+        }
     }
     Ok(())
 }

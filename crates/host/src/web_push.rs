@@ -20,7 +20,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     path::PathBuf,
     sync::atomic::Ordering,
-    time::Duration,
+    time::{Duration, Instant},
 };
 const MAX_SAFE: u64 = 9_007_199_254_740_991;
 fn failure(_: impl std::fmt::Display) -> String {
@@ -148,7 +148,7 @@ struct Job {
     attempts: u8,
 }
 #[cfg(test)]
-type SendOverride = std::sync::Arc<dyn Fn(&Value, &[u8]) -> Result<u16> + Send + Sync>;
+type SendOverride = std::sync::Arc<dyn Fn(&Job, &[u8]) -> Result<u16> + Send + Sync>;
 #[derive(Default)]
 pub struct Runtime {
     storage: Option<Storage>,
@@ -157,6 +157,7 @@ pub struct Runtime {
     tabs: BTreeMap<String, Presence>,
     queue: BTreeMap<String, Job>,
     delivery: BTreeMap<String, Value>,
+    test_cooldowns: BTreeMap<String, Instant>,
     // Known uncertain writes stop all further sends until process restart and repair.
     blocked: bool,
     retry_storage_at: u64,
@@ -607,7 +608,13 @@ fn authorized_job(app: &App, runtime: &Runtime, j: &Job) -> bool {
         .unwrap()
         .identity
         .active_device(j.record["deviceId"].as_str().unwrap());
-    device && current(app, runtime, &j.item)
+    device
+        && if j.item["kind"] == "test" {
+            runtime.latest_record(j).as_ref() == Some(&j.record)
+                && crate::web_identity::authorize().is_ok()
+        } else {
+            current(app, runtime, &j.item)
+        }
 }
 
 fn current(app: &App, runtime: &Runtime, a: &Value) -> bool {
@@ -677,17 +684,7 @@ pub fn start(app: App, state: PathBuf) {
                     .as_str()
                     .unwrap()
                     .to_string();
-            let send = transport(&app, &j, &private);
-            tokio::pin!(send);
-            let deadline = tokio::time::sleep(Duration::from_secs(5));
-            tokio::pin!(deadline);
-            let result = loop {
-                tokio::select! {
-                    result=&mut send=>break result,
-                    _=&mut deadline=>break Err("push-deadline".into()),
-                    _=tick.tick()=>{if !authorized_job(&app,&app.web_push.lock().unwrap(),&j){break Err("push-authorization-ended".into());}}
-                }
-            };
+            let result = send_with_deadline(&app, &j, &private, &mut tick).await;
             let mut r = app.web_push.lock().unwrap();
             if let Err(e) = r.complete(&app, j.clone(), result, crate::now()) {
                 r.blocked = true;
@@ -721,6 +718,28 @@ pub(crate) fn public_ip(ip: IpAddr) -> bool {
         }
     }
 }
+async fn send_with_deadline(
+    app: &App,
+    job: &Job,
+    private: &str,
+    check: &mut tokio::time::Interval,
+) -> Result<u16> {
+    let send = transport(app, job, private);
+    tokio::pin!(send);
+    let deadline = tokio::time::sleep(Duration::from_secs(5));
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            result = &mut send => break result,
+            _ = &mut deadline => break Err("push-deadline".into()),
+            _ = check.tick() => {
+                if !authorized_job(app, &app.web_push.lock().unwrap(), job) {
+                    break Err("push-authorization-ended".into());
+                }
+            }
+        }
+    }
+}
 async fn transport(app: &App, j: &Job, private: &str) -> Result<u16> {
     let info: web_push::SubscriptionInfo = serde_json::from_value(j.record["subscription"].clone())
         .map_err(|_| "push-payload-error")?;
@@ -732,7 +751,10 @@ async fn transport(app: &App, j: &Job, private: &str) -> Result<u16> {
     {
         let send = app.web_push.lock().unwrap().send_override.clone();
         if let Some(send) = send {
-            return send(&j.item, request.body());
+            if j.item["kind"] == "test" && !authorized_job(app, &app.web_push.lock().unwrap(), j) {
+                return Err("push-authorization-ended".into());
+            }
+            return send(j, request.body());
         }
     }
     let addresses = tokio::net::lookup_host((host, 443))
@@ -768,12 +790,15 @@ async fn transport(app: &App, j: &Job, private: &str) -> Result<u16> {
         .as_u16())
 }
 fn payload(a: &Value) -> String {
-    if matches!(a["kind"].as_str(), Some("terminal_waiting" | "terminal_exited")) {
+    if matches!(
+        a["kind"].as_str(),
+        Some("terminal_waiting" | "terminal_exited" | "test")
+    ) {
         return json!({"kind": a["kind"]}).to_string();
     }
     // Never include prompt, command, file, error or arbitrary native text. Prose
     // summaries remain generic until the original redaction parser is ported.
-    let mut v = json!({"sessionId":a["sessionId"],"seq":a["seq"],"kind":if a["kind"]=="decision"{"question"}else{a["kind"].as_str().unwrap_or("failure")},"attention":a["kind"]});
+    let mut v = json!({"sessionId":a["sessionId"],"seq":a["seq"],"kind":if a["kind"]=="decision"{"question"}else{a["kind"].as_str().unwrap_or("failure")},"attention":a["kind"],"lookupSessionName":true});
     for k in ["replyId", "approvalId", "tool", "risk"] {
         if let Some(x) = a.get(k) {
             v[k] = x.clone();
@@ -1337,6 +1362,10 @@ fn response(result: Result<Value>) -> Response {
         Err(e) => problem(
             if e == "device-required" || e == "request-forbidden" {
                 StatusCode::FORBIDDEN
+            } else if e == "push-test-reconnect" {
+                StatusCode::CONFLICT
+            } else if e == "push-test-rate-limited" {
+                StatusCode::TOO_MANY_REQUESTS
             } else if e.starts_with("push-subscription")
                 || e == "push-provider-unsupported"
                 || e == "push-presence-invalid"
@@ -1371,6 +1400,133 @@ async fn status(
         })(),
     )
 }
+// Resolve the current title only on the authenticated origin. The push service
+// and an old browser enrollment do not receive session titles.
+async fn session_name(
+    State(app): State<App>,
+    Path(session): Path<String>,
+    headers: HeaderMap,
+    peer: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
+) -> Response {
+    let result = (|| {
+        let (device, origin) = context(&app, &headers, peer.map(|p| p.0.0))?;
+        let mut runtime = app.web_push.lock().unwrap();
+        runtime.ensure(&app)?;
+        let subscriptions = runtime.storage.as_ref().unwrap().push["subscriptions"]
+            .as_array()
+            .unwrap();
+        if !subscriptions
+            .iter()
+            .any(|r| r["deviceId"] == device && r["origin"] == origin)
+        {
+            return Err("device-required".into());
+        }
+        crate::web_identity::admit().map_err(String::from)?;
+        let name = safe(&session)
+            .then(|| app.store.lock().unwrap().session_by_id(&session).ok())
+            .flatten()
+            .filter(|s| !s.imported_history.as_ref().is_some_and(|h| h.hidden))
+            .map(|s| s.title)
+            .filter(|title| {
+                title.len() <= 640
+                    && title.trim() != session
+                    && !crate::execution_view::sensitive_text(title)
+            });
+        Ok(json!({"name":name}))
+    })();
+    let mut response = response_for(&app, result);
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+// The browser proves it still has the enrolled subscription. The proof is
+// only compared within the requesting device and origin and never routes a send.
+fn subscription_proof(subscription: &Value) -> String {
+    crate::tasks::digest(
+        json!([
+            subscription["endpoint"],
+            subscription["keys"]["p256dh"],
+            subscription["keys"]["auth"]
+        ])
+        .to_string()
+        .as_bytes(),
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TestPushRequest {
+    subscription_proof: String,
+}
+
+async fn test_push(
+    State(app): State<App>,
+    headers: HeaderMap,
+    peer: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
+    Json(body): Json<TestPushRequest>,
+) -> Response {
+    let prepared = (|| {
+        let (device, origin) = context(&app, &headers, peer.map(|p| p.0.0))?;
+        let mut runtime = app.web_push.lock().unwrap();
+        runtime.ensure(&app)?;
+        let store = runtime.storage.as_ref().unwrap();
+        let key = json!([device, origin]).to_string();
+        let record = store.push["subscriptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["deviceId"] == device && r["origin"] == origin)
+            .filter(|r| subscription_proof(&r["subscription"]) == body.subscription_proof)
+            .ok_or("push-test-reconnect")?;
+        // Test pushes use the shared sender without entering the durable
+        // attention queue or acquiring an occurrence or receipt identity.
+        let job = Job {
+            epoch: store.epoch(&key).ok_or("push-test-reconnect")?.into(),
+            item: json!({"kind":"test"}),
+            record: record.clone(),
+            key: String::new(),
+            expires: 0,
+            ack_by: 0,
+            retry_at: 0,
+            attempts: 0,
+        };
+        let private = store.push["keys"]["privateKey"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        if !authorized_job(&app, &runtime, &job) {
+            return Err("device-required".into());
+        }
+        let now = Instant::now();
+        runtime.test_cooldowns.retain(|_, until| *until > now);
+        if runtime.test_cooldowns.contains_key(&key) {
+            return Err("push-test-rate-limited".into());
+        }
+        crate::web_identity::admit().map_err(String::from)?;
+        runtime
+            .test_cooldowns
+            .insert(key, now + Duration::from_secs(10));
+        Ok((job, private))
+    })();
+    let (job, private) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => return response_for(&app, Err(error)),
+    };
+    let mut check = tokio::time::interval(Duration::from_millis(250));
+    let result = send_with_deadline(&app, &job, &private, &mut check).await;
+    response(match result {
+        Ok(404 | 410) => Err("push-test-reconnect".into()),
+        Ok(status) => Ok(json!({
+            "outcome": if (200..300).contains(&status) {"accepted"} else {"rejected"},
+            "status": status,
+        })),
+        Err(error) => Err(error),
+    })
+}
+
 async fn subscribe(
     State(app): State<App>,
     headers: HeaderMap,
@@ -1805,6 +1961,8 @@ pub fn routes() -> Router<App> {
     Router::new()
         .route("/api/push", get(status).post(subscribe).delete(unsubscribe))
         .route("/api/push/presence", post(presence))
+        .route("/api/push/session-name/{session}", get(session_name))
+        .route("/api/push/test", post(test_push))
         .route("/api/replies", get(replies))
         .route("/api/sessions/{session}/replies", get(session_replies))
         .route(
@@ -1824,11 +1982,16 @@ fn encrypted(j: &Job, private: &str) -> Result<web_push::WebPushMessage> {
     let mut builder = web_push::WebPushMessageBuilder::new(&info);
     builder.set_payload(web_push::ContentEncoding::Aes128Gcm, payload.as_bytes());
     builder.set_vapid_signature(sig.build().map_err(|_| "push-payload-error")?);
-    builder.set_ttl(if j.item["kind"] == "finished" || j.item.get("terminalId").is_some() {
-        120
-    } else {
-        600
-    });
+    builder.set_ttl(
+        if j.item["kind"] == "finished"
+            || j.item["kind"] == "test"
+            || j.item.get("terminalId").is_some()
+        {
+            120
+        } else {
+            600
+        },
+    );
     builder.set_urgency(web_push::Urgency::Normal);
     builder.set_topic(
         crate::tasks::digest(
@@ -1958,6 +2121,150 @@ mod tests {
             .unwrap();
         (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
     }
+    #[tokio::test]
+    async fn push_title_lookup_resolves_current_name_for_enrolled_device() {
+        let (_dir, app, token, _clock) = fixture().await;
+        let session = "notification-session";
+        let url = "/api/push/session-name/notification-session";
+        let command: deck2_shared::SessionCommand = serde_json::from_value(json!({
+            "api":deck2_shared::API,"id":session,"title":"Delivery work",
+            "members":{"lead":{"runnerId":"codex","modelId":"gpt-6.1-sol"}}
+        }))
+        .unwrap();
+        app.store.lock().unwrap().create_session(&command).unwrap();
+        assert_eq!(
+            call(&app, &token, "GET", url, Value::Null).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(&app, &token, "POST", "/api/push", json!({"subscription":sub()}))
+                .await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(&app, &token, "GET", url, Value::Null).await,
+            (StatusCode::OK, json!({"name":"Delivery work"}))
+        );
+        for (title, expected) in [("Renamed delivery", Some("Renamed delivery")), (session, None)] {
+            assert_eq!(
+                call(&app, &token, "POST", "/api/sessions/notification-session/rename",
+                    json!({"api":deck2_shared::API,"title":title})).await.0,
+                StatusCode::OK
+            );
+            assert_eq!(
+                call(&app, &token, "GET", url, Value::Null).await,
+                (StatusCode::OK, json!({"name":expected}))
+            );
+        }
+        assert_eq!(
+            call(&app, &token, "DELETE", "/api/push", Value::Null).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(&app, &token, "GET", url, Value::Null).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn push_test_uses_only_the_requesting_enrollment_and_preserves_delivery_status() {
+        let (dir, app, token, _clock) = fixture().await;
+        let other_token = "B".repeat(43);
+        let devices = dir.path().join("state/local-devices.json");
+        let mut existing: Value =
+            serde_json::from_slice(&std::fs::read(&devices).unwrap()).unwrap();
+        existing.as_array_mut().unwrap().push(json!({
+            "id":"other-browser","name":"Other fixture","createdAt":"2026-01-01T00:00:00Z",
+            "hash":crate::web_identity::local_digest(&other_token, &app.host)
+        }));
+        write(&devices, existing);
+        let first = sub();
+        let mut second = sub();
+        second["endpoint"] = json!("https://fcm.googleapis.com/fcm/send/another-synthetic-target");
+        for (credential, subscription) in [(&token, &first), (&other_token, &second)] {
+            assert_eq!(
+                call(
+                    &app,
+                    credential,
+                    "POST",
+                    "/api/push",
+                    json!({"subscription":subscription})
+                )
+                .await
+                .0,
+                StatusCode::OK
+            );
+        }
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let capture = sent.clone();
+        app.web_push.lock().unwrap().send_override = Some(std::sync::Arc::new(move |job, body| {
+            assert_eq!(
+                serde_json::from_str::<Value>(&payload(&job.item)).unwrap(),
+                json!({"kind":"test"})
+            );
+            assert!(body.len() > 100);
+            capture
+                .lock()
+                .unwrap()
+                .push(job.record["subscription"]["endpoint"].clone());
+            Ok(if job.record["deviceId"] == "browser" {
+                201
+            } else {
+                410
+            })
+        }));
+        let url = "/api/push/test";
+        let proof = |subscription| json!({"subscriptionProof": subscription_proof(subscription)});
+        let before = call(&app, &token, "GET", "/api/push", Value::Null).await.1;
+        assert_eq!(
+            call(&app, &other_token, "POST", url, proof(&first)).await.0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            call(&app, &"C".repeat(43), "POST", url, proof(&first))
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        let cross_origin = crate::server::router(app.clone())
+            .oneshot(
+                Request::post(url)
+                    .header("host", &app.host)
+                    .header("origin", "https://another-origin.invalid")
+                    .header("cookie", format!("{}={token}", crate::web_identity::PAIRED_COOKIE))
+                    .header("content-type", "application/json")
+                    .body(Body::from(proof(&first).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cross_origin.status(), StatusCode::FORBIDDEN);
+        let forged = json!({"subscriptionProof":subscription_proof(&first),"endpoint":second["endpoint"],"kind":"approval"});
+        assert_eq!(
+            call(&app, &token, "POST", url, forged).await.0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        let (status, body) = call(&app, &token, "POST", url, proof(&first)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({"outcome":"accepted","status":201}));
+        assert_eq!(
+            call(&app, &token, "POST", url, proof(&first)).await.0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        let (status, body) = call(&app, &other_token, "POST", url, proof(&second)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["code"], "push-test-reconnect");
+        assert_eq!(
+            *sent.lock().unwrap(),
+            [first["endpoint"].clone(), second["endpoint"].clone()]
+        );
+        let after = call(&app, &token, "GET", "/api/push", Value::Null).await.1;
+        assert_eq!(after["delivery"], before["delivery"]);
+        assert_eq!(call(&app, &token, "DELETE", "/api/push", Value::Null).await.0, StatusCode::OK);
+        assert_eq!(call(&app, &token, "POST", url, proof(&first)).await.0, StatusCode::CONFLICT);
+        assert_eq!(sent.lock().unwrap().len(), 2);
+    }
+
     #[tokio::test]
     async fn push_status_initializes_with_malformed_legacy_state() {
         let (dir, app, token, _clock) = fixture().await;
@@ -2231,11 +2538,10 @@ mod tests {
                 .to_string();
         let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let out = captured.clone();
-        app.web_push.lock().unwrap().send_override =
-            Some(std::sync::Arc::new(move |payload, body| {
-                out.lock().unwrap().push((payload.clone(), body.to_vec()));
-                Ok(201)
-            }));
+        app.web_push.lock().unwrap().send_override = Some(std::sync::Arc::new(move |job, body| {
+            out.lock().unwrap().push((job.item.clone(), body.to_vec()));
+            Ok(201)
+        }));
         let status = transport(&app, &job, &private).await.unwrap();
         assert_eq!(status, 201);
         app.web_push

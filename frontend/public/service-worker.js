@@ -14,7 +14,7 @@ const safeId = (value) =>
 const bodies = {
   decision: 'A decision is waiting for you.',
   result: 'A reviewed result is ready.',
-  finished: 'The Lead is ready for you.',
+  finished: 'The Lead replied.',
   question: 'A question needs your response.',
   approval: 'An approval needs your response.',
   failure: 'Work needs your attention.',
@@ -51,6 +51,27 @@ const closeSessionNotifications = async (id) => {
 };
 const plainText = (value, bytes) => typeof value === 'string' && new TextEncoder().encode(value).length <= bytes
   ? value.replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, '').replace(/\s+/g, ' ').trim() : '';
+const displayText = (value, bytes, id) => {
+  const text = plainText(value, bytes);
+  return text === id ? '' : text;
+};
+const notificationSessionName = async id => {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 750);
+  try {
+    const response = await fetch(`/api/push/session-name/${encodeURIComponent(id)}`, {
+      credentials: 'same-origin', redirect: 'error', cache: 'no-store', signal: controller.signal,
+    });
+    return response.ok ? (await response.json()).name : '';
+  } catch { return ''; }
+  finally { clearTimeout(timer); }
+};
+const attentionTitles = {
+  decision: 'Decision needed',
+  question: 'Question from the Lead',
+  approval: 'Approval needed',
+  failure: 'Session needs attention',
+};
 const approvalIdentity = value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(value);
 const approvalActionsEnabled = async () => {
   try {
@@ -67,6 +88,14 @@ self.addEventListener('push', (event) => {
       try {
         data = event.data.json();
       } catch {
+        return;
+      }
+      if (data?.kind === 'test' && Object.keys(data).length === 1) {
+        await self.registration.showNotification('Deck test notification', {
+          body: 'Notifications can reach this browser.',
+          tag: 'deck-test',
+          renotify: true,
+        });
         return;
       }
       if (data?.kind === 'terminal_waiting' || data?.kind === 'terminal_exited') {
@@ -89,7 +118,7 @@ self.addEventListener('push', (event) => {
       // userVisibleOnly requires every received valid push to display, even after
       // authorization expires or attention resolves. Suppression happens before send.
       const attention = Object.hasOwn(bodies, data.attention) ? data.attention : data.kind;
-      const summary = attention === 'approval' ? '' : plainText(data.summary, 480);
+      const summary = attention === 'approval' ? '' : displayText(data.summary, 480, data.sessionId);
       const canAnswer = notificationActionsAvailable && attention === 'approval' && approvalIdentity(data.approvalId) && data.risk === 'normal'
         && typeof Notification !== 'undefined' && Notification.maxActions >= 2 && await approvalActionsEnabled();
       const tool = typeof data.tool === 'string' && /^[A-Za-z][A-Za-z0-9_.:-]{0,79}$/.test(data.tool) ? data.tool : 'Tool';
@@ -102,14 +131,18 @@ self.addEventListener('push', (event) => {
       const duplicate = isReply ? previous?.data?.replySeqs?.includes(data.seq) : previous?.data?.seq === data.seq;
       const latest = isReply && previous?.data?.seq > data.seq;
       const count = seqs.length;
-      const name = plainText(data.sessionName, 640) || data.sessionId;
-      const title = canAnswer ? `Allow ${tool} once?` : isReply ? `${count} new ${count === 1 ? 'reply' : 'replies'} · ${name}` : attention === 'decision' ? 'Decision needed' : 'Deck';
+      const rawName = data.lookupSessionName === true
+        ? await notificationSessionName(data.sessionId)
+        : latest ? previous.title.match(/^\d+ new repl(?:y|ies) · (.+)$/)?.[1] : data.sessionName;
+      const name = displayText(rawName, 640, data.sessionId);
+      const title = canAnswer ? `Allow ${tool} once?`
+        : isReply ? `${count} new ${count === 1 ? 'reply' : 'replies'}` : attentionTitles[attention];
       const identity = latest ? previous.data : {
         sessionId: data.sessionId, seq: data.seq,
         ...(typeof data.replyId==='string'&&/^reply-[1-9][0-9]*-[1-9][0-9]*$/.test(data.replyId)&&data.replyId.length<=48?{replyId:data.replyId}:{})
       };
-      await self.registration.showNotification(title, {
-        body: latest ? previous.body : summary || bodies[attention],
+      await self.registration.showNotification(name ? `${title} · ${name}` : title, {
+        body: (latest ? displayText(previous.body, 480, data.sessionId) : summary) || bodies[attention],
         tag,
         data: {...identity, ...(isReply ? { count, replySeqs: seqs } : {}), ...(canAnswer ? {approvalId:data.approvalId,risk:'normal',approvalActions:true} : {})},
         ...(canAnswer ? {actions:[{action:'allow',title:'Allow once'},{action:'deny',title:'Deny'}]} : {}),

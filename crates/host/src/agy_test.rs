@@ -1145,6 +1145,15 @@ async fn exercise_phase2(
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
     std::fs::write(dir.join("project/member-input.txt"), "read fixture").unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "--quiet", "--initial-branch=agy-fixture"])
+            .current_dir(dir.join("project"))
+            .status()
+            .await
+            .unwrap()
+            .success()
+    );
     std::fs::write(dir.join("outside.txt"), "outside fixture").unwrap();
     std::fs::create_dir_all(dir.join(".gemini/antigravity-cli")).unwrap();
     std::fs::write(dir.join(".gemini/antigravity-cli/settings.json"), "{}").unwrap();
@@ -1290,13 +1299,18 @@ async fn exercise_phase2(
             .collect::<Vec<_>>();
         let done = tasks
             .iter()
-            .filter(|t| matches!(t.owner.as_str(), "investigate" | "apply-fast" | "quality"))
+            .filter(|t| {
+                matches!(
+                    t.owner.as_str(),
+                    "investigate" | "architect" | "apply-fast" | "quality"
+                )
+            })
             .map(|t| (&t.owner, &t.attempts[0]))
             .collect::<Vec<_>>();
         for (role, a) in &done {
             assert_ne!(a.phase, Phase::Failed, "{role}: {}", a.detail);
         }
-        (done.len() == 3 && done.iter().all(|(_, a)| a.phase == Phase::Completed)).then_some(tasks)
+        (done.len() == 4 && done.iter().all(|(_, a)| a.phase == Phase::Completed)).then_some(tasks)
     })
     .await;
     for task in &reports {

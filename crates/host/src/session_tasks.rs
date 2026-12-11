@@ -863,9 +863,21 @@ pub(crate) fn handoff(t: &Task, a: &TaskAttempt, fresh: bool) -> Result<String, 
             historical.push_str(excerpt(&excerpts,LIMIT-historical.len()));
         }
     }
-    // The current instruction is a separate, complete section outside the bounded
-    // historical payload, for both fresh and native continuation.
-    Ok(format!("{historical}{CURRENT_BOUNDARY}\nCurrent Lead instruction:\n{}",a.prompt))
+    // Every member runner sends this assignment, including on native resume.
+    // Keeping host guidance here also covers contexts created before the bundle
+    // was introduced without changing their admission or continuity identity.
+    let guidance = match t.owner.as_str() {
+        "architect" | "apply-fast" | "apply-deep" | "quality" => crate::lifecycle::ECONOMY,
+        _ => "",
+    };
+    let mut prompt = format!("{historical}{CURRENT_BOUNDARY}");
+    if !guidance.is_empty() {
+        prompt.push_str("\nMandatory Deck role instructions\n\n");
+        prompt.push_str(guidance);
+    }
+    prompt.push_str("\nCurrent Lead instruction:\n");
+    prompt.push_str(&a.prompt);
+    Ok(prompt)
 }
 
 fn terminal_seq(store: &Store, task: &str, attempt: &str) -> Result<u64, String> {
@@ -1880,6 +1892,31 @@ mod tests {
         let fresh=s.task(fresh["taskId"].as_str().unwrap()).unwrap();assert_eq!(fresh.attempts[0].requested_model,"openai-codex/recorded-worker");
         assert_eq!(fresh.attempts[0].configuration.as_ref().unwrap().session_contract.as_ref().unwrap().members["investigate"].thinking.as_deref(),Some("high"));
     }
+    // Protects role targeting and delivery outside the historical evidence.
+    #[test]
+    fn code_economy_targets_member_handoffs_and_lifecycle_quality() {
+        let mut s = prepared();
+        root(&mut s, "economy-root", "normal-owner-test");
+        let result = tool(&mut s, "economy-root", "deck_delegate",
+            &json!({"agent":"investigate","task":"Read"}), "economy-first").unwrap();
+        let mut task = s.task(result["taskId"].as_str().unwrap()).unwrap();
+        let section = "## Code Economy";
+        for (role, expected) in [
+            ("architect", 1), ("apply-fast", 1), ("apply-deep", 1), ("quality", 1),
+            ("investigate", 0), ("setup", 0), ("lead", 0),
+        ] {
+            task.owner = role.into();
+            for fresh in [true, false] {
+                let prompt = handoff(&task, &task.attempts[0], fresh).unwrap();
+                let (history, current) = prompt.split_once("END HISTORICAL EVIDENCE.").unwrap();
+                assert!(!history.contains(section), "{role}");
+                assert_eq!(current.matches(section).count(), expected, "{role}, fresh={fresh}");
+            }
+        }
+        assert_eq!(crate::lifecycle::quality_instructions().matches(section).count(), 1);
+        assert!(!crate::lifecycle::lead_instructions().contains(section));
+    }
+
     // Protects complete mandatory claims, exact predecessor access and lifecycle
     // finality at the production launch-prompt boundary (fresh and native).
     #[test]
@@ -2004,6 +2041,11 @@ mod tests {
                 assert_eq!(task.authority_root(a),"native-policy-later");
                 if scenario.starts_with("approval") {assert_eq!(std::fs::read_to_string(dir.path().join("native-created.txt")).unwrap(),"allowed\n");}
                 assert_eq!(journey,match scenario {"native"|"approval"|"approval-reuse"=>"thread/resume\n","fresh"=>"thread/start\n",_=>"thread/resume-missing\nthread/start\n"});
+                let wire = std::fs::read_to_string(dir.path().join("wire")).unwrap();
+                let turn = wire.lines().map(|line| serde_json::from_str::<Value>(line).unwrap())
+                    .find(|request| request["method"] == "turn/start").unwrap();
+                let text = turn["params"]["input"][0]["text"].as_str().unwrap();
+                assert_eq!(text.matches("## Code Economy").count(), 1, "{scenario}");
                 if scenario=="approval-reuse" {
                     // A distinct task/process for the same configured actor must
                     // reuse delivered consent, never grant to another actor.

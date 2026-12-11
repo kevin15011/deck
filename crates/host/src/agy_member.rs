@@ -372,9 +372,13 @@ impl Member<'_> {
                         }));
                         continue;
                     }
-                    let allow = authorized && (identity == approval::ToolIdentity::Session
-                        || self.trusted && (identity == approval::ToolIdentity::External
-                            || approval::member_workspace_permission(tool, self.project, can_write)));
+                    let allow = authorized && match identity {
+                        approval::ToolIdentity::Session => true,
+                        approval::ToolIdentity::External => self.trusted,
+                        approval::ToolIdentity::Native => self.trusted
+                            && approval::member_workspace_permission(tool, self.project, can_write),
+                        approval::ToolIdentity::UnrecognizedMcp => false,
+                    };
                     let outcome = approval::outcome(options, allow);
                     permission_denied |= !allow || outcome["outcome"]["outcome"] != "selected";
                     client.reply(id.clone(), outcome).await?;
