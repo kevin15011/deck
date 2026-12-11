@@ -731,11 +731,14 @@ async fn forced_restart_reaps_busy_native_work_and_dispatches_only_the_waiting_i
     let input = |id, queue| json!({"api":api,"id":id,"session":session,"prompt":"Owned restart fixture","queue":queue,"fresh":false});
     assert!(post("/api/commands", input("interrupted", false)).await.unwrap().status().is_success());
     let deadline = Instant::now() + Duration::from_secs(8);
-    let pid = loop {
+    let (pid, original_attempt) = loop {
         let w: Value = get(workspace).await.unwrap().json().await.unwrap();
         let r = &w["receipts"][0];
         if r["phase"] == "running" && r["text"] == "Retained partial output" {
-            break r["native_pid"].as_i64().unwrap() as i32;
+            break (
+                r["native_pid"].as_i64().unwrap() as i32,
+                r["attempt"].clone(),
+            );
         }
         assert!(Instant::now() < deadline, "Native fixture never entered its busy turn: {r}");
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -770,7 +773,23 @@ async fn forced_restart_reaps_busy_native_work_and_dispatches_only_the_waiting_i
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     let w: Value = get(workspace).await.unwrap().json().await.unwrap();
-    let queued = w["receipts"].as_array().unwrap().iter().find(|r| r["id"] == "queued-input").unwrap();
+    let receipts = w["receipts"].as_array().unwrap();
+    let interrupted = receipts.iter().find(|r| r["id"] == "interrupted").unwrap();
+    let queued = receipts.iter().find(|r| r["id"] == "queued-input").unwrap();
+    assert_eq!(
+        interrupted["phase"], "failed",
+        "Interrupted receipt still owns the queue: {interrupted}"
+    );
+    assert_eq!(interrupted["text"], "Retained partial output");
+    assert!(
+        interrupted["detail"].as_str().unwrap().contains("uncertain"),
+        "Interrupted outcome must remain uncertain: {interrupted}"
+    );
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
     assert_eq!(queued["phase"], "queued");
     // The legacy queue is paused on every boot. Resuming the original queue
     // must deliver the waiting input once and leave the interrupted one alone.
@@ -781,12 +800,12 @@ async fn forced_restart_reaps_busy_native_work_and_dispatches_only_the_waiting_i
         let receipts = w["receipts"].as_array().unwrap();
         let interrupted = receipts.iter().find(|r| r["id"] == "interrupted").unwrap();
         let queued = receipts.iter().find(|r| r["id"] == "queued-input").unwrap();
+        assert_eq!(interrupted["phase"], "failed", "Interrupted receipt: {interrupted}");
+        assert_eq!(interrupted["attempt"], original_attempt);
         assert_eq!(interrupted["text"], "Retained partial output");
-        assert!(interrupted["detail"].as_str().unwrap().contains("outcome is uncertain"));
         if queued["phase"] == "completed" { break; }
         assert!(Instant::now() < deadline, "Waiting input did not complete after restart: {queued}");
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
     assert_eq!(fs::read_to_string(deck._root.path().join("dispatches")).unwrap().lines().count(), 2);
 }

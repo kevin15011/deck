@@ -116,6 +116,11 @@ impl NativeTurn<'_> {
                     continue;
                 },
                 _ = &mut cancellation_timeout, if control.cancelling => {
+                    // Forced restart checks the recorded process group after
+                    // the worker releases its active receipt.
+                    native.terminate().await.map_err(|error| format!(
+                        "Native cancellation timed out. Process settlement and outcome remain uncertain: {error}"
+                    ))?;
                     return Err("Native cancellation timed out. Process group terminated; outcome remains uncertain. Inspect before recovery.".into());
                 },
             };
