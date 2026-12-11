@@ -194,6 +194,11 @@ function App({authError='',offerRemember=false,pairingFailed=false}:{authError?:
  globalTerminals, settingsOpen, nav, setNav, drawer, selectLiveSession, narrow, sidebarDocked,
  inspectorOpen, selectHistory,
 });
+ const sessionBodyVisible=!globalTerminals&&(!original.selection||!!openingSession);
+ // Mobile workspace views gate transcript effects while push presence follows session selection.
+ const liveTranscriptActive=mobileChat&&liveChatVisible;
+ const sidebarReplySession=liveTranscriptActive&&sessionBodyVisible&&conversation&&(!retainedHistory||historyReady)
+  ? selected : undefined;
  return <SecondaryInfoProvider scopeKey={scope.current} blocked={settingsOpen||nav||!!sessionDialog}><div ref={root} data-chat-width={chatWidth} data-sidebar-docked={sidebarDocked?'true':undefined} className="workbench"><a className="skip" href={globalTerminals?'#host-terminals':'#conversation'}>Skip to {globalTerminals?'terminals':'conversation'}</a>
 <SessionSidebar {...{
  sidebarMeta, setSidebarMeta, w, connected, busy, openingSession, original, selected, globalTerminals,
@@ -204,7 +209,7 @@ function App({authError='',offerRemember=false,pairingFailed=false}:{authError?:
  }}/>
  {globalTerminals&&<HostTerminals {...{sidebarMeta,w,opener,terminalInventory,mobile:narrow}}/>}
  {original.selection&&!globalTerminals&&<OriginalConversation key={original.selection.session} name={original.pages[original.selection.project]?.sessions.find(s=>s.sessionId===original.selection?.session)?.title} selection={original.selection} continuationIssue={continuationIssue} navigationOpen={nav} navigationOpener={opener} attentionBubbles={attentionBubbles}/>}
- <div hidden={globalTerminals||!!original.selection&&!openingSession} data-live-session-opening={openingSession?true:undefined} data-mobile-workspace={narrow?'':undefined} className={'app-body'+(retainedHistory&&!historyReady?' session-opening':'')+' content-both'} style={{'--pane-split':split+'%'} as React.CSSProperties}><SessionHeader {...{
+ <div hidden={!sessionBodyVisible} data-live-session-opening={openingSession?true:undefined} data-mobile-workspace={narrow?'':undefined} className={'app-body'+(retainedHistory&&!historyReady?' session-opening':'')+' content-both'} style={{'--pane-split':split+'%'} as React.CSSProperties}><SessionHeader {...{
  w, connected, busy, pending, selected, mode, setUpdateSettings, updates, setTerminalPaste, terminalDock,
  setTerminalDock, setSettingsOpen, tab, setTab, refreshWorkspace, activeSubagents, inspectorOpen,
  setInspectorOpen, inspectorTrigger, permissionRows, conversation, selectedProject,
@@ -221,10 +226,10 @@ function App({authError='',offerRemember=false,pairingFailed=false}:{authError?:
  ...feed, denied,
  }}/>
  <div ref={content} inert={!!openingSession} className={'panes slice-panes '+(activeTab!=='conversation'?'activity-selected':'')}>
- <main className="chat-pane" id="panel-conversation" aria-label="Conversation" hidden={!mobileChat} data-sidebar-reply-session={mobileChat&&liveChatVisible&&!globalTerminals&&conversation&&(!retainedHistory||historyReady)?selected:undefined}><SessionTranscript {...{
+ <main className="chat-pane" id="panel-conversation" aria-label="Conversation" hidden={!mobileChat} data-sidebar-reply-session={sidebarReplySession}><SessionTranscript {...{
  mobile:narrow, setHistoryReady, positionedHistoryTarget, setPositionedHistoryTarget, w, setError, connected, original,
  selected, scope, setPreview, mode, transcript, following, jumpToken, followTranscript, onNewest, onGap,
- receipts, terminalInventory, runSnippet:(snippet:string)=>{if(narrow)selectMobileView('terminals');runSnippet(snippet);}, notificationVisible:mobileChat&&notificationVisible, liveChatVisible:mobileChat&&liveChatVisible, newLiveSnapshot,
+ receipts, terminalInventory, runSnippet:(snippet:string)=>{if(narrow)selectMobileView('terminals');runSnippet(snippet);}, notificationVisible:mobileChat&&notificationVisible, liveChatVisible:liveTranscriptActive, newLiveSnapshot,
  displayReplies, visibleReplyTarget, replyCommand, memberActivity, conversation, retainedHistory,
  selectedProject, previousFolder, claudeLead,
  }}/><ConversationFeedback {...{
@@ -256,7 +261,7 @@ function App({authError='',offerRemember=false,pairingFailed=false}:{authError?:
   connected={connected} previewRevision={w?.preview_revision} onOpenSettings={()=>setSettingsOpen(true)}
   embedded={{active:mobileView==='previews'}} onCount={setPreviewCount}/>}
  </div>
- {terminalDock&&selectedProject&&!globalTerminals&&(!original.selection||openingSession)&&<SessionTerminalDock {...{
+ {terminalDock&&selectedProject&&sessionBodyVisible&&<SessionTerminalDock {...{
  selected, terminalPaste, setTerminalPaste, terminalSelections, setTerminalSelections, terminalHeight,
  setTerminalHeight, terminalInventory, selectedProject,
  mobile:narrow?{active:mobileView==='terminals'}:undefined,
