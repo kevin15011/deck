@@ -255,6 +255,9 @@ fn prepare_delegation(
         .as_str()
         .ok_or("agent required")?
         .trim_start_matches("deck-");
+    if member == crate::session_contract::RETIRED_SETUP {
+        return Err("Setup is retired. Use any existing report as evidence for a new apply-fast repair or investigate diagnosis.".into());
+    }
     if member == "lead" || !crate::session_contract::MEMBERS.contains(&member) {
         return Err(member_choice_error(contract));
     }
@@ -726,6 +729,9 @@ async fn run(app: &App, task: &str, attempt: &str) -> Result<(), String> {
     let session=app.store.lock().unwrap().task(task)?.session;
     let app=&app.for_session(&session)?;
     let initial={app.store.lock().unwrap().task(task)?};
+    if initial.owner == crate::session_contract::RETIRED_SETUP {
+        return Err("Setup specialist retired".into());
+    }
     validate_original_task(app,&initial)?;
     {
         let store=app.store.lock().unwrap();let t=store.task(task)?;

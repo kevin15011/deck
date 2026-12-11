@@ -1233,7 +1233,6 @@ async fn exercise_phase2(
         "apply-fast",
         "apply-deep",
         "quality",
-        "setup",
     ]
     .iter()
     .enumerate()

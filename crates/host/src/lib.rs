@@ -378,7 +378,8 @@ impl Store {
                 || task.session != root.session
                 || task.parent_attempt != root.attempt
                 || if root.mode == deck2_shared::Mode::SessionV1 {
-                    !crate::session_contract::MEMBERS.contains(&task.owner.as_str())
+                    (!crate::session_contract::MEMBERS.contains(&task.owner.as_str())
+                        && task.owner != crate::session_contract::RETIRED_SETUP)
                         || task.owner == "lead"
                 } else {
                     task.owner != "investigator"

@@ -293,6 +293,9 @@ impl Store {
             });
             for (mut t, i) in candidates.drain(..) {
                 let validation = (|| {
+                    if t.owner == crate::session_contract::RETIRED_SETUP {
+                        return Err("Setup specialist retired; delegate concrete readiness repairs to apply-fast or unclear causes to investigate".into());
+                    }
                     crate::member_integration::profile(&t,&t.attempts[i])?;
                     crate::session_tasks::validate_authority(self, &t, &t.attempts[i])?;
                     if let Some(state) = &t.structured {
@@ -529,6 +532,9 @@ mod tests {
     use super::*;
     fn session(s: &mut Store, id: &str, root: &str) {
         s.create_session(&serde_json::from_value(json!({"api":deck2_shared::API,"id":id,"title":id,"members":{"lead":{"runnerId":"codex","modelId":"gpt-6.1-sol"},"apply-deep":{"runnerId":"codex","modelId":"gpt-6.1-sol"}}})).unwrap()).unwrap();
+        start_root(s, id, root);
+    }
+    fn start_root(s: &mut Store, id: &str, root: &str) {
         let mut r=s.admit(&serde_json::from_value(json!({"api":deck2_shared::API,"id":root,"session":id,"prompt":"Coordinate","mode":"session_v1"})).unwrap()).unwrap();
         r.phase = Phase::Running;
         r.generation = "fixture-generation".into();
@@ -556,6 +562,71 @@ mod tests {
         let mut s = Store::open_memory("/fixture").unwrap();
         s.register_codex("a".repeat(64)).unwrap();
         s
+    }
+
+    #[test]
+    fn retired_setup_task_survives_reopen_without_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        let mut s = Store::open(&db, "/fixture").unwrap();
+        s.register_codex("a".repeat(64)).unwrap();
+        session(&mut s, "session-a", "root-alpha");
+        let task = delegate(&mut s, "root-alpha", "legacy-setup");
+        let mut completed = delegate(&mut s, "root-alpha", "legacy-setup-completed");
+        let done = &mut completed.attempts[0];
+        done.phase = Phase::Completed;
+        done.settled_ms = Some(crate::now());
+        done.report = Some(deck2_shared::TaskReport {
+            attempt: done.id.clone(),
+            digest: crate::tasks::digest(b"readiness checked"),
+            text: "readiness checked".into(),
+        });
+        s.save_normal_task(&completed).unwrap();
+        // Model a store written when setup was an assignable specialist.
+        for table in ["sessions", "receipts", "tasks", "session_events"] {
+            s.conn.execute(
+                &format!("UPDATE {table} SET body=replace(body, 'apply-deep', 'setup')"),
+                [],
+            ).unwrap();
+        }
+        s.conn.execute(
+            "UPDATE task_calls SET payload=replace(payload, 'apply-deep', 'setup'),
+                result=replace(result, 'apply-deep', 'setup')",
+            [],
+        ).unwrap();
+        let legacy = s.task(&task.id).unwrap();
+        assert_eq!(legacy.owner, "setup");
+        assert_eq!(legacy.attempts[0].phase, Phase::Accepted);
+        assert!(s.claim_configured_member("", &HashSet::new(), 1, Some(1)).unwrap().is_none());
+        let cancelled = s.task(&task.id).unwrap();
+        assert_eq!(cancelled.owner, "setup");
+        assert_eq!(cancelled.attempts[0].id, legacy.attempts[0].id);
+        assert_eq!(cancelled.attempts[0].phase, Phase::Cancelled);
+        assert!(cancelled.attempts[0].dispatch_ms.is_none());
+        assert!(cancelled.attempts[0].detail.contains("Setup specialist retired"));
+        complete_root(&mut s, "root-alpha");
+        drop(s);
+
+        let mut s = Store::open(&db, "/fixture").unwrap();
+        let cancelled = s.task(&task.id).unwrap();
+        assert_eq!(cancelled.owner, "setup");
+        assert_eq!(cancelled.attempts[0].phase, Phase::Cancelled);
+        start_root(&mut s, "session-a", "root-after-reopen");
+        let report = crate::session_tasks::tool(
+            &mut s, "root-after-reopen", "deck_task_result",
+            &json!({"taskId":completed.id,"attempt":1}), "retired-result"
+        ).unwrap();
+        assert_eq!(report["memberId"], "setup");
+        assert_eq!(report["result"]["text"], "readiness checked");
+        assert!(crate::session_tasks::tool(
+            &mut s, "root-after-reopen", "deck_delegate",
+            &json!({"agent":"setup","task":"Try another repair"}), "retired-new"
+        ).is_err());
+        assert!(crate::session_tasks::tool(
+            &mut s, "root-after-reopen", "deck_delegate",
+            &json!({"agent":"setup","continueTaskId":completed.id,"task":"Resume the repair"}),
+            "retired-continuation"
+        ).is_err());
     }
 
     #[test]
