@@ -17,6 +17,7 @@ use deck2_shared::ProjectBinding;
 use serde::Serialize;
 use serde_json::Value;
 use std::{
+    borrow::Cow,
     collections::{HashMap, VecDeque},
     fs::File,
     os::unix::fs::MetadataExt,
@@ -32,11 +33,11 @@ const MAX_CATALOGS: usize = 8;
 const MAX_CATALOG_BYTES: usize = 64 * 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(5);
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Error {
     status: StatusCode,
     code: &'static str,
-    message: &'static str,
+    message: Cow<'static, str>,
 }
 
 type Result<T> = std::result::Result<T, Error>;
@@ -96,7 +97,7 @@ impl Error {
         Self {
             status,
             code,
-            message,
+            message: Cow::Borrowed(message),
         }
     }
 
@@ -105,7 +106,13 @@ impl Error {
     }
 
     fn git(message: String) -> Self {
-        if message.contains("changed while") {
+        if message.starts_with(git_review::TOOLCHAIN_ERROR_PREFIX) {
+            Self {
+                status: StatusCode::UNPROCESSABLE_ENTITY,
+                code: "git_toolchain",
+                message: Cow::Owned(message),
+            }
+        } else if message.contains("changed while") {
             STALE
         } else if message.contains("limit") || message.contains("exceeds") {
             LIMIT
