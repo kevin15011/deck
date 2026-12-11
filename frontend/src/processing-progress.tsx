@@ -1,30 +1,39 @@
 import React,{useLayoutEffect,useRef} from 'react';
 import {gsap} from 'gsap';
 import {active,type Receipt} from './api';
+
+function selectProcessingReceipt(rows:Receipt[]){
+ const queuedMessage=rows.find(row=>row.phase==='queued'&&!row.continuation);
+ const receipt=rows.find(active)
+  ?? rows.find(row=>row.phase==='uncertain'&&row.settling)
+  ?? queuedMessage
+  ?? rows.find(row=>row.phase==='queued');
+ return {receipt,queuedMessage};
+}
+
 export function processingState(rows:Receipt[],connected:boolean,sending:boolean,unconfirmed=false){
  if(!connected)return {phase:'connection',label:'Reconnecting to Lead…'};
- const queued=rows.find(r=>r.phase==='queued'&&!r.continuation);
- const r=rows.find(active)??rows.find(r=>r.phase==='uncertain'&&r.settling)??queued??rows.find(r=>r.phase==='queued');
+ const {receipt,queuedMessage}=selectProcessingReceipt(rows);
  if(sending)return {phase:'sending',label:'Sending…'};
- if(!r)return unconfirmed?{phase:'waiting',label:'Checking delivery…'}:{phase:'idle',label:''};
- if(r.phase==='uncertain')return {phase:'waiting',label:'Waiting for previous Lead turn to settle'};
- const decisions=r.decisions.filter(d=>!d.task||d.task==='lead').filter(d=>['pending','responded','dispatching','uncertain'].includes(d.state));
+ if(!receipt)return unconfirmed?{phase:'waiting',label:'Checking delivery…'}:{phase:'idle',label:''};
+ if(receipt.phase==='uncertain')return {phase:'waiting',label:'Waiting for previous Lead turn to settle'};
+ const decisions=receipt.decisions.filter(d=>!d.task||d.task==='lead').filter(d=>['pending','responded','dispatching','uncertain'].includes(d.state));
  if(decisions.some(d=>d.questions.length))return {phase:'question',label:'Waiting for your answer'};
  if(decisions.length)return {phase:'approval',label:'Waiting for your approval'};
- if(r.context&&typeof r.context==='object'&&'compacting' in r.context&&r.context.compacting)return {phase:'compacting',label:'Compacting context…'};
- if(r.phase==='queued'){
-  if(r.claude_startup_retry)return {phase:'waiting',label:'Claude startup retry queued'};
-  if(r.detail.startsWith('Waiting for subagent '))return {phase:'waiting',label:'Waiting for a subagent to settle'};
-  return {phase:'waiting',label:r.continuation?'Subagent result queued for Lead':'Message queued'};
+ if(receipt.context&&typeof receipt.context==='object'&&'compacting' in receipt.context&&receipt.context.compacting)return {phase:'compacting',label:'Compacting context…'};
+ if(receipt.phase==='queued'){
+  if(receipt.claude_startup_retry)return {phase:'waiting',label:'Claude startup retry queued'};
+  if(receipt.detail.startsWith('Waiting for subagent '))return {phase:'waiting',label:'Waiting for a subagent to settle'};
+  return {phase:'waiting',label:receipt.continuation?'Subagent result queued for Lead':'Message queued'};
  }
- if(r.phase==='cancelling')return {phase:'waiting',label:'Stopping Lead…'};
- if(r.continuation){
-  if(queued)return {phase:'waiting',label:'Message queued while Lead reviews a subagent result'};
-  if(r.phase==='running')return {phase:'working',label:'Reviewing a subagent result…'};
+ if(receipt.phase==='cancelling')return {phase:'waiting',label:'Stopping Lead…'};
+ if(receipt.continuation){
+  if(queuedMessage)return {phase:'waiting',label:'Message queued while Lead reviews a subagent result'};
+  if(receipt.phase==='running')return {phase:'working',label:'Reviewing a subagent result…'};
  }
- if(['accepted','preparing','dispatching'].includes(r.phase)){
-  const claude=r.configuration?.session_contract?.members.lead?.runnerId==='claude';
-  return {phase:'preparing',label:claude&&r.detail.endsWith('…')?r.detail:'Starting Lead…'};
+ if(['accepted','preparing','dispatching'].includes(receipt.phase)){
+  const claude=receipt.configuration?.session_contract?.members.lead?.runnerId==='claude';
+  return {phase:'preparing',label:claude&&receipt.detail.endsWith('…')?receipt.detail:'Starting Lead…'};
  }
  return {phase:'working',label:'Working…'};
 }
