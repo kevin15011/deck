@@ -1,33 +1,24 @@
-import { useTerminalInventory } from './terminal/inventory';
+import { countOpenTerminals, useTerminalInventory } from './terminal/inventory';
 import { terminalDraft, type PasteRequest } from './terminal/bridges';
 import type { Navigation } from './sidebar';
-import { useOriginalHistory } from './history';
+import type { useOriginalHistory } from './history';
 import { PaneDivider, defaultTerminalHeight } from './pane-divider';
-import type { ContentMode } from './preferences';
-import React, { useEffect, useRef, useState, useCallback } from 'react';
-import { request, load, type Workspace } from './api';
+import React, { useEffect, useRef, useState } from 'react';
+import { load, type Workspace } from './api';
 
 const TerminalView = React.lazy(() => import('./terminal/terminal-view'));
 
-export function useTerminalDockState() {
- const [globalTerminals, setGlobalTerminals] = useState(
-  () => new URL(location.href).searchParams.get('terminals') === '1',
- );
+export function useProjectTerminalState() {
  const [terminalPaste, setTerminalPaste] = useState<PasteRequest & { session: string }>();
  const terminalPasteId = useRef(0);
  const [terminalSelections, setTerminalSelections] = useState<Record<string, string | undefined>>({});
- const [terminalDock, setTerminalDock] = useState(false),
-  [terminalHeight, setTerminalHeight] = useState(defaultTerminalHeight);
+ const [terminalHeight, setTerminalHeight] = useState(defaultTerminalHeight);
  return {
-  globalTerminals,
-  setGlobalTerminals,
   terminalPaste,
   setTerminalPaste,
   terminalPasteId,
   terminalSelections,
   setTerminalSelections,
-  terminalDock,
-  setTerminalDock,
   terminalHeight,
   setTerminalHeight,
  };
@@ -43,16 +34,15 @@ type UseTerminalBridgeOptions = {
  scope: React.RefObject<string>;
  selectedRef: React.RefObject<string>;
  globalTerminals: boolean;
+ projectId: string | undefined;
  setTerminalPaste: React.Dispatch<React.SetStateAction<(PasteRequest & { session: string }) | undefined>>;
  terminalPasteId: React.RefObject<number>;
  volatileDrafts: React.RefObject<Map<string, { text: string; baseline: string }>>;
- setTerminalDock: React.Dispatch<React.SetStateAction<boolean>>;
- setTab: React.Dispatch<React.SetStateAction<string>>;
- contentMode: ContentMode;
- setContentMode: React.Dispatch<React.SetStateAction<ContentMode>>;
+ openProjectTerminal: () => void;
+ returnToMobileChat: () => void;
+ revealComposer: () => void;
  composerInput: React.RefObject<HTMLTextAreaElement | null>;
  draftRef: React.RefObject<string>;
- narrow: boolean;
 };
 
 export function useTerminalBridge({
@@ -65,28 +55,27 @@ export function useTerminalBridge({
  scope,
  selectedRef,
  globalTerminals,
+ projectId,
  setTerminalPaste,
  terminalPasteId,
  volatileDrafts,
- setTerminalDock,
- setTab,
- contentMode,
- setContentMode,
+ openProjectTerminal,
+ returnToMobileChat,
+ revealComposer,
  composerInput,
  draftRef,
- narrow,
 }: UseTerminalBridgeOptions) {
- const terminalProject = w?.sessions.find((session) => session.id === selected)?.project;
  const terminalInventory = useTerminalInventory(connected, w?.host_id);
- const terminalScope = globalTerminals ? '*' : terminalProject?.id;
+ const terminalScope = globalTerminals ? '*' : projectId;
  useEffect(() => {
   if (globalTerminals || original.selection) setTerminalPaste(undefined);
  }, [globalTerminals, original.selection]);
- const runSnippet = useCallback((snippet: string) => {
+ function runSnippet(snippet: string) {
+  openProjectTerminal();
   setTerminalPaste({ id: ++terminalPasteId.current, snippet, session: selectedRef.current });
-  setTerminalDock(true);
- }, []);
+ }
  function copyTerminalOutput(output: string) {
+  returnToMobileChat();
   const owner = scope.current;
   if (!owner || selectedRef.current !== selected) return;
   const next = terminalDraft(draftRef.current, output);
@@ -98,8 +87,7 @@ export function useTerminalBridge({
   volatileDrafts.current.set(owner, { text: next, baseline });
   draftRef.current = next;
   setDraft(next);
-  if (narrow) setTab('conversation');
-  else if (contentMode === 'workspace') setContentMode('both');
+  revealComposer();
   requestAnimationFrame(() => {
    if (scope.current === owner) composerInput.current?.focus({ preventScroll: true });
   });
@@ -107,9 +95,45 @@ export function useTerminalBridge({
  return {
   terminalInventory,
   terminalScope,
+  terminalSummary: projectTerminalSummary(terminalInventory.items, projectId),
   runSnippet,
   copyTerminalOutput,
  };
+}
+
+export function projectTerminalSummary(items: ReturnType<typeof useTerminalInventory>['items'], projectId?: string) {
+ const projectTerminals = items?.filter((item) => item.projectId === projectId);
+ const terminalCount = countOpenTerminals(projectTerminals);
+ const projectTerminalStatuses = [
+  {
+   active: projectTerminals?.some((item) => item.waiting),
+   state: 'waiting',
+   label: 'Waiting for input',
+   mark: '!',
+  },
+  {
+   active: projectTerminals?.some((item) => item.exit && item.exit.code !== 0),
+   state: 'failure',
+   label: 'Terminal exited with an error',
+   mark: '×',
+  },
+  {
+   active: projectTerminals?.some((item) => item.exit?.code === 0),
+   state: 'success',
+   label: 'Terminal exited successfully',
+   mark: '✓',
+  },
+ ].filter((status) => status.active);
+ const projectTerminalStatus = projectTerminalStatuses.map((status) => status.label).join(' · ');
+ return { terminalCount, projectTerminalStatus, projectTerminalStatuses };
+}
+
+export function TerminalBadges({ statuses }: {
+ statuses: ReturnType<typeof projectTerminalSummary>['projectTerminalStatuses'];
+}) {
+ return statuses.map(({ state, mark }) => (
+  <span key={state} aria-hidden="true" className="terminal-badge" data-state={state}>{mark}</span>
+ ));
 }
 
 type HostTerminalsProps = {
@@ -148,31 +172,25 @@ export function HostTerminals({ sidebarMeta, w, opener, terminalInventory, mobil
 
 type SessionTerminalDockProps = {
  selected: string;
- terminalPaste: (PasteRequest & { session: string }) | undefined;
- setTerminalPaste: React.Dispatch<React.SetStateAction<(PasteRequest & { session: string }) | undefined>>;
- terminalSelections: Record<string, string | undefined>;
- setTerminalSelections: React.Dispatch<React.SetStateAction<Record<string, string | undefined>>>;
+ dock: ReturnType<typeof useProjectTerminalState>;
  mobile?: { active: boolean };
- terminalHeight: number;
- setTerminalHeight: React.Dispatch<React.SetStateAction<number>>;
  terminalInventory: ReturnType<typeof useTerminalInventory>;
  copyTerminalOutput: (output: string) => void;
- selectedProject: NonNullable<Workspace['sessions'][number]['project']>;
+ selectedProject: Workspace['sessions'][number]['project'];
+ open: boolean;
 };
 
 export function SessionTerminalDock({
  selected,
- terminalPaste,
- setTerminalPaste,
- terminalSelections,
- setTerminalSelections,
- terminalHeight,
+ dock,
  mobile,
- setTerminalHeight,
  terminalInventory,
  copyTerminalOutput,
  selectedProject,
+ open,
 }: SessionTerminalDockProps) {
+ if (!open || !selectedProject) return null;
+ const { terminalPaste, setTerminalPaste, terminalSelections, setTerminalSelections, terminalHeight, setTerminalHeight } = dock;
  return (
   <>
    {!mobile && <PaneDivider horizontal hidden={false} value={terminalHeight} onChange={setTerminalHeight} />}

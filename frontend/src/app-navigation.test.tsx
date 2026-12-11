@@ -4,6 +4,7 @@ import {API, type Workspace} from './api';
 
 const project = {id: 'project', root: '/fixture/project', identity: null};
 const session = {id: 'session', title: 'Selected session', project, native: null};
+const otherSession = {id: 'other-session', title: 'Other session', project, native: null};
 const workspace: Workspace = {
  api: API, host_id: 'host', session: session.id, project: project.root, projects: [project],
  runner: 'codex', availability: null, team_availability: null, trusted: false,
@@ -107,6 +108,48 @@ test('a selected mobile session keeps its unread reply while terminals hide the 
  }
 }, 20000);
 
+test('mobile view choice survives resizing and drafts follow the selected conversation', async () => {
+ const page = await browser.newPage({viewport: {width: 390, height: 844}, reducedMotion: 'reduce'});
+ page.setDefaultTimeout(15000);
+ try {
+  await page.route(url => url.pathname === '/api/workspace', route => route.fulfill({
+   json: {...workspace, sessions: [session, otherSession]},
+   headers: {'x-deck-workspace-cursor': '0'.repeat(32) + ':1'},
+  }));
+  await page.goto(server.url.href, {waitUntil: 'commit'});
+  const conversation = page.getByRole('main', {name: 'Conversation'});
+  const draft = conversation.getByRole('textbox', {name: 'Ask a read-only question'});
+  const workspaceNav = page.getByRole('navigation', {name: 'Workspace'});
+  await page.getByRole('button', {name: 'Session details'}).getByText(session.title, {exact: true}).waitFor();
+  await draft.fill('Keep this draft in the selected session');
+  await activate(workspaceNav.getByRole('button', {name: /^Terminals/, disabled: false}));
+  await conversation.waitFor({state: 'hidden'});
+
+  const currentView = workspaceNav.locator('[aria-current="page"]');
+  await page.setViewportSize({width: 1440, height: 900});
+  await conversation.waitFor();
+  expect(await draft.inputValue()).toBe('Keep this draft in the selected session');
+  await page.getByText('No open terminals.').waitFor();
+
+  await page.setViewportSize({width: 390, height: 844});
+  await workspaceNav.getByRole('button', {name: /^Terminals/}).and(currentView).waitFor();
+  await conversation.waitFor({state: 'hidden'});
+  const openProjects = page.getByRole('button', {name: 'Open projects and sessions'});
+  await activate(openProjects);
+  await activate(page.getByRole('button', {name: otherSession.title, exact: true}));
+  await workspaceNav.getByRole('button', {name: 'Chat', exact: true}).and(currentView).waitFor();
+  expect(await draft.inputValue()).toBe('');
+
+  await activate(openProjects);
+  await activate(page.getByRole('button', {name: session.title, exact: true}));
+  await workspaceNav.getByRole('button', {name: /^Terminals/}).and(currentView).waitFor();
+  await activate(workspaceNav.getByRole('button', {name: 'Chat', exact: true}));
+  expect(await draft.inputValue()).toBe('Keep this draft in the selected session');
+ } finally {
+  await page.close();
+ }
+}, 40000);
+
 test('desktop project terminals coexist with chat until host terminals replace the session body', async () => {
  const page = await browser.newPage({viewport: {width: 1440, height: 900}, reducedMotion: 'reduce'});
  page.setDefaultTimeout(8000);
@@ -128,3 +171,65 @@ test('desktop project terminals coexist with chat until host terminals replace t
   await page.close();
  }
 }, 20000);
+
+test('original history owns the screen while loading and a notification can reopen the live session', async () => {
+ const page = await browser.newPage({viewport: {width: 1440, height: 900}, reducedMotion: 'reduce'});
+ page.setDefaultTimeout(15000);
+ const historyPage = Promise.withResolvers<void>();
+ const historical = {
+  sessionId: 'original-session', title: 'Original session', createdAt: '2026-02-01',
+  members: {lead: {runnerId: 'codex', modelId: 'original-model'}},
+ };
+ try {
+  await page.route(url => url.pathname === '/api/history/projects', route => route.fulfill({json: {
+   projects: [{projectId: project.id, path: project.root, name: 'Fixture project', available: true}],
+   issues: [],
+  }}));
+  await page.route(url => url.pathname === '/api/history/projects/project/sessions', route => route.fulfill({
+   json: {sessions: [historical]},
+  }));
+  await page.route(url => url.pathname === '/api/history/sessions/original-session', async route => {
+   await historyPage.promise;
+   await route.fulfill({json: {
+    summary: historical, snapshot: 'snapshot', boundary: 1, tasks: [],
+    messages: [{seq: 1, ts: '2026-02-01T00:00:00Z', kind: 'message.completed',
+     source: {memberId: 'lead', runnerId: 'codex'}, data: {role: 'assistant', text: 'Recorded answer'}}],
+   }});
+  });
+  await page.goto(server.url.href, {waitUntil: 'commit'});
+  const live = page.getByRole('main', {name: 'Conversation'});
+  const draft = live.getByRole('textbox', {name: 'Ask a read-only question'});
+  await page.getByRole('heading', {name: session.title, exact: true}).waitFor();
+  await draft.fill('Retain live input when history opens');
+  await activate(page.getByRole('button', {name: historical.title, exact: true}));
+  await page.getByRole('heading', {name: historical.title, exact: true}).waitFor();
+  await page.getByText('Opening conversation', {exact: true}).waitFor();
+  await live.waitFor({state: 'hidden'});
+
+  historyPage.resolve();
+  await page.getByText('Recorded answer', {exact: true}).waitFor();
+  const lease = page.waitForRequest(request => new URL(request.url()).pathname === '/api/push/presence' &&
+   request.postDataJSON()?.sessionId === historical.sessionId);
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  expect((await lease).postDataJSON()).toMatchObject({sessionId: historical.sessionId});
+
+  const opened = await page.evaluate(sessionId => {
+   const channel = new MessageChannel();
+   return new Promise<boolean>(resolve => {
+    channel.port1.onmessage = event => {
+     channel.port1.close();
+     resolve(event.data?.opened === true);
+    };
+    navigator.serviceWorker.dispatchEvent(new MessageEvent('message', {
+     data: {type: 'deck.open-session', sessionId}, ports: [channel.port2],
+    }));
+   });
+  }, session.id);
+  expect(opened).toBe(true);
+  await live.waitFor();
+  expect(await draft.inputValue()).toBe('Retain live input when history opens');
+ } finally {
+  historyPage.resolve();
+  await page.close();
+ }
+}, 40000);

@@ -3,8 +3,7 @@ import { useOriginalHistory } from './history';
 import { useSessionLinks } from './use-session-links';
 import { useConversationReview } from './use-conversation-review';
 import { useImages, type Preview } from './images';
-import type { ContentMode } from './preferences';
-import React, { useLayoutEffect, useRef, useState } from 'react';
+import React, { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
  API,
  active,
@@ -21,11 +20,26 @@ import {
 import { pendingCommands } from './command-pending';
 import type { DecisionSelection } from './decisions';
 
+export function useSelectedConversation(w: Workspace | undefined, selected: string) {
+ const conversation = w?.sessions.find(session => session.id === selected);
+ const receipts = useMemo(() => w?.receipts.filter(receipt => receipt.session === selected) ?? [], [w, selected]);
+ const memberDecisions = useMemo(() => receipts.flatMap(receipt => receipt.decisions), [receipts]);
+ return {
+  conversation,
+  selectedProject: conversation?.project,
+  retainedHistory: !!(conversation?.original || conversation?.imported_history),
+  claudeLead: conversation?.contract?.members.lead?.runnerId === 'claude',
+  receipts,
+  memberDecisions,
+ };
+}
+
 type UseSessionSwitchStateOptions = {
  w: Workspace | undefined;
 };
 
 export function useSessionSwitchState({ w }: UseSessionSwitchStateOptions) {
+ const selectionEpoch = useRef(0);
  const [openingSession, setOpeningSession] = useState<{ id: string; name: string; error?: string }>();
  const sessionSwitch = useRef<{ id: string; frame: number } | undefined>(undefined);
  const latestWorkspace = useRef(w);
@@ -41,6 +55,7 @@ export function useSessionSwitchState({ w }: UseSessionSwitchStateOptions) {
  return {
   openingSession,
   setOpeningSession,
+  selectionEpoch,
   sessionSwitch,
   latestWorkspace,
  };
@@ -257,8 +272,9 @@ export function useSessionAvailability({
  selectedProject,
 }: SessionAvailabilityOptions) {
  const currentFolder = w?.projects?.find((p) => p.id === selectedProject?.id);
- const previousFolder =
-  !!currentFolder && !!selectedProject && currentFolder.identity !== selectedProject.identity;
+ const replacementProject =
+  currentFolder && selectedProject && currentFolder.identity !== selectedProject.identity ? currentFolder : undefined;
+ const previousFolder = !!replacementProject;
  const reviewVisible = !settingsOpen && !original.selection && tab === 'review' && inspectorOpen;
  const { reviewScope, reviewStore, changedFiles, reviewLoaded } = useConversationReview({
   w,
@@ -295,7 +311,10 @@ export function useSessionAvailability({
    w.tasks.some((t) => t.attempts.some((a) => active(a as unknown as Receipt) || a.phase === 'uncertain')));
  const selectedWorking = receipts.some(active);
  return {
-  currentFolder,
+  availabilityNotice: {
+   message: conversation && selectedAvailability,
+   replacementProject,
+  },
   previousFolder,
   reviewVisible,
   reviewScope,
@@ -446,22 +465,18 @@ type HistoryNavigationOptions = {
  setError: React.Dispatch<React.SetStateAction<string>>;
  connected: boolean;
  original: ReturnType<typeof useOriginalHistory>;
- setContinuationIssue: React.Dispatch<React.SetStateAction<string>>;
  selected: string;
  sessionDialog: 'new' | 'assignments' | 'transition' | null;
  setGlobalTerminals: React.Dispatch<React.SetStateAction<boolean>>;
  settingsOpen: boolean;
  setSettingsOpen: React.Dispatch<React.SetStateAction<boolean>>;
- setTab: React.Dispatch<React.SetStateAction<string>>;
  nav: boolean;
  setNav: React.Dispatch<React.SetStateAction<boolean>>;
- contentMode: ContentMode;
- setContentMode: React.Dispatch<React.SetStateAction<ContentMode>>;
+ revealComposer: () => void;
  refreshWorkspace: () => Promise<Workspace>;
  sending: React.RefObject<boolean>;
  cancelSessionSwitch: () => void;
  choose: (next: Workspace, id: string, preserveHistory?: boolean) => boolean;
- narrow: boolean;
  selectionEpoch: React.RefObject<number>;
 };
 
@@ -470,24 +485,21 @@ export function useHistoryNavigation({
  setError,
  connected,
  original,
- setContinuationIssue,
  selected,
  sessionDialog,
  setGlobalTerminals,
  settingsOpen,
  setSettingsOpen,
- setTab,
  nav,
  setNav,
- contentMode,
- setContentMode,
+ revealComposer,
  refreshWorkspace,
  sending,
  cancelSessionSwitch,
  choose,
- narrow,
  selectionEpoch,
 }: HistoryNavigationOptions) {
+ const [continuationIssue, setContinuationIssue] = useState('');
  async function selectHistory(value: { project: string; session: string }, leadRunner?: string) {
   setGlobalTerminals(false);
   cancelSessionSwitch();
@@ -518,28 +530,12 @@ export function useHistoryNavigation({
   }
  }
  const clearPendingNavigation = useSessionLinks({
-  connected,
-  w,
-  original,
-  selected,
-  selectionEpoch,
-  sending,
-  sessionDialog,
-  narrow,
-  contentMode,
-  settingsOpen,
-  nav,
-  choose,
-  selectHistory,
-  setError,
-  setGlobalTerminals,
-  setSettingsOpen,
-  setNav,
-  setTab,
-  setContentMode,
+  connected, w, original, selected, selectionEpoch, sending, sessionDialog, settingsOpen, nav,
+  choose, selectHistory, setError, setGlobalTerminals, setSettingsOpen, setNav, revealComposer,
  });
  return {
   selectHistory,
+  continuationIssue,
   clearPendingNavigation,
  };
 }
