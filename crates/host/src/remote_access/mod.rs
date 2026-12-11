@@ -124,6 +124,7 @@ pub struct Status {
     step: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     alternate_port: Option<u16>,
+    default_port_available: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     action_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -347,6 +348,7 @@ impl ManagementGrant {
 #[derive(Clone, Default)]
 struct Observation {
     alternate_port: Option<u16>,
+    default_port_available: bool,
     action_url: Option<String>,
     candidate: Option<VerifiedProxy>,
     reconfirm: bool,
@@ -528,6 +530,7 @@ impl RemoteAccess {
             verified_at,
             step: status.step,
             alternate_port: observation.alternate_port,
+            default_port_available: observation.default_port_available,
             shell: observation.shell,
             command: observation.command,
             manual_command: observation.manual_command,
@@ -1834,6 +1837,73 @@ mod tests {
         )
         .await;
         assert_eq!(entries["devices"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn switching_to_default_port_preserves_loopback_and_requires_repairing() {
+        let f = Fixture::new().await;
+        f.enable().await;
+        let pairing = f.pair().await;
+        let response = f
+            .call(phone(
+                Method::POST,
+                "/pair",
+                "",
+                Some(json!({"token": pair_token(&pairing)})),
+            ))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let cookie = response_cookie(&response);
+        let path = Some(f.state.path());
+        let (revision, _) = f.identity.remote.desired(path).unwrap();
+        let update = |port| {
+            f.manage(
+                Method::PUT,
+                "/api/remote-access",
+                Some(json!({"enabled": true, "expectedRevision": revision, "publicPort": port})),
+            )
+        };
+        assert_eq!(update(0).await.status(), StatusCode::BAD_REQUEST);
+        let response = update(443).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let status = payload(response).await;
+        assert_eq!(status["publicPort"], 443);
+        assert_eq!(status["verifiedAt"], Value::Null);
+
+        let mut route = verified();
+        let default_origin = "https://desktop.tailnet.ts.net";
+        route.verified.as_mut().unwrap().origin = default_origin.into();
+        f.identity
+            .remote
+            .publish(path, status["revision"].as_u64().unwrap(), route)
+            .unwrap();
+        let persisted: Value =
+            serde_json::from_slice(&fs::read(f.state.path().join(CONFIG)).unwrap()).unwrap();
+        assert_eq!(persisted["publicPort"], 443);
+        assert_eq!(persisted["origin"], default_origin);
+        assert_eq!(persisted["nodeId"], "stable-node");
+
+        assert_eq!(
+            f.manage(Method::GET, "/api/health", None).await.status(),
+            StatusCode::OK
+        );
+        let mut request = phone(Method::GET, "/api/health", &cookie, None);
+        for (header, value) in [
+            ("host", "desktop.tailnet.ts.net"),
+            ("x-forwarded-host", "desktop.tailnet.ts.net"),
+            ("origin", default_origin),
+        ] {
+            request.headers_mut().insert(header, value.parse().unwrap());
+        }
+        assert_eq!(f.call(request).await.status(), StatusCode::FORBIDDEN);
+        let pairing = f.pair().await;
+        assert_eq!(
+            reqwest::Url::parse(pairing["url"].as_str().unwrap())
+                .unwrap()
+                .origin()
+                .ascii_serialization(),
+            default_origin
+        );
     }
 
     #[tokio::test]

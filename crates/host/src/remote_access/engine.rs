@@ -1291,13 +1291,37 @@ impl Engine {
         }
         let target = format!("http://{}", self.host);
         let mapping = config.mapping(candidate, &target);
-        if !enabled {
-            return disabled_manual(
+        let mut report = if enabled {
+            self.observe_enabled(state, revision, desired, &route, &target, mapping)
+                .await
+        } else {
+            disabled_manual(
                 state,
                 desired,
                 available(config, candidate, &target, &mapping, desired.mode),
-            );
+            )
+        };
+        if candidate.port != 443 {
+            let default = Candidate {
+                port: 443,
+                origin: https_origin(&candidate.dns, 443),
+                ..candidate.clone()
+            };
+            report.info.default_port_available = config.mapping(&default, &target) == Mapping::Free;
         }
+        report
+    }
+
+    async fn observe_enabled(
+        &self,
+        state: &mut State,
+        revision: u64,
+        desired: &Desired,
+        route: &ObservedRoute,
+        target: &str,
+        mapping: Mapping,
+    ) -> Report {
+        let candidate = &route.candidate;
         state.manual_disabled = desired.mode == Mode::Manual;
         if !candidate.matches_binding(desired) {
             let mut report = Report::issue("drifted", "identityChanged",
@@ -1316,7 +1340,7 @@ impl Engine {
         if !state.ready {
             self.publish(
                 revision,
-                enabled,
+                true,
                 Report::phase(
                     "verifying",
                     "Checking the foreground listener and HTTPS route.",
@@ -1327,7 +1351,7 @@ impl Engine {
         }
 
         let owner = match self
-            .route_owner(state, revision, desired.mode, &route, &target, mapping)
+            .route_owner(state, revision, desired.mode, route, target, mapping)
             .await
         {
             Ok(owner) => owner,
@@ -1351,7 +1375,7 @@ impl Engine {
             Err(report) => return report,
         };
         route
-            .confirm(&*self.system, &target, owner, state.owned.as_ref(), peer)
+            .confirm(&*self.system, target, owner, state.owned.as_ref(), peer)
             .await
     }
 
@@ -2749,6 +2773,62 @@ mod tests {
             assert_eq!(status["phase"], "ready");
             assert_eq!(status["backend"], backend);
         }
+    }
+
+    #[tokio::test]
+    async fn reports_default_port_availability_and_switches_back_to_443() {
+        let fixture = Fixture::new(Model {
+            config: Ok(mapping(443, TARGET)),
+            ..Model::default()
+        });
+        let path = Some(fixture.path.as_path());
+        let (revision, _) = fixture.remote.desired(path).unwrap();
+        fixture
+            .remote
+            .update(path, revision, true, Some(Mode::Managed), Some(8443))
+            .unwrap();
+        let status = fixture.tick().await;
+        assert_eq!(status["phase"], "ready");
+        assert_eq!(status["defaultPortAvailable"], false);
+        assert_eq!(
+            fixture.system.model.lock().unwrap().owned,
+            Some(mapping(8443, TARGET))
+        );
+
+        for occupied in [
+            json!({"Foreground": {"external": mapping(443, TARGET)}}),
+            json!({"AllowFunnel": {"box.tailnet.ts.net:443": true}}),
+            json!({"TCP": {"443": {"TCPForward": "127.0.0.1:9999"}}}),
+        ] {
+            fixture.system.model.lock().unwrap().config = Ok(occupied);
+            assert_eq!(fixture.tick().await["defaultPortAvailable"], false);
+        }
+
+        fixture.system.model.lock().unwrap().config = Ok(json!({}));
+        let status = fixture.tick().await;
+        assert_eq!(status["defaultPortAvailable"], true);
+        fixture
+            .remote
+            .update(
+                path,
+                status["revision"].as_u64().unwrap(),
+                true,
+                None,
+                Some(443),
+            )
+            .unwrap();
+        let status = fixture.tick().await;
+        assert_eq!(status["phase"], "ready");
+        assert_eq!(status["publicPort"], 443);
+        assert_eq!(status["origin"], "https://box.tailnet.ts.net");
+        assert_eq!(status["defaultPortAvailable"], false);
+        let (_, desired) = fixture.remote.desired(path).unwrap();
+        assert_eq!(desired.public_port, Some(443));
+        assert_eq!(desired.origin.as_deref(), Some("https://box.tailnet.ts.net"));
+        let model = fixture.system.model.lock().unwrap();
+        assert_eq!(model.stops, 1);
+        assert_eq!(model.starts, 2);
+        assert_eq!(model.owned, Some(mapping(443, TARGET)));
     }
 
     #[tokio::test]
