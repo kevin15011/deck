@@ -1,7 +1,6 @@
 import {useEffect,useLayoutEffect,useRef,useState,type RefObject} from 'react';
 import {request,type Workspace} from './api';
 import type {useOriginalHistory} from './history';
-import type {ContentMode} from './preferences';
 
 const safeSession=(id:unknown):id is string=>typeof id==='string'&&/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(id)&&!id.includes('..');
 
@@ -13,8 +12,6 @@ type SessionLinksOptions={
  selectionEpoch:RefObject<number>;
  sending:RefObject<boolean>;
  sessionDialog:'new'|'assignments'|'transition'|null;
- narrow:boolean;
- contentMode:ContentMode;
  settingsOpen:boolean;
  nav:boolean;
  choose:(workspace:Workspace,id:string)=>boolean;
@@ -23,13 +20,12 @@ type SessionLinksOptions={
  setGlobalTerminals:(open:boolean)=>void;
  setSettingsOpen:(open:boolean)=>void;
  setNav:(open:boolean)=>void;
- setTab:(tab:string)=>void;
- setContentMode:(mode:ContentMode)=>void;
+ revealComposer:()=>void;
 };
 
 export function useSessionLinks({
- connected,w,original,selected,selectionEpoch,sending,sessionDialog,narrow,contentMode,settingsOpen,nav,
- choose,selectHistory,setError,setGlobalTerminals,setSettingsOpen,setNav,setTab,setContentMode,
+ connected,w,original,selected,selectionEpoch,sending,sessionDialog,settingsOpen,nav,
+ choose,selectHistory,setError,setGlobalTerminals,setSettingsOpen,setNav,revealComposer,
 }:SessionLinksOptions){
  const deepLinkHandled=useRef(false);
  useEffect(()=>{
@@ -64,7 +60,7 @@ export function useSessionLinks({
    if(event.data?.type!=='deck.open-session'||!safeSession(id)||!w||!connected)return;
    const epoch=++selectionEpoch.current;
    if(sending.current||sessionDialog)return;
-   const reveal=()=>{setSettingsOpen(false);setNav(false);if(narrow)setTab('conversation');else if(contentMode==='workspace')setContentMode('both');workerNavigation.current={epoch:selectionEpoch.current,session:id,reply:typeof event.data.replyId==='string'&&/^reply-[1-9][0-9]*-[1-9][0-9]*$/.test(event.data.replyId)&&event.data.replyId.length<=48?event.data.replyId:undefined,port:event.ports[0]};renderNavigation(v=>v+1);};
+   const reveal=()=>{setSettingsOpen(false);setNav(false);revealComposer();workerNavigation.current={epoch:selectionEpoch.current,session:id,reply:typeof event.data.replyId==='string'&&/^reply-[1-9][0-9]*-[1-9][0-9]*$/.test(event.data.replyId)&&event.data.replyId.length<=48?event.data.replyId:undefined,port:event.ports[0]};renderNavigation(v=>v+1);};
    if(w.sessions.some(s=>s.id===id)){if(choose(w,id))reveal();return;}
    void request('GET',`/api/history/sessions/${encodeURIComponent(id)}?limit=1`).then(v=>{
     const summary=(v as {summary:{projectId:string;members?:{lead?:{runnerId?:string}}}}).summary;
@@ -74,7 +70,7 @@ export function useSessionLinks({
   };
   navigator.serviceWorker.addEventListener('message',listener);
   return()=>navigator.serviceWorker.removeEventListener('message',listener);
- },[connected,w,original.projects,sessionDialog,narrow,contentMode]);
+ },[connected,w,original.projects,sessionDialog,revealComposer]);
  useEffect(()=>{
   const id=original.selection?.session||selected;
   const viewed=()=>{if(id&&safeSession(id)&&document.visibilityState==='visible'&&document.hasFocus())navigator.serviceWorker?.controller?.postMessage({type:'deck.session-viewed',sessionId:id});};viewed();

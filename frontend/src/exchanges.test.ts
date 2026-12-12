@@ -11,6 +11,13 @@ test('exchange pages preserve recorded authorship and reject foreign or replayed
  expect(()=>exchangePage(page,identity,8)).toThrow();
  expect(exchangePage({...page,messages:[],nextCursor:8},identity,8).messages).toEqual([]);
 });
+test('exchange pages reject duplicate message IDs with increasing sequences',()=>{
+ const nextMessage={...message,sequence:9};
+ const nextPage={...page,messages:[message,nextMessage],nextCursor:9,recording:'recorded' as const};
+ expect(()=>exchangePage(nextPage,identity,0)).toThrow('Invalid recorded conversation message');
+ const uniquePage={...nextPage,messages:[message,{...nextMessage,id:'m2'}]};
+ expect(exchangePage(uniquePage,identity,0)).toBe(uniquePage);
+});
 // Protects a late delivery receipt reaching a conversation that is already open.
 // Oracle: one guidance row per input, updated at its original position; fails if it duplicates or moves.
 test('a re-issued guidance row updates in place and other rows keep their order',()=>{

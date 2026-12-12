@@ -6,9 +6,49 @@ export type DecisionView={decisionId:string;revision:number;questionRevision:num
 export type DecisionSelection={sessionId:string;decisionId:string;revision:number;questionRevision:number;question:string};
 const unresolvedDecision=(d:DecisionView)=>d.state==='pending'||d.state==='deferred';
 function decisionReplyStatus(d:DecisionView){return d.queuedReplies.length?'Reply queued · not yet delivered':d.replies.at(-1)?.stale?'Stale reply delivered · clarification needed':d.replies.length?'Delivered · awaiting Lead resolution':'Awaiting answer';}
-export function Decisions({ decisions, connected, busy, error, loading, omittedTerminal = 0, history = false, selection, stale, onReply, onClear, onAction, onOrigin, onRefresh }: {
+type DecisionRowActions = {
+    onReply(d: DecisionView): void;
+    onAction(d: DecisionView, type: 'decision.defer' | 'decision.cancel' | 'decision.reopen'): void;
+    onOrigin(d: DecisionView): void;
+};
+
+const decisionStateLabels = new Map([
+    ['pending', 'Pending'],
+    ['deferred', 'Deferred'],
+    ['answered', 'Answered by Lead'],
+    ['cancelled', 'Cancelled'],
+]);
+
+function DecisionRow({decision, disabled, onReply, onAction, onOrigin}: DecisionRowActions & {
+    decision: DecisionView;
+    disabled: boolean;
+}) {
+    const {question, state, note, replies, queuedReplies} = decision;
+    const unresolved = unresolvedDecision(decision);
+    const showProgress = unresolved || replies.at(-1)?.stale || queuedReplies.length > 0;
+    const deferred = state === 'deferred';
+
+    return <li className="decision-row">
+        <div className="decision-question">
+            <p>{question}</p>
+            <span className="decision-state">{decisionStateLabels.get(state) ?? 'Superseded'}</span>
+        </div>
+        <p className="decision-progress">{showProgress && decisionReplyStatus(decision)}</p>
+        {note && <p className="decision-note">{note}</p>}
+        <div className="decision-actions">
+            <a href="#conversation" onClick={event => {event.preventDefault(); onOrigin(decision);}}>View origin<span className="sr-only"> for {question}</span></a>
+            {unresolved && <>
+                <button type="button" className="quiet" disabled={disabled} onClick={() => onReply(decision)}>Reply<span className="sr-only"> to {question}</span></button>
+                <button type="button" className="quiet" disabled={disabled} onClick={() => onAction(decision, deferred ? 'decision.reopen' : 'decision.defer')}>{deferred ? 'Reopen' : 'Defer'}<span className="sr-only"> {question}</span></button>
+                <button type="button" className="quiet" disabled={disabled} onClick={() => onAction(decision, 'decision.cancel')}>Cancel<span className="sr-only"> decision: {question}</span></button>
+            </>}
+        </div>
+    </li>;
+}
+
+export function Decisions({ decisions, connected, busy, error, loading, omittedTerminal = 0, history = false, selection, stale, onReply, onClear, onAction, onOrigin, onRefresh }: DecisionRowActions & {
     decisions: DecisionView[]; connected: boolean; busy: boolean; error?: string; loading?: boolean; omittedTerminal?: number; history?: boolean; selection?: DecisionSelection; stale?: boolean;
-    onReply(d: DecisionView): void; onClear(): void; onAction(d: DecisionView, type: 'decision.defer' | 'decision.cancel' | 'decision.reopen'): void; onOrigin(d: DecisionView): void; onRefresh(): void;
+    onClear(): void; onRefresh(): void;
 }) {
     const panel=useRef<HTMLElement>(null), focusedInside=useRef(false), toggle=useRef<HTMLButtonElement>(null);
     const [expanded,setExpanded]=useState(history), contentId=useId();
@@ -23,12 +63,15 @@ export function Decisions({ decisions, connected, busy, error, loading, omittedT
     const unresolved = decisions.filter(unresolvedDecision), terminal = decisions.filter(d => !unresolvedDecision(d));
     const hasRecords=history ? decisions.length>0 || omittedTerminal>0 : unresolved.length>0;
     if(!hasRecords && !selection && !error)return null;
-    const row = (d: DecisionView) => <li key={d.decisionId} className="decision-row"><div className="decision-question"><p>{d.question}</p><span className="decision-state">{d.state === 'pending' ? 'Pending' : d.state === 'deferred' ? 'Deferred' : d.state === 'answered' ? 'Answered by Lead' : d.state === 'cancelled' ? 'Cancelled' : 'Superseded'}</span></div><p className="decision-progress">{(unresolvedDecision(d) || d.replies.at(-1)?.stale || d.queuedReplies.length > 0) && decisionReplyStatus(d)}</p>{d.note && <p className="decision-note">{d.note}</p>}<div className="decision-actions"><a href="#conversation" onClick={event => {event.preventDefault(); onOrigin(d);}}>View origin<span className="sr-only"> for {d.question}</span></a>{unresolvedDecision(d) && <><button type="button" className="quiet" disabled={!connected || busy} onClick={() => onReply(d)}>Reply<span className="sr-only"> to {d.question}</span></button><button type="button" className="quiet" disabled={!connected || busy} onClick={() => onAction(d, d.state === 'deferred' ? 'decision.reopen' : 'decision.defer')}>{d.state === 'deferred' ? 'Reopen' : 'Defer'}<span className="sr-only"> {d.question}</span></button><button type="button" className="quiet" disabled={!connected || busy} onClick={() => onAction(d, 'decision.cancel')}>Cancel<span className="sr-only"> decision: {d.question}</span></button></>}</div></li>;
+    const actionsDisabled = !connected || busy;
+    const rows = (history ? terminal : unresolved).map(decision =>
+        <DecisionRow key={decision.decisionId} decision={decision} disabled={actionsDisabled}
+            onReply={onReply} onAction={onAction} onOrigin={onOrigin}/>);
     return <section ref={panel} onFocusCapture={()=>{focusedInside.current=true;}} onBlurCapture={event=>{if(event.relatedTarget&&!event.currentTarget.contains(event.relatedTarget as Node))focusedInside.current=false;}} className="decisions-panel" aria-label="Decisions" aria-busy={loading || undefined}>
-        <div className="decisions-heading"><h2 className="sr-only">Decisions</h2>{hasRecords && <button ref={toggle} className="quiet decisions-toggle" type="button" aria-label={!history && unresolved.length ? `Decisions: ${unresolved.length} open` : 'Decision history'} aria-expanded={expanded} aria-controls={contentId} onClick={()=>setExpanded(value=>!value)}><span aria-hidden="true">{expanded?'▾':'▸'}</span><span>{!history && unresolved.length?'Decisions':'Decision history'}</span>{!history && unresolved.length>0 && <span className="decisions-count">{unresolved.length} open</span>}</button>}{(expanded||error) && <button className="quiet" type="button" disabled={!connected || busy || loading} onClick={onRefresh}>Refresh<span className="sr-only"> decisions</span></button>}</div>
+        <div className="decisions-heading"><h2 className="sr-only">Decisions</h2>{hasRecords && <button ref={toggle} className="quiet decisions-toggle" type="button" aria-label={!history && unresolved.length ? `Decisions: ${unresolved.length} open` : 'Decision history'} aria-expanded={expanded} aria-controls={contentId} onClick={()=>setExpanded(value=>!value)}><span aria-hidden="true">{expanded?'▾':'▸'}</span><span>{!history && unresolved.length?'Decisions':'Decision history'}</span>{!history && unresolved.length>0 && <span className="decisions-count">{unresolved.length} open</span>}</button>}{(expanded||error) && <button className="quiet" type="button" disabled={actionsDisabled || loading} onClick={onRefresh}>Refresh<span className="sr-only"> decisions</span></button>}</div>
         {selection && <div id="decision-target-status" className="decision-target" role="status" onKeyDown={event=>{if(event.key==='Escape'){event.preventDefault();onClear();}}}><span>{stale ? 'Question changed or closed. Select the current question, or clear this reply target.' : 'Replying to:'} <strong title={selection.question}>{selection.question.length > 128 ? selection.question.slice(0,128)+'…' : selection.question}</strong></span><button type="button" className="quiet" onClick={onClear}>Clear reply target</button></div>}
         {error && <p className="queue-error" role="alert">{error}</p>}
-        <div ref={body} id={contentId} className="decisions-scroll" hidden={!expanded} tabIndex={0} aria-label="Decision list"><ul>{!history && unresolved.map(row)}</ul>{history && (terminal.length>0||omittedTerminal>0) && <div><button type="button" className="quiet" aria-expanded={terminalExpanded} aria-controls={terminalId} onClick={()=>setTerminalExpanded(v=>!v)}>Resolved decisions</button><div ref={terminalBody} id={terminalId} hidden={!terminalExpanded} inert={!terminalExpanded}><ul>{terminal.map(row)}</ul>{omittedTerminal > 0 && <p className="decision-note">Earlier decisions remain in session history.</p>}</div></div>}</div>
+        <div ref={body} id={contentId} className="decisions-scroll" hidden={!expanded} tabIndex={0} aria-label="Decision list"><ul>{!history && rows}</ul>{history && (terminal.length>0||omittedTerminal>0) && <div><button type="button" className="quiet" aria-expanded={terminalExpanded} aria-controls={terminalId} onClick={()=>setTerminalExpanded(v=>!v)}>Resolved decisions</button><div ref={terminalBody} id={terminalId} hidden={!terminalExpanded} inert={!terminalExpanded}><ul>{rows}</ul>{omittedTerminal > 0 && <p className="decision-note">Earlier decisions remain in session history.</p>}</div></div>}</div>
     </section>;
 }
 

@@ -22,6 +22,9 @@ use std::{
     sync::atomic::Ordering,
     time::{Duration, Instant},
 };
+mod excerpt;
+mod replies;
+
 const MAX_SAFE: u64 = 9_007_199_254_740_991;
 fn failure(_: impl std::fmt::Display) -> String {
     "notification-storage-unavailable".into()
@@ -360,56 +363,14 @@ impl Runtime {
     }
     fn evaluate(&mut self, app: &App, now: u64) -> Result<()> {
         self.ensure(app)?;
-        project(app, self.storage.as_mut().unwrap())?;
+        replies::project(app, self.storage.as_mut().unwrap())?;
         let s = self.storage.as_ref().unwrap();
         let records = s.push["subscriptions"].as_array().unwrap().clone();
         if records.is_empty() {
             return Ok(());
         }
         let mut items = attention(app)?;
-        // Indexed bounded pages. Already receipted rows do not consume queue space.
-        let mut cursor = s
-            .replies
-            .query_row(
-                "SELECT seq FROM rust_reply_scan WHERE singleton=1",
-                [],
-                |r| r.get::<_, u64>(0),
-            )
-            .optional()
-            .map_err(failure)?
-            .unwrap_or(0);
-        let initial_cursor = cursor;
-        loop {
-            let mut q=s.replies.prepare("SELECT replyId,sessionId,completedSeq,ts,id FROM replies r WHERE id>?1 AND ts>=?2 AND NOT EXISTS(SELECT 1 FROM retired_sessions t WHERE t.sessionId=r.sessionId) ORDER BY id LIMIT 32").map_err(failure)?;
-            let rows = q
-                .query_map(params![cursor, now.saturating_sub(30 * 60_000)], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, u64>(2)?,
-                        r.get::<_, u64>(3)?,
-                        r.get::<_, u64>(4)?,
-                    ))
-                })
-                .map_err(failure)?
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(failure)?;
-            if rows.is_empty() {
-                cursor = 0;
-                break;
-            }
-            for (reply, session, seq, ts, id) in rows {
-                cursor = id;
-                items.push(json!({"sessionId":session,"kind":"finished","key":reply,"replyId":reply,"revision":1,"seq":seq,"ts":ts}));
-            }
-            // Bound each evaluation's extraction; indexed scan resumes next tick.
-            if items.len() >= 256 {
-                break;
-            }
-        }
-        if cursor != initial_cursor {
-            s.replies.execute("INSERT INTO rust_reply_scan VALUES (1,?1) ON CONFLICT(singleton) DO UPDATE SET seq=excluded.seq",[cursor]).map_err(failure)?;
-        }
+        replies::append_delivery_candidates(s, now, &mut items)?;
         for a in items {
             for r in &records {
                 let key = device_key(r);
@@ -790,21 +751,26 @@ async fn transport(app: &App, j: &Job, private: &str) -> Result<u16> {
         .as_u16())
 }
 fn payload(a: &Value) -> String {
-    if matches!(
-        a["kind"].as_str(),
-        Some("terminal_waiting" | "terminal_exited" | "test")
-    ) {
-        return json!({"kind": a["kind"]}).to_string();
-    }
+    let (kind, tag_id) = match a["kind"].as_str() {
+        Some("terminal_waiting" | "terminal_exited" | "test") => {
+            return json!({"kind": a["kind"]}).to_string();
+        }
+        Some("decision") => {
+            // The browser groups revisions of this decision by its occurrence key.
+            let hash = sha2_bytes(a["key"].to_string().as_bytes());
+            ("question", Some(B64.encode(&hash[..12])))
+        }
+        kind => (kind.unwrap_or("failure"), None),
+    };
     // The enrolled browser resolves notification text directly from the host.
-    let mut v = json!({"sessionId":a["sessionId"],"seq":a["seq"],"kind":if a["kind"]=="decision"{"question"}else{a["kind"].as_str().unwrap_or("failure")},"attention":a["kind"],"lookupSessionName":true});
+    let mut v = json!({"sessionId":a["sessionId"],"seq":a["seq"],"kind":kind,"attention":a["kind"],"lookupSessionName":true});
     for k in ["replyId", "approvalId", "tool", "risk"] {
         if let Some(x) = a.get(k) {
             v[k] = x.clone();
         }
     }
-    if a["kind"] == "decision" {
-        v["tagId"] = json!(B64.encode(&sha2_bytes(a["key"].to_string().as_bytes())[..12]));
+    if let Some(tag_id) = tag_id {
+        v["tagId"] = json!(tag_id);
     }
     v.to_string()
 }
@@ -1099,351 +1065,11 @@ fn attention(app: &App) -> Result<Vec<Value>> {
     trace.release();
     Ok(items)
 }
-fn project(app: &App, s: &mut Storage) -> Result<()> {
-    // Read local notification cursor and pending sessions before taking host locks,
-    // then release host locks before writing/fsyncing replies.db.
-    let after: u64 = s
-        .replies
-        .query_row("SELECT seq FROM rust_cursor WHERE singleton=1", [], |r| {
-            r.get(0)
-        })
-        .optional()
-        .map_err(failure)?
-        .unwrap_or(0);
-    let pending: Vec<String> = {
-        let mut q = s
-            .replies
-            .prepare_cached("SELECT DISTINCT sessionId FROM pending LIMIT 4096")
-            .map_err(failure)?;
-        q.query_map([], |r| r.get::<_, String>(0))
-            .map_err(failure)?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(failure)?
-    };
-    let (events, session_meta, retired_pending) = {
-        let mut trace = crate::latency::Trace::new("web_push_project");
-        let history = trace.lock(&app.history, crate::latency::Lock::History);
-        let store = trace.lock(&app.store, crate::latency::Lock::Store);
-        let mut q = store
-            .conn
-            .prepare_cached(
-                "SELECT seq,session,task,attempt,kind,body FROM session_events WHERE seq>?1 ORDER BY seq LIMIT 4096",
-            )
-            .map_err(failure)?;
-        let events = q
-            .query_map([after], |r| {
-                Ok((
-                    r.get::<_, u64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                ))
-            })
-            .map_err(failure)?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(failure)?;
-        drop(q);
-        let mut session_meta: std::collections::HashMap<String, (u64, bool)> =
-            std::collections::HashMap::new();
-        for (_, session, _, _, _, _) in &events {
-            if !session_meta.contains_key(session) {
-                let offset = history.notification_boundary(session)?;
-                let exists = store.session_by_id(session).is_ok();
-                session_meta.insert(session.clone(), (offset, exists));
-            }
-        }
-        let mut retired_pending = Vec::new();
-        for session in pending {
-            if store.session_by_id(&session).is_err()
-                && !history.notification_session_exists(&session)?
-            {
-                retired_pending.push(session);
-            }
-        }
-        trace.release();
-        (events, session_meta, retired_pending)
-    };
-    if events.is_empty() && retired_pending.is_empty() {
-        return Ok(());
-    }
-    s.replies
-        .execute_batch("SAVEPOINT rust_projection")
-        .map_err(failure)?;
-    let result = (|| {
-        for (raw_seq, session, task, attempt, kind, body) in events {
-            let &(offset, session_exists) = session_meta
-                .get(&session)
-                .ok_or("reply-session-meta-missing")?;
-            let seq = offset
-                .checked_add(raw_seq)
-                .ok_or("reply-sequence-overflow")?;
-            let body: Value = serde_json::from_str(&body).map_err(failure)?;
-            if kind.starts_with("notification:message:") {
-                if body["final"] == true {
-                    s.replies.execute("INSERT INTO rust_parts VALUES (?1,?2,?3,?4,'') ON CONFLICT(session,task,attempt) DO UPDATE SET seq=MIN(rust_parts.seq,excluded.seq)",params![session,task,attempt,seq]).map_err(failure)?;
-                } else {
-                    s.replies
-                        .execute(
-                            "DELETE FROM rust_parts WHERE session=?1 AND task=?2 AND attempt=?3",
-                            params![session, task, attempt],
-                        )
-                        .map_err(failure)?;
-                }
-            }
-            if kind.starts_with("receipt:")
-                && ["completed", "failed", "cancelled", "uncertain"]
-                    .iter()
-                    .any(|p| body["phase"] == *p)
-            {
-                let part: Option<u64> = s
-                    .replies
-                    .query_row(
-                        "SELECT seq FROM rust_parts WHERE session=?1 AND task=?2 AND attempt=?3",
-                        params![session, task, attempt],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(failure)?;
-                if body["phase"] == "completed"
-                    && let Some(part) = part
-                    && session_exists
-                {
-                    let retired: bool = s
-                        .replies
-                        .query_row(
-                            "SELECT EXISTS(SELECT 1 FROM retired_sessions WHERE sessionId=?1)",
-                            [&session],
-                            |r| r.get(0),
-                        )
-                        .map_err(failure)?;
-                    if !retired {
-                        let id = format!("reply-{seq}-{part}");
-                        let ts = body["at_ms"].as_u64().ok_or("reply-time-missing")?;
-                        let inserted=s.replies.execute("INSERT OR IGNORE INTO replies(replyId,sessionId,taskId,attempt,messageSeq,completedSeq,ts,summary) VALUES (?1,?2,?3,?4,?5,?6,?7,'Lead reply available.')",params![id,session,task,body["attemptNumber"].as_u64().unwrap_or(1),part,seq,ts]).map_err(failure)?;
-                        let reply: u64 = s
-                            .replies
-                            .query_row(
-                                "SELECT id FROM replies WHERE sessionId=?1 AND replyId=?2",
-                                params![session, id],
-                                |r| r.get(0),
-                            )
-                            .optional()
-                            .map_err(failure)?
-                            .ok_or("reply-row-missing")?;
-                        s.replies
-                            .execute(
-                                "INSERT OR IGNORE INTO reply_messages VALUES (?1,?2,?3)",
-                                params![session, part, reply],
-                            )
-                            .map_err(failure)?;
-                        if inserted > 0 {
-                            s.replies.execute("INSERT OR IGNORE INTO pending SELECT deviceId,?1,?2 FROM readers WHERE floor<?1 AND since<=?3",params![reply,session,ts]).map_err(failure)?;
-                        }
-                    }
-                }
-                s.replies
-                    .execute(
-                        "DELETE FROM rust_parts WHERE session=?1 AND task=?2 AND attempt=?3",
-                        params![session, task, attempt],
-                    )
-                    .map_err(failure)?;
-            }
-            s.replies.execute("INSERT INTO rust_cursor VALUES (1,?1) ON CONFLICT(singleton) DO UPDATE SET seq=excluded.seq",[raw_seq]).map_err(failure)?;
-        }
-        // Session removal is disposition, never a fabricated display receipt.
-        for session in retired_pending {
-            s.replies
-                .execute(
-                    "INSERT OR IGNORE INTO retired_sessions VALUES (?1,0)",
-                    [&session],
-                )
-                .map_err(failure)?;
-            s.replies
-                .execute("DELETE FROM pending WHERE sessionId=?1", [&session])
-                .map_err(failure)?;
-        }
-        Ok(())
-    })();
-    if result.is_ok() {
-        s.replies
-            .execute_batch("RELEASE rust_projection")
-            .map_err(failure)?;
-    } else {
-        let _ = s
-            .replies
-            .execute_batch("ROLLBACK TO rust_projection; RELEASE rust_projection");
-    }
-    result
-}
-// Deck 1 also extracts prose from parsed Markdown. Keep unsafe paragraphs
-// whole until classification so trimming cannot turn a credential into prose.
-fn preview_control(c: char) -> bool {
-    (c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
-        || matches!(c, '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{2069}' | '\u{feff}')
-}
-
-fn reply_preview(text: &str) -> Option<String> {
-    use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
-
-    if text.len() >= 8192 || text.chars().any(preview_control) {
-        return None;
-    }
-    let mut block = String::new();
-    let mut unsafe_inline = false;
-    let mut skip = 0;
-    for event in Parser::new_ext(text, Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH) {
-        if skip > 0 {
-            match event {
-                Event::Start(_) => skip += 1,
-                Event::End(_) => skip -= 1,
-                _ => {}
-            }
-            continue;
-        }
-        match event {
-            Event::Text(text) => block.push_str(&text),
-            Event::SoftBreak | Event::HardBreak => block.push('\n'),
-            Event::Code(_) | Event::InlineHtml(_) | Event::Html(_) => unsafe_inline = true,
-            Event::Start(Tag::Link {
-                link_type: LinkType::Autolink | LinkType::Email,
-                ..
-            })
-            | Event::Start(Tag::Image { .. } | Tag::Strikethrough) => {
-                unsafe_inline = true;
-                skip = 1;
-            }
-            Event::Start(Tag::Emphasis | Tag::Strong | Tag::Link { .. })
-            | Event::End(TagEnd::Emphasis | TagEnd::Strong | TagEnd::Link) => {}
-            boundary => {
-                if !unsafe_inline && let Some(preview) = bounded_reply_prose(&block) {
-                    return Some(preview);
-                }
-                block.clear();
-                unsafe_inline = false;
-                if matches!(boundary, Event::Start(ref tag) if !matches!(tag,
-                    Tag::Paragraph | Tag::BlockQuote(_) | Tag::List(_) | Tag::Item))
-                {
-                    skip = 1;
-                }
-            }
-        }
-    }
-    (!unsafe_inline)
-        .then(|| bounded_reply_prose(&block))
-        .flatten()
-}
-
-fn bounded_reply_prose(block: &str) -> Option<String> {
-    let prose = block.split_whitespace().collect::<Vec<_>>().join(" ");
-    let lower = prose.to_lowercase();
-    if !prose.chars().any(char::is_alphabetic)
-        || crate::execution_view::sensitive_text(&prose)
-        || lower.contains("[redacted")
-        || lower.contains("[sensitive")
-        || prose.contains(['/', '\\', '=', '@', '$', '|', '<', '>', '{', '}', '`'])
-        || lower.contains("--")
-        || lower.contains("mcp__")
-        || lower.contains("contraseña")
-        || lower.contains("clave:")
-        || lower.contains("token ")
-        || lower.contains("secret:")
-        || lower.contains("tool output")
-        || lower.contains("tool result")
-        || lower.contains("stdout:")
-        || lower.contains("stderr:")
-        || block.chars().any(preview_control)
-        || block.lines().any(|line| {
-            let line = line.trim().to_ascii_lowercase();
-            let line = line
-                .split_once([' ', ':'])
-                .filter(|(verb, _)| matches!(*verb, "run" | "use" | "execute" | "ejecuta" | "ejecute"))
-                .map_or(line.as_str(), |(_, args)| args.trim_start());
-            line.starts_with(['%', '#', '$', '>', '.'])
-                || line.split_whitespace().next().is_some_and(|word| {
-                    matches!(word, "sudo" | "curl" | "wget" | "git" | "npm" | "npx" | "pnpm"
-                        | "yarn" | "bun" | "cargo" | "rustc" | "python" | "python3" | "node"
-                        | "bash" | "sh" | "zsh" | "pwsh" | "powershell" | "cmd" | "docker"
-                        | "kubectl" | "ssh" | "scp" | "echo" | "cat" | "cd" | "chmod" | "rm"
-                        | "mv" | "cp" | "ls" | "grep" | "rg" | "sed" | "awk" | "export" | "pip"
-                        | "apt" | "apt-get" | "gh" | "systemctl" | "journalctl")
-                })
-        })
-        || prose.split_whitespace().any(|word| {
-            if word.strip_prefix('.').is_some_and(|tail| tail.starts_with(char::is_alphabetic)) {
-                return true;
-            }
-            let word = word.trim_matches(|c: char| !c.is_alphanumeric());
-            word.chars().count() > 40
-                || word.contains('_')
-                || ["gho_", "ghu_", "ghs_", "ghr_", "xox", "eyJ", "AKIA", "ASIA", "AIza", "sk_live_", "whsec_"].iter().any(|prefix| word.starts_with(prefix))
-                || word.len() >= 20 && word.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-                || word.split('.').zip(word.split('.').skip(1)).any(|(a, b)| !a.is_empty() && !b.is_empty())
-        })
-    {
-        return None;
-    }
-    if prose.len() <= 480 && prose.chars().count() <= 160 {
-        return Some(prose);
-    }
-    let mut end = 0;
-    let mut word_end = 0;
-    for (index, ch) in prose.char_indices().take(159) {
-        if ch.is_whitespace() {
-            word_end = index;
-        }
-        end = index + ch.len_utf8();
-        if end > 477 {
-            end = index;
-            break;
-        }
-    }
-    Some(format!(
-        "{}…",
-        &prose[..if word_end > 0 { word_end } else { end }]
-    ))
-}
-impl crate::Store {
-    pub(crate) fn notification_message(
-        &self,
-        r: &deck2_shared::Receipt,
-        item: &Value,
-    ) -> Result<()> {
-        if r.mode != deck2_shared::Mode::SessionV1 {
-            return Ok(());
-        }
-        let Some(c) = r
-            .configuration
-            .as_ref()
-            .and_then(|c| c.session_contract.as_ref())
-        else {
-            return Ok(());
-        };
-        let id = item["id"].as_str().ok_or("reply-item-missing")?;
-        let final_message = item["phase"]
-            .as_str()
-            .is_none_or(|p| p == "final_answer" || p == "final")
-            && item["text"].as_str().is_some_and(|t| !t.trim().is_empty());
-        let display_start = item["text"]
-            .as_str()
-            .and_then(|text| r.text.strip_suffix(text))
-            .map(|prefix| prefix.encode_utf16().count());
-        let mut body = json!({"final":final_message,"receiptId":r.id,"displayStart":display_start});
-        if final_message
-            && item["internal"] != true
-            && let Some(preview) = item["text"].as_str().and_then(reply_preview)
-        {
-            body["preview"] = json!(preview);
-        }
-        self.conn.execute("INSERT OR IGNORE INTO session_events(session,task,attempt,kind,body) VALUES (?1,?2,?3,?4,?5)",params![r.session,c.lead_task,r.attempt,format!("notification:message:{id}"),body.to_string()]).map_err(failure)?;
-        Ok(())
-    }
-}
 fn context(app: &App, headers: &HeaderMap, peer: Option<SocketAddr>) -> Result<(String, String)> {
     let identity = app.web_identity.lock().unwrap().identity.clone();
-    let access = identity.access(headers, peer).map_err(|_| "device-required")?;
+    let access = identity
+        .access(headers, peer)
+        .map_err(|_| "device-required")?;
     if let crate::web_identity::CredentialSource::ManagedRemote { origin, .. } = access.source {
         return Ok((access.id, origin));
     }
@@ -1534,87 +1160,11 @@ async fn status(
         })(),
     )
 }
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct NotificationLookup {
-    reply_id: Option<String>,
-    seq: Option<u64>,
-}
-
-impl NotificationLookup {
-    fn reply(&self) -> Option<(&str, u64)> {
-        let id = self.reply_id.as_deref()?;
-        if id.len() > 48 {
-            return None;
-        }
-        let (completed, message) = id.strip_prefix("reply-")?.split_once('-')?;
-        let positive_seq = |s: &str| {
-            if s.starts_with('0') || !s.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            s.parse::<u64>().ok().filter(|&n| n > 0 && n <= MAX_SAFE)
-        };
-        let completed = positive_seq(completed)?;
-        (self.seq == Some(completed) && positive_seq(message)? < completed)
-            .then_some((id, completed))
-    }
-}
-
-fn notification_preview(
-    store: &crate::Store,
-    storage: &Storage,
-    session: &str,
-    id: &str,
-    completed: u64,
-    offset: u64,
-) -> Result<Option<String>> {
-    let Some(reply) = storage
-        .reply(session, id)?
-        .filter(|r| r["completedSeq"] == completed)
-    else {
-        return Ok(None);
-    };
-    let Some(message) = reply["messageSeq"].as_u64().filter(|&seq| seq < completed) else {
-        return Ok(None);
-    };
-    if message <= offset {
-        // Imported Deck 1 rows have a precomputed summary. Apply current
-        // privacy rules before displaying it on the OS.
-        return Ok(reply["summary"]
-            .as_str()
-            .filter(|s| *s != "Lead reply available.")
-            .and_then(reply_preview));
-    }
-    // The projected identity points at the first item of the trailing final
-    // segment. Consider later parts of that same receipt before completion.
-    store
-        .conn
-        .query_row(
-            "SELECT preview FROM (
-               SELECT json_extract(body,'$.preview') AS preview
-               FROM session_events
-               WHERE session=?1 AND seq>=?2 AND seq<?3
-                 AND kind>='notification:message:' AND kind<'notification:message;'
-                 AND json_extract(body,'$.final')=1
-                 AND json_extract(body,'$.receiptId')=(
-                   SELECT json_extract(body,'$.receiptId') FROM session_events
-                   WHERE seq=?2 AND session=?1 AND kind>='notification:message:'
-                     AND kind<'notification:message;' AND json_extract(body,'$.final')=1
-                 )
-               ORDER BY seq LIMIT 32
-             ) WHERE preview IS NOT NULL LIMIT 1",
-            params![session, message - offset, completed - offset],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(failure)
-}
-
 // Resolve private notification text only on the authenticated origin.
 async fn session_name(
     State(app): State<App>,
     Path(session): Path<String>,
-    Query(lookup): Query<NotificationLookup>,
+    Query(lookup): Query<replies::NotificationLookup>,
     headers: HeaderMap,
     peer: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
 ) -> Response {
@@ -1646,7 +1196,7 @@ async fn session_name(
         })});
         if let (Some((id, completed)), Some(history), Some(_)) = (exact_reply, history, visible) {
             let offset = history.notification_boundary(&session)?;
-            details["preview"] = json!(notification_preview(
+            details["preview"] = json!(replies::notification_preview(
                 &store,
                 runtime.storage.as_ref().unwrap(),
                 &session,
@@ -1930,267 +1480,20 @@ async fn presence(
         })(),
     )
 }
-#[derive(Default, Deserialize)]
-struct ReplyQuery {
-    cursor: Option<u64>,
-}
-async fn replies(
-    State(app): State<App>,
-    headers: HeaderMap,
-    peer: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
-    Query(q): Query<ReplyQuery>,
-) -> Response {
-    reply_list(
-        &app,
-        &headers,
-        peer.map(|p| p.0.0),
-        None,
-        q.cursor.unwrap_or(0),
-    )
-}
-async fn session_replies(
-    State(app): State<App>,
-    Path(session): Path<String>,
-    headers: HeaderMap,
-    peer: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
-    axum::extract::RawQuery(query): axum::extract::RawQuery,
-) -> Response {
-    let url =
-        reqwest::Url::parse(&format!("http://fixture/?{}", query.unwrap_or_default())).unwrap();
-    let values = url.query_pairs().collect::<Vec<_>>();
-    if values
-        .iter()
-        .any(|(k, _)| k == "messageSeq" || k == "commandId")
-    {
-        let precheck = (|| -> Result<(String, Vec<(String, String)>)> {
-            let (device, _) = context(&app, &headers, peer.map(|p| p.0.0))?;
-            crate::web_identity::admit().map_err(String::from)?;
-            if values.len() > 120
-                || values.iter().any(|(k, v)| {
-                    !(k == "messageSeq" && v.parse::<u64>().is_ok_and(|n| n > 0 && n <= MAX_SAFE)
-                        || k == "commandId" && safe(v))
-                })
-            {
-                return Err("reply-receipt-invalid".into());
-            }
-            Ok((
-                device,
-                values
-                    .into_iter()
-                    .map(|(k, v)| (k.into_owned(), v.into_owned()))
-                    .collect(),
-            ))
-        })();
-        let (device, owned_values) = match precheck {
-            Ok(v) => v,
-            Err(e) => return response_for(&app, Err(e)),
-        };
-        let worker_app = app.clone();
-        let worker_session = session.clone();
-        let outcome = tokio::task::spawn_blocking(move || {
-            replies_for_messages(&worker_app, &worker_session, &device, owned_values)
-        })
-        .await
-        .map_err(|_| "notification-storage-unavailable".to_string())
-        .and_then(|res| {
-            crate::web_identity::admit().map_err(String::from)?;
-            res
-        });
-        return response_for(&app, outcome);
-    }
-    if values.len() > 1
-        || values
-            .iter()
-            .any(|(k, v)| k != "cursor" || v.parse::<u64>().map_or(true, |n| n > MAX_SAFE))
-    {
-        return response(Err("reply-receipt-invalid".into()));
-    }
-    let cursor = values
-        .first()
-        .and_then(|(_, v)| v.parse().ok())
-        .unwrap_or(0);
-    reply_list(&app, &headers, peer.map(|p| p.0.0), Some(&session), cursor)
-}
-struct ReplyMessage {
-    seq: u64,
-    command: Option<String>,
-    display_start: Option<u64>,
-}
-
-fn resolve_reply_messages(
-    app: &App,
-    session: &str,
-    values: &[(String, String)],
-) -> Result<Vec<ReplyMessage>> {
-    let mut requested = vec![];
-    let mut trace = crate::latency::Trace::new("web_push_replies");
-    let history = trace.lock(&app.history, crate::latency::Lock::History);
-    let store = trace.lock(&app.store, crate::latency::Lock::Store);
-    let offset = history.notification_boundary(session)?;
-    let mut q = store
-        .conn
-        .prepare_cached(
-            "SELECT seq,body FROM session_events e \
-             WHERE session=?1 \
-               AND kind>='notification:message:' AND kind<'notification:message;' \
-               AND json_extract(body,'$.receiptId')=?2 \
-               AND json_extract(body,'$.final')=1 \
-               AND seq>COALESCE((SELECT MAX(seq) FROM session_events \
-                 WHERE session=?1 \
-                   AND kind>='notification:message:' AND kind<'notification:message;' \
-                   AND json_extract(body,'$.receiptId')=?2 \
-                   AND json_extract(body,'$.final')=0),0) \
-             ORDER BY seq LIMIT 1",
-        )
-        .map_err(failure)?;
-    for (k, v) in values {
-        if k == "messageSeq" {
-            requested.push(ReplyMessage {
-                seq: v.parse::<u64>().unwrap(),
-                command: None,
-                display_start: None,
-            });
-        } else {
-            let event: Option<(u64, String)> = q
-                .query_row(params![session, v.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
-                .optional()
-                .map_err(failure)?;
-            if let Some((seq, body)) = event {
-                let body: Value = serde_json::from_str(&body).map_err(failure)?;
-                requested.push(ReplyMessage {
-                    seq: seq + offset,
-                    command: Some(v.clone()),
-                    display_start: body["displayStart"].as_u64(),
-                });
-            }
-        }
-    }
-    trace.release();
-    Ok(requested)
-}
-
-fn replies_for_messages(
-    app: &App,
-    session: &str,
-    device: &str,
-    values: Vec<(String, String)>,
-) -> Result<Value> {
-    let requested = resolve_reply_messages(app, session, &values)?;
-    let mut runtime = app.web_push.lock().unwrap();
-    runtime.ensure(app)?;
-    let s = runtime.storage.as_ref().unwrap();
-    s.enroll(device, crate::now())?;
-    let mut replies = vec![];
-    let mut q = s
-        .replies
-        .prepare_cached(
-            "SELECT r.replyId FROM reply_messages m \
-             JOIN replies r ON r.id=m.reply \
-             JOIN pending p ON p.reply=r.id AND p.deviceId=?1 \
-             WHERE m.sessionId=?2 AND m.seq=?3 \
-               AND NOT EXISTS(SELECT 1 FROM retired_sessions t WHERE t.sessionId=r.sessionId)",
-        )
-        .map_err(failure)?;
-    for ReplyMessage {
-        seq,
-        command,
-        display_start,
-    } in requested
-    {
-        let ids = q
-            .query_map(params![device, session, seq], |r| r.get::<_, String>(0))
-            .map_err(failure)?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(failure)?;
-        for id in ids {
-            if let Some(mut reply) = s.reply(session, &id)? {
-                reply["displayMessageSeq"] = json!(seq);
-                if let Some(command) = &command {
-                    reply["commandId"] = json!(command);
-                    reply["displayStart"] = json!(display_start);
-                }
-                replies.push(reply);
-            }
-        }
-    }
-    Ok(json!({"ok":true,"replies":replies,"syncing":false}))
-}
-fn reply_list(
-    app: &App,
-    headers: &HeaderMap,
-    peer: Option<SocketAddr>,
-    session: Option<&str>,
-    cursor: u64,
-) -> Response {
-    response_for(
-        app,
-        (|| {
-            if cursor > MAX_SAFE {
-                return Err("reply-receipt-invalid".into());
-            }
-            let (device, _) = context(app, headers, peer)?;
-            crate::web_identity::admit().map_err(String::from)?;
-            let mut r = app.web_push.lock().unwrap();
-            r.ensure(app)?;
-            let s = r.storage.as_ref().unwrap();
-            s.enroll(&device, crate::now())?;
-            s.list(&device, session, cursor)
-        })(),
-    )
-}
-async fn reply(
-    State(app): State<App>,
-    Path((session, id)): Path<(String, String)>,
-    headers: HeaderMap,
-    peer: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
-) -> Response {
-    response_for(
-        &app,
-        (|| {
-            context(&app, &headers, peer.map(|p| p.0.0))?;
-            let mut r = app.web_push.lock().unwrap();
-            r.ensure(&app)?;
-            Ok(
-                json!({"ok":true,"reply":r.storage.as_ref().unwrap().reply(&session,&id)?.ok_or("reply-unknown")?}),
-            )
-        })(),
-    )
-}
-async fn displayed(
-    State(app): State<App>,
-    Path((session, id)): Path<(String, String)>,
-    headers: HeaderMap,
-    peer: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
-    Json(body): Json<Value>,
-) -> Response {
-    response_for(
-        &app,
-        (|| {
-            let (device, _) = context(&app, &headers, peer.map(|p| p.0.0))?;
-            crate::web_identity::admit().map_err(String::from)?;
-            if body != json!({"displayed":true}) {
-                return Err("reply-receipt-invalid".into());
-            }
-            let mut r = app.web_push.lock().unwrap();
-            r.ensure(&app)?;
-            let s = r.storage.as_ref().unwrap();
-            s.enroll(&device, crate::now())?;
-            s.acknowledge(&device, &session, &id)?;
-            Ok(json!({"ok":true}))
-        })(),
-    )
-}
 pub fn routes() -> Router<App> {
     Router::new()
         .route("/api/push", get(status).post(subscribe).delete(unsubscribe))
         .route("/api/push/presence", post(presence))
         .route("/api/push/session-name/{session}", get(session_name))
         .route("/api/push/test", post(test_push))
-        .route("/api/replies", get(replies))
-        .route("/api/sessions/{session}/replies", get(session_replies))
+        .route("/api/replies", get(replies::list))
+        .route(
+            "/api/sessions/{session}/replies",
+            get(replies::session_replies),
+        )
         .route(
             "/api/sessions/{session}/replies/{reply}",
-            get(reply).post(displayed),
+            get(replies::reply).post(replies::displayed),
         )
         .layer(axum::extract::DefaultBodyLimit::max(8192))
 }
@@ -2600,6 +1903,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn decision_payload_groups_revisions_by_occurrence() {
+        let mut decision = json!({
+            "sessionId": "session", "kind": "decision", "key": "decision:fixture",
+            "seq": 12, "revision": 1,
+        });
+        let emit = |item: &Value| serde_json::from_str::<Value>(&payload(item)).unwrap();
+        let first = emit(&decision);
+        assert_eq!(first["kind"], "question");
+        assert_eq!(first["attention"], "decision");
+        assert_eq!(first["tagId"], "sugbR9eXbX8q7rDy");
+        assert_eq!(first["seq"], 12);
+        decision["revision"] = json!(2);
+        decision["seq"] = json!(13);
+        let revision = emit(&decision);
+        assert_eq!(revision["tagId"], first["tagId"]);
+        assert_eq!(revision["seq"], 13);
+        decision["key"] = json!("decision:another");
+        assert_ne!(emit(&decision)["tagId"], first["tagId"]);
+        decision["kind"] = json!("question");
+        assert!(emit(&decision).get("tagId").is_none());
+    }
+
     #[tokio::test]
     async fn terminal_push_checks_active_tab_presence_and_sends_only_generic_status() {
         let (_dir, app, token, _clock) = fixture().await;
@@ -2730,37 +2056,6 @@ mod tests {
             push["replyId"].as_str().unwrap(),
             push["seq"].as_u64().unwrap(),
         )
-    }
-
-    #[test]
-    fn reply_preview_uses_only_bounded_safe_markdown_prose() {
-        for input in [
-            "> - ````sh\n>   ```\n>   PRIVATE_CODE_42\n>   ````\n\n- **Arreglé** la [entrega](https://example.test/private).",
-            "Header | Value\n--- | ---\nToken | DEMO_SECRET_42\n\nArreglé la entrega.",
-            "    PRIVATE_CODE_42\n\nArreglé la entrega.",
-        ] {
-            assert_eq!(reply_preview(input).as_deref(), Some("Arreglé la entrega."));
-        }
-        for input in [
-            "git status",
-            "**password**: DEMO_SECRET_42",
-            "CONTRASEÑA: demopassword",
-            "Execute: curl example",
-            "Run `cargo test`.",
-            "See ~/.local/credentials",
-            "See credentials.json",
-            "See .env",
-            "The update is ~~not~~ ready.",
-            "ghp_synthetic",
-            "PRIVATE_CODE_42",
-            "{\"output\": \"fixture\"}",
-            "<https://example.test/private>",
-        ] {
-            assert!(reply_preview(input).is_none(), "{input}");
-        }
-        let long = reply_preview(&"Arreglé la entrega. ".repeat(50)).unwrap();
-        assert!(long.ends_with('…') && long.chars().count() <= 160 && long.len() <= 480);
-        assert!(reply_preview(&"a ".repeat(4096)).is_none());
     }
 
     // Oracle: a real normal-session native final (not commentary) projects one
@@ -3412,39 +2707,83 @@ mod tests {
         waiting_reply(&app, &token).await;
         {
             let store = app.store.lock().unwrap();
-            for (seq, kind, body) in [
-                (100, "notification:message:first", json!({"final":true,"receiptId":"trailing"})),
-                (101, "notification:message:second", json!({"final":true,"receiptId":"trailing"})),
+            for (seq, attempt, kind, body) in [
+                (
+                    98,
+                    "turn",
+                    "notification:message:early",
+                    json!({"final":true,"receiptId":"trailing","preview":"Before the barrier."}),
+                ),
+                (
+                    99,
+                    "turn",
+                    "notification:message:barrier",
+                    json!({"final":false,"receiptId":"trailing"}),
+                ),
+                (
+                    100,
+                    "turn",
+                    "notification:message:first",
+                    json!({"final":true,"receiptId":"trailing","displayStart":9}),
+                ),
+                (
+                    101,
+                    "other-turn",
+                    "notification:message:other",
+                    json!({"final":true,"receiptId":"other","preview":"From a different receipt."}),
+                ),
                 (
                     102,
+                    "turn",
+                    "notification:message:second",
+                    json!({"final":true,"receiptId":"trailing"}),
+                ),
+                (
+                    103,
+                    "turn",
                     "receipt:terminal",
                     json!({"phase":"completed","at_ms":crate::now(),"attemptNumber":1}),
                 ),
             ] {
-                store.conn.execute("INSERT INTO session_events(seq,session,task,attempt,kind,body) VALUES (?1,'notification-waiting','lead','turn',?2,?3)",params![seq,kind,body.to_string()]).unwrap();
+                store.conn.execute("INSERT INTO session_events(seq,session,task,attempt,kind,body) VALUES (?1,'notification-waiting','lead',?2,?3,?4)",params![seq,attempt,kind,body.to_string()]).unwrap();
             }
         }
         let mut runtime = app.web_push.lock().unwrap();
         runtime.evaluate(&app, crate::now()).unwrap();
         let s = runtime.storage.as_ref().unwrap();
         assert!(
-            s.reply("notification-waiting", "reply-102-100")
+            s.reply("notification-waiting", "reply-103-100")
                 .unwrap()
                 .is_some(),
             "reply identity must use the first final message in its trailing segment"
         );
         assert!(
-            s.reply("notification-waiting", "reply-102-101")
+            s.reply("notification-waiting", "reply-103-98")
                 .unwrap()
                 .is_none()
         );
+        assert!(s.reply("notification-waiting", "reply-103-102").unwrap().is_none(),
+            "the second final message must not create a second reply");
         drop(runtime);
-        let url = "/api/push/session-name/notification-waiting?replyId=reply-102-100&seq=102";
+        let (status, page) = call(
+            &app, &token, "GET",
+            "/api/sessions/notification-waiting/replies?commandId=trailing&messageSeq=100&messageSeq=98",
+            Value::Null,
+        ).await;
+        assert_eq!(status, StatusCode::OK);
+        let matches = page["replies"].as_array().unwrap();
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0]["replyId"], "reply-103-100");
+        assert_eq!(matches[0]["commandId"], "trailing");
+        assert_eq!(matches[0]["displayStart"], 9);
+        assert_eq!(matches[1]["replyId"], matches[0]["replyId"]);
+        assert!(matches[1].get("displayStart").is_none());
+        let url = "/api/push/session-name/notification-waiting?replyId=reply-103-100&seq=103";
         let (status, details) = call(&app, &token, "GET", url, Value::Null).await;
         assert_eq!(status, StatusCode::OK);
         assert!(details["preview"].is_null());
         app.store.lock().unwrap().conn.execute(
-            "UPDATE session_events SET body=json_set(body,'$.preview','The delivery passed.') WHERE seq=101",
+            "UPDATE session_events SET body=json_set(body,'$.preview','The delivery passed.') WHERE seq=102",
             [],
         ).unwrap();
         assert_eq!(
@@ -3453,6 +2792,47 @@ mod tests {
         );
         app.shutdown();
     }
+
+    #[tokio::test]
+    async fn notification_preview_uses_imported_boundary_to_find_its_source() {
+        let (_t, app, token, _clock) = fixture().await;
+        let (_, now) = waiting_reply(&app, &token).await;
+        let session = "notification-waiting";
+        let runtime = app.web_push.lock().unwrap();
+        let storage = runtime.storage.as_ref().unwrap();
+        storage
+            .replies
+            .execute(
+                "UPDATE replies SET summary='Imported delivery passed.' WHERE replyId='reply-10-9'",
+                [],
+            )
+            .unwrap();
+        storage.replies.execute(
+            "INSERT INTO replies VALUES (2,'reply-13-11',?1,'lead',1,11,13,?2,'Lead reply available.')",
+            params![session, now],
+        ).unwrap();
+        let store = app.store.lock().unwrap();
+        store.conn.execute(
+            "INSERT INTO session_events(seq,session,task,attempt,kind,body) VALUES (1,?1,'lead','turn','notification:message:final',?2)",
+            params![session, json!({"final":true,"receiptId":"native","preview":"Native delivery passed."}).to_string()],
+        ).unwrap();
+        assert_eq!(
+            replies::notification_preview(&store, storage, session, "reply-10-9", 10, 10)
+                .unwrap()
+                .as_deref(),
+            Some("Imported delivery passed."),
+        );
+        assert_eq!(
+            replies::notification_preview(&store, storage, session, "reply-13-11", 13, 10)
+                .unwrap()
+                .as_deref(),
+            Some("Native delivery passed."),
+        );
+        drop(store);
+        drop(runtime);
+        app.shutdown();
+    }
+
     #[tokio::test]
     async fn session_replies_uses_partial_index_and_stays_fast_with_large_ledger() {
         let (_t, app, token, _clock) = fixture().await;
@@ -3480,17 +2860,10 @@ mod tests {
             let plan: String = store
                 .conn
                 .query_row(
-                    "EXPLAIN QUERY PLAN SELECT seq,body FROM session_events e \
-                     WHERE session=?1 \
-                       AND kind>='notification:message:' AND kind<'notification:message;' \
-                       AND json_extract(body,'$.receiptId')=?2 \
-                       AND json_extract(body,'$.final')=1 \
-                       AND seq>COALESCE((SELECT MAX(seq) FROM session_events \
-                         WHERE session=?1 \
-                           AND kind>='notification:message:' AND kind<'notification:message;' \
-                           AND json_extract(body,'$.receiptId')=?2 \
-                           AND json_extract(body,'$.final')=0),0) \
-                     ORDER BY seq LIMIT 1",
+                    &format!(
+                        "EXPLAIN QUERY PLAN {sql}",
+                        sql = replies::REPLY_MESSAGE_FOR_COMMAND_SQL
+                    ),
                     params!["notification-waiting", "cmd-0"],
                     |row| row.get(3),
                 )
