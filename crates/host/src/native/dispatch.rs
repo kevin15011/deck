@@ -468,7 +468,13 @@ async fn run_once(
         Ok(detached) => detached,
         Err(error) => {
             let Some(process) = native.shared.as_ref() else { return Err(error) };
-            let mut cause = process.route_failure(&native.route).unwrap_or(error);
+            let mut cause = match process.route_failure(&native.route) {
+                Some(terminal) if terminal.contains(&error) => terminal,
+                Some(terminal) if !error.contains(&terminal) => {
+                    format!("{terminal}. {error}")
+                }
+                _ => error,
+            };
             if process.alive()
                 && let Err(cleanup) = native.interrupt_faulted_turn(&thread, &turn_id, &cause).await
             {

@@ -43,6 +43,28 @@ struct TurnOutput {
     last_unphased: bool,
 }
 
+#[derive(Debug)]
+enum ControlError {
+    Delivery(String),
+    Other(String),
+}
+
+impl From<String> for ControlError {
+    fn from(error: String) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl From<&str> for ControlError {
+    fn from(error: &str) -> Self {
+        error.to_owned().into()
+    }
+}
+
+async fn write_control(native: &mut Native, value: Value) -> Result<(), ControlError> {
+    native.write(value).await.map_err(ControlError::Delivery)
+}
+
 fn record_decision_delivery(receipt: &mut deck2_shared::Receipt, id: &str) {
     if let Some(d) = receipt
         .decisions
@@ -110,7 +132,9 @@ impl NativeTurn<'_> {
                     }
                 } => result?,
                 _ = controls.tick(), if !draining => {
-                    self.poll_controls(native, cancel, &mut control, cancellation_timeout.as_mut()).await?;
+                    if let Err(error) = self.poll_controls(native, cancel, &mut control, cancellation_timeout.as_mut()).await {
+                        return Err(output.after_control_error(self, native, error).await);
+                    }
                     continue;
                 },
                 Ok(()) = async { cancel.wait_for(|stop| *stop).await.map(drop) }, if !control.cancelling && !draining => {
@@ -130,9 +154,12 @@ impl NativeTurn<'_> {
                     })?;
                     // Do not consume notifications in request(): cancellation can race completion.
                     native.next += 1;
-                    native.write(json!({
+                    let command = json!({
                         "id":native.next,"method":"turn/interrupt","params":{"threadId":thread,"turnId":turn_id}
-                    })).await?;
+                    });
+                    if let Err(error) = write_control(native, command).await {
+                        return Err(output.after_control_error(self, native, error).await);
+                    }
                     continue;
                 },
                 _ = &mut cancellation_timeout, if control.cancelling && !draining => {
@@ -160,21 +187,7 @@ impl NativeTurn<'_> {
             let method = value["method"].as_str().unwrap_or("");
             let p = &value["params"];
             let request = value.get("id").is_some() && value.get("method").is_some();
-            let turn_event = matches!(method, "turn/started" | "turn/completed");
-            let item_event = method.starts_with("item/");
-            let event_turn = if turn_event { &p["turn"]["id"] } else { &p["turnId"] };
-            // Codex can finish a background command under its launching turn
-            // after a newer turn has started on the same thread. Only identities
-            // already acknowledged and settled by Deck establish stale traffic.
-            if (request || turn_event || item_event)
-                && p["threadId"] == thread
-                && let Some(other_turn) = event_turn.as_str().filter(|other| {
-                    *other != turn_id && !other.is_empty() && other.len() <= 256
-                })
-                && app.store.lock().unwrap().settled_native_turn(
-                    &self.receipt.session, thread, other_turn,
-                )?
-            {
+            if self.is_settled_event(method, p, request)? {
                 // Codex releases settled-turn requests. Do not reply on an ID
                 // that could now belong to the current turn.
                 continue;
@@ -191,33 +204,18 @@ impl NativeTurn<'_> {
                     }
                     continue;
                 }
-                self.handle_request(
-                    native,
-                    value,
-                    bridge,
-                    &mut proposals,
-                    control.cancelling,
-                    cancel,
-                )
-                .await?;
+                if let Err(error) = self
+                    .handle_request(native, value, bridge, &mut proposals, control.cancelling, cancel)
+                    .await
+                {
+                    return Err(output.after_control_error(self, native, error).await);
+                }
                 continue;
             }
-            if p.get("threadId").is_some_and(|value| value != thread) {
+            if !self.notification_for_turn(native, method, p)? {
                 continue;
             }
-            // Older private app-server clients omitted turnId on text deltas.
-            // The isolated legacy process has only this one turn.
-            let legacy_delta = !self.modes.connected
-                && native.shared.is_none()
-                && method == "item/agentMessage/delta"
-                && p["threadId"] == thread
-                && p.get("turnId").is_none();
-            if !crate::codex_protocol::identity::notification(method, p, thread, turn_id, legacy_delta)? {
-                continue;
-            }
-            output
-                .batch_delta(native, thread, turn_id, &mut value)
-                .await;
+            output.batch_delta(native, thread, turn_id, &mut value, false).await;
             app.observe_quota(&value)?;
             if crate::observations::handles(&value) {
                 if !control.cancelling {
@@ -271,13 +269,45 @@ impl NativeTurn<'_> {
         }
     }
 
+    fn is_settled_event(&self, method: &str, p: &Value, request: bool) -> Result<bool, String> {
+        let turn_event = matches!(method, "turn/started" | "turn/completed");
+        let item_event = method.starts_with("item/");
+        let event_turn = if turn_event { &p["turn"]["id"] } else { &p["turnId"] };
+        // Codex can finish a background command under its launching turn.
+        // Only identities acknowledged and settled by Deck establish stale traffic.
+        if (request || turn_event || item_event)
+            && p["threadId"] == self.thread
+            && let Some(other_turn) = event_turn.as_str().filter(|other| {
+                *other != self.turn_id && !other.is_empty() && other.len() <= 256
+            })
+        {
+            return self.app.store.lock().unwrap().settled_native_turn(
+                &self.receipt.session, self.thread, other_turn,
+            );
+        }
+        Ok(false)
+    }
+
+    fn notification_for_turn(&self, native: &Native, method: &str, p: &Value) -> Result<bool, String> {
+        if p.get("threadId").is_some_and(|value| value != self.thread) {
+            return Ok(false);
+        }
+        // Older private app-server clients omitted turnId on text deltas.
+        let legacy_delta = !self.modes.connected
+            && native.shared.is_none()
+            && method == "item/agentMessage/delta"
+            && p["threadId"] == self.thread
+            && p.get("turnId").is_none();
+        crate::codex_protocol::identity::notification(method, p, self.thread, self.turn_id, legacy_delta)
+    }
+
     async fn poll_controls(
         &self,
         native: &mut Native,
         cancel: &watch::Receiver<bool>,
         control: &mut TurnControls,
         mut cancellation_timeout: std::pin::Pin<&mut tokio::time::Sleep>,
-    ) -> Result<(), String> {
+    ) -> Result<(), ControlError> {
         let Self {
             app,
             id,
@@ -306,7 +336,8 @@ impl NativeTurn<'_> {
                 crate::decisions::invalidate(r, "Attempt interrupted before response release");
             })?;
             native.next += 1;
-            native.write(json!({"id":native.next,"method":"turn/interrupt","params":{"threadId":thread,"turnId":turn_id}})).await?;
+            let command = json!({"id":native.next,"method":"turn/interrupt","params":{"threadId":thread,"turnId":turn_id}});
+            write_control(native, command).await?;
         }
         if control
             .steering
@@ -331,9 +362,11 @@ impl NativeTurn<'_> {
                 if let Some(command) = crate::steering::claim(app, id, thread, turn_id)? {
                     let rpc = format!("deck-steer-{}", uuid::Uuid::new_v4());
                     if let Some(process) = &native.shared {
-                        process.register_steering(&native.route, &rpc)?;
+                        process
+                            .register_steering(&native.route, &rpc)
+                            .map_err(ControlError::Delivery)?;
                     }
-                    native.write(crate::steering::wire(&rpc, &command)).await?;
+                    write_control(native, crate::steering::wire(&rpc, &command)).await?;
                     control.steering = Some((
                         rpc,
                         command,
@@ -352,7 +385,7 @@ impl NativeTurn<'_> {
         native: &mut Native,
         receipt: &deck2_shared::Receipt,
         revoked_replies: &mut std::collections::HashSet<String>,
-    ) -> Result<(), String> {
+    ) -> Result<(), ControlError> {
         let Self {
             app,
             id,
@@ -373,8 +406,7 @@ impl NativeTurn<'_> {
             {
                 let request_id: Value =
                     serde_json::from_str(&d.request).map_err(|_| "Corrupt revoked request")?;
-                native
-                    .write(json!({"id":request_id,"result":reply}))
+                write_control(native, json!({"id":request_id,"result":reply}))
                     .await?;
             }
         }
@@ -417,8 +449,7 @@ impl NativeTurn<'_> {
                 };
                 let request_id: Value =
                     serde_json::from_str(&action.request).map_err(|_| "Corrupt native request")?;
-                native
-                    .write(json!({"id":request_id,"result":result}))
+                write_control(native, json!({"id":request_id,"result":result}))
                     .await?;
                 app.change(id, |r| {
                     record_decision_delivery(r, &action.id);
@@ -436,7 +467,7 @@ impl NativeTurn<'_> {
         proposals: &mut FileProposals,
         cancelling: bool,
         cancel: &mut watch::Receiver<bool>,
-    ) -> Result<(), String> {
+    ) -> Result<(), ControlError> {
         let Self {
             app,
             id,
@@ -479,7 +510,7 @@ impl NativeTurn<'_> {
                 .await;
         }
         if !(editing || connected) || cancelling || app.receipt(id)?.cancel_requested {
-            native.write(json!({"id":value["id"],"error":{"code":-32000,"message":"No permission released by Deck"}})).await?;
+            write_control(native, json!({"id":value["id"],"error":{"code":-32000,"message":"No permission released by Deck"}})).await?;
             return Err("Native requested a capability outside the current mode; stopped without granting it".into());
         }
         if p["threadId"] != thread || p["turnId"] != turn_id {
@@ -489,10 +520,12 @@ impl NativeTurn<'_> {
             "item/fileChange/requestApproval" => {
                 self.record_file_decision(native, &value, p, proposals).await
             }
-            "item/tool/requestUserInput" => self.record_question_decision(&value, p),
+            "item/tool/requestUserInput" => self
+                .record_question_decision(&value, p)
+                .map_err(ControlError::from),
             _ => {
                 // Broad command escalation and persistent/native scope grants stay unavailable.
-                native.write(json!({"id":value["id"],"error":{"code":-32000,"message":"Only reviewed existing-file edits are admitted; other native capabilities denied"}})).await?;
+                write_control(native, json!({"id":value["id"],"error":{"code":-32000,"message":"Only reviewed existing-file edits are admitted; other native capabilities denied"}})).await?;
                 Err("Unsupported native capability was denied; no broad grant was released".into())
             }
         }
@@ -504,7 +537,7 @@ impl NativeTurn<'_> {
         value: &Value,
         p: &Value,
         cancel: &mut watch::Receiver<bool>,
-    ) -> Result<(), String> {
+    ) -> Result<(), ControlError> {
         let Self {
             app,
             id,
@@ -537,7 +570,7 @@ impl NativeTurn<'_> {
             Ok(v) => v.to_string(),
             Err(e) => e,
         };
-        native.write(json!({"id":value["id"],"result":{"success":success,"contentItems":[{"type":"inputText","text":text}]}})).await?;
+        write_control(native, json!({"id":value["id"],"result":{"success":success,"contentItems":[{"type":"inputText","text":text}]}})).await?;
         Ok(())
     }
 
@@ -548,7 +581,7 @@ impl NativeTurn<'_> {
         p: &Value,
         cancelling: bool,
         cancel: &mut watch::Receiver<bool>,
-    ) -> Result<(), String> {
+    ) -> Result<(), ControlError> {
         let Self {
             app,
             id,
@@ -640,7 +673,7 @@ impl NativeTurn<'_> {
             Ok(v) => v.to_string(),
             Err(e) => e,
         };
-        native.write(json!({"id":value["id"],"result":{"success":success,"contentItems":[{"type":"inputText","text":text}]}})).await?;
+        write_control(native, json!({"id":value["id"],"result":{"success":success,"contentItems":[{"type":"inputText","text":text}]}})).await?;
         Ok(())
     }
 
@@ -650,7 +683,7 @@ impl NativeTurn<'_> {
         mut value: Value,
         bridge: Option<&crate::session_mcp::Bridge>,
         proposals: &mut FileProposals,
-    ) -> Result<(), String> {
+    ) -> Result<(), ControlError> {
         let Self {
             app,
             id,
@@ -725,8 +758,7 @@ impl NativeTurn<'_> {
             decision.state = DecisionState::Responded;
         }
         if let Some(reason) = crate::codex_protocol::record_decision(app, decision)? {
-            native
-                .write(json!({"id":value["id"],"error":{"code":-32000,"message":reason}}))
+            write_control(native, json!({"id":value["id"],"error":{"code":-32000,"message":reason}}))
                 .await?;
         }
         Ok(())
@@ -738,7 +770,7 @@ impl NativeTurn<'_> {
         value: &Value,
         p: &Value,
         proposals: &mut FileProposals,
-    ) -> Result<(), String> {
+    ) -> Result<(), ControlError> {
         let Self {
             app,
             id,
@@ -761,8 +793,7 @@ impl NativeTurn<'_> {
             || !changes[0]["kind"]["move_path"].is_null()
             || !p["grantRoot"].is_null()
         {
-            native
-                .write(json!({"id":value["id"],"result":{"decision":"decline"}}))
+            write_control(native, json!({"id":value["id"],"result":{"decision":"decline"}}))
                 .await?;
             return Ok(());
         }
@@ -1094,13 +1125,84 @@ impl NativeTurn<'_> {
     }
 }
 
+fn pop_accepted(native: &mut Native) -> Option<Result<Value, String>> {
+    if let Some(value) = native.queued.pop_front() {
+        return Some(Ok(value));
+    }
+    native.events.as_mut()?.try_recv().ok()
+}
+
 impl TurnOutput {
+    async fn after_control_error(
+        &mut self,
+        turn: &NativeTurn<'_>,
+        native: &mut Native,
+        error: ControlError,
+    ) -> String {
+        let cause = match error {
+            ControlError::Other(cause) => return cause,
+            ControlError::Delivery(cause) => cause,
+        };
+        // Close admission before draining so each route has a fixed amount of
+        // work. Keep the mailbox's original terminal cause if already closed.
+        if let Some(events) = &native.events {
+            events.finish(&cause);
+        } else if let Some(transport) = &native.transport {
+            transport.deactivate();
+        }
+        match self.drain_accepted_text(turn, native).await {
+            Ok(()) => cause,
+            Err(error) => format!("{cause}. Could not retain accepted native output: {error}"),
+        }
+    }
+
+    async fn drain_accepted_text(
+        &mut self,
+        turn: &NativeTurn<'_>,
+        native: &mut Native,
+    ) -> Result<(), String> {
+        native.verify_role()?;
+        let receipt = turn.app.receipt(turn.id)?;
+        if receipt.generation != turn.generation
+            || receipt.attempt != turn.receipt.attempt
+            || receipt.thread.as_deref() != Some(turn.thread)
+            || receipt.turn.as_deref() != Some(turn.turn_id)
+        {
+            return Err("Receipt no longer owns the native turn".into());
+        }
+
+        while let Some(Ok(mut value)) = self.deferred.take().or_else(|| pop_accepted(native)) {
+            // Only transcript output is relevant after failed delivery.
+            // In particular, an already buffered approval, steering reply
+            // or turn completion cannot release authority or settle delivery.
+            if value.get("id").is_some() {
+                continue;
+            }
+            let method = value["method"].as_str().unwrap_or("");
+            let p = &value["params"];
+            let starts_message = method == "item/started" && p["item"]["type"] == "agentMessage";
+            if (starts_message || method == "item/agentMessage/delta")
+                && !turn.is_settled_event(method, p, false)?
+                && turn.notification_for_turn(native, method, p)?
+            {
+                if starts_message {
+                    self.start_message(turn, p)?;
+                } else {
+                    self.batch_delta(native, turn.thread, turn.turn_id, &mut value, true).await;
+                    self.append_delta(turn, &value, &value["params"])?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn batch_delta(
         &mut self,
         native: &mut Native,
         thread: &str,
         turn_id: &str,
         value: &mut Value,
+        accepted_only: bool,
     ) {
         // Batch only consecutive deltas of this exact item. A protocol barrier
         // (including EOF or an approval) is handled immediately after the batch.
@@ -1114,9 +1216,12 @@ impl TurnOutput {
                 let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
                 let mut batch = delta.to_owned();
                 while batch.len() < 16384 && tokio::time::Instant::now() < deadline {
-                    let Ok(next) = tokio::time::timeout_at(deadline, native.read()).await else {
-                        break;
+                    let next = if accepted_only {
+                        pop_accepted(native)
+                    } else {
+                        tokio::time::timeout_at(deadline, native.read()).await.ok()
                     };
+                    let Some(next) = next else { break };
                     if let Ok(next_value) = &next
                         && next_value.get("id").is_none()
                         && next_value["method"] == value["method"]
@@ -1332,6 +1437,9 @@ mod tests {
         let request = file_request(id, id);
         turn.record_file_decision(native, &request, &request["params"], proposals)
             .await
+            .map_err(|error| match error {
+                ControlError::Delivery(cause) | ControlError::Other(cause) => cause,
+            })
     }
 
     fn record_response(
@@ -1426,6 +1534,85 @@ mod tests {
         .unwrap();
         assert_eq!(proposals.items.len(), 16);
         assert!(proposals.scoped.contains("file-17"));
+    }
+
+    #[tokio::test]
+    async fn failed_control_reply_records_accepted_text_without_settling_turn() {
+        let (_dir, app, receipt) = fixture(
+            false,
+            r#"#!/usr/bin/env python3
+import json, sys
+
+def send(frame):
+    print(json.dumps(frame), flush=True)
+
+for line in sys.stdin:
+    call = json.loads(line)
+    method = call["method"]
+    if method == "thread/resume":
+        result = {"thread": {"id": "thread"}}
+    elif method == "turn/start":
+        result = {"turn": {"id": "turn"}}
+    elif method == "test/emit":
+        p = {"threadId": "thread", "turnId": "turn", "itemId": "message"}
+        for text in (" first", " second"):
+            send({"method": "item/agentMessage/delta", "params": {**p, "delta": text}})
+        send({"id": "expired", "method": "item/commandExecution/requestApproval", "params": p})
+        send({"method": "serverRequest/resolved", "params": {**p, "requestId": "expired"}})
+        send({"method": "item/agentMessage/delta", "params": {**p, "delta": " third"}})
+        send({"id": "unanswered", "method": "item/tool/requestUserInput", "params": p})
+        send({"method": "item/agentMessage/delta", "params": {**p, "delta": " fourth"}})
+        send({"method": "turn/completed", "params": {"threadId": "thread", "turn": {"id": "turn", "status": "completed"}}})
+        result = {}
+    else:
+        raise AssertionError(method)
+    send({"id": call["id"], "result": result})
+"#,
+        );
+        let turn = native_turn(&app, &receipt);
+        let mut native = Native::start(&app.binary).await.unwrap();
+        native.transport = Some(std::sync::Arc::new(
+            super::super::transport::Transport::start().await.unwrap(),
+        ));
+        native.retain_reader().unwrap();
+        native
+            .request("thread/resume", json!({"threadId": "thread"}))
+            .await
+            .unwrap();
+        native
+            .request("turn/start", json!({"threadId": "thread"}))
+            .await
+            .unwrap();
+        // The reply follows the notifications on stdout, so they have all
+        // reached the mailbox before the consumer can write the denial.
+        native.request("test/emit", json!({})).await.unwrap();
+
+        let (_tx, mut rx) = watch::channel(false);
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            turn.receive(
+                &mut native,
+                None,
+                &receipt.attempt,
+                receipt.text.len(),
+                false,
+                &mut rx,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(error.contains("no longer pending on this route"), "{error}");
+        let saved = app.receipt(turn.id).unwrap();
+        assert_eq!(
+            saved.text,
+            format!("{} first second third fourth", receipt.text)
+        );
+        assert_eq!(saved.phase, Phase::Running);
+        assert!(saved.decisions.is_empty());
+        let process = native.shared.as_ref().unwrap();
+        assert!(process.alive());
+        process.terminate().await.unwrap();
     }
 
     #[tokio::test]

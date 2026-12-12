@@ -198,9 +198,12 @@ impl Events {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn try_recv(&mut self) -> Result<Result<Value, String>, ()> {
+    pub(in crate::native) fn try_recv(&mut self) -> Result<Result<Value, String>, ()> {
         self.pop().ok_or(())
+    }
+
+    pub(in crate::native) fn finish(&self, cause: &str) {
+        self.0.finish(cause);
     }
 
     fn pop(&self) -> Option<Result<Value, String>> {

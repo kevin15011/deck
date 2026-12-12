@@ -8,9 +8,12 @@ from pathlib import Path
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
+import textwrap
 import time
 import urllib.request
+import uuid
 
 SESSION = "continuity-probe"
 FIRST = "probe-first-message"
@@ -33,7 +36,7 @@ FAULT = """if (root/'lose-ack').exists():
 
 
 class Host:
-    def __init__(self, root, binary):
+    def __init__(self, root, binary, *, shared_fault=False):
         self.state = root / "state"
         self.project = root / "project"
         self.project.mkdir()
@@ -41,7 +44,13 @@ class Host:
         marker = "if (root/'lose-ack').exists():sys.exit(0)"
         original = FIXTURE.read_text()
         assert original.count(marker) == 1
-        native.write_text(original.replace(marker, FAULT))
+        if shared_fault:
+            # The default fixture advertises a protocol predating turn/steer.
+            original = original.replace("0.166.0", "0.177.3")
+            original = original.replace("  " + marker, textwrap.indent(SHARED_FAULT, "  "))
+        else:
+            original = original.replace(marker, FAULT)
+        native.write_text(original)
         native.chmod(0o700)
         self.env = dict(
             HOME=str(root), PATH=f"{Path(shutil.which('python3')).parent}:/usr/bin:/bin", LANG="C.UTF-8",
@@ -116,8 +125,8 @@ class Host:
             time.sleep(.05)
         raise AssertionError((identity, r["phase"], r["detail"][:260]))
 
-    def send(self, identity, prompt, queue):
-        self.request("/api/commands", dict(api=7, id=identity, session=SESSION,
+    def send(self, identity, prompt, queue, session=SESSION):
+        self.request("/api/commands", dict(api=7, id=identity, session=session,
                      prompt=prompt, queue=queue, mode="session_v1"))
 
 
@@ -176,12 +185,100 @@ def exercise(root, binary, restart, partial):
         host.stop()
 
 
+# Injected inside the fixture's turn/start handler. Keep the shared reader
+# running while the second route cannot finish writing its steering message.
+SHARED_FAULT = """
+if (root/'hold').exists():
+    import fcntl, select
+    def delta(tag, route, index):
+        out({'method':'item/agentMessage/delta', 'params':{
+            'threadId':route[1], 'turnId':route[2], 'itemId':tag, 'delta':tag+str(index)+','}})
+    tag = 'alpha' if 'MarkerALPHA' in str(p['input']) else 'beta'
+    route = [os.getpid(), p['threadId'], turn]
+    (root/tag).write_text(json.dumps(route))
+    if tag == 'beta':
+        assert fcntl.fcntl(0, fcntl.F_SETPIPE_SZ, 4096) < 15500
+    result(v, {'turn':{'id':turn}})
+    for index in range(512):
+        delta(tag, route, index)
+    if tag == 'alpha':
+        continue
+    # This pipe stays unread. Its first bytes prove the writer is in flight.
+    assert select.select([0], [], [], 15)[0]
+    sibling = json.loads((root/'alpha').read_text())
+    for index in range(512, 2048):
+        delta('alpha', sibling, index)
+        delta('beta', route, index)
+    if (root/'malformed').exists():
+        print('{', flush=True)
+    sys.exit(0)
+"""
+
+
+def shared_failure(root, binary, malformed):
+    host = Host(root, binary, shared_fault=True)
+    hold = root / "hold"
+    tags = ("alpha", "beta")
+    if malformed:
+        (root / "malformed").touch()
+    try:
+        host.start()
+        for tag in tags:
+            host.request("/api/sessions", dict(
+                api=7, id="probe-" + tag, title=tag, approvals="relay",
+                members={"lead": {"runnerId": "codex", "modelId": "gpt-6.1-sol"}},
+            ))
+        hold.touch()
+        routes = {}
+        attempts = {}
+        for tag in tags:
+            key = "first-" + tag
+            host.send(key, "Marker" + tag.upper(), False, "probe-" + tag)
+            prefix = "".join(f"{tag}{i}," for i in range(512))
+            attempts[tag] = host.wait_for(key, lambda r: r["text"] == prefix)["attempt"]
+            routes[tag] = json.loads((root / tag).read_text())
+        pid, thread, turn = routes["beta"]
+        assert routes["alpha"][0] == pid and routes["alpha"][1] != thread
+        host.send(NEXT, "NextAfterFault", True, "probe-beta")
+        assert host.receipt(NEXT)["phase"] == "queued"
+        hold.unlink()
+        host.request("/api/commands/first-beta/steering", dict(
+            id=str(uuid.uuid4()), session="probe-beta", threadId=thread,
+            expectedTurnId=turn, text="X" * 15500,
+        ))
+        for tag in tags:
+            host.wait_for("first-" + tag, lambda r: r["phase"] == "failed")
+        done = host.wait_for(NEXT, lambda r: r["phase"] == "completed")
+        assert done["thread"] == thread and done["text"] == "Connected reply"
+        host.stop()
+        host.start()
+        for tag in tags:
+            saved = host.receipt("first-" + tag)
+            assert saved["attempt"] == attempts[tag] and saved["phase"] == "failed"
+            assert saved["thread"] == routes[tag][1] and not saved.get("cancel_requested")
+            if tag == "beta":
+                assert [s["state"] for s in saved["steering"]] == ["uncertain"]
+            expected = "".join(f"{tag}{i}," for i in range(2048))
+            assert saved["text"] == expected, (tag, len(saved["text"]), len(expected))
+        assert host.receipt(NEXT)["attempt"] == done["attempt"]
+        wire = map(json.loads, (root / "wire").read_text().splitlines())
+        starts = [v["params"]["threadId"] for v in wire if v["method"] == "turn/start"]
+        assert starts == [routes["alpha"][1], thread, thread]
+        print(f"PASS shared fault malformed={malformed} preserved both replies and successor", flush=True)
+    finally:
+        host.stop()
+
+
 if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("This check requires Python assertions")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path, nargs="?", default=Path("target/debug/deck"))
     binary = parser.parse_args().binary.resolve(strict=True)
+    if sys.platform == "linux":
+        for malformed in (False, True):
+            with tempfile.TemporaryDirectory(prefix="shared-") as temp:
+                shared_failure(Path(temp), binary, malformed)
     for partial in (False, True):
         for restart in (False, True):
             with tempfile.TemporaryDirectory(prefix="h2d-") as temp:
