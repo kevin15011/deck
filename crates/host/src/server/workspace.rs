@@ -192,6 +192,10 @@ pub(crate) fn project_workspace(app: &App) -> Result<serde_json::Value, Response
             .collect()
     })()
     .map_err(|_| storage("Decision revisions unavailable".into()))?;
+    let mut issues = crate::execution_issue::Projection::read(&store.conn).unwrap_or_else(|_| {
+        eprintln!("Execution diagnostics unavailable for workspace");
+        Default::default()
+    });
     let mut lead_images = store.lead_image_projection(None).map_err(storage)?;
     let mut skill_deliveries =
         crate::session_skills::DeliveryProjection::read(&store.conn).map_err(storage)?;
@@ -238,6 +242,7 @@ pub(crate) fn project_workspace(app: &App) -> Result<serde_json::Value, Response
         {
             value["settling"] = json!(true);
         }
+        issues.attach(&receipt.session, &receipt.id, &receipt.attempt, &receipt.phase, value["settling"] == true, value);
         skill_deliveries.attach(&receipt.session, &receipt.id, &receipt.attempt, value);
         if receipt.lead_images.is_empty() {
             value["leadImages"] = json!([]);
@@ -259,6 +264,8 @@ pub(crate) fn project_workspace(app: &App) -> Result<serde_json::Value, Response
     {
         let attempts = value["attempts"].as_array_mut().unwrap();
         for (attempt, value) in task.attempts.iter().zip(attempts.iter_mut()) {
+            issues.attach(&task.session, &task.id, &attempt.id, &attempt.phase,
+                attempt.settled_ms.is_none() && attempt.phase == deck2_shared::Phase::Uncertain, value);
             skill_deliveries.attach(&task.session, &task.id, &attempt.id, value);
         }
         if let Some(blocker) = blocker {

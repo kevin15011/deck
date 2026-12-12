@@ -21,6 +21,8 @@ mod startup;
 pub(crate) mod transport;
 
 pub use dispatch::run;
+#[cfg(test)]
+pub(crate) use dispatch::finish_execution;
 #[cfg(target_os = "linux")]
 pub use probes::start_zombie_reaper;
 pub use probes::version;
@@ -138,7 +140,7 @@ pub struct Native {
     input: Option<ChildStdin>,
     shared: Option<std::sync::Arc<process::Process>>,
     route: String,
-    events: Option<tokio::sync::mpsc::Receiver<Result<Value, String>>>,
+    events: Option<process::Events>,
     lines: Option<BufReader<ChildStdout>>,
     transport: Option<std::sync::Arc<transport::Transport>>,
     partial: Vec<u8>,

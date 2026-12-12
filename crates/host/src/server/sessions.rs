@@ -403,7 +403,7 @@ async fn cancel_child(
             "Unknown exact attempt",
         );
     };
-    crate::tasks::cancel_attempt(a);
+    crate::tasks::cancel_from(a, "user");
     let normal=match s.get(&t.root) {Ok(Some(r))=>r.mode==deck2_shared::Mode::SessionV1,Ok(None)=>return problem(StatusCode::CONFLICT,"root_missing","Task origin missing"),Err(e)=>{app.storage_failed();return problem(StatusCode::SERVICE_UNAVAILABLE,"storage",e);}};
     let saved=if normal {s.save_normal_task(&t)}else{s.save_task(&t)};
     if let Err(e) = saved {

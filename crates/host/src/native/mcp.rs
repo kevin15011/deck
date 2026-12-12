@@ -5,6 +5,14 @@ use serde_json::{Value, json};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+pub(super) const UNVERIFIED_CONTEXT: &str =
+    "Context Mode MCP could not be verified before dispatch";
+
+// Scoped to a single cold pre-dispatch retry. Never apply a fallback to
+// another session or a member, or mutate a native profile to obtain it.
+tokio::task_local! { pub(super) static ISOLATE_CONTEXT: (); }
+pub(super) fn isolated() -> bool { ISOLATE_CONTEXT.try_with(|_| ()).is_ok() }
+
 impl Native {
     pub(super) fn prepare_overrides(
         &mut self,
@@ -84,6 +92,17 @@ impl Native {
         }
         self.prepare_managed_codebase(project, configured_servers, servers, &mut disabled)?;
         self.prepare_external_tools(project, servers, &mut disabled)?;
+        if isolated() {
+            if !self.connected || self.session_member || self.read_only_role
+                || !servers.get("context-mode").is_some_and(|server| {
+                    server.is_object() && server.get("required").is_none_or(|v| v.is_null() || v == false)
+                })
+            {
+                return Err("Unable to prove Context Mode is an optional direct server".into());
+            }
+            disabled.insert("context-mode".into(), json!({"enabled":false}));
+            self.capability_note.push_str(" Context Mode MCP is unavailable for this turn. Use the remaining verified tools.");
+        }
         // config/read serializes absent optional durations as null. Native's
         // JSON-to-TOML override path cannot represent null; omission preserves
         // that effective absence without turning it into the string "null".
@@ -326,6 +345,11 @@ impl Native {
                         .collect();
                     self.mcp_catalog.push(json!({"name":name,
                         "status":entry["runtimeStatus"].as_str().unwrap_or("unknown"), "tools":tools}));
+                    if isolated() && name == "context-mode"
+                        && (entry["runtimeStatus"] != "disabled"
+                            || !entry["tools"].as_object().is_some_and(|tools|tools.is_empty())) {
+                        return Err("Context Mode isolation could not be confirmed before dispatch".into());
+                    }
                     if entry["runtimeStatus"] == "disabled" {
                         continue;
                     }
@@ -408,6 +432,7 @@ impl Native {
                             Some("connected")
                                 if entry["tools"].is_object() && entry["toolsError"].is_null() => {}
                             Some("failed" | "cancelled" | "authenticationRequired") => {}
+                            _ if name == "context-mode" && !isolated() => return Err(UNVERIFIED_CONTEXT.into()),
                             _ => {
                                 return Err(
                                     "Optional MCP runtime could not be verified before dispatch"

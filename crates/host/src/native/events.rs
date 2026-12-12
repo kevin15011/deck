@@ -86,7 +86,22 @@ impl NativeTurn<'_> {
             message_kind: deck2_shared::MessageKind::Progress,
             last_unphased: false,
         };
+        let mut interrupted = false;
         loop {
+            // A retired mailbox may still contain accepted output. Drain it
+            // without dispatching controls or releasing a permission.
+            let fault = native.shared.as_ref().and_then(|p| p.route_failure(&native.route));
+            let draining = fault.is_some();
+            if let Some(cause) = fault
+                && !interrupted && native.shared.as_ref().is_some_and(|p| p.alive())
+            {
+                interrupted = true;
+                // Keep draining accepted frames even if the writer died.
+                // Retirement rechecks the lease and confirms settlement.
+                if native.interrupt_faulted_turn(thread, turn_id, &cause).await.is_err() {
+                    eprintln!("Native route interrupt pending settlement");
+                }
+            }
             let mut value = tokio::select! {
                 result = async {
                     match output.deferred.take() {
@@ -94,11 +109,16 @@ impl NativeTurn<'_> {
                         None => native.read().await,
                     }
                 } => result?,
-                _ = controls.tick() => {
+                _ = controls.tick(), if !draining => {
                     self.poll_controls(native, cancel, &mut control, cancellation_timeout.as_mut()).await?;
                     continue;
                 },
-                _ = cancel.changed(), if !control.cancelling => {
+                Ok(()) = async { cancel.wait_for(|stop| *stop).await.map(drop) }, if !control.cancelling && !draining => {
+                    if self.modes.connected && !app.receipt(id)?.cancel_requested
+                        && (app.shutdown_requested.load(std::sync::atomic::Ordering::SeqCst) || !app.persistence_available())
+                    {
+                        return Err("Host interrupted native execution. Awaiting settlement".into());
+                    }
                     app.store.lock().unwrap().cancel_tasks(id)?;
                     control.cancelling = true;
                     cancellation_timeout.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(10));
@@ -115,7 +135,10 @@ impl NativeTurn<'_> {
                     })).await?;
                     continue;
                 },
-                _ = &mut cancellation_timeout, if control.cancelling => {
+                _ = &mut cancellation_timeout, if control.cancelling && !draining => {
+                    if native.shared.is_some() {
+                        return Err("Native cancellation timed out. Awaiting thread retirement".into());
+                    }
                     // Forced restart checks the recorded process group after
                     // the worker releases its active receipt.
                     native.terminate().await.map_err(|error| format!(
@@ -157,6 +180,17 @@ impl NativeTurn<'_> {
                 continue;
             }
             if request {
+                if native.shared.as_ref().is_some_and(|p| p.route_failure(&native.route).is_some()) {
+                    // Only the still-owned request may receive a denial.
+                    // Never resolve a decision or reuse a settled RPC ID.
+                    if p["threadId"] == thread && p["turnId"] == turn_id
+                        && native.shared.as_ref().is_some_and(|p| p.alive())
+                        && native.deny_faulted_request(&value["id"]).await.is_err()
+                    {
+                        eprintln!("Native request denial pending settlement");
+                    }
+                    continue;
+                }
                 self.handle_request(
                     native,
                     value,
@@ -178,16 +212,8 @@ impl NativeTurn<'_> {
                 && method == "item/agentMessage/delta"
                 && p["threadId"] == thread
                 && p.get("turnId").is_none();
-            if (turn_event || item_event)
-                && (p["threadId"] != thread || event_turn != turn_id)
-                && !legacy_delta
-            {
-                let detail = if method == "turn/completed" {
-                    "Native terminal event has a conflicting turn identity; outcome remains uncertain"
-                } else {
-                    "Native event has a conflicting turn identity; outcome remains uncertain"
-                };
-                return Err(detail.into());
+            if !crate::codex_protocol::identity::notification(method, p, thread, turn_id, legacy_delta)? {
+                continue;
             }
             output
                 .batch_delta(native, thread, turn_id, &mut value)
@@ -265,6 +291,11 @@ impl NativeTurn<'_> {
         }
         let receipt = app.receipt(id)?;
         if (receipt.cancel_requested || *cancel.borrow()) && !control.cancelling {
+            if self.modes.connected && !receipt.cancel_requested
+                && (app.shutdown_requested.load(std::sync::atomic::Ordering::SeqCst) || !app.persistence_available())
+            {
+                return Err("Host interrupted native execution. Awaiting settlement".into());
+            }
             app.store.lock().unwrap().cancel_tasks(id)?;
             control.cancelling = true;
             cancellation_timeout
@@ -997,6 +1028,7 @@ impl NativeTurn<'_> {
         let Self { app, id, .. } = *self;
         let phase = match p["turn"]["status"].as_str() {
             Some("completed") => Phase::Completed,
+            Some("interrupted") if self.modes.connected && !cancelling && !app.receipt(id)?.cancel_requested => Phase::Failed,
             Some("interrupted") => Phase::Cancelled,
             Some("failed") => Phase::Failed,
             _ => return Err("Native returned an unknown terminal status".into()),
@@ -1007,7 +1039,11 @@ impl NativeTurn<'_> {
             })?;
         }
         let reusable =
-            phase == Phase::Completed && !cancelling && retain && native.retired_paths.len() < 32;
+            phase == Phase::Completed && !cancelling && retain && native.retired_paths.len() < 32
+            && !app.receipt(id)?.decisions.iter().any(|d| d.task.is_none() &&
+                (d.state == DecisionState::Uncertain || (d.file.is_some() &&
+                 matches!(d.state, DecisionState::Delivered | DecisionState::Dispatching))))
+            && native.shared.as_ref().is_none_or(|p| p.route_failure(&native.route).is_none());
         // Close attempt authority before parking the loaded thread. The
         // stable transport is only a router; it never owns an effect grant.
         if let Some(t) = &native.transport {
@@ -1036,14 +1072,20 @@ impl NativeTurn<'_> {
                     d.detail = "Native turn settled without an observed file result; inspect before new work".into();
                 }
             }
-            r.phase = if r.decisions.iter().any(|d| d.state == DecisionState::Uncertain) {
-                Phase::Uncertain
+            r.phase = if r.decisions.iter().any(|d| d.task.is_none() && d.state == DecisionState::Uncertain) {
+                if self.modes.connected && !detached { Phase::Failed } else { Phase::Uncertain }
             } else {
                 phase
             };
             r.detail = match r.phase {
+                Phase::Completed if super::mcp::isolated() =>
+                    "Native turn completed with Context Mode MCP disabled after failed verification.",
                 Phase::Completed => "Native turn completed. Output is recorded, not independently verified.",
                 Phase::Cancelled => "Native acknowledged interruption. Partial output retained.",
+                Phase::Failed if r.decisions.iter().any(|d| d.task.is_none() && d.state == DecisionState::Uncertain) =>
+                    "Native turn retired with an uncertain effect. Review decisions before continuing.",
+                Phase::Failed if p["turn"]["status"] == "interrupted" =>
+                    "Native interrupted the turn without a cancellation request. Partial output retained.",
                 Phase::Uncertain => "Native turn settled without a file result. Outcome is uncertain; inspect before recovery.",
                 _ => "Native turn failed. Check native authentication/network using its CLI; partial output retained.",
             }.into();
@@ -1081,6 +1123,7 @@ impl TurnOutput {
                         && next_value["params"]["threadId"] == thread
                         && next_value["params"]["turnId"] == turn_id
                         && next_value["params"]["itemId"] == value["params"]["itemId"]
+                        && next_value["params"]["phase"] == value["params"]["phase"]
                         && let Some(text) = next_value["params"]["delta"].as_str()
                         && self.written + batch.len() + text.len() <= 1024 * 1024
                     {

@@ -254,13 +254,29 @@ impl Native {
         })
     }
     pub(crate) async fn write(&mut self, v: Value) -> Result<(), String> {
-        if let Some(p) = &self.shared { return p.write(v).await; }
+        if let Some(p) = &self.shared { return p.write_for(v, Some(&self.route)).await; }
         let mut bytes = serde_json::to_vec(&v).map_err(|_| "Protocol encoding failed")?;
         bytes.push(b'\n');
         self.input.as_mut().ok_or("Native stdin unavailable")?
             .write_all(&bytes)
             .await
             .map_err(|_| "Native pipe write failed; delivery may be uncertain".into())
+    }
+    pub(super) async fn interrupt_faulted_turn(
+        &mut self, thread: &str, turn: &str, cause: &str,
+    ) -> Result<(), String> {
+        if self.route != thread || self.events.is_none() {
+            return Err("Faulted native turn does not own the requested thread lease".into());
+        }
+        self.shared.as_ref().ok_or("Shared native process unavailable")?
+            .interrupt_faulted_turn(thread, turn, cause).await
+    }
+    pub(super) async fn deny_faulted_request(&mut self, id: &serde_json::Value) -> Result<(), String> {
+        if self.events.is_none() {
+            return Err("Faulted native thread lease unavailable".into());
+        }
+        self.shared.as_ref().ok_or("Shared native process unavailable")?
+            .deny_faulted_requests(&self.route, Some(id)).await
     }
     pub(crate) async fn steer_member(
         &mut self,
@@ -273,7 +289,7 @@ impl Native {
 
     pub(super) async fn read_wire(&mut self) -> Result<Value, String> {
         if let Some(events) = &mut self.events {
-            return events.recv().await.ok_or("Native thread event reader ended")?;
+            return events.recv().await;
         }
         transport::read_value(self.lines.as_mut().ok_or("Native reader unavailable")?, &mut self.partial).await
     }
@@ -330,13 +346,16 @@ impl Native {
         }
         let resume_id = params["threadId"].as_str().filter(|_| method == "thread/resume").map(str::to_owned);
         if let Some(p) = self.shared.clone() {
-            let route = if method == "thread/start" || method == "thread/resume" { Some(self.route.clone()) } else { None };
-            let value = p.request(method, params, route.as_deref()).await?;
+            let value = p.request(method, params, Some(&self.route)).await?;
             if let Some(error) = value.get("error") {
                 return Err(request_rejection(method, resume_id.as_deref(), error["message"].as_str()));
             }
             let result = value.get("result").cloned().ok_or("Native response missing result")?;
-            if let Some(thread) = result["thread"]["id"].as_str() { self.route = thread.into(); }
+            if matches!(method, "thread/start" | "thread/resume")
+                && let Some(thread) = result["thread"]["id"].as_str()
+            {
+                self.route = thread.into();
+            }
             return Ok(result);
         }
         self.next += 1;

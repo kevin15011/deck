@@ -9,6 +9,7 @@ pub mod updater;
 /// the rollback binary may replace serialized legacy rows in full.
 pub const STATE_SCHEMA: u32 = 18;
 mod message_times;
+mod execution_issue;
 pub(crate) mod latency;
 use deck2_shared::{API, POLICY, Phase, Receipt, Submit};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -692,6 +693,7 @@ impl Store {
             conn,
             workspace_updates: Default::default(),
         };
+        execution_issue::init(&store.conn)?;
         store.init_configuration()?;
         store.init_snapshots()?;
         store.init_lifecycle()?;
@@ -757,6 +759,17 @@ impl Store {
         store.recover_lifecycle()?;
         for mut r in store.all()? {
             if r.phase.active() {
+                if tasks::undispatched_codex_input(&r) {
+                    if r.native_pid.is_some() {
+                        r.phase = Phase::Cancelling;
+                        r.detail = "Host restarted before dispatch. Waiting for startup ownership to settle.".into();
+                    } else {
+                        r.phase = Phase::Queued;
+                        r.detail = "Host restarted before dispatch. Original input retained in the queue.".into();
+                    }
+                    store.save(&mut r)?;
+                    continue;
+                }
                 let claude_undispatched = crate::claude::is_receipt(&r)
                     && r.dispatch_ms.is_none() && !r.cancel_requested;
                 r.phase = Phase::Uncertain;
@@ -764,9 +777,11 @@ impl Store {
                     r.claude_startup_retry.get_or_insert(deck2_shared::StartupRetry {
                         retries: 0, after_ms: 0,
                     });
-                } else {
+                } else if r.mode != deck2_shared::Mode::SessionV1 {
                     r.cancel_requested = true;
                 }
+                // A crashed session worker is no longer capable of issuing
+                // requests. Its death does not revoke admitted member work.
                 for d in &mut r.decisions {
                     // Delivered consent survives restart; its old RPC is never
                     // replayed because the owning receipt is cancelled/uncertain.
@@ -789,23 +804,10 @@ impl Store {
         for mut t in store.tasks()? {
             let mut repaired = false;
             for a in &mut t.attempts {
-                // Preserve unclaimed Decision-dependent work for the scheduler
-                // to revalidate against the current Lead and exact action.
-                if a.phase == Phase::Accepted
-                    && !a.cancel_requested
-                    && a.dispatch_ms.is_none()
-                    && a.native_pid.is_none()
-                    && a.settled_ms.is_none()
-                    && a.configuration
-                        .as_ref()
-                        .is_some_and(|c| c.session_contract.is_some())
-                    && t.structured.as_deref().is_some_and(|state| {
-                        serde_json::from_str::<serde_json::Value>(state).is_ok_and(|state| {
-                            state["dependsOn"]
-                                .as_array()
-                                .is_some_and(|ids| !ids.is_empty())
-                        })
-                    })
+                // Only admissions with no worker, dispatch or response can
+                // survive as pending. The scheduler validates current grants,
+                // action dependencies and the exact origin before each claim.
+                if tasks::unclaimed_session_admission(a)
                 {
                     continue;
                 }
@@ -822,8 +824,12 @@ impl Store {
                     } else {
                         Phase::Cancelled
                     };
-                    a.cancel_requested = true;
-                    a.detail="Host restarted. No replay; dispatched ownership is uncertain. Undispatched work was stopped.".into();
+                    // Fence any worker whose process identity was never
+                    // durably recorded. Never release a reply to that worker.
+                    if a.phase == Phase::Cancelled || a.native_pid.is_none() {
+                        a.cancel_requested = true;
+                    }
+                    a.detail="Host restarted. Native ownership requires settlement. The attempt will not replay.".into();
                 }
             }
             if repaired { store.save_normal_task(&t)?; } else { store.save_task(&t)?; }
@@ -896,6 +902,10 @@ impl Store {
         .transpose()
     }
     pub fn save(&mut self, r: &mut Receipt) -> Result<(), String> {
+        self.save_with_stop_source(r, None)
+    }
+    fn save_with_stop_source(&mut self, r: &mut Receipt, source: Option<&str>) -> Result<(), String> {
+        let started = std::time::Instant::now();
         steering::settle_owned_input(r);
         if r.recalled_ms.is_some() && (!r.cancel_requested || r.dispatch_ms.is_some()) {
             return Err("Recalled input cannot acquire native dispatch authority".into());
@@ -952,6 +962,11 @@ impl Store {
             let result = (|| -> Result<(), String> {
                 self.conn.execute("INSERT INTO receipts VALUES (?1,?2) ON CONFLICT(id) DO UPDATE SET body=excluded.body",params![r.id,body]).map_err(|e|{eprintln!("deck2: receipt write failed: {e}");"Durable receipt write failed; dispatch is blocked"})?;
                 self.conn.execute("INSERT INTO session_events(session,task,attempt,kind,body) VALUES (?1,?2,?3,?4,?5)",params![r.session,contract.lead_task,r.attempt,format!("receipt:{}",r.revision),event.to_string()]).map_err(|e|{eprintln!("deck2: session event write failed: {e}");"Durable session event write failed; dispatch is blocked"})?;
+                if let Some(source) = source {
+                    crate::execution_issue::best_effort(execution_issue::requested(&self.conn, r, source));
+                } else {
+                    crate::execution_issue::best_effort(execution_issue::lead(&self.conn, r, started));
+                }
                 steering::sync_queued_sources(self, r, prior.as_ref())?;
                 for input in r.steering.iter().filter(|input| {
                     input.state == deck2_shared::SteeringState::Accepted

@@ -37,7 +37,7 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
     let supports_guidance = version >= semver::Version::new(0, 170, 0);
     validate_original_task(app, &t)?;
     let bridge = crate::session_mcp::Bridge::start_member(app, task, attempt).await?;
-    let role = crate::session_roles::Role::at(&app.native_role_root.lock().unwrap(), &t.owner)?;
+    let role = crate::session_roles::Role::at_project(&app.native_role_root.lock().unwrap(), &t.owner, Path::new(&app.project))?;
     bridge.set_role(role.clone());
     let artifacts = app.artifact_root()?;
     let approvals = a
@@ -223,9 +223,22 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
     crate::member_guidance::resolve(app,task,attempt,&command,Some(&value))?;
     continue;
    }
+   // Unmatched RPC responses are never notifications or permission requests.
+   let Some(method) = value.get("method").and_then(Value::as_str) else { continue };
    let p=&value["params"];
-   if value.get("id").is_some()&&value.get("method").is_some(){
-    let method=value["method"].as_str().unwrap_or("");
+   if p["threadId"] == thread {
+    let event_turn = if matches!(method,"turn/started"|"turn/completed") { &p["turn"]["id"] } else { &p["turnId"] };
+    if let Some(prior) = event_turn.as_str().filter(|v| !v.is_empty() && *v != turn)
+        && t.attempts.iter().any(|old| {
+            old.id != attempt && old.settled_ms.is_some() && old.acknowledgment_ms.is_some()
+            && matches!(old.phase, Phase::Completed|Phase::Failed|Phase::Cancelled)
+            && old.native_session.as_deref() == Some(thread.as_str())
+            && old.native_message.as_deref() == Some(prior)
+        }) {
+        continue;
+    }
+   }
+   if value.get("id").is_some(){
     native.verify_role()?;
     if p["threadId"]!=thread||p["turnId"]!=turn{return Err("Foreign member request identity".into());}
     if matches!(t.owner.as_str(),"investigate"|"quality") && crate::codex_protocol::native_method(method) {
@@ -273,12 +286,12 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
     }
     native.write(json!({"id":value["id"],"error":{"code":-32601,"message":"Member native approval relay not yet qualified"}})).await?;return Err("Member requested an unqualified approval boundary".into());}
    app.observe_quota(&value)?;
+   if !crate::codex_protocol::identity::notification(method,p,&thread,&turn,false)? { continue; }
    if crate::observations::handles(&value) {
     update(app,task,attempt,|a| {if !a.cancel_requested {crate::observations::observe(&mut a.context,&value,&thread,&turn,attempt,a.observed_model.as_deref());crate::codex_protocol::observe_input(a,&value);}})?;
     continue;
    }
    if crate::observations::advances(&value) {update(app,task,attempt,|a|{crate::observations::observe(&mut a.context,&value,&thread,&turn,attempt,a.observed_model.as_deref());crate::codex_protocol::observe_input(a,&value);})?;}
-   if p.get("threadId").is_some_and(|id|id!=&json!(thread))||p.get("turnId").is_some_and(|id|id!=&json!(turn)){return Err("Foreign member event identity".into());}
    if matches!(value["method"].as_str(), Some("item/started" | "item/completed")) {
     app.record_activity(&authority,task,attempt,&thread,&turn,&value);
    }
@@ -359,25 +372,23 @@ pub(crate) fn settle_recovered(
     store: &mut crate::Store,
     live: &std::collections::HashSet<String>,
 ) -> Result<bool, String> {
-    let waiting: std::collections::HashSet<String> = store
-        .pending_receipts()?
-        .into_iter()
-        .filter(|r| r.phase == Phase::Queued && r.mode == deck2_shared::Mode::SessionV1)
-        .map(|r| r.session)
-        .collect();
+    // Settlement must also wake admitted members when no Lead message
+    // has arrived. Both transports use an independently owned process group.
     let mut retry = false;
     for mut task in store.tasks()? {
-        if !waiting.contains(&task.session) {
-            continue;
-        }
         for index in 0..task.attempts.len() {
             let a = &task.attempts[index];
-            if a.phase != Phase::Uncertain
-                || a.provenance.integration != INTEGRATION
-                || live.contains(&a.id)
-            {
+            if a.phase != Phase::Uncertain || live.contains(&a.id) {
                 continue;
             }
+            let runner = if a.provenance.integration == INTEGRATION {
+                "Codex"
+            } else if crate::member_integration::Integration::for_attempt(&task, a)
+                == Ok(crate::member_integration::Integration::OpenCode) {
+                "OpenCode"
+            } else {
+                continue;
+            };
             let Some(pid) = a.native_pid.and_then(|p| i32::try_from(p).ok()).filter(|p| *p > 1)
             else {
                 continue;
@@ -387,9 +398,9 @@ pub(crate) fn settle_recovered(
                 continue;
             }
             let a = &mut task.attempts[index];
-            a.phase = Phase::Failed;
+            a.phase = if a.cancel_requested {Phase::Cancelled} else {Phase::Failed};
             a.settled_ms = Some(crate::now());
-            a.detail = "Host restarted and the previous Codex member process stopped without a confirmed result. Outcome unknown; the assignment will never replay.".into();
+            a.detail.push_str(&format!(" Previous {runner} member process stopped. Outcome unknown. The assignment will never replay."));
             let attempt = a.id.clone();
             save_recovered(store, &task, &attempt)?;
         }

@@ -771,10 +771,15 @@ pub(crate) async fn lead(
                 Phase::Completed,
                 "Antigravity reached its output limit.".into(),
             ),
-            (Ok(()), Ok(Some(reason))) if !shutdown && reason == "cancelled" => (
-                Phase::Cancelled,
-                "Antigravity acknowledged the interruption.".into(),
-            ),
+            (Ok(()), Ok(Some(reason))) if !shutdown && reason == "cancelled" => {
+                // An ACP stop reason describes the provider's turn. Only a
+                // host stop can withdraw the user's delegated authority.
+                if receipt.cancel_requested || *cancel.borrow() {
+                    (Phase::Cancelled, "Antigravity acknowledged the interruption.".into())
+                } else {
+                    (Phase::Failed, "Antigravity interrupted the turn without a host cancellation. Partial output retained.".into())
+                }
+            }
             (Ok(()), _) if *cancel.borrow() && !shutdown => {
                 (Phase::Cancelled, "Antigravity stopped.".into())
             }

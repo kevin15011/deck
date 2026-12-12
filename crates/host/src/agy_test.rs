@@ -496,6 +496,12 @@ async fn agy_acp_normal_entrypoint_and_restart() {
         browser.send("agy-untrusted", "untrusted-yolo", false).await;
         let denied = receipt(&host, "agy-untrusted", |r| r.phase == Phase::Completed).await;
         assert!(denied.decisions.is_empty());
+        wait(|| (!host.active.lock().unwrap().contains_key("agy-untrusted")).then_some(())).await;
+        browser.send("provider-stop", "provider-stop", false).await;
+        let interrupted = receipt(&host, "provider-stop", |r| r.phase == Phase::Failed).await;
+        assert!(!interrupted.cancel_requested);
+        assert_eq!(interrupted.text, "Partial");
+        assert!(wire(&dir, "cancel").is_empty());
         return;
     }
     if action == "crash" {

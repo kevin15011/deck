@@ -523,16 +523,22 @@ async fn lost_native_ack_never_reseeds_or_replays_uncertain_input() {
     let (dir, app, binary) = boundary_fixture();
     std::fs::write(dir.path().join("lose-ack"), "").unwrap();
     boundary_send(&app, &binary, "uncertain-command").await;
-    assert_eq!(
-        app.receipt("uncertain-command").unwrap().phase,
-        deck2_shared::Phase::Uncertain
-    );
-    let retry=serde_json::from_value(json!({"api":API,"id":"new-after-uncertain","session":"session-boundary","mode":"session_v1","prompt":"Do not dispatch"})).unwrap();
-    assert!(app.store.lock().unwrap().admit(&retry).is_err());
-    assert_eq!(
-        std::fs::read_to_string(dir.path().join("dispatch-count")).unwrap(),
-        "dispatch\n"
-    );
+    let old = app.receipt("uncertain-command").unwrap();
+    assert!(old.dispatch_ms.is_some() && old.acknowledgment_ms.is_none());
+    assert_eq!(old.phase, deck2_shared::Phase::Failed);
+    let pid = i32::try_from(old.native_pid.unwrap()).unwrap();
+    assert!(pid > 1 && unsafe { libc::kill(-pid, 0) } == -1);
+    assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+    let count = || std::fs::read_to_string(dir.path().join("dispatch-count")).unwrap().lines().count();
+    assert_eq!(count(), 1);
+    std::fs::remove_file(dir.path().join("lose-ack")).unwrap();
+    boundary_send(&app, &binary, "new-after-uncertain").await;
+    let next = app.receipt("new-after-uncertain").unwrap();
+    assert_eq!(next.phase, deck2_shared::Phase::Completed, "{}", next.detail);
+    assert_eq!(next.thread, old.thread);
+    assert_ne!(next.attempt, old.attempt);
+    assert_eq!(app.receipt(&old.id).unwrap().attempt, old.attempt);
+    assert_eq!(count(), 2);
     assert_eq!(
         app.store
             .lock()

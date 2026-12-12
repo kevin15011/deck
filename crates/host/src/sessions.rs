@@ -447,6 +447,7 @@ impl Store {
             "decision_commands",
             "decision_replies",
             "activity_steps",
+            "execution_issues",
             "session_events",
             "original_events",
             "original_messages",

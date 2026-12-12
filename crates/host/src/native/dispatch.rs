@@ -27,62 +27,122 @@ async fn run_selected(app: &App, id: &str, cancel: &mut watch::Receiver<bool>) -
 
 pub async fn run(app: App, id: String, _binary: PathBuf, mut cancel: watch::Receiver<bool>) {
     let result = crate::latency::scoped(Box::pin(run_selected(&app, &id, &mut cancel))).await;
-    if let Err(message) = result {
-        let _ = app.change(&id, |r| {
-            let uncertain = matches!(
-                r.phase,
-                Phase::Dispatching | Phase::Running | Phase::Cancelling
-            );
-            r.phase = if uncertain {
-                Phase::Uncertain
-            } else {
-                Phase::Failed
-            };
-            crate::decisions::invalidate(
-                r,
-                "Native attempt stopped; no pending response will release",
-            );
-            for d in &mut r.decisions {
-                if matches!(
-                    d.state,
-                    DecisionState::Dispatching | DecisionState::Delivered
-                ) {
-                    d.state = DecisionState::Uncertain;
-                    d.detail = "Native response delivery/effect is uncertain; never replay".into();
-                }
-            }
-            r.detail = message;
-        });
-    }
-    // A root terminal event cannot discard descendant ownership. Request stop;
-    // task receipts and the active registry retain the slot until settlement.
-    let settled = app.receipt(&id);
-    if settled
-        .as_ref()
-        .is_ok_and(|r| r.mode != Mode::SessionV1 || r.phase != Phase::Completed)
-        && let Err(_e) = app.store.lock().unwrap().cancel_tasks(&id)
-    {
-        app.storage_failed();
-    }
-    // Ordinary sessions have no developer completion record. Avoid re-reading
-    // and hashing the native executable after publishing their terminal receipt.
-    if app.receipt(&id).is_ok_and(|r| r.mode == Mode::Developer) {
-        let identity = app.execution_digest(&id).unwrap_or_default();
-        if app.store.lock().unwrap().settle_developer(&id, &identity).is_err() {
-            app.storage_failed();
-        }
-    }
-    let refresh_agy = settled.is_ok_and(|r| {
-        r.phase == Phase::Completed
-            && crate::member_integration::Integration::for_receipt(&r)
-                .is_ok_and(|runner| runner == crate::member_integration::Integration::Agy)
-    });
+    let refresh_agy = finish_execution(&app, &id, result);
     app.clear_active(&id);
     if refresh_agy {
         crate::quota::refresh_agy_after_turn(app);
     }
 }
 
+// Session members hold independent admissions. The scheduler and each effect
+// boundary still check the requesting attempt, contract generation and grants.
+fn stop_descendants(r: &deck2_shared::Receipt) -> bool {
+    r.mode != Mode::SessionV1 || r.cancel_requested || r.phase == Phase::Cancelled
+}
+
+fn record_failure(r: &mut deck2_shared::Receipt, message: String, settled: bool) {
+    let uncertain = !settled && matches!(
+        r.phase,
+        Phase::Dispatching | Phase::Running | Phase::Cancelling
+    );
+    r.phase = if uncertain {
+        Phase::Uncertain
+    } else {
+        Phase::Failed
+    };
+    let stop_team = stop_descendants(r);
+    let reason = "Native attempt stopped before response release";
+    if stop_team {
+        crate::decisions::invalidate(r, reason);
+    } else {
+        crate::decisions::invalidate_native_attempt(r, reason);
+    }
+    for d in r.decisions.iter_mut().filter(|d| stop_team || d.task.is_none()) {
+        if matches!(
+            d.state,
+            DecisionState::Dispatching | DecisionState::Delivered
+        ) {
+            d.state = DecisionState::Uncertain;
+            d.detail = "Native response delivery/effect is uncertain; never replay".into();
+        }
+    }
+    r.detail = message;
+}
+
+pub(crate) fn finish_execution(app: &App, id: &str, result: Result<(), String>) -> bool {
+    if let Err(message) = result {
+        // Qualification and bridge errors can race a normal host stop
+        // before a Native exists. A PID still needs settlement proof.
+        let stopping = graceful_stop(app);
+        if app.change(id, |r| {
+            if stopping && crate::tasks::undispatched_codex_input(r) {
+                if r.native_pid.is_none() {
+                    preserve_undispatched(r);
+                } else {
+                    r.phase = Phase::Cancelling;
+                    r.detail = format!("{message}. Waiting for startup ownership to settle.");
+                }
+            } else {
+                record_failure(r, message, false);
+            }
+        }).is_err() {
+            app.storage_failed();
+        }
+    }
+    // Some native protocols acknowledge a host stop as "cancelled".
+    // Only a durable stop request revokes an independent admission.
+    if (app.shutdown_requested.load(std::sync::atomic::Ordering::SeqCst) || !app.persistence_available())
+        && app.receipt(id).is_ok_and(|r| r.mode == Mode::SessionV1 && !r.cancel_requested && r.phase == Phase::Cancelled)
+        && app.change(id, |r| {
+            if !r.cancel_requested && r.phase == Phase::Cancelled {
+                r.phase = Phase::Failed;
+                r.detail = "Host interrupted execution. Partial output retained. Input will not replay.".into();
+            }
+        }).is_err()
+    {
+        app.storage_failed();
+    }
+    // An uncertain result alone does not revoke delegated work. Explicit
+    // cancellation still fences queued attempts and requests active settlement.
+    let settled = app.receipt(id);
+    if settled
+        .as_ref()
+        .is_ok_and(stop_descendants)
+        && let Err(_e) = app.store.lock().unwrap().cancel_tasks(id)
+    {
+        app.storage_failed();
+    }
+    // Ordinary sessions have no developer completion record. Avoid re-reading
+    // and hashing the native executable after publishing their terminal receipt.
+    if app.receipt(id).is_ok_and(|r| r.mode == Mode::Developer) {
+        let identity = app.execution_digest(id).unwrap_or_default();
+        if app.store.lock().unwrap().settle_developer(id, &identity).is_err() {
+            app.storage_failed();
+        }
+    }
+    settled.is_ok_and(|r| {
+        r.phase == Phase::Completed
+            && crate::member_integration::Integration::for_receipt(&r)
+                .is_ok_and(|runner| runner == crate::member_integration::Integration::Agy)
+    })
+}
+
+
+// A normal shutdown signal stops the worker, not its unsubmitted input.
+// Only use this after settlement (or before acquiring a runtime). The
+// original receipt, outcome ID, admission and queue position stay intact.
+fn graceful_stop(app: &App) -> bool {
+    app.shutdown_requested.load(std::sync::atomic::Ordering::SeqCst)
+        && !app.restart.forces_work()
+}
+
+fn preserve_undispatched(r: &mut deck2_shared::Receipt) -> bool {
+    if !crate::tasks::undispatched_codex_input(r) { return false; }
+    r.phase = Phase::Queued;
+    r.native_pid = None;
+    r.detail = "Host stopped before dispatch. Original input retained in the queue.".into();
+    true
+}
 
 // Keep the preparation future (and its partially written/read RPC) owned until
 // settlement. Authority is revoked immediately; no provider turn is dispatched.
@@ -100,9 +160,13 @@ async fn prepare_attempt(
         tokio::pin!(preparation);
         tokio::select! {
             result = &mut preparation => result,
-            _ = cancel.changed() => {
+            Ok(()) = async { cancel.wait_for(|stop| *stop).await.map(drop) } => {
                 stop.store(true, std::sync::atomic::Ordering::SeqCst);
                 app.change(id, |r| {
+                    if graceful_stop(app) && crate::tasks::undispatched_codex_input(r) {
+                        r.detail = "Host shutdown. Waiting for preparation to settle.".into();
+                        return;
+                    }
                     r.cancel_requested = true;
                     // Keep the definitely undispatched preparation phase so
                     // unread-input recall can restore the user's draft.
@@ -139,6 +203,12 @@ async fn cancel_prepared(native: &mut Native, app: &App, id: &str) -> Result<(),
         native.terminate().await.map_err(|_| "Preparation cancelled; shared native process lost and group settlement was not observed. Retained sibling runtimes are invalid; no input replayed".to_string())?;
     }
     app.change(id, |r| {
+        if graceful_stop(app) && !r.cancel_requested && r.mode == Mode::SessionV1 {
+            if !preserve_undispatched(r) {
+                record_failure(r, "Host stopped after dispatch intent. Input will not replay.".into(), true);
+            }
+            return;
+        }
         r.cancel_requested = true;
         crate::decisions::invalidate(r, "Cancelled before native dispatch");
         r.phase = Phase::Cancelled;
@@ -150,6 +220,9 @@ async fn cancel_prepared(native: &mut Native, app: &App, id: &str) -> Result<(),
     })
 }
 
+#[derive(Clone, Copy)]
+enum Retry { Cold, IsolateContext }
+
 pub(super) async fn run_inner(
     app: &App,
     id: &str,
@@ -158,10 +231,14 @@ pub(super) async fn run_inner(
 ) -> Result<(), String> {
     // Only a settled, pre-dispatch preparation may request another pass.
     // Recreate the bridge, role snapshot and process from the current configuration.
-    let mut prepare_again = false;
+    let mut prepare_again = None;
     run_once(app, id, binary, cancel, Some(&mut prepare_again)).await?;
-    if prepare_again {
-        run_once(app, id, binary, cancel, None).await?;
+    match prepare_again {
+        Some(Retry::Cold) => run_once(app, id, binary, cancel, None).await?,
+        Some(Retry::IsolateContext) => {
+            super::mcp::ISOLATE_CONTEXT.scope((),run_once(app,id,binary,cancel,None)).await?;
+        }
+        None => {}
     }
     Ok(())
 }
@@ -171,9 +248,13 @@ async fn run_once(
     id: &str,
     binary: &Path,
     cancel: &mut watch::Receiver<bool>,
-    retry_preparation: Option<&mut bool>,
+    retry_preparation: Option<&mut Option<Retry>>,
 ) -> Result<(), String> {
     let app = &app.for_command(id)?;
+    if graceful_stop(app) && crate::tasks::undispatched_codex_input(&app.receipt(id)?) {
+        app.change(id, |r| { preserve_undispatched(r); })?;
+        return Ok(());
+    }
     if app.receipt(id)?.cancel_requested {
         app.change(id, |r| r.phase = Phase::Cancelled)?;
         return Ok(());
@@ -215,121 +296,151 @@ async fn run_once(
         selected_role.as_ref(),
     )
     .await?;
-    attach_native_runtime(
-        &mut native,
-        app,
-        id,
-        bridge.as_ref(),
-        reuse_key.is_some(),
-        project_trusted,
-    )
-    .await?;
-    let receipt = app.receipt(id)?;
-    let modes = configure_native_run(&mut native, &receipt, connected, selected_role)?;
-    validate_native_admission(app, &receipt, modes)?;
-    let provenance_started = Instant::now();
-    let fingerprint = admitted_native_provenance(binary, &native, &receipt)?;
-    let provenance_ms = provenance_started.elapsed().as_millis() as u64;
-    let mut resume = select_native_context(app, id, &native, &receipt, modes, &fingerprint)?;
-    let generation = uuid::Uuid::new_v4().to_string();
-    let prepare_started = Instant::now();
-    let Some(PreparedNativeTurn {
-        thread,
-        delivery,
-        model,
-        reseeded,
-    }) = prepare_native_turn(
-        &mut native,
-        app,
-        id,
-        binary,
-        &receipt,
-        modes,
-        &mut resume,
-        bridge.as_ref(),
-        reuse_key.is_some(),
-        cancel,
-        retry_preparation,
-    )
-    .await?
-    else {
-        return Ok(());
+    // Keep the lease in this scope on every preparation and dispatch
+    // error. Dropping an attached Native would stop its whole process.
+    let start_result: Result<_, String> = async {
+        attach_native_runtime(
+            &mut native,
+            app,
+            id,
+            bridge.as_ref(),
+            reuse_key.is_some(),
+            project_trusted,
+        )
+        .await?;
+        let receipt = app.receipt(id)?;
+        let modes = configure_native_run(&mut native, &receipt, connected, selected_role)?;
+        validate_native_admission(app, &receipt, modes)?;
+        let provenance_started = Instant::now();
+        let fingerprint = admitted_native_provenance(binary, &native, &receipt)?;
+        let provenance_ms = provenance_started.elapsed().as_millis() as u64;
+        let mut resume = select_native_context(app, id, &native, &receipt, modes, &fingerprint)?;
+        let generation = uuid::Uuid::new_v4().to_string();
+        let prepare_started = Instant::now();
+        let Some(PreparedNativeTurn {
+            thread,
+            delivery,
+            model,
+            reseeded,
+        }) = prepare_native_turn(
+            &mut native,
+            app,
+            id,
+            binary,
+            &receipt,
+            modes,
+            &mut resume,
+            bridge.as_ref(),
+            reuse_key.is_some(),
+            cancel,
+            retry_preparation,
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        let prepare_ms = prepare_started.elapsed().as_millis() as u64;
+        let delivery = record_prepared_native(
+            &mut native,
+            app,
+            &receipt,
+            modes,
+            &group_key,
+            resume.is_some(),
+            delivery,
+        )?;
+        if *cancel.borrow() || app.receipt(id)?.cancel_requested {
+            cancel_prepared(&mut native, app, id).await?;
+            return Ok(None);
+        }
+        bind_native_dispatch(app, &receipt, modes.editing, &thread, fingerprint)?;
+        if native.timing.process_reused
+            && reuse_key
+                .as_ref()
+                .is_some_and(|key| reuse::key(app, binary, &receipt, project_trusted).as_ref() != Ok(key))
+        {
+            return Err(
+                "Native launch inputs changed during preparation. Retiring the affected thread before dispatch"
+                    .into(),
+            );
+        }
+        let timing = RunStartupTiming {
+            start,
+            preparing_ms,
+            version_ms,
+            qualification_cached,
+            bridge_start_ms,
+            bridge_role_ms,
+            reuse_take_ms,
+            native_acquire_ms,
+            provenance_ms,
+            prepare_ms,
+        };
+        record_native_dispatch(
+            &mut native,
+            app,
+            id,
+            &receipt,
+            &generation,
+            &thread,
+            delivery,
+            model,
+            timing,
+        )?;
+        if matches!(app.receipt(id)?.phase, Phase::Cancelled | Phase::Cancelling) {
+            cancel_prepared(&mut native, app, id).await?;
+            return Ok(None);
+        }
+        if let Some(role) = &native.role {
+            role.verify()?;
+        }
+        let current = app.receipt(id)?;
+        let prompt = app
+            .store
+            .lock()
+            .unwrap()
+            .outcome_prompt(&current)?
+            .unwrap_or(current.prompt);
+        let prompt = native_turn_prompt(app, id, &receipt, modes, resume.is_none(), reseeded, prompt)?;
+        let turn_id = dispatch_native_turn(
+            &mut native,
+            app,
+            id,
+            &receipt,
+            &thread,
+            modes.editing,
+            can_steer,
+            prompt,
+            cancel,
+        )
+        .await?;
+        Ok(Some((receipt, modes, generation, thread, turn_id, current.attempt, current.text.len())))
+    }.await;
+    let (receipt, modes, generation, thread, turn_id, attempt, written) = match start_result {
+        Ok(Some(started)) => started,
+        Ok(None) => return Ok(()),
+        Err(error) => {
+            if native.shared.is_none() { return Err(error); }
+            // A missing acknowledgement after dispatch is an unknown
+            // outcome, even if retirement can release the slot immediately.
+            let delivery_unknown = app.receipt(id).is_ok_and(|r|
+                r.dispatch_ms.is_some() && r.acknowledgment_ms.is_none());
+            if delivery_unknown && app.change(id, |r| record_failure(r, error.clone(), false)).is_err() {
+                app.storage_failed();
+            }
+            if let Err(cleanup) = native.retire_thread().await {
+                return Err(format!("{error}. Native startup settlement unconfirmed: {cleanup}"));
+            }
+            app.change(id, |r| {
+                if graceful_stop(app) && preserve_undispatched(r) { return; }
+                let detail = if delivery_unknown {
+                    format!("{error}. Native ownership settled. Outcome unknown. Input will not replay.")
+                } else { error };
+                record_failure(r, detail, true);
+            })?;
+            return Ok(());
+        }
     };
-    let prepare_ms = prepare_started.elapsed().as_millis() as u64;
-    let delivery = record_prepared_native(
-        &mut native,
-        app,
-        &receipt,
-        modes,
-        &group_key,
-        resume.is_some(),
-        delivery,
-    )?;
-    if *cancel.borrow() || app.receipt(id)?.cancel_requested {
-        cancel_prepared(&mut native, app, id).await?;
-        return Ok(());
-    }
-    bind_native_dispatch(app, &receipt, modes.editing, &thread, fingerprint)?;
-    if native.timing.process_reused
-        && reuse_key
-            .as_ref()
-            .is_some_and(|key| reuse::key(app, binary, &receipt, project_trusted).as_ref() != Ok(key))
-    {
-        return Err(
-            "Native launch inputs changed during preparation; process retired before dispatch"
-                .into(),
-        );
-    }
-    let timing = RunStartupTiming {
-        start,
-        preparing_ms,
-        version_ms,
-        qualification_cached,
-        bridge_start_ms,
-        bridge_role_ms,
-        reuse_take_ms,
-        native_acquire_ms,
-        provenance_ms,
-        prepare_ms,
-    };
-    record_native_dispatch(
-        &mut native,
-        app,
-        id,
-        &receipt,
-        &generation,
-        &thread,
-        delivery,
-        model,
-        timing,
-    )?;
-    if app.receipt(id)?.phase == Phase::Cancelled {
-        cancel_prepared(&mut native, app, id).await?;
-        return Ok(());
-    }
-    if let Some(role) = &native.role {
-        role.verify()?;
-    }
-    let current = app.receipt(id)?;
-    let prompt = app
-        .store
-        .lock()
-        .unwrap()
-        .outcome_prompt(&current)?
-        .unwrap_or(current.prompt);
-    let prompt = native_turn_prompt(app, id, &receipt, modes, resume.is_none(), reseeded, prompt)?;
-    let turn_id = dispatch_native_turn(
-        &mut native,
-        app,
-        id,
-        &receipt,
-        &thread,
-        modes.editing,
-        can_steer,
-        prompt,
-        cancel,
-    )
-    .await?;
     let turn = NativeTurn {
         app,
         id,
@@ -340,16 +451,37 @@ async fn run_once(
         turn_id: &turn_id,
         can_steer,
     };
-    let detached = turn
+    let received = turn
         .receive(
             &mut native,
             bridge.as_ref(),
-            &current.attempt,
-            current.text.len(),
-            reuse_key.is_some(),
+            &attempt,
+            written,
+            reuse_key.is_some() && !super::mcp::isolated(),
             cancel,
         )
-        .await?;
+        .await;
+    let detached = match received {
+        Ok(detached) => detached,
+        Err(error) => {
+            let Some(process) = native.shared.as_ref() else { return Err(error) };
+            let mut cause = process.route_failure(&native.route).unwrap_or(error);
+            if process.alive()
+                && let Err(cleanup) = native.interrupt_faulted_turn(&thread, &turn_id, &cause).await
+            {
+                cause.push_str(&format!(". Thread interrupt failed: {cleanup}"));
+            }
+            // The process can outlive this thread. Await the unload proof
+            // while the worker still owns its reservation, then release only
+            // this turn. Never use a provider-supplied error as settlement.
+            if let Err(cleanup) = native.retire_thread().await {
+                return Err(format!("{cause}. Thread settlement unconfirmed: {cleanup}"));
+            }
+            let detail = format!("{cause}. Thread retired. Outcome unknown. Input will not replay.");
+            app.change(id, |r| record_failure(r, detail, true))?;
+            return Ok(());
+        }
+    };
     if let Some(key) = reuse_key
         && app.receipt(id)?.phase == Phase::Completed
     {
@@ -359,8 +491,13 @@ async fn run_once(
                     drop(bridge);
                     reuse::park(app, native, key, reuse_epoch);
                 }
-                Ok(_) => eprintln!("Codex Lead retention skipped: launch inputs changed during the turn"),
-                Err(_) => eprintln!("Codex Lead retention skipped: launch inputs could not be verified"),
+                _ => {
+                    // A future launch needs new defaults. Dropping an attached
+                    // Native here would kill unrelated threads in its process.
+                    if let Err(error) = native.retire_thread().await {
+                        eprintln!("Changed native runtime failed to retire: {error}");
+                    }
+                }
             }
         } else {
             eprintln!("Codex Lead retention skipped: completed runtime could not detach");
@@ -387,7 +524,7 @@ async fn prepare_native_turn(
     bridge: Option<&crate::session_mcp::Bridge>,
     retain: bool,
     cancel: &mut watch::Receiver<bool>,
-    retry_preparation: Option<&mut bool>,
+    retry_preparation: Option<&mut Option<Retry>>,
 ) -> Result<Option<PreparedNativeTurn>, String> {
     let NativeRunModes {
         connected, editing, ..
@@ -396,6 +533,14 @@ async fn prepare_native_turn(
     {
         Ok(Some(prepared)) => Ok(prepared),
         Ok(None) => return Ok(None),
+        Err(error) if error == super::mcp::UNVERIFIED_CONTEXT && connected
+            && retry_preparation.is_some() && app.receipt(id)?.dispatch_ms.is_none() => {
+            native.retire_thread().await?;
+            if let Some(retry) = retry_preparation {
+                *retry = Some(Retry::IsolateContext);
+            }
+            return Ok(None);
+        }
         Err(error) if error == handoff::BUSY && connected && retry_preparation.is_some() => {
             let Some(thread) = resume.as_deref() else {
                 return Err(error);
@@ -405,7 +550,7 @@ async fn prepare_native_turn(
             }
             native.retire_thread().await?;
             if let Some(retry) = retry_preparation {
-                *retry = true;
+                *retry = Some(Retry::Cold);
             }
             return Ok(None);
         }
@@ -417,20 +562,20 @@ async fn prepare_native_turn(
             );
             native.terminate().await?;
             if let Some(retry) = retry_preparation {
-                *retry = true;
+                *retry = Some(Retry::Cold);
             }
             return Ok(None);
         }
         // A hook-enabled retained runtime owns its whole (per-session) group.
         Err(error)
-            if error == crate::session_roles::CONFIG_CHANGED
+            if error.starts_with(crate::session_roles::CONFIG_CHANGED)
                 && connected
                 && (native.shared.is_none() || native.hook_state.is_some())
                 && retry_preparation.is_some() =>
         {
             native.terminate().await?;
             if let Some(retry) = retry_preparation {
-                *retry = true;
+                *retry = Some(Retry::Cold);
             }
             return Ok(None);
         }
@@ -684,6 +829,10 @@ fn record_native_dispatch(
             r.phase = Phase::Cancelled;
             return;
         }
+        if graceful_stop(app) && crate::tasks::undispatched_codex_input(r) {
+            r.phase = Phase::Cancelling;
+            return;
+        }
         r.generation = generation.to_owned();
         if let Some(c) = r.configuration.as_mut() {
             c.delivery_observed = true;
@@ -888,13 +1037,20 @@ async fn dispatch_native_turn(
         .as_str()
         .ok_or("Native turn acknowledgment missing identity")?
         .to_string();
-    app.change(id, |r| {
+    if let Err(error) = app.change(id, |r| {
         r.acknowledgment_ms = Some(crate::now());
         r.turn = Some(turn_id.clone());
         r.phase = Phase::Running;
         r.can_steer = can_steer;
         r.detail = "Native turn running; closing this browser does not stop it".into();
-    })?;
+    }) {
+        if native.shared.as_ref().is_some_and(|p| p.alive())
+            && let Err(cleanup) = native.interrupt_faulted_turn(thread, &turn_id, &error).await
+        {
+            return Err(format!("{error}. Could not interrupt acknowledged turn: {cleanup}"));
+        }
+        return Err(error);
+    }
     if let Some(t) = &native.transport {
         t.confirm(thread, &turn_id);
     }

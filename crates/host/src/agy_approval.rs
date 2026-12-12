@@ -708,7 +708,7 @@ pub(super) fn settle(receipt: &mut Receipt) {
         receipt,
         "Antigravity stopped before permission release.",
     );
-    for decision in &mut receipt.decisions {
+    for decision in receipt.decisions.iter_mut().filter(|d| d.task.is_none()) {
         if decision.state == DecisionState::Dispatching {
             decision.state = DecisionState::Uncertain;
             decision.detail = "Antigravity stopped before response delivery was confirmed.".into();

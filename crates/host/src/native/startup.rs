@@ -26,7 +26,7 @@ pub(super) async fn start_bridge_role(app: &App, id: &str, connected: bool) -> R
     };
     let role_root = app.native_role_root.lock().unwrap().clone();
     let selected_role = if connected {
-        Some(crate::session_roles::Role::at(&role_root, "lead")?)
+        Some(crate::session_roles::Role::at_project(&role_root, "lead", Path::new(&app.project))?)
     } else {
         None
     };
@@ -78,6 +78,9 @@ pub(super) async fn acquire_native(
     };
     let common = reuse::common_key(app, binary)?;
     let mut group_key = reuse::process_key(app, &common)?;
+    if super::mcp::isolated() {
+        group_key = crate::tasks::digest(format!("{group_key}|isolated|{id}").as_bytes());
+    }
     if inventory_hooks.is_some() {
         // Hook policy is fixed at launch and a drifted runtime is retired whole,
         // so a hook-enabled process never hosts another session's thread.

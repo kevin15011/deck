@@ -1057,7 +1057,7 @@ fn bounded_handoff_preserves_claims_and_partial_predecessor() {
 
 // Protects global shutdown after task ownership moves to a later Lead receipt.
 #[test]
-fn shutdown_cancels_continuation_after_requesting_lead_has_completed() {
+fn graceful_shutdown_preserves_unclaimed_continuation_and_forced_stop_cancels_it() {
     let mut s = prepared();
     root(&mut s, "shutdown-origin", "normal-owner-test");
     let delegated = tool(
@@ -1095,8 +1095,15 @@ fn shutdown_cancels_continuation_after_requesting_lead_has_completed() {
         "admin".into(),
         "recover".into(),
     );
+    let before = app.store.lock().unwrap().task(id).unwrap();
     app.shutdown();
     let store = app.store.lock().unwrap();
+    let pending = store.task(id).unwrap();
+    assert_eq!(pending, before);
+    assert!(validate_authority(&store, &pending, &pending.attempts[1]).is_ok());
+    assert_eq!(pending.attempts[1].phase, Phase::Accepted);
+    assert!(terminal_seq(&store, id, &pending.attempts[1].id).is_err());
+    store.cancel_tasks_for_shutdown(true).unwrap();
     let task = store.task(id).unwrap();
     assert_eq!(task.attempts[0].phase, Phase::Completed);
     let cancelled = &task.attempts[1];
@@ -1755,4 +1762,69 @@ fn report_retrieval_and_integration_survive_lead_continuation_without_transferri
     // A forged legacy receipt cannot obtain the connected role authority.
     let c=serde_json::from_value(json!({"api":deck2_shared::API,"id":"foreign-command","session":legacy,"mode":"session_v1","prompt":"Foreign"})).unwrap();
     assert!(s.admit(&c).is_err());
+}
+
+// A local reader failure cannot impersonate a request to stop the whole team.
+#[test]
+fn health2_lead_reader_loss_preserves_seven_admissions_and_member_consent() {
+    for stop in [false, true] {
+        let (_dir, app, owners) = parallel_fixture(&["a", "b", "c", "d", "e", "f", "g"]);
+        let root = "parallel-root";
+        {
+            let s = app.store.lock().unwrap();
+            for (task, _) in &owners[..3] {
+                let mut t = s.task(task).unwrap();
+                let a = &mut t.attempts[0];
+                a.phase = Phase::Running;
+                a.text = format!("partial {task}");
+                a.native_session = Some(format!("thread-{task}"));
+                a.native_message = Some(format!("turn-{task}"));
+                s.save_task(&t).unwrap();
+            }
+        }
+        let (task, attempt) = &owners[0];
+        let mut r = app.receipt(root).unwrap();
+        let decision = |thread:&str, turn:&str, id:u32| {
+            let mut owner = r.clone();
+            if id == 1 {
+                owner.generation=app.store.lock().unwrap().task(task).unwrap().attempts[0].generation.clone();
+                owner.thread=Some(thread.into());
+                owner.turn=Some(turn.into());
+                owner.attempt=attempt.clone();
+            }
+            crate::session_contract::native_decision(&owner, &owner.generation, thread, turn,
+                &json!({"id":id,"method":"item/commandExecution/requestApproval","params":{"threadId":thread,"turnId":turn,"command":"read fixture"}})).unwrap()
+        };
+        let mut member = decision(&format!("thread-{task}"), &format!("turn-{task}"), 1);
+        member.task = Some(task.clone());
+        member.attempt = attempt.clone();
+        let lead = decision("thread", "turn", 2);
+        r.decisions.extend([member,lead]);
+        r.text = "partial lead".into();
+        r.cancel_requested = stop;
+        app.store.lock().unwrap().save(&mut r).unwrap();
+        crate::native::finish_execution(&app,root,Err("reader lost".into()));
+        let s=app.store.lock().unwrap();
+        let r=s.get(root).unwrap().unwrap();
+        assert_eq!(r.phase,Phase::Uncertain);
+        assert_eq!(r.text,"partial lead");
+        use deck2_shared::DecisionState;
+        assert_eq!(r.decisions[1].state,DecisionState::Invalidated);
+        assert_eq!(r.decisions[0].state,if stop {DecisionState::Invalidated} else {DecisionState::Pending});
+        for (i,(id,attempt)) in owners.iter().enumerate() {
+            let t=s.task(id).unwrap();
+            let a=&t.attempts[0];
+            assert_eq!(&a.id,attempt);
+            assert_eq!(a.cancel_requested,stop);
+            assert_eq!(validate_authority(&s,&t,a).is_ok(),!stop);
+            if i<3 {
+                assert_eq!(a.phase,if stop {Phase::Cancelling} else {Phase::Running});
+                assert_eq!(a.text,format!("partial {id}"));
+                assert!(a.settled_ms.is_none());
+            } else {
+                assert_eq!(a.phase,if stop {Phase::Cancelled} else {Phase::Accepted});
+                assert!(a.dispatch_ms.is_none());
+            }
+        }
+    }
 }

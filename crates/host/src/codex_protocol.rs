@@ -1,5 +1,8 @@
 //! Codex approval and usage wire translation. Native evidence is correlation,
 //! never launch or grant authority; canonical ownership checks remain at effects.
+#[path = "codex_identity.rs"]
+pub(crate) mod identity;
+
 use crate::native_approval::validate_native;
 use deck2_shared::{Decision, DecisionResponse, DecisionState, NativeApproval, Phase, Receipt};
 use serde_json::{Value, json};

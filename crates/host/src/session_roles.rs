@@ -46,7 +46,8 @@ pub struct Role {
     pub sandbox: Option<String>,
     pub hooks: Vec<(String, String)>,
     files: BTreeMap<PathBuf, String>,
-    catalog_policy: Option<String>,
+    project: Option<PathBuf>,
+    catalog_policy: Option<BTreeMap<&'static str, String>>,
     pub fallback: bool,
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -98,7 +99,11 @@ pub(crate) fn read(path: &Path, max: u64) -> Result<String, String> {
 }
 // Registration makes a plugin catalog discoverable. The plugins table separately
 // selects executable plugins. Keep referenced catalogs (including profiles) bound.
-fn catalog_policy(body: &str) -> Option<String> {
+fn catalog_policy(body: &str) -> Option<BTreeMap<&'static str, String>> {
+    scoped_policy(body, None)
+}
+
+fn scoped_policy(body: &str, project: Option<&Path>) -> Option<BTreeMap<&'static str, String>> {
     fn references_catalog(value: &toml::Value, suffix: &str) -> bool {
         match value {
             toml::Value::Table(table) => table
@@ -111,13 +116,28 @@ fn catalog_policy(body: &str) -> Option<String> {
     }
 
     let mut config: toml::Value = toml::from_str(body).ok()?;
-    // Codex itself records this state while it runs (project trust on a
-    // first thread, UI notices, hook trust). A running process never reloads
-    // it and Deck pins hook trust at launch and re-verifies hooks live, so it
-    // must never revoke an attempt or a retained runtime.
     let table = config.as_table_mut()?;
-    for runtime in ["projects", "tui", "notice"] {
+    // Per-turn guards include trust for this project and its ancestors.
+    // The shared catalog fingerprint has no project-specific authority.
+    if let Some(project) = project {
+        if let Some(entries) = table.get_mut("projects").and_then(toml::Value::as_table_mut) {
+            entries.retain(|path, _| project.starts_with(Path::new(path)));
+            if entries.is_empty() {
+                table.remove("projects");
+            }
+        }
+    } else {
+        table.remove("projects");
+    }
+    for runtime in ["tui", "notice"] {
         table.remove(runtime);
+    }
+    // Connected execution pins the resolved assignment at turn/start.
+    // Keep these defaults in the full launch key, outside the active fence.
+    for key in ["model", "model_reasoning_effort"] {
+        if table.get(key).is_some_and(toml::Value::is_str) {
+            table.remove(key);
+        }
     }
     if let Some(toml::Value::Table(hooks)) = table.get_mut("hooks") {
         hooks.remove("state");
@@ -134,7 +154,23 @@ fn catalog_policy(body: &str) -> Option<String> {
                 .insert("marketplaces".into(), toml::Value::Table(catalogs));
         }
     }
-    Some(digest(format!("{config:?}").as_bytes()))
+    // Persist only fixed category names in diagnostics. Never include a
+    // user-controlled table key, command, endpoint, credential or value.
+    let mut sections = BTreeMap::<_, BTreeMap<_, _>>::new();
+    for (key, value) in config.as_table()? {
+        let section = match key.as_str() {
+            "sandbox_mode" | "sandbox_workspace_write" | "permissions" | "approval_policy" | "approvals_reviewer" => "permissions",
+            "projects" => "trust",
+            "features" => "features",
+            "model_provider" | "model_providers" | "forced_login_method" | "cli_auth_credentials_store" => "provider",
+            "mcp_servers" => "mcp",
+            "hooks" => "hooks",
+            "plugins" | "marketplaces" => "plugins",
+            _ => "other",
+        };
+        sections.entry(section).or_default().insert(key, value);
+    }
+    Some(sections.into_iter().map(|(k,v)| (k,digest(format!("{v:?}").as_bytes()))).collect())
 }
 
 pub(crate) fn codex_policy_key(path: &Path) -> Result<String, String> {
@@ -143,7 +179,8 @@ pub(crate) fn codex_policy_key(path: &Path) -> Result<String, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(_) => return Err("Native configuration unavailable".into()),
     };
-    Ok(catalog_policy(&body).unwrap_or_else(|| digest(body.as_bytes())))
+    Ok(catalog_policy(&body).map(|policy| digest(format!("{policy:?}").as_bytes()))
+        .unwrap_or_else(|| digest(body.as_bytes())))
 }
 impl Role {
     pub fn load(member: &str) -> Result<Self, String> {
@@ -175,6 +212,12 @@ impl Role {
     }
 
     pub fn at(root: &Path, member: &str) -> Result<Self, String> {
+        Self::from_project_config(root, member, None)
+    }
+    pub fn at_project(root: &Path, member: &str, project: &Path) -> Result<Self, String> {
+        Self::from_project_config(root, member, Some(project.to_owned()))
+    }
+    fn from_project_config(root: &Path, member: &str, project: Option<PathBuf>) -> Result<Self, String> {
         let instructions = Self::packaged_instructions(member)?;
         let config = root.join("config.toml");
         let mut files = BTreeMap::new();
@@ -188,8 +231,9 @@ impl Role {
             body.as_ref()
                 .map_or_else(|| "absent".into(), |s| digest(s.as_bytes())),
         );
-        let catalog_policy = catalog_policy(body.as_deref().unwrap_or(""));
+        let catalog_policy = scoped_policy(body.as_deref().unwrap_or(""), project.as_deref());
         Ok(Self {
+            project,
             instructions,
             sandbox: matches!(member, "investigate" | "quality").then(|| "read-only".into()),
             hooks: vec![],
@@ -215,10 +259,17 @@ impl Role {
             if digest(body.as_bytes()) == *hash {
                 continue;
             }
-            if self.catalog_policy.is_some() && catalog_policy(&body) == self.catalog_policy {
-                continue;
+            if let (Some(before), Some(after)) = (&self.catalog_policy, scoped_policy(&body, self.project.as_deref())) {
+                if before == &after {
+                    continue;
+                }
+                let changed = before.keys().chain(after.keys())
+                    .filter(|k| before.get(*k) != after.get(*k))
+                    .copied().collect::<std::collections::BTreeSet<_>>()
+                    .into_iter().collect::<Vec<_>>().join(",");
+                return Err(format!("{CONFIG_CHANGED} [configuration={changed}]"));
             }
-            return Err(CONFIG_CHANGED.into());
+            return Err(format!("{CONFIG_CHANGED} [configuration=unclassified]"));
         }
         Ok(())
     }
@@ -240,6 +291,19 @@ impl Role {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn health2_trust_is_scoped_to_the_current_project_and_ancestors() {
+        let home = tempfile::tempdir().unwrap();
+        let config = home.path().join("config.toml");
+        let base = "[projects.'/repo']\ntrust_level = 'trusted'\n";
+        std::fs::write(&config, base).unwrap();
+        let role = super::Role::at_project(home.path(), "lead", std::path::Path::new("/repo/sub")).unwrap();
+        std::fs::write(&config, format!("{base}[projects.'/repo2']\ntrust_level = 'untrusted'")).unwrap();
+        role.verify().unwrap();
+        std::fs::write(&config, base.replace("trusted","untrusted")).unwrap();
+        assert!(role.verify().unwrap_err().contains("configuration=trust"));
+    }
+
     #[test]
     fn lead_assembles_one_routing_and_intake_section() {
         let instructions = super::Role::packaged_instructions("lead").unwrap();
@@ -300,6 +364,27 @@ mod tests {
             std::fs::read_to_string(d.path().join("deck/manifest.json")).unwrap(),
             "broken legacy receipt"
         );
+    }
+    #[test]
+    fn pinned_turn_survives_defaults_but_not_scope_or_permission_changes() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.toml");
+        let initial = "model = 'old'\nmodel_reasoning_effort = 'medium'\nsandbox_mode = 'read-only'\n";
+        std::fs::write(&path, initial).unwrap();
+        let role = super::Role::at(home.path(), "apply-deep").unwrap();
+        let fence = super::codex_policy_key(&path).unwrap();
+        let next = initial.replace("old", "new").replace("medium", "high");
+        std::fs::write(&path, &next).unwrap();
+        role.verify().unwrap();
+        assert_eq!(super::codex_policy_key(&path).unwrap(), fence);
+        assert_ne!(role.identity(), super::Role::at(home.path(), "apply-deep").unwrap().identity());
+        for change in ["approval_policy='never'", "[features]\nshell_tool=false", "[mcp_servers.other]\ncommand='sensitive-command'", "model_provider='external'", "[plugins.'tool@market']\nenabled=true"] {
+            std::fs::write(&path, format!("{next}{change}\n")).unwrap();
+            let error = role.verify().unwrap_err();
+            assert!(!error.contains("sensitive-command"));
+        }
+        std::fs::write(&path,next.replace("read-only","danger-full-access")).unwrap();
+        assert!(role.verify().is_err());
     }
     #[test]
     fn registering_an_unused_catalog_preserves_running_roles() {
