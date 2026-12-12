@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::{io::BufReader, process::Command};
 use super::DISABLED;
-use super::{Native, ProcessOwner, handoff, process, transport};
+use super::{ContextModeLaunch, Native, ProcessOwner, handoff, process, transport};
 
 tokio::task_local! {
     pub(super) static PREPARATION_STOP: std::sync::Arc<std::sync::atomic::AtomicBool>;
@@ -51,11 +51,12 @@ impl Native {
             hook_state,
             session_authorization,
             None,
+            None,
         )
         .await
     }
     pub(crate) async fn start_account(binary: &Path, cwd: &Path) -> Result<Self, String> {
-        Self::start_policy_at(binary, None, false, false, false, None, None, Some(cwd)).await
+        Self::start_policy_at(binary, None, false, false, false, None, None, Some(cwd), None).await
     }
         #[allow(clippy::too_many_arguments)] // Keeps the existing execution policy unchanged; account reads supply only an isolated cwd.
     pub(super) async fn start_policy_at(
@@ -67,6 +68,7 @@ impl Native {
         hook_state: Option<Value>,
         session_authorization: Option<String>,
         cwd: Option<&Path>,
+        context_mode: Option<ContextModeLaunch>,
     ) -> Result<Self, String> {
         let spawn_started = Instant::now();
         let mut cmd = Command::new(binary);
@@ -79,11 +81,23 @@ impl Native {
             "--enable",
             "default_mode_request_user_input",
         ]);
-        if connected && !read_only_role
-            && let Some(source) = crate::external_tools::context_mode::passive_marketplace_source().await
-        {
-            cmd.args(["-c", "marketplaces.context-mode.source_type=\"local\""]);
-            cmd.args(["-c", &format!("marketplaces.context-mode.source={source}")]);
+        if connected {
+            if context_mode.as_ref().is_some_and(|mode| !mode.allowed) {
+                cmd.args(["-c", r#"plugins={"context-mode@context-mode"={enabled=false}}"#]);
+            }
+            let marketplace = match &context_mode {
+                Some(mode) if mode.plugin_configured => {
+                    serde_json::to_string(&mode.home.join(".tmp/marketplaces/context-mode")).ok()
+                }
+                None if !read_only_role => {
+                    crate::external_tools::context_mode::passive_marketplace_source().await
+                }
+                _ => None,
+            };
+            if let Some(source) = marketplace {
+                cmd.args(["-c", "marketplaces.context-mode.source_type=\"local\""]);
+                cmd.args(["-c", &format!("marketplaces.context-mode.source={source}")]);
+            }
         }
         // Model-declared multi-agent v2 ignores the legacy feature flags.
         // The typed agent switch also suppresses that native tool namespace.
@@ -190,6 +204,9 @@ impl Native {
             }
         }
         cmd.env_remove("DECK2_SESSION_AUTHORIZATION");
+        if let Some(mode) = &context_mode {
+            cmd.env("CODEX_HOME", &mode.home);
+        }
         if let Some(value) = &session_authorization {
             cmd.env("DECK2_SESSION_AUTHORIZATION", value);
         }
@@ -242,6 +259,10 @@ impl Native {
             yolo: false,
             role: None,
             hook_state,
+            context_mode,
+            excluded_context_servers: Default::default(),
+            context_catalog_eligible: false,
+            context_observation: None,
             loaded_resume: None,
             admitted_mcp: Default::default(),
             session_authorization,
@@ -328,6 +349,9 @@ impl Native {
             member_steering_rpcs: Default::default(),
             yolo: false, connected: true, session_mcp: None, session_member: false,
             read_only_role: false, role: None, hook_state, loaded_resume: None, admitted_mcp: Default::default(),
+            context_mode: None, excluded_context_servers: Default::default(),
+            context_catalog_eligible: false,
+            context_observation: None,
             session_authorization: None, process_owner: None, codebase: None, codebase_slot: None,
             codebase_artifacts: None, capability_note: String::new(), external_tools: None,
         })

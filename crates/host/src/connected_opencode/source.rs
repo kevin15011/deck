@@ -1,6 +1,8 @@
 //! Read-only native inputs. Digests contain no credential values; no native
 //! profile, installation or conversation directory is created or rewritten.
 use super::*;
+#[path = "context_mode.rs"]
+pub(crate) mod context_mode;
 use crate::tasks::digest;
 use deck2_shared::{AdmissionSnapshot, NativeBinding, NativeRunner, RunnerBinding};
 use std::{
@@ -87,6 +89,11 @@ pub(super) fn remove_legacy_registrations(config: &mut Value) -> bool {
     changed
 }
 
+fn context_file(path: &Path) -> bool {
+    path.to_str().is_some_and(context_mode::context_plugin)
+        || path.canonicalize().ok().as_deref().and_then(Path::to_str).is_some_and(context_mode::context_plugin)
+}
+
 fn rebase_file_references(value: &mut Value, base: &Path) {
     match value {
         Value::String(text) => {
@@ -121,6 +128,7 @@ pub(super) fn isolate_legacy_profile(
     runtime: &Path,
     project: &Path,
     trusted: bool,
+    omit_context: bool,
 ) -> Result<(), String> {
     use std::io::ErrorKind;
     let global = global_config()?;
@@ -147,7 +155,8 @@ pub(super) fn isolate_legacy_profile(
             Ok(_) => {}
         }
         let mut value = jsonc(&crate::session_roles::read(&file, 1024 * 1024)?)?;
-        let legacy = remove_legacy_registrations(&mut value);
+        let legacy = remove_legacy_registrations(&mut value)
+            | (omit_context && context_mode::remove_context_mode(&mut value));
         let base = file.parent().ok_or("Native configuration directory unavailable")?;
         rebase_file_references(&mut value, base);
         if let Some(plugins) = value.get_mut("plugin").and_then(Value::as_array_mut) {
@@ -189,16 +198,7 @@ pub(super) fn isolate_legacy_profile(
     };
     for file in &files { apply(file)?; }
 
-    let mut project_dirs = Vec::new();
-    if trusted && !std::env::var("OPENCODE_DISABLE_PROJECT_CONFIG")
-        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-    {
-        // Scope to the current worktree, in the same order as OpenCode.
-        for dir in project.ancestors() {
-            project_dirs.push(dir.to_path_buf());
-            if dir.join(".git").exists() { break; }
-        }
-    }
+    let project_dirs = context_mode::project_dirs(project, trusted);
     let mut project_files = Vec::new();
     for dir in project_dirs.iter().rev() {
         project_files.extend(["opencode.json", "opencode.jsonc"].map(|name| dir.join(name)));
@@ -215,7 +215,8 @@ pub(super) fn isolate_legacy_profile(
                 for entry in entries.take(4096) {
                     let path = entry.map_err(|_| "Native plugin unavailable")?.path();
                     project_legacy |= legacy_path(&path)
-                        || path.read_link().is_ok_and(|target| legacy_path(&target));
+                        || path.read_link().is_ok_and(|target| legacy_path(&target))
+                        || (omit_context && context_file(&path));
                 }
             }
         }
@@ -239,7 +240,8 @@ pub(super) fn isolate_legacy_profile(
                 count += 1;
                 if count > 4096 { return Err("Native plugin inspection limit".into()); }
                 let path = entry.map_err(|_| "Native plugin unavailable")?.path();
-                if legacy_path(&path) || path.canonicalize().is_ok_and(|p| legacy_path(&p)) {
+                if legacy_path(&path) || path.canonicalize().is_ok_and(|p| legacy_path(&p))
+                    || (omit_context && context_file(&path)) {
                     legacy = true;
                 } else if matches!(path.extension().and_then(|e| e.to_str()), Some("ts" | "js")) {
                     let url = reqwest::Url::from_file_path(path).map_err(|_| "Native plugin path unavailable")?;
@@ -566,6 +568,15 @@ pub fn bind(
 }
 
 pub async fn inventory(project: &str, trusted: bool) -> Result<Vec<Model>, String> {
+    let context = context_mode::launch(Path::new(project), trusted, true)?;
+    inventory_with_context(project, trusted, &context).await
+}
+
+pub(super) async fn inventory_with_context(
+    project: &str,
+    trusted: bool,
+    context: &context_mode::Launch,
+) -> Result<Vec<Model>, String> {
     let path = executable()?;
     let role = crate::session_roles::Role::opencode(&root()?, "lead")?;
     let before = configuration(project, trusted)?;
@@ -583,11 +594,11 @@ pub async fn inventory(project: &str, trusted: bool) -> Result<Vec<Model>, Strin
     }
     if let Ok(raw) = std::env::var("OPENCODE_CONFIG_CONTENT") {
         let mut config = jsonc(&raw)?;
-        if remove_legacy_registrations(&mut config) {
+        if remove_legacy_registrations(&mut config) | (context.omit && context_mode::remove_context_mode(&mut config)) {
             command.env("OPENCODE_CONFIG_CONTENT", config.to_string());
         }
     }
-    isolate_legacy_profile(&mut command, runtime.path(), Path::new(project), trusted)?;
+    isolate_legacy_profile(&mut command, runtime.path(), Path::new(project), trusted, context.omit)?;
     let out = crate::native::read_command_probe(command, true, false).await?;
     role.verify()?;
     if configuration(project, trusted)? != before {

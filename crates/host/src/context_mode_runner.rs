@@ -1,4 +1,4 @@
-//! Context Mode owns its hook trust setup. Codex owns the plugin and its MCP registration.
+//! Codex owns plugin selection and hook trust. Deck reconciles recognizable local projections.
 use super::{INSTALL, home, run, runners};
 use crate::{
     native::Native,
@@ -22,10 +22,22 @@ pub(crate) const PLUGIN: &str = "context-mode@context-mode";
 const MARKET: &str = "context-mode";
 const SOURCE: &str = "mksglu/context-mode";
 
-#[path = "context_mode_claude.rs"]
-mod claude;
 #[path = "context_mode_agy.rs"]
 mod agy;
+#[path = "context_mode_claude.rs"]
+mod claude;
+#[cfg(test)]
+#[path = "context_mode_codex_tests.rs"]
+mod codex_tests;
+#[path = "context_mode_codex_incident.rs"]
+mod incident;
+#[path = "context_mode_opencode.rs"]
+mod opencode;
+#[path = "context_mode_codex_transaction.rs"]
+mod transaction;
+
+use incident::Incident;
+use transaction::{Home, Target};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -125,10 +137,23 @@ pub(crate) fn plugin_hook(hook: &Value) -> bool {
 
 fn hooks_ready(hooks: &[Value]) -> bool {
     let own: Vec<_> = hooks.iter().filter(|hook| plugin_hook(hook)).collect();
-    !own.is_empty()
-        && own
-            .iter()
-            .all(|hook| hook["enabled"] == true && hook["trustStatus"] == "trusted")
+    let expected = [
+        "sessionStart",
+        "userPromptSubmit",
+        "preToolUse",
+        "postToolUse",
+    ];
+    own.len() == expected.len()
+        && expected.into_iter().all(|event| {
+            own.iter()
+                .filter(|hook| {
+                    hook["eventName"] == event
+                        && hook["enabled"] == true
+                        && hook["trustStatus"] == "trusted"
+                })
+                .count()
+                == 1
+        })
 }
 
 const MIGRATION_FILE: &str = ".deck-context-mode-migration.json";
@@ -165,7 +190,7 @@ fn legacy_server(spec: &Value) -> bool {
 async fn read_json(path: &FsPath) -> Result<Value, String> {
     match runners::read(path).await? {
         Some(body) => {
-            serde_json::from_str(&body).map_err(|_| format!("Cannot parse {}", path.display()))
+            incident::parse_json(&body).map_err(|_| format!("Cannot parse {}", path.display()))
         }
         None => Ok(Value::Null),
     }
@@ -210,55 +235,6 @@ fn cache_script_version(script: &FsPath, cache: &FsPath, name: &str) -> Option<s
         return None;
     }
     semver::Version::parse(script.parent()?.strip_prefix(cache).ok()?.to_str()?).ok()
-}
-
-fn configured_hooks(hooks: &Value) -> impl Iterator<Item = &str> {
-    hooks
-        .as_object()
-        .into_iter()
-        .flatten()
-        .filter_map(|(_, groups)| groups.as_array())
-        .flatten()
-        .flat_map(|group| {
-            std::iter::once(group).chain(group["hooks"].as_array().into_iter().flatten())
-        })
-        .filter_map(|hook| hook["command"].as_str())
-        .filter(|cmd| {
-            context_name(cmd)
-                || cmd.ends_with("hook.mjs\" --agent codex")
-                || cmd.ends_with("hook.mjs --agent codex")
-        })
-}
-
-fn stale_hooks(
-    hooks: &Value,
-    bundle: Option<&Bundle>,
-    cache: &FsPath,
-) -> Result<bool, &'static str> {
-    let mut stale = false;
-    for cmd in configured_hooks(hooks) {
-        let matched = bundle.and_then(|bundle| {
-            // Match the whole command after taking the version from the
-            // configured or canonical cache root, even if its bundle is gone.
-            [Some(cache), bundle.path.parent()]
-                .into_iter()
-                .flatten()
-                .find_map(|cache| {
-                    let (_, suffix) = cmd.rsplit_once(cache.to_str()?)?;
-                    let (version, _) = suffix.strip_prefix('/')?.split_once('/')?;
-                    let version = semver::Version::parse(version).ok()?;
-                    bundle_hook(cmd, &cache.join(version.to_string()))
-                        .then(|| version != bundle.version)
-                })
-        });
-        let Some(older) = matched else {
-            return Err(
-                "Deck could not identify the source of a configured Context Mode hook. Review its command in Codex.",
-            );
-        };
-        stale |= older;
-    }
-    Ok(stale)
 }
 
 fn verify_hook_inventory(hooks: &[Value], bundle: &FsPath) -> Result<(), String> {
@@ -328,6 +304,7 @@ struct Bundle {
     version: semver::Version,
     path: PathBuf,
     hooks: Vec<String>,
+    mcp: Value,
 }
 
 fn bundle_cache(root: &FsPath) -> PathBuf {
@@ -341,79 +318,119 @@ async fn installed_bundle(root: &FsPath) -> Result<Option<Bundle>, String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err("Cannot read the Context Mode plugin cache".into()),
     };
+    let canonical_home = root
+        .canonicalize()
+        .map_err(|_| "Cannot resolve the Codex home")?;
+    let actual = cache
+        .canonicalize()
+        .map_err(|_| "Cannot resolve the Context Mode plugin cache")?;
+    if actual != bundle_cache(&canonical_home) {
+        return Err("The official Context Mode cache has an unexpected path".into());
+    }
+    let mut count = 0;
     let mut active: Option<semver::Version> = None;
     while let Some(entry) = versions
         .next_entry()
         .await
         .map_err(|_| "Cannot inspect plugin versions")?
     {
-        if !entry.file_type().await.is_ok_and(|kind| kind.is_dir()) {
-            continue;
+        count += 1;
+        if count > 64 {
+            return Err("The Context Mode cache exceeds its inspection limit".into());
         }
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if name == "local" {
-            return Err("Codex is using a local override for the Context Mode plugin".into());
+            return Err("Codex has a local override for the Context Mode plugin".into());
         }
-        if let Ok(version) = semver::Version::parse(&name)
-            && active.as_ref().is_none_or(|prior| &version > prior)
-        {
+        let kind = entry
+            .file_type()
+            .await
+            .map_err(|_| "Cannot inspect the plugin cache entry")?;
+        if kind.is_symlink() {
+            return Err("The Context Mode cache contains an unsafe release entry".into());
+        }
+        if !kind.is_dir() {
+            continue;
+        }
+        let version = semver::Version::parse(&name)
+            .map_err(|_| "Codex has a non-release Context Mode cache override")?;
+        // Codex orders installed SemVer directories with its SemVer comparator.
+        // Local and non-SemVer overrides require native resolution and are
+        // intentionally excluded from Deck-managed repairs.
+        if active.as_ref().is_none_or(|current| &version > current) {
             active = Some(version);
         }
     }
     let Some(version) = active else {
         return Ok(None);
     };
-    let bundle = cache.join(version.to_string());
-    if manifest_version(&bundle).await.ok().as_ref() != Some(&version)
-        || !bundle.join("cli.mjs").is_file()
-        || !bundle.join("server.mjs").is_file()
+    let bundle = actual.join(version.to_string());
+    for name in [
+        ".codex-plugin/plugin.json",
+        ".codex-plugin/mcp.json",
+        ".codex-plugin/hooks.json",
+        "server.mjs",
+        "hook.mjs",
+    ] {
+        let file = bundle.join(name);
+        if !file.symlink_metadata().is_ok_and(|m| m.is_file())
+            || file.canonicalize().ok().as_ref() != Some(&file)
+        {
+            return Ok(None);
+        }
+    }
+    let manifest = read_json(&bundle.join(".codex-plugin/plugin.json")).await?;
+    if manifest["name"] != MARKET
+        || manifest["version"] != version.to_string()
+        || manifest["mcpServers"] != "./.codex-plugin/mcp.json"
+        || manifest["hooks"] != "./.codex-plugin/hooks.json"
+        || bundle.join("plugin.json").symlink_metadata().is_ok()
     {
         return Ok(None);
     }
     let mcp = read_json(&bundle.join(".codex-plugin/mcp.json")).await?;
     let server = &mcp["mcpServers"][MARKET];
-    if server["command"] != "node"
+    if !mcp["mcpServers"]
+        .as_object()
+        .is_some_and(|servers| servers.len() == 1)
+        || !server.as_object().is_some_and(|server| {
+            server.keys().all(|key| {
+                matches!(
+                    key.as_str(),
+                    "command"
+                        | "args"
+                        | "cwd"
+                        | "default_tools_approval_mode"
+                        | "omit_tools_from"
+                        | "env"
+                )
+            })
+        })
+        || server["command"] != "node"
         || server["args"] != json!(["./server.mjs", "--agent", "codex"])
         || server["cwd"] != "."
+        || (!server["env"].is_null() && server["env"] != json!({"CODEX_HOME": root}))
     {
         return Ok(None);
     }
     let hooks = read_json(&bundle.join(".codex-plugin/hooks.json")).await?;
-    let Some(events) = hooks["hooks"].as_object() else {
-        return Ok(None);
-    };
-    let mut keys = Vec::new();
-    for (event, groups) in events {
-        let event = match event.as_str() {
-            "PreToolUse" => "pre_tool_use",
-            "PostToolUse" => "post_tool_use",
-            "SessionStart" => "session_start",
-            "SessionEnd" => "session_end",
-            "PreCompact" => "pre_compact",
-            "PostCompact" => "post_compact",
-            "UserPromptSubmit" => "user_prompt_submit",
-            "Stop" => "stop",
-            _ => return Ok(None),
-        };
-        for (group, entry) in groups.as_array().into_iter().flatten().enumerate() {
-            for (index, _) in entry["hooks"].as_array().into_iter().flatten().enumerate() {
-                keys.push(format!(
-                    "{PLUGIN}:.codex-plugin/hooks.json:{event}:{group}:{index}"
-                ));
-            }
-        }
-    }
-    if keys.is_empty() {
+    if !incident::native_hooks(&hooks) {
         return Ok(None);
     }
-    let bundle = tokio::fs::canonicalize(bundle)
-        .await
-        .map_err(|_| "Cannot resolve the Context Mode bundle")?;
+    let hook_keys = [
+        "session_start",
+        "user_prompt_submit",
+        "pre_tool_use",
+        "post_tool_use",
+    ]
+    .map(|event| format!("{PLUGIN}:.codex-plugin/hooks.json:{event}:0:0"))
+    .to_vec();
     Ok(Some(Bundle {
         version,
         path: bundle,
-        hooks: keys,
+        hooks: hook_keys,
+        mcp: server.clone(),
     }))
 }
 
@@ -430,6 +447,7 @@ struct Runner {
     home: PathBuf,
     root: PathBuf,
     binary: PathBuf,
+    project: Option<PathBuf>,
 }
 
 struct Observation {
@@ -438,6 +456,8 @@ struct Observation {
     bundle: Option<Bundle>,
     catalog_version: Option<semver::Version>,
     legacy: Option<Value>,
+    incident: Option<Incident>,
+    projection: Option<semver::Version>,
 }
 
 impl Runner {
@@ -445,7 +465,12 @@ impl Runner {
         let home = home()?;
         let root = runners::codex_home(&home)?;
         let binary = app.selected_binary()?;
-        Ok(Self { home, root, binary })
+        Ok(Self {
+            home,
+            root,
+            binary,
+            project: Some(PathBuf::from(&app.project)),
+        })
     }
 
     fn command(&self, binary: &FsPath) -> Command {
@@ -468,7 +493,19 @@ impl Runner {
     async fn observe(&self) -> Result<Observation, String> {
         // Native inventory can initialize auth, start an app-server, or refresh
         // plugin caches. Settings reads the persisted configuration and bundles only.
-        let config = config(&self.root).await?;
+        let local_home = Home::open(&self.root)?;
+        let body = local_home
+            .as_ref()
+            .map(|home| home.snapshot(Target::Config))
+            .transpose()?
+            .flatten()
+            .map(|file| file.body);
+        let config: Value = body
+            .as_deref()
+            .map(toml::from_str)
+            .transpose()
+            .map_err(|_| "Cannot parse Codex configuration")?
+            .unwrap_or_else(|| json!({}));
         let market = &config["marketplaces"][MARKET];
         let marketplace = !market.is_null();
         let plugin = &config["plugins"][PLUGIN];
@@ -481,6 +518,8 @@ impl Runner {
             bundle: None,
             catalog_version: None,
             legacy: None,
+            incident: None,
+            projection: None,
         };
         let other_plugin = config["plugins"].as_object().is_some_and(|plugins| {
             plugins
@@ -518,59 +557,47 @@ impl Runner {
         } else {
             None
         };
-        let cache = bundle_cache(&self.root);
-        let (same_server, stale_server) = match (servers.as_slice(), local.as_ref()) {
-            ([(name, spec)], Some(bundle))
-                if name.as_str() == MARKET && spec["enabled"] != false =>
-            {
-                let current = bundle_server(spec, &bundle.path).await;
-                let stale = !current
-                    && server_script(spec).is_some_and(|script| {
-                        [Some(cache.as_path()), bundle.path.parent()]
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|cache| cache_script_version(&script, cache, "server.mjs"))
-                            .any(|version| version != bundle.version)
-                    });
-                (current, stale)
-            }
-            _ => (false, false),
+        let user_hooks = match local_home {
+            Some(dir) => dir.snapshot(Target::Hooks)?.map(|snapshot| snapshot.body),
+            None => None,
         };
-        let standalone = !servers.is_empty() && !same_server && !stale_server;
-        let user_hooks = read_json(&self.root.join("hooks.json")).await?;
-        let stale = stale_hooks(&config["hooks"], local.as_ref(), &cache).and_then(|inline| {
-            stale_hooks(&user_hooks["hooks"], local.as_ref(), &cache)
-                .map(|file| inline || file || stale_server)
-        });
-        let stale = match stale {
-            Ok(stale) => stale,
-            Err(detail) => {
-                observed.status = Status::new(State::CheckFailed, detail);
-                return Ok(observed);
-            }
-        };
-
-        if stale
-            && (same_server || stale_server)
-            && servers.iter().any(|(_, spec)| {
-                spec.as_object().is_some_and(|spec| {
-                    spec.keys().any(|key| {
-                        !matches!(
-                            key.as_str(),
-                            "command"
-                                | "args"
-                                | "cwd"
-                                | "enabled"
-                                | "omit_tools_from"
-                                | "default_tools_approval_mode"
-                        )
-                    })
-                })
-            })
+        let user_hooks: Value = user_hooks
+            .as_deref()
+            .map(incident::parse_json)
+            .transpose()
+            .map_err(|_| "Cannot parse Codex hooks.json")?
+            .unwrap_or(Value::Null);
+        let inline = incident::has_hook(&config["hooks"]);
+        let file_hook = incident::has_hook(&user_hooks["hooks"]);
+        if let (Some(bundle), [(name, direct)]) = (local.as_ref(), servers.as_slice())
+            && !inline
+            && name.as_str() == MARKET
         {
+            observed.incident =
+                Incident::detect(&self.root, direct, &user_hooks, bundle).filter(|incident| {
+                    match incident.obsolete.symlink_metadata() {
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+                        _ => false,
+                    }
+                });
+            if !file_hook && projection_supported(bundle, &config) {
+                observed.projection = body
+                    .as_deref()
+                    .and_then(|body| incident::projection_version(&self.root, body, direct))
+                    .filter(|version| version <= &bundle.version);
+            }
+        }
+        let stale = observed.incident.is_some()
+            || observed
+                .projection
+                .as_ref()
+                .zip(local.as_ref())
+                .is_some_and(|(version, bundle)| version < &bundle.version);
+        let standalone = !servers.is_empty() && !stale && observed.projection.is_none();
+        if inline || file_hook && !stale {
             observed.status = Status::new(
                 State::Conflict,
-                "Review the customized Context Mode MCP settings before refreshing the Codex registration.",
+                "Codex has modified, duplicate, or unrecognized Context Mode hook declarations.",
             );
             return Ok(observed);
         }
@@ -592,13 +619,6 @@ impl Runner {
                     Status::new(
                         State::Standalone,
                         "Codex has a standalone Context Mode MCP registration that Deck cannot safely migrate.",
-                    )
-                } else if matches!(servers.as_slice(), [(name, _)] if name.as_str() == MARKET)
-                    && legacy.is_none()
-                {
-                    Status::new(
-                        State::CheckFailed,
-                        "Deck could not match the configured Context Mode MCP entry to the installed plugin. Review its command and arguments in Codex.",
                     )
                 } else {
                     Status::new(
@@ -631,17 +651,21 @@ impl Runner {
                 observed.status = if stale {
                     Status::new(
                         State::Stale,
-                        "Context Mode references an older plugin bundle. Update to refresh the Codex hooks and MCP registration.",
+                        if observed.projection.is_some() {
+                            "The Context Mode MCP entry needs to follow the selected Codex bundle."
+                        } else {
+                            "Codex has obsolete Context Mode MCP and hook declarations."
+                        },
                     )
                 } else if hooks_approved(&config["hooks"]["state"], &bundle.hooks) {
                     Status::new(
                         State::Installed,
-                        "The native plugin and its hook approvals are present in Codex.",
+                        "The native plugin and saved hook approvals are present in Codex.",
                     )
                 } else {
                     Status::new(
                         State::Incomplete,
-                        "Finish setup to verify and trust the native hooks.",
+                        "Review the plugin hooks in Codex to grant any missing approvals.",
                     )
                 };
                 observed.status.version = Some(bundle.version.clone());
@@ -665,22 +689,26 @@ impl Runner {
         ) {
             return Err(before.status.detail.into());
         }
+        if state == State::Stale {
+            return Err(
+                "Reconcile the obsolete Codex registration before changing the plugin.".into(),
+            );
+        }
         if matches!(action, Action::Migrate) != (state == State::MigrationAvailable) {
             return Err("Refresh Context Mode in Settings and use the action shown there.".into());
         }
-        if matches!(action, Action::Install) {
-            if state == State::Installed {
-                return Ok((before.status, Outcome::Current));
-            }
-            if state == State::Stale {
-                return Err(before.status.detail.into());
-            }
+        if matches!(action, Action::Install) && before.bundle.is_some() {
+            return Ok((before.status, Outcome::Current));
         }
         match action {
             Action::Install => {
+                if !matches!(state, State::NotInstalled) && before.bundle.is_none() {
+                    return Err("Review the existing Codex registration and its files before adding Context Mode.".into());
+                }
                 tokio::fs::create_dir_all(&self.root)
                     .await
                     .map_err(|_| "Cannot create the Codex home")?;
+                Home::open(&self.root)?.ok_or("Cannot safely open the Codex home")?;
                 if !before.marketplace {
                     self.codex(
                         &["plugin", "marketplace", "add", SOURCE],
@@ -710,8 +738,8 @@ impl Runner {
                 self.migrate(legacy, bundle_current).await?;
             }
             Action::Update => {
-                if !matches!(state, State::Installed | State::Stale) {
-                    return Err("Complete the native plugin setup before updating.".into());
+                if before.bundle.is_none() {
+                    return Err("Complete the native plugin installation before updating.".into());
                 }
                 self.codex(
                     &["plugin", "marketplace", "upgrade", MARKET],
@@ -724,10 +752,7 @@ impl Runner {
 
         let mut current = self.observe().await?;
         if matches!(action, Action::Update)
-            && matches!(
-                current.status.state,
-                State::Installed | State::Incomplete | State::Stale
-            )
+            && matches!(current.status.state, State::Installed | State::Incomplete)
             && current.catalog_version.is_some()
             && current.status.version != current.catalog_version
         {
@@ -751,10 +776,11 @@ impl Runner {
         ) {
             return Err(current.status.detail.into());
         }
-        let bundle = current
-            .bundle
-            .as_ref()
-            .ok_or("Codex did not expose the native plugin registration after the command.")?;
+        if current.bundle.is_none() {
+            return Err(
+                "Codex did not expose the native plugin registration after the command.".into(),
+            );
+        }
         if current.status.version != current.catalog_version
             || before
                 .status
@@ -767,52 +793,15 @@ impl Runner {
                 "The requested Context Mode version could not be verified in Codex.".into(),
             );
         }
-        let updating = matches!(action, Action::Update);
-        let repaired = current.status.state == State::Stale;
-        if repaired {
-            // The bundled CLI's cache mode removes version-pinned duplicates.
-            // With Codex on PATH its native mode only verifies/trusts plugin hooks.
-            self.setup(&bundle.path, true).await?;
-        }
-        let needs_hook_setup =
-            updating || !hooks_ready(&self.verify_registration(&bundle.path).await?);
-        if needs_hook_setup {
-            self.setup(&bundle.path, false).await?;
-        }
-        let after = if needs_hook_setup {
-            let after = self.observe().await?;
-            if after.status.state != State::Installed
-                || after.bundle.as_ref().map(|bundle| &bundle.path) != Some(&bundle.path)
-            {
-                return Err(format!(
-                    "Context Mode setup could not be verified. {}",
-                    after.status.detail
-                ));
-            }
-            if !hooks_ready(&self.verify_registration(&bundle.path).await?) {
-                return Err("Context Mode hook setup could not be verified in Codex.".into());
-            }
-            after
-        } else {
-            current
-        };
-        if after.status.state != State::Installed {
-            return Err(
-                "Codex hook approvals could not be verified in local configuration.".into(),
-            );
-        }
+        // Installation and update verify the local package's resulting registration.
+        // Plugin hooks are left to Codex's explicit user trust flow.
         let outcome = match action {
-            Action::Install | Action::Migrate => Outcome::Installed,
-            Action::Update
-                if !repaired
-                    && state != State::Stale
-                    && before.status.version == after.status.version =>
-            {
-                Outcome::Current
-            }
-            Action::Update => Outcome::Updated,
+            Action::Install | Action::Migrate if before.bundle.is_none() => Outcome::Installed,
+            Action::Migrate => Outcome::Current,
+            Action::Update if before.status.version != current.status.version => Outcome::Updated,
+            Action::Install | Action::Update => Outcome::Current,
         };
-        Ok((after.status, outcome))
+        Ok((current.status, outcome))
     }
 
     async fn migrate(&self, legacy: &Value, bundle_present: bool) -> Result<(), String> {
@@ -868,75 +857,562 @@ impl Runner {
         Ok(())
     }
 
-    async fn verify_registration(&self, bundle: &FsPath) -> Result<Vec<Value>, String> {
+    async fn mcp_inventory(&self) -> Result<Vec<Value>, String> {
+        let root = serde_json::to_string(&marketplace_root(&self.root))
+            .map_err(|_| "Invalid local marketplace path")?;
+        let source = format!("marketplaces.context-mode.source={root}");
         let inventory = self
             .codex(
-                &["mcp", "list", "--json"],
+                &[
+                    "-c",
+                    "marketplaces.context-mode.source_type=\"local\"",
+                    "-c",
+                    &source,
+                    "mcp",
+                    "list",
+                    "--json",
+                ],
                 8,
                 "Codex could not verify the native MCP registration.",
             )
             .await?;
-        let servers: Vec<Value> = serde_json::from_slice(&inventory)
-            .map_err(|_| "Codex returned an invalid MCP inventory")?;
+        serde_json::from_slice(&inventory)
+            .map_err(|_| "Codex returned an invalid MCP inventory".into())
+    }
+
+    async fn verify_registration(
+        &self,
+        bundle: &FsPath,
+        direct: Option<&Value>,
+    ) -> Result<Vec<Value>, String> {
+        let servers = self.mcp_inventory().await?;
+        if direct.is_some_and(|entry| !effective_direct_registration(&servers, entry)) {
+            return Err(
+                "Codex did not select the policy-preserving Context Mode MCP entry.".into(),
+            );
+        }
         match matching_registration(&servers, bundle).await {
             Registration::Native => {},
             Registration::Missing => return Err("Codex did not expose an enabled Context Mode MCP registration.".into()),
             Registration::Conflict => return Err("Codex exposed multiple enabled Context Mode MCP registrations.".into()),
             Registration::Unrecognized => return Err("Deck could not match the reported MCP command to the installed Context Mode bundle.".into()),
         }
-        let hooks = Native::inspect_context_mode_hooks(&self.binary, &self.home).await?;
+        let hooks = Native::inspect_context_mode_hooks(
+            &self.binary,
+            self.project.as_deref().unwrap_or(&self.home),
+        )
+        .await?;
         verify_hook_inventory(&hooks, bundle)?;
         Ok(hooks)
     }
+}
 
-    async fn setup(&self, bundle: &FsPath, cache_only: bool) -> Result<(), String> {
-        // The official bundle includes the vendor CLI. Use the same Codex
-        // executable for its discovery/checks as Deck used for installation.
-        let bin_dir = tempfile::tempdir().map_err(|_| "Setup scratch directory unavailable")?;
-        let setup_path = if cache_only {
-            bin_dir.path().as_os_str().to_owned()
-        } else {
-            let binary = tokio::fs::canonicalize(&self.binary)
-                .await
-                .map_err(|_| "Selected Codex is unavailable")?;
-            std::os::unix::fs::symlink(binary, bin_dir.path().join("codex"))
-                .map_err(|_| "Cannot bind Context Mode setup to the selected Codex")?;
-            let inherited_path = std::env::var_os("PATH").unwrap_or_default();
-            std::env::join_paths(
-                std::iter::once(bin_dir.path().to_owned())
-                    .chain(std::env::split_paths(&inherited_path)),
-            )
-            .map_err(|_| "Context Mode setup PATH is invalid")?
+async fn manage(
+    app: &crate::server::App,
+    operation: Option<lifecycle::Operation>,
+    owned: bool,
+) -> Result<lifecycle::Report, String> {
+    Runner::for_app(app)?.manage(operation, owned).await
+}
+
+impl Runner {
+    async fn manage(
+        &self,
+        operation: Option<lifecycle::Operation>,
+        owned: bool,
+    ) -> Result<lifecycle::Report, String> {
+        self.manage_inner(operation, owned, true).await
+    }
+
+    // The read-only Refresh path never starts a transaction. If it observes
+    // drift the coordinator retries under a maintenance reservation.
+    async fn manage_inner(
+        &self,
+        operation: Option<lifecycle::Operation>,
+        owned: bool,
+        may_repair: bool,
+    ) -> Result<lifecycle::Report, String> {
+        use lifecycle::Operation::{
+            Disable, Enable, Install, Migrate, Refresh, Repair, Uninstall, Update,
         };
-        // The plugin ships its own official CLI. A global npm installation
-        // can belong to an older, incompatible Context Mode release.
-        let node = crate::runner_management::path_tool("node").map_err(
-            |_| "Install Node.js 24.15 or later and make it available on the Deck host PATH.",
-        )?;
-        let mut cmd = self.command(&node);
-        cmd.env("PATH", setup_path)
-            .arg(bundle.join("cli.mjs"))
-            .args([
-                "setup",
-                "--agents",
-                "codex",
-                "--yes",
-                "--no-input",
-                "--json",
-            ]);
-        let output = run(cmd, Duration::from_secs(120)).await
-            .map_err(|error| format!("Context Mode hook setup failed. Check that the Deck host can run the Node version required by Context Mode. {error}"))?;
-        let result: Value = serde_json::from_slice(&output)
-            .map_err(|_| "Context Mode returned an invalid setup result")?;
-        if result["exitCode"] != 0
-            || !result["agents"].as_array().is_some_and(|agents| {
-                agents.len() == 1 && agents[0]["id"] == "codex" && agents[0]["status"] == "PASS"
-            })
-        {
-            return Err("Context Mode did not verify the Codex hook setup.".into());
+
+        let home = Home::open(&self.root)?;
+        let pending = home.as_ref().map(Home::pending).transpose()?.flatten();
+        if let Some(journal) = pending {
+            if !may_repair || !matches!(operation, Some(Refresh | Repair)) {
+                if !may_repair || matches!(operation, None | Some(Enable | Disable)) {
+                    let mut report = lifecycle::Report::new(Status::new(
+                        State::Incomplete,
+                        "A Context Mode configuration repair is pending.",
+                    ));
+                    report.actions.push(Repair);
+                    return Ok(report);
+                }
+                return Err("Finish the pending Codex repair before changing Context Mode.".into());
+            }
+            let directory = home.as_ref().unwrap();
+            if !directory.discard_unpublished(&journal)? {
+                let bundle = installed_bundle(&self.root)
+                    .await?
+                    .ok_or("The replacement Codex plugin is unavailable")?;
+                if bundle_fingerprint(&bundle.path)? != journal.bundle {
+                    return Err("The replacement Codex plugin changed during a partially published repair. The recovery journal has been retained.".into());
+                }
+                directory.finish(&journal)?;
+            }
         }
+
+        let mut observed = self.observe().await?;
+        let mut outcome = operation.map(|_| Outcome::Current);
+        let mut policy_conflict = false;
+        let prior_receipt = if owned && matches!(operation, Some(Uninstall | Update)) {
+            self.owned_receipt(&observed).await?
+        } else {
+            None
+        };
+        if observed.status.state == State::Stale {
+            let bundle = observed
+                .bundle
+                .as_ref()
+                .expect("a stale registration has a qualified bundle");
+            let config = config(&self.root).await?;
+            policy_conflict =
+                !self.equivalent_policy(bundle, &config) && !projection_supported(bundle, &config);
+            if may_repair && matches!(operation, Some(Refresh | Repair)) && !policy_conflict {
+                let home = home.as_ref().ok_or("The Codex home was replaced")?;
+                self.repair_registration(home, bundle, &observed).await?;
+                observed = self.observe().await?;
+                if !matches!(observed.status.state, State::Installed | State::Incomplete) {
+                    return Err("Codex did not retain the reconciled registration.".into());
+                }
+                outcome = Some(Outcome::Updated);
+            }
+        }
+        match operation {
+            Some(Install | Update | Migrate) => {
+                if owned && operation == Some(Update) && prior_receipt.is_none() {
+                    return Err("The Deck-owned Codex plugin changed outside Deck. Review its configuration and files before updating.".into());
+                }
+                let action = match operation {
+                    Some(Install) => Action::Install,
+                    Some(Update) => Action::Update,
+                    _ => Action::Migrate,
+                };
+                let cache_absent = if matches!(action, Action::Install | Action::Migrate) {
+                    match bundle_cache(&self.root).symlink_metadata() {
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+                        _ => false,
+                    }
+                } else {
+                    false
+                };
+                if matches!(action, Action::Install) && observed.bundle.is_none() && !cache_absent {
+                    return Err("A pre-existing Context Mode cache needs review before installing in Codex.".into());
+                }
+                let (_, result) = self.apply(action).await?;
+                observed = self.observe().await?;
+                if observed.status.state == State::Stale
+                    && let (Some(bundle), Some(_)) = (&observed.bundle, &observed.projection)
+                {
+                    let home = home.as_ref().ok_or("The Codex home was replaced")?;
+                    self.repair_registration(home, bundle, &observed).await?;
+                    observed = self.observe().await?;
+                    if !matches!(observed.status.state, State::Installed | State::Incomplete) {
+                        return Err("Codex did not retain the reconciled registration.".into());
+                    }
+                }
+                outcome = Some(result);
+                if matches!(outcome, Some(Outcome::Installed)) {
+                    if cache_absent {
+                        self.save_receipt(&observed).await?;
+                    } else {
+                        // Re-establishing a registration does not establish ownership of a prior cache.
+                        outcome = Some(Outcome::Current);
+                    }
+                } else if prior_receipt.is_some() && matches!(operation, Some(Update)) {
+                    self.save_receipt(&observed).await?;
+                }
+            }
+            Some(Uninstall) => {
+                if !owned {
+                    return Err(
+                        "Deck cannot establish ownership of this Codex installation.".into(),
+                    );
+                }
+                if self.uninstalled().await? {
+                    if let Some(home) = &home {
+                        home.remove_receipt()?;
+                    }
+                } else {
+                    if prior_receipt.is_none() {
+                        return Err("The Codex plugin is external or its configuration or files changed. Review it in Codex before uninstalling.".into());
+                    }
+                    self.codex(
+                        &["plugin", "remove", PLUGIN],
+                        90,
+                        "Codex could not remove the Deck-owned Context Mode plugin.",
+                    )
+                    .await?;
+                    if !self.uninstalled().await? {
+                        return Err("Codex did not fully remove the Deck-owned plugin.".into());
+                    }
+                    observed = self.observe().await?;
+                    home.as_ref()
+                        .ok_or("The Codex home was replaced")?
+                        .remove_receipt()?;
+                    outcome = Some(Outcome::Updated);
+                }
+            }
+            None | Some(Refresh | Repair | Enable | Disable) => {}
+        }
+
+        let state = observed.status.state;
+        let mut report = lifecycle::Report::new(observed.status);
+        report.outcome = outcome;
+        report.available_version = observed.catalog_version.map(|v| v.to_string());
+        report.source = match state {
+            State::Standalone | State::MigrationAvailable => "standalone",
+            _ if observed.marketplace || observed.bundle.is_some() => "marketplace",
+            _ => "unknown",
+        }
+        .into();
+        if state == State::NotInstalled {
+            report.actions.push(Install);
+        }
+        if state == State::MigrationAvailable {
+            report.actions.push(Migrate);
+        }
+        if observed.bundle.is_some() && matches!(state, State::Installed | State::Incomplete) {
+            report.actions.push(Update);
+        }
+        if owned && observed.projection.is_none() {
+            report.actions.push(Uninstall);
+        }
+        if state == State::Stale {
+            report.plugin = "declared".into();
+            report.mcp = "stale".into();
+            report.hooks = "stale".into();
+            if policy_conflict {
+                report.status.state = State::Conflict;
+                report.status.detail = "Codex cannot replace the obsolete MCP declaration while preserving its deferred-tool policy.";
+                report.effective = "blocked".into();
+                report.diagnostic = Some("The active bundle does not reproduce the obsolete entry's environment, tool omission or approval policy. The original configuration is intact.".into());
+            } else {
+                report.actions.push(Repair);
+            }
+        } else if let Some(bundle) = &observed.bundle {
+            report.plugin = "declared".into();
+            report.mcp = "declared".into();
+            report.hooks = if state == State::Installed {
+                "approval_saved"
+            } else {
+                "untrusted"
+            }
+            .into();
+
+            // Persisted approvals are hints. Only Codex can attest to hashes and
+            // effective enablement, including configuration layers outside this file.
+            if state == State::Installed
+                && !(may_repair && operation == Some(Refresh))
+                && matches!(
+                    operation,
+                    Some(Install | Update | Migrate | Refresh | Repair)
+                )
+            {
+                match self
+                    .probe_bundle(bundle, observed.projection.is_some())
+                    .await
+                {
+                    Ok(()) => {
+                        report.mcp = "local_tools_verified".into();
+                        report.hooks = "trusted".into();
+                    }
+                    Err(error) => {
+                        report.status.state = State::Incomplete;
+                        report.status.detail =
+                            "The Codex Context Mode integration could not be verified.";
+                        report.diagnostic = Some(error);
+                    }
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    async fn repair_registration(
+        &self,
+        home: &Home,
+        bundle: &Bundle,
+        observed: &Observation,
+    ) -> Result<(), String> {
+        let config_file = home
+            .snapshot(Target::Config)?
+            .ok_or("Codex configuration is unavailable")?;
+        let config: Value =
+            toml::from_str(&config_file.body).map_err(|_| "Cannot parse Codex configuration")?;
+        let direct = &config["mcp_servers"][MARKET];
+        let latest = self.observe().await?;
+        if latest
+            .bundle
+            .as_ref()
+            .is_none_or(|selected| selected.path != bundle.path || selected.mcp != bundle.mcp)
+            || latest.status.state != State::Stale
+        {
+            return Err(
+                "The obsolete Codex registration or its replacement changed during repair.".into(),
+            );
+        }
+        let project_direct =
+            observed.projection.is_some() || !self.equivalent_policy(bundle, &config);
+        if project_direct && !projection_supported(bundle, &config) {
+            return Err(
+                "The Codex MCP entry cannot be rebound while preserving its policy.".into(),
+            );
+        }
+        let mut changes = Vec::new();
+        if let Some(incident) = &observed.incident {
+            let hooks_file = home
+                .snapshot(Target::Hooks)?
+                .ok_or("Codex hooks.json is unavailable")?;
+            let hooks = incident::parse_json(&hooks_file.body)
+                .map_err(|_| "Cannot parse Codex hooks.json")?;
+            let check = Incident::detect(&self.root, direct, &hooks, bundle)
+                .filter(|check| check == incident && latest.incident.as_ref() == Some(check))
+                .ok_or("The obsolete Codex registration changed during repair")?;
+            let new_hooks = serde_json::to_string_pretty(&check.hooks)
+                .map_err(|_| "Cannot encode Codex hook configuration")?
+                + "\n";
+            changes.push((Target::Hooks, hooks_file, new_hooks));
+        } else if latest.projection != observed.projection
+            || incident::projection_version(&self.root, &config_file.body, direct)
+                != observed.projection
+        {
+            return Err("The Deck-managed Codex MCP entry changed during repair.".into());
+        }
+        let generation = bundle_fingerprint(&bundle.path)?;
+        if let Some(project) = &self.project {
+            let config_path = self
+                .root
+                .join("config.toml")
+                .canonicalize()
+                .map_err(|_| "Cannot resolve the Codex configuration")?;
+            Native::check_legacy_context_mode(&self.binary, project, &config_path, direct, false)
+                .await?;
+            if project_direct
+                && !effective_direct_registration(&self.mcp_inventory().await?, direct)
+            {
+                return Err("Codex did not select the direct Context Mode MCP entry as its sole enabled registration.".into());
+            }
+        }
+        let new_config = if project_direct {
+            incident::rebind_server(&self.root, &config_file.body, config, bundle)?
+        } else {
+            incident::without_direct_entry(&config_file.body)?
+        };
+        changes.insert(0, (Target::Config, config_file, new_config));
+        if installed_bundle(&self.root)
+            .await?
+            .is_none_or(|selected| selected.path != bundle.path || selected.mcp != bundle.mcp)
+            || bundle_fingerprint(&bundle.path)? != generation
+        {
+            return Err(
+                "The selected Codex plugin changed during repair. Refresh and retry.".into(),
+            );
+        }
+        let journal = home.prepare(generation, changes)?;
+        if bundle_fingerprint(&bundle.path)? != journal.bundle {
+            return Err("The replacement Codex plugin changed before repair. The recovery journal has been retained.".into());
+        }
+        home.finish(&journal)
+    }
+
+    async fn probe_bundle(&self, bundle: &Bundle, projected: bool) -> Result<(), String> {
+        if !marketplace_root(&self.root).is_dir() {
+            return Err(
+                "The local marketplace snapshot is unavailable for offline verification.".into(),
+            );
+        }
+        let before = bundle_fingerprint(&bundle.path)?;
+        let direct = if projected {
+            Some(config(&self.root).await?["mcp_servers"][MARKET].clone())
+        } else {
+            None
+        };
+        let hooks = self
+            .verify_registration(&bundle.path, direct.as_ref())
+            .await?;
+        if !hooks_ready(&hooks) {
+            return Err(
+                "Review the four Context Mode plugin hooks and their current trust in Codex."
+                    .into(),
+            );
+        }
+        let node = crate::runner_management::path_tool("node")?;
+        if bundle_fingerprint(&bundle.path)? != before {
+            return Err("The selected Context Mode bundle changed before verification.".into());
+        }
+        let probe = lifecycle::probe(&node, &bundle.path.join("server.mjs"), "codex").await?;
+        if bundle_fingerprint(&bundle.path)? != before {
+            return Err("The selected Context Mode bundle changed during verification.".into());
+        }
+        let _ = (probe.version, probe.tools);
         Ok(())
     }
+
+    fn equivalent_policy(&self, bundle: &Bundle, config: &Value) -> bool {
+        let policy = &config["plugins"][PLUGIN]["mcp_servers"][MARKET];
+        let environment = &config["mcp_servers"][MARKET]["env"];
+        (environment.is_null()
+            || self.root == self.home.join(".codex")
+            || environment == &bundle.mcp["env"])
+            && bundle.mcp["omit_tools_from"] == json!(["deferred"])
+            && (policy["default_tools_approval_mode"] == "approve"
+                || policy["default_tools_approval_mode"].is_null()
+                    && bundle.mcp["default_tools_approval_mode"] == "approve")
+            && policy["enabled"] != false
+    }
+
+    async fn receipt_data(&self, observed: &Observation) -> Result<Option<String>, String> {
+        let cfg = config(&self.root).await?;
+        let plugin = &cfg["plugins"][PLUGIN];
+        if !matches!(observed.status.state, State::Installed | State::Incomplete)
+            || plugin != &json!({"enabled":true})
+            || !managed_market(&cfg["marketplaces"][MARKET])
+            || observed.bundle.is_none()
+            || observed.projection.is_some()
+        {
+            return Ok(None);
+        }
+        let cache = bundle_cache(&self.root);
+        let cache = cache
+            .canonicalize()
+            .map_err(|_| "Cannot resolve the plugin cache")?;
+        Ok(Some(
+            bundle_fingerprint(&cache)? + "\n" + &cfg["marketplaces"][MARKET].to_string(),
+        ))
+    }
+
+    async fn uninstalled(&self) -> Result<bool, String> {
+        Ok(config(&self.root).await?["plugins"][PLUGIN].is_null()
+            && matches!(bundle_cache(&self.root).symlink_metadata(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            ))
+    }
+
+    async fn owned_receipt(&self, observed: &Observation) -> Result<Option<String>, String> {
+        let Some(home) = Home::open(&self.root)? else {
+            return Ok(None);
+        };
+        let saved = home.receipt()?;
+        let actual = self.receipt_data(observed).await?;
+        Ok(actual.filter(|value| saved.as_ref() == Some(value)))
+    }
+
+    async fn save_receipt(&self, observed: &Observation) -> Result<(), String> {
+        let home = Home::open(&self.root)?.ok_or("The Codex home is unavailable")?;
+        let evidence = self
+            .receipt_data(observed)
+            .await?
+            .ok_or("Cannot establish ownership of the resulting Codex installation")?;
+        home.save_receipt(&evidence)
+    }
+}
+
+fn projection_supported(bundle: &Bundle, config: &Value) -> bool {
+    // The same-name direct server wins over the native one. Do not shadow
+    // a user override or a changed approval policy on the selected plugin.
+    config["plugins"][PLUGIN]["mcp_servers"][MARKET].is_null()
+        && bundle.mcp["default_tools_approval_mode"] == "approve"
+        && (bundle.mcp["omit_tools_from"].is_null()
+            || bundle.mcp["omit_tools_from"] == json!(["deferred"]))
+}
+
+fn effective_direct_registration(servers: &[Value], expected: &Value) -> bool {
+    let mut enabled = enabled_context_servers(servers);
+    let Some(server) = enabled.next() else {
+        return false;
+    };
+    let transport = &server["transport"];
+    enabled.next().is_none()
+        && server["name"] == MARKET
+        && transport["type"] == "stdio"
+        && transport["command"] == expected["command"]
+        && transport["args"] == expected["args"]
+        && transport["env"] == expected["env"]
+        && transport["env_vars"].as_array().is_none_or(Vec::is_empty)
+        && transport["cwd"].is_null()
+}
+
+fn bundle_fingerprint(root: &FsPath) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    use std::{
+        fs,
+        io::Read,
+        os::unix::fs::{MetadataExt, OpenOptionsExt},
+    };
+    const BYTES: u64 = 64 * 1024 * 1024;
+    let mut digest = Sha256::new();
+    let mut paths = vec![root.to_path_buf()];
+    let mut count = 0;
+    let mut remaining = BYTES;
+    while let Some(path) = paths.pop() {
+        count += 1;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+            .map_err(|_| "Cannot safely open a Context Mode package entry")?;
+        let meta = file
+            .metadata()
+            .map_err(|_| "Cannot inspect a Context Mode package entry")?;
+        if count > 1024 || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o022 != 0 {
+            return Err(
+                "The Context Mode package has unsafe ownership, permissions or size".into(),
+            );
+        }
+        let name = path
+            .strip_prefix(root)
+            .unwrap()
+            .as_os_str()
+            .as_encoded_bytes();
+        digest.update(name.len().to_le_bytes());
+        digest.update(name);
+        for value in [
+            meta.dev(),
+            meta.ino(),
+            meta.len(),
+            u64::from(meta.mode()),
+            meta.mtime() as u64,
+            meta.mtime_nsec() as u64,
+        ] {
+            digest.update(value.to_le_bytes());
+        }
+        if meta.is_dir() {
+            let mut entries = fs::read_dir(&path)
+                .map_err(|_| "Cannot list the Context Mode package")?
+                .take(1025)
+                .map(|entry| entry.map(|entry| entry.path()))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| "Cannot inspect the Context Mode package")?;
+            if count + entries.len() > 1024 {
+                return Err("The Context Mode package exceeds its inspection limit".into());
+            }
+            entries.sort_unstable();
+            paths.extend(entries);
+        } else if meta.is_file() && meta.nlink() == 1 && meta.len() <= remaining {
+            let read = std::io::copy(&mut file.take(remaining + 1), &mut digest)
+                .map_err(|_| "Cannot read a Context Mode package entry")?;
+            remaining = remaining
+                .checked_sub(read)
+                .ok_or("The Context Mode package exceeds its inspection limit")?;
+        } else {
+            return Err(
+                "The Context Mode package contains an unsafe file or exceeds its inspection limit"
+                    .into(),
+            );
+        }
+    }
+    Ok(format!("{:x}", digest.finalize()))
 }
 
 async fn manifest_version(root: &FsPath) -> Result<semver::Version, String> {
@@ -985,13 +1461,17 @@ async fn bundle_server(spec: &Value, bundle: &FsPath) -> bool {
         .is_ok_and(|p| p == bundle.join("server.mjs"))
 }
 
-async fn matching_registration(servers: &[Value], bundle: &FsPath) -> Registration {
-    let mut enabled = servers.iter().filter(|s| {
+fn enabled_context_servers(servers: &[Value]) -> impl Iterator<Item = &Value> {
+    servers.iter().filter(|s| {
         s["enabled"] == true
             && s["name"]
                 .as_str()
                 .is_some_and(|name| context_server(name, &s["transport"]))
-    });
+    })
+}
+
+async fn matching_registration(servers: &[Value], bundle: &FsPath) -> Registration {
+    let mut enabled = enabled_context_servers(servers);
     let Some(server) = enabled.next() else {
         return Registration::Missing;
     };
@@ -1031,6 +1511,8 @@ pub(crate) mod lifecycle;
 #[cfg(test)]
 use api::Request;
 pub use api::{change, inspect, inspect_selected};
+#[allow(unused_imports)]
+pub(crate) use lifecycle::{enabled, fingerprint};
 
 #[cfg(test)]
 mod tests {
@@ -1042,190 +1524,8 @@ mod tests {
             home: home.to_owned(),
             root: home.join("custom-codex"),
             binary,
+            project: None,
         }
-    }
-
-    // A plugin refresh can leave setup-owned paths pointing at a deleted bundle.
-    #[tokio::test]
-    async fn context_mode_stale_codex_setup_can_be_updated() {
-        use std::fs;
-        let home = tempfile::tempdir().unwrap();
-        let runner = runner(home.path(), home.path().join("codex"));
-        let cache = runner.root.join("plugins/cache/context-mode/context-mode");
-        let active = cache.join("2.2.2");
-        let old = cache.join("2.2.1");
-        fs::create_dir_all(active.join(".codex-plugin")).unwrap();
-        fs::write(active.join("cli.mjs"), "").unwrap();
-        fs::write(active.join("server.mjs"), "").unwrap();
-        fs::write(
-            active.join(".codex-plugin/plugin.json"),
-            r#"{"name":"context-mode","version":"2.2.2"}"#,
-        )
-        .unwrap();
-        fs::write(active.join(".codex-plugin/mcp.json"), r#"{"mcpServers":{"context-mode":{"command":"node","args":["./server.mjs","--agent","codex"],"cwd":"."}}}"#).unwrap();
-        fs::write(
-            active.join(".codex-plugin/hooks.json"),
-            r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"verified-command"}]}]}}"#,
-        )
-        .unwrap();
-        fs::write(
-            runner.root.join("config.toml"),
-            format!(
-                r#"
-[marketplaces.context-mode]
-source_type = "git"
-source = "mksglu/context-mode"
-[plugins."context-mode@context-mode"]
-enabled = true
-[mcp_servers.personal]
-command = "unrelated"
-[mcp_servers.context-mode]
-command = "node"
-args = [{:?}, "--agent", "codex"]
-omit_tools_from = ["deferred"]
-default_tools_approval_mode = "approve"
-[hooks.state."context-mode@context-mode:.codex-plugin/hooks.json:stop:0:0"]
-trusted_hash = "sha256:fixture"
-"#,
-                old.join("server.mjs")
-            ),
-        )
-        .unwrap();
-        let groups = json!([{"hooks":[{"type":"command","command":format!("node \"{}\" --agent codex", old.join("hook.mjs").display())}]}]);
-        fs::write(
-            runner.root.join("hooks.json"),
-            json!({"hooks":{
-                "PreToolUse":groups,"PostToolUse":groups,"SessionStart":groups,"SessionEnd":groups,
-                "Stop":[{"hooks":[{"type":"command","command":"echo unrelated"}]}]
-            }})
-            .to_string(),
-        )
-        .unwrap();
-
-        let observed = runner.observe().await.unwrap();
-        assert_eq!(
-            serde_json::to_value(observed.status.state).unwrap(),
-            "stale",
-            "{}",
-            observed.status.detail
-        );
-        let config_path = runner.root.join("config.toml");
-        let hooks_path = runner.root.join("hooks.json");
-        let pinned_hooks = fs::read_to_string(&hooks_path).unwrap();
-        let pinned_config = fs::read_to_string(&config_path).unwrap();
-        fs::write(&hooks_path, pinned_hooks.replace("2.2.1", "local")).unwrap();
-        assert_eq!(
-            runner.observe().await.unwrap().status.state,
-            State::CheckFailed
-        );
-        fs::write(&hooks_path, &pinned_hooks).unwrap();
-        fs::write(
-            &config_path,
-            pinned_config.replace("server.mjs", "foreign.mjs"),
-        )
-        .unwrap();
-        assert_eq!(
-            runner.observe().await.unwrap().status.state,
-            State::CheckFailed
-        );
-        fs::write(&config_path, &pinned_config).unwrap();
-
-        let catalog = marketplace_root(&runner.root);
-        fs::create_dir_all(catalog.join(".agents/plugins")).unwrap();
-        fs::create_dir_all(catalog.join("plugin/.codex-plugin")).unwrap();
-        fs::write(catalog.join(".agents/plugins/marketplace.json"),
-            r#"{"name":"context-mode","plugins":[{"name":"context-mode","source":{"source":"local","path":"./plugin"}}]}"#).unwrap();
-        fs::copy(
-            active.join(".codex-plugin/plugin.json"),
-            catalog.join("plugin/.codex-plugin/plugin.json"),
-        )
-        .unwrap();
-        fs::write(
-            &runner.binary,
-            r#"#!/usr/bin/python3
-import json, os, sys
-from pathlib import Path
-home = Path(__file__).parent
-root = home / 'custom-codex'
-args = sys.argv[1:]
-with (home / 'commands').open('a') as log:
-    log.write(' '.join(args[:4]) + '\n')
-if args == ['plugin', 'marketplace', 'upgrade', 'context-mode']:
-    assert os.environ['CODEX_HOME'] == str(root)
-    sys.exit()
-if args == ['mcp', 'list', '--json']:
-    assert '2.2.1' not in (root / 'config.toml').read_text()
-    print(json.dumps([{'name':'context-mode','enabled':True,'transport':{
-        'type':'stdio','command':'node','args':['./server.mjs','--agent','codex'],
-        'cwd':str(root / 'plugins/cache/context-mode/context-mode/2.2.2')}}]))
-    sys.exit()
-assert args[0] == 'app-server'
-for line in sys.stdin:
-    request = json.loads(line)
-    method = request['method']
-    if method == 'initialized':
-        continue
-    if method == 'initialize':
-        result = {'userAgent':'deck2/0.170.0'}
-    elif method == 'hooks/list':
-        assert '2.2.1' not in (root / 'hooks.json').read_text()
-        result = {'data':[{'cwd':str(home),'errors':[],'hooks':[{
-            'source':'plugin','pluginId':'context-mode@context-mode',
-            'enabled':True,'trustStatus':'trusted'}]}]}
-    else:
-        raise AssertionError(method)
-    print(json.dumps({'id':request['id'],'result':result}), flush=True)
-"#,
-        )
-        .unwrap();
-        fs::set_permissions(&runner.binary, fs::Permissions::from_mode(0o755)).unwrap();
-        fs::write(active.join("cli.mjs"), r#"
-import assert from 'node:assert/strict';
-import {appendFileSync, existsSync, readFileSync, writeFileSync} from 'node:fs';
-import {join} from 'node:path';
-assert.deepEqual(process.argv.slice(2), ['setup', '--agents', 'codex', '--yes', '--no-input', '--json']);
-const {HOME: home, CODEX_HOME: root, PATH: path} = process.env;
-assert.equal(root, join(home, 'custom-codex'));
-const commands = join(home, 'commands');
-assert.match(readFileSync(commands, 'utf8'), /plugin marketplace upgrade context-mode/);
-const cacheOnly = !existsSync(join(path.split(':')[0], 'codex'));
-appendFileSync(commands, cacheOnly ? 'setup cache\n' : 'setup native\n');
-if (cacheOnly && !existsSync(join(home, 'no-effect'))) {
-  const config = join(root, 'config.toml');
-  writeFileSync(config, readFileSync(config, 'utf8').replace(/\[mcp_servers.context-mode\][\s\S]*?(?=\[hooks.state)/, ''));
-  const hooks = join(root, 'hooks.json');
-  const data = JSON.parse(readFileSync(hooks, 'utf8'));
-  for (const name of ['PreToolUse','PostToolUse','SessionStart','SessionEnd']) delete data.hooks[name];
-  writeFileSync(hooks, JSON.stringify(data));
-}
-console.log(JSON.stringify({exitCode:0,agents:[{id:'codex',status:'PASS'}]}));
-"#).unwrap();
-        fs::write(home.path().join("no-effect"), "").unwrap();
-        assert!(runner.apply(Action::Update).await.is_err());
-        assert_eq!(runner.observe().await.unwrap().status.state, State::Stale);
-        fs::remove_file(home.path().join("no-effect")).unwrap();
-        let result = runner.apply(Action::Update).await.unwrap();
-        assert_eq!(result.0.state, State::Installed);
-        assert_eq!(serde_json::to_value(result.1).unwrap(), "updated");
-        let commands = fs::read_to_string(home.path().join("commands")).unwrap();
-        assert!(
-            commands.starts_with(concat!(
-                "plugin marketplace upgrade context-mode\nsetup cache\nsetup native\n",
-                "plugin marketplace upgrade context-mode\nsetup cache\nsetup native\n",
-                "mcp list --json\napp-server",
-            )),
-            "{commands}"
-        );
-        assert!(
-            fs::read_to_string(hooks_path)
-                .unwrap()
-                .contains("echo unrelated")
-        );
-        assert!(
-            fs::read_to_string(config_path)
-                .unwrap()
-                .contains("[mcp_servers.personal]")
-        );
     }
 
     // Protects the Settings entry point for the old Deck-owned MCP registration.
@@ -1266,7 +1566,7 @@ command = "other"
         let cache = runner
             .root
             .join("plugins/cache/context-mode/context-mode/2.2.1");
-        let manifest = r#"{"name":"context-mode","version":"2.2.1"}"#;
+        let manifest = r#"{"name":"context-mode","version":"2.2.1","mcpServers":"./.codex-plugin/mcp.json","hooks":"./.codex-plugin/hooks.json"}"#;
         fs::create_dir_all(catalog.join(".agents/plugins")).unwrap();
         fs::create_dir_all(catalog.join("plugin/.codex-plugin")).unwrap();
         fs::create_dir_all(cache.join(".codex-plugin")).unwrap();
@@ -1274,9 +1574,18 @@ command = "other"
         fs::write(catalog.join("plugin/.codex-plugin/plugin.json"), manifest).unwrap();
         fs::write(cache.join(".codex-plugin/plugin.json"), manifest).unwrap();
         fs::write(cache.join(".codex-plugin/mcp.json"), r#"{"mcpServers":{"context-mode":{"command":"node","args":["./server.mjs","--agent","codex"],"cwd":"."}}}"#).unwrap();
+        fs::write(cache.join("hook.mjs"), "").unwrap();
+        let mut hooks = json!({});
+        for (event, matcher) in incident::codex_events() {
+            let mut group = json!({"hooks":[{"type":"command","command":r#"node "${PLUGIN_ROOT}/hook.mjs" --agent codex"#,"timeout":5}]});
+            if let Some(matcher) = matcher {
+                group["matcher"] = json!(matcher);
+            }
+            hooks[event] = json!([group]);
+        }
         fs::write(
             cache.join(".codex-plugin/hooks.json"),
-            r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"verified-command"}]}]}}"#,
+            json!({"hooks":hooks}).to_string(),
         )
         .unwrap();
         fs::write(cache.join("cli.mjs"), "").unwrap();
@@ -1297,7 +1606,9 @@ args = ["this"]
         let file = runner.root.join("config.toml");
         fs::write(&file, original).unwrap();
         fs::write(home.path().join("data"), "preserve opaque data").unwrap();
-        crate::test_python::write_script(&binary, r#"#!/usr/bin/env python3
+        crate::test_python::write_script(
+            &binary,
+            r#"#!/usr/bin/env python3
 import hashlib, json, sys, tomllib
 from pathlib import Path
 home = Path(__file__).parent
@@ -1313,7 +1624,13 @@ if args == ['plugin', 'add', 'context-mode@context-mode']:
         config.write('''
 [plugins."context-mode@context-mode"]
 enabled = true
-[hooks.state."context-mode@context-mode:.codex-plugin/hooks.json:stop:0:0"]
+[hooks.state."context-mode@context-mode:.codex-plugin/hooks.json:session_start:0:0"]
+trusted_hash = "sha256:fixture"
+[hooks.state."context-mode@context-mode:.codex-plugin/hooks.json:user_prompt_submit:0:0"]
+trusted_hash = "sha256:fixture"
+[hooks.state."context-mode@context-mode:.codex-plugin/hooks.json:pre_tool_use:0:0"]
+trusted_hash = "sha256:fixture"
+[hooks.state."context-mode@context-mode:.codex-plugin/hooks.json:post_tool_use:0:0"]
 trusted_hash = "sha256:fixture"
 ''')
     sys.exit(1)  # Installation happened but command acknowledgment was lost.
@@ -1360,7 +1677,8 @@ for line in sys.stdin:
     else:
         raise AssertionError(method)
     print(json.dumps({'id':request['id'],'result':result}), flush=True)
-"#);
+"#,
+        );
 
         for _ in 0..2 {
             assert_eq!(
@@ -1642,13 +1960,19 @@ esac
                 }),
             )
         };
-        let installed = body(send(Action::Install).await).await;
-        assert_eq!(installed["state"], "installed");
+        let installed = body(send(lifecycle::Operation::Install).await).await;
+        assert!(matches!(
+            installed["state"].as_str(),
+            Some("installed" | "incomplete")
+        ));
         assert_eq!(installed["outcome"], "installed");
         assert!(configured().await);
         println!("verified native plugin {}", installed["version"]);
-        let updated = body(send(Action::Update).await).await;
-        assert_eq!(updated["state"], "installed");
+        let updated = body(send(lifecycle::Operation::Update).await).await;
+        assert!(matches!(
+            updated["state"].as_str(),
+            Some("installed" | "incomplete")
+        ));
         assert!(matches!(
             updated["outcome"].as_str(),
             Some("current" | "updated")
@@ -1675,7 +1999,10 @@ esac
                 .as_array()
                 .is_some_and(|hooks| hooks_ready(hooks));
             native.terminate().await.unwrap();
-            assert_eq!(ready, enabled, "{member} native hook policy");
+            assert!(
+                !ready,
+                "{member} cannot inherit automatic hook trust ({enabled})"
+            );
         }
         println!("verified native hook load for Apply Deep and isolation for Quality");
     }

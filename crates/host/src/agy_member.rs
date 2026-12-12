@@ -503,6 +503,7 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
         trusted,
     };
     member.check_live()?;
+    crate::external_tools::context_mode::lifecycle::prepare(app, RUNNER).await;
     let bridge = Bridge::start_member(app, &task.id, &attempt.id).await?;
     let binary = Path::new(&binding.executable.path);
     let cwd = if trusted {

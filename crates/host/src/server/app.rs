@@ -123,6 +123,7 @@ pub struct Inner {
     #[cfg(test)]
     pub(super) release_probe: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub(crate) runner_runtime: Mutex<crate::runner_management::Runtime>,
+    pub(crate) context_mode: Arc<crate::external_tools::context_mode::lifecycle::Runtime>,
     pub team: Mutex<Option<Arc<crate::opencode::Runner>>>,
     pub team_unavailable: Mutex<String>,
 }
@@ -221,6 +222,7 @@ impl App {
             #[cfg(test)]
             release_probe:Mutex::new(None),
             runner_runtime:Mutex::new(Default::default()),
+            context_mode: Arc::default(),
             cookie,
             admin,
             recovery,
@@ -326,6 +328,9 @@ impl App {
                     .as_bytes(),
             )
         })
+    }
+    pub fn start_context_mode_lifecycle(&self) {
+        crate::external_tools::context_mode::lifecycle::start(self);
     }
     pub fn persistence_available(&self) -> bool {
         !self.broken.load(Ordering::SeqCst)

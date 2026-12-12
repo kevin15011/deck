@@ -242,6 +242,8 @@ async fn execute(
     resume: Option<String>,
     cancel: &mut watch::Receiver<bool>,
 ) -> Result<(), String> {
+    use crate::external_tools::context_mode::lifecycle;
+    lifecycle::prepare(app, "opencode").await;
     owner.validate(app)?;
     let assignment = owner
         .snapshot
@@ -265,10 +267,13 @@ async fn execute(
         .session_contract
         .as_ref()
         .is_some_and(|c| c.approvals == "yolo");
-    let models = source::inventory(&app.project, trusted).await?;
+    let generation = lifecycle::fingerprint("opencode", &source::root()?);
+    let eligible = !matches!(owner.member.as_str(), "investigate" | "quality");
+    let context = source::context_mode::launch(Path::new(&app.project), trusted, eligible)?;
+    let models = source::inventory_with_context(&app.project, trusted, &context).await?;
     let selection = resolve(&models, assignment)?;
     owner.validate(app)?;
-    let mut config = runtime::launch_config(&role, &owner.member, &bridge.config, trusted, yolo)?;
+    let mut config = runtime::launch_config(&role, &owner.member, &bridge.config, trusted, yolo, &context)?;
     let settings=app.store.lock().unwrap().external_settings()?;
     let servers=crate::external_tools::servers(&settings,&crate::external_tools::home()?,Path::new(&app.project),trusted,matches!(owner.member.as_str(),"investigate"|"quality"));
     let tool_runtime=tempfile::Builder::new().prefix("d2oc-tool-").tempdir_in("/tmp").map_err(|_|"Tool runtime unavailable")?;
@@ -299,6 +304,7 @@ async fn execute(
         &app.project,
         config.clone(),
         trusted,
+        &context,
         &native.storage,
         tool_runtime,
         move |pid| {
@@ -315,9 +321,16 @@ async fn execute(
         },
     )
     .await?;
+    let mut _context_observation = None;
     let mut context_reservation = None;
     let result:Result<(Phase,String),String>=async{
-        process.attest(&config,&owner.member,yolo).await?;
+        let context_tools = process.attest(&config, &owner.member, yolo, &context).await?;
+        if context.expected && owner.task.is_none()
+            && generation == lifecycle::fingerprint("opencode", &source::root()?)
+            && source::configuration(&app.project, trusted)? == native.configuration
+        {
+            _context_observation = Some(app.context_mode.record("opencode", &app.project, &generation, None, context_tools));
+        }
         let thread=match process.session(resume.as_deref(),&app.project).await{
             Err(e)if e=="native-session-not-found"&&owner.task.is_none()=>{
                 {let mut store=app.store.lock().unwrap();

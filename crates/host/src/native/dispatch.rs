@@ -271,14 +271,15 @@ async fn run_once(
     let version_ms = version_started.elapsed().as_millis() as u64;
     let connected = app.receipt(id)?.mode == Mode::SessionV1;
     let can_steer = connected && version >= semver::Version::new(0, 170, 0);
+    let project_trusted = crate::latency::locked(&app.store).trusted_project(&app.project)?;
     let BridgeSetup {
         bridge,
         selected_role,
         inventory_hooks,
+        context_mode,
         bridge_start_ms,
         bridge_role_ms,
-    } = start_bridge_role(app, id, connected).await?;
-    let project_trusted = crate::latency::locked(&app.store).trusted_project(&app.project)?;
+    } = start_bridge_role(app, id, connected, project_trusted).await?;
     let AcquiredNative {
         mut native,
         reuse_key,
@@ -294,6 +295,7 @@ async fn run_once(
         project_trusted,
         inventory_hooks,
         selected_role.as_ref(),
+        context_mode,
     )
     .await?;
     // Keep the lease in this scope on every preparation and dispatch
@@ -353,6 +355,7 @@ async fn run_once(
             cancel_prepared(&mut native, app, id).await?;
             return Ok(None);
         }
+        native.verify_context_mode_intent(app)?;
         bind_native_dispatch(app, &receipt, modes.editing, &thread, fingerprint)?;
         if native.timing.process_reused
             && reuse_key
@@ -644,7 +647,7 @@ async fn replace_missing_native_thread(
     } else {
         None
     };
-    let mut replacement = Native::start_policy(
+    let mut replacement = Native::start_policy_at(
         binary,
         None,
         true,
@@ -653,6 +656,8 @@ async fn replace_missing_native_thread(
         // Same resolved policy; preparation re-verifies it live.
         native.hook_state.clone(),
         native.session_authorization.clone(),
+        None,
+        native.context_mode.clone(),
     )
     .await?;
     // Exclusion follows the replacement before any fallible transport

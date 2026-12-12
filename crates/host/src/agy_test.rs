@@ -1395,3 +1395,35 @@ async fn exercise_phase2(
     assert_eq!(std::fs::read_to_string(auth).unwrap(), "fixture account");
     host.retire_native().await.unwrap();
 }
+
+#[test]
+fn context_mode_acp_has_only_the_scoped_alias_and_vetted_tool_names() {
+    use crate::agy_approval::ToolIdentity;
+
+    let mcp = Mcp::new(
+        &json!({"url":"http://127.0.0.1:1234"}),
+        &json!("Bearer fixture"),
+        &json!({"deck-context-mode":{
+            "enabled":true, "command":"/bin/sh",
+            "args":["/private/fixture/server.mjs","--agent","antigravity"],
+            "enabled_tools":["ctx_search"]
+        }}),
+        None,
+    )
+    .unwrap();
+    let name = mcp.servers[1]["name"].as_str().unwrap();
+    let tools = TrustedTools {
+        session: HashSet::new(),
+        external: mcp.external_permissions.clone(),
+        external_namespaces: mcp.external_namespaces.clone(),
+    };
+    let lazy = |alias: &str, name: &str| {
+        json!({
+            "kind":"execute","name":"call_mcp_tool",
+            "rawInput":{"ServerName":alias,"ToolName":name,"Arguments":{}}
+        })
+    };
+    assert!(tools.identity(&lazy(name, "ctx_search")) == ToolIdentity::External);
+    assert!(tools.identity(&lazy(name, "ctx_upgrade")) == ToolIdentity::UnrecognizedMcp);
+    assert!(tools.identity(&lazy("contextmode", "ctx_search")) == ToolIdentity::UnrecognizedMcp);
+}

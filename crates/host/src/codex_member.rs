@@ -36,8 +36,15 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
     let (_, version) = crate::native::qualify_version(Path::new(&binding.path)).await?;
     let supports_guidance = version >= semver::Version::new(0, 170, 0);
     validate_original_task(app, &t)?;
+    let role_root = app.native_role_root.lock().unwrap().clone();
+    let project_trusted = app.store.lock().unwrap().trusted_project(&app.project)?;
+    let read_only = matches!(t.owner.as_str(), "investigate" | "quality");
+    let context_mode =
+        crate::native::ContextModeLaunch::for_app(app, role_root.clone(), project_trusted, read_only)
+            .await;
+    validate_original_task(app, &t)?;
     let bridge = crate::session_mcp::Bridge::start_member(app, task, attempt).await?;
-    let role = crate::session_roles::Role::at_project(&app.native_role_root.lock().unwrap(), &t.owner, Path::new(&app.project))?;
+    let role = crate::session_roles::Role::at_project(&role_root, &t.owner, Path::new(&app.project))?;
     bridge.set_role(role.clone());
     let artifacts = app.artifact_root()?;
     let approvals = a
@@ -47,12 +54,13 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
         .ok_or("Admitted contract missing")?
         .approvals
         .clone();
-    let mut native = crate::native::Native::start_member(
+    let mut native = crate::native::Native::start_member_at(
         Path::new(&binding.path),
         &t.owner,
         assignment,
         bridge.config.clone(),
         role,
+        Some(context_mode),
     )
     .await?;
     native.set_approval_mode(&approvals);
@@ -127,6 +135,7 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
             )?
         };
         app.check_original_context(&session)?;
+        native.verify_context_mode_intent(app)?;
         {
             let store = app.store.lock().unwrap();
             let mut current = store.task(task)?;
@@ -295,11 +304,7 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
    if matches!(value["method"].as_str(), Some("item/started" | "item/completed")) {
     app.record_activity(&authority,task,attempt,&thread,&turn,&value);
    }
-   if value["method"]=="item/started" && p["item"]["type"]=="fileChange" {
-    if p["threadId"]!=thread || p["turnId"]!=turn {return Err("Uncorrelated member file proposal".into());}
-    let id=p["item"]["id"].as_str().ok_or("Member file proposal lacks identity")?;
-    if proposals.len()>=16 || proposals.insert(id.into(),p["item"].clone()).is_some() {return Err("Member file proposal correlation invalid".into());}
-   }
+   record_file_event(&mut proposals,method,p,&thread,&turn)?;
    if value["method"]=="item/agentMessage/delta"{report.push_str(p["delta"].as_str().ok_or("Missing member delta")?);if report.len()>1024*1024{return Err("Member report exceeds bound".into());}update(app,task,attempt,|a|a.text=report.clone())?;}
    if value["method"]=="turn/completed"{if p["turn"]["id"]!=turn{return Err("Foreign member completion".into());}let phase=match p["turn"]["status"].as_str(){Some("completed")=>Phase::Completed,Some("interrupted")=>Phase::Cancelled,Some("failed")=>Phase::Failed,_=>return Err("Unknown member terminal status".into())};return Ok((phase,report));}
   }
@@ -458,4 +463,85 @@ fn save_recovered(store: &mut crate::Store, task: &deck2_shared::Task, attempt: 
             .execute_batch("ROLLBACK TO codex_member_recovery; RELEASE codex_member_recovery");
     }
     result
+}
+
+// Only in-flight proposals need correlation. Native auto-applied edits
+// finish without an intervening approval request.
+fn record_file_event(
+    pending: &mut std::collections::HashMap<String, Value>,
+    method: &str,
+    params: &Value,
+    thread: &str,
+    turn: &str,
+) -> Result<(), String> {
+    let item = &params["item"];
+    if item["type"] != "fileChange" || !matches!(method, "item/started" | "item/completed") {
+        return Ok(());
+    }
+    if params["threadId"] != thread || params["turnId"] != turn {
+        return Err("Uncorrelated member file proposal".into());
+    }
+    let id = item["id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or("Member file proposal lacks identity")?;
+    if method == "item/completed" {
+        pending.remove(id);
+        return Ok(());
+    }
+    if pending.len() >= 16 {
+        return Err("Member has too many simultaneous file proposals".into());
+    }
+    let std::collections::hash_map::Entry::Vacant(slot) = pending.entry(id.into()) else {
+        return Err("Member received a duplicate unresolved file proposal".into());
+    };
+    slot.insert(item.clone());
+    Ok(())
+}
+
+#[cfg(test)]
+mod file_event_tests {
+    use super::*;
+
+    fn event(id: usize) -> Value {
+        json!({"threadId":"thread","turnId":"turn","item":{"type":"fileChange","id":id.to_string(),"changes":[{"diff":"original"}]}})
+    }
+
+    #[test]
+    fn completed_edits_without_approval_release_their_slots() {
+        let mut pending = std::collections::HashMap::new();
+        for id in 0..18 {
+            let p = event(id);
+            record_file_event(&mut pending, "item/started", &p, "thread", "turn").unwrap();
+            record_file_event(&mut pending, "item/completed", &p, "thread", "turn").unwrap();
+        }
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn pending_edits_keep_their_bound_and_correlation() {
+        let mut pending = std::collections::HashMap::new();
+        let mut replacement = event(0);
+        replacement["item"]["changes"][0]["diff"] = json!("replacement");
+        record_file_event(&mut pending, "item/started", &event(0), "thread", "turn").unwrap();
+        assert!(
+            record_file_event(&mut pending, "item/started", &replacement, "thread", "turn")
+                .is_err()
+        );
+        assert_eq!(pending["0"], event(0)["item"]);
+        for id in 1..16 {
+            record_file_event(&mut pending, "item/started", &event(id), "thread", "turn").unwrap();
+        }
+        assert!(
+            record_file_event(&mut pending, "item/completed", &event(0), "thread", "other")
+                .is_err()
+        );
+        assert!(
+            record_file_event(&mut pending, "item/started", &event(16), "thread", "turn").is_err()
+        );
+        record_file_event(&mut pending, "item/completed", &event(0), "thread", "turn").unwrap();
+        record_file_event(&mut pending, "item/started", &event(16), "thread", "turn").unwrap();
+        assert!(!pending.contains_key("0"));
+        assert_eq!(pending.len(), 16);
+    }
 }

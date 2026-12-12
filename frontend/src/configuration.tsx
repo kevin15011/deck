@@ -1,4 +1,4 @@
-import {CodexRestartPrompt} from './codex-server-restart';
+import {ContextModeSettings, contextModeRunners} from './context-mode-settings';
 import {ToolUpdateButton,validToolUpdate,type ToolUpdate} from './tool-update';
 import React,{useEffect,useRef,useState} from 'react';
 import {API,hostRequest as request,type ProjectBinding,type Workspace} from './api';
@@ -65,25 +65,40 @@ export function RtkSettings({w,connected,projectId}:{w:Workspace;connected:boole
  const notice=useRef<HTMLDivElement>(null);useDisclosureMotion(notice,changes.length>0);
  const alert=useRef<HTMLDivElement>(null);useDisclosureMotion(alert,!!error);
  const generation=useRef(0);
- useEffect(()=>{const turn=++generation.current;let live=true;setData(undefined);setBusy(undefined);setError('');setChanges([]);
+ const busyOwner=useRef<symbol | undefined>(undefined);
+ function beginChange(label:string) {
+  if(!connected||busyOwner.current)return;
+  const owner=Symbol();
+  busyOwner.current=owner;
+  setBusy(label);
+  return ()=>{
+   if(busyOwner.current!==owner)return;
+   busyOwner.current=undefined;
+   setBusy(undefined);
+  };
+ }
+ useEffect(()=>{busyOwner.current=undefined;setBusy(undefined);},[w.host_id]);
+ useEffect(()=>{const turn=++generation.current;let live=true;setData(undefined);setError('');setChanges([]);
   async function refresh(){try{const result=tools(await request('GET','/api/tools'));if(live&&generation.current===turn){setData(result);setError('');}}catch(e){if(live)setError(settingsError(e));}}
   if(connected)void refresh();const focus=()=>{if(connected)void refresh();};window.addEventListener('focus',focus);
   return()=>{live=false;window.removeEventListener('focus',focus);};
  },[w.host_id,connected]);
  async function change(t:Tool,action:'install'|'update'|'enable'|'check_updates'){
-  const turn=generation.current;setBusy(`${t.id}:${action}`);setError('');setChanges([]);
+  const release=beginChange(`${t.id}:${action}`);if(!release)return;
+  const turn=generation.current;setError('');setChanges([]);
   try{const result=tools(await request('POST','/api/tools/'+t.id,{api:API,action,...(action==='enable'?{enabled:!t.enabled}:{})}));if(generation.current===turn)setData(result);}
   catch(e){if(generation.current===turn)setError(settingsError(e));}
-  finally{if(generation.current===turn)setBusy(undefined);}
+  finally{release();}
  }
  async function changeRunner(t:Tool,runner:ToolRunner,action:'install'|'update'|'remove'){
-  if(busy)return;const turn=generation.current;setBusy(`rtk:runner:${runner.id}:${action}`);setError('');setChanges([]);
+  const release=beginChange(`rtk:runner:${runner.id}:${action}`);if(!release)return;
+  const turn=generation.current;setError('');setChanges([]);
   try{
    const result=await request('POST',`/api/tools/rtk/runners/${runner.id}`,{api:API,action}) as {api:number;runner:ToolRunner;changes:{path:string;change:string}[]};
    if(result.api!==API||!validRunner(result.runner)||result.runner.id!==runner.id||!Array.isArray(result.changes)||result.changes.some(c=>typeof c.path!=='string'||!['created','modified','removed'].includes(c.change)))throw Error('Invalid runner result');
    if(generation.current===turn){setData(rows=>rows?.map(row=>row.id===t.id?{...row,runners:row.runners?.map(r=>r.id===runner.id?result.runner:r)}:row));setChanges(result.changes);}
   }catch(e){if(generation.current===turn)setError(settingsError(e));}
-  finally{if(generation.current===turn)setBusy(undefined);}
+  finally{release();}
  }
  const rows:Tool[]=data??toolIds.map(id=>({id,enabled:false,installed:false,version:null,update:{state:'not_installed'} as ToolUpdate}));
  return <><div className="configuration-content simple-project-settings"><div className="settings-card">
@@ -123,143 +138,9 @@ export function RtkSettings({w,connected,projectId}:{w:Workspace;connected:boole
  <section className="rtk-settings" aria-labelledby="context-mode-heading">
   <div className="settings-row" data-setting-id="context-mode"><div><h3 id="context-mode-heading">Context Mode</h3><p>Keeps large tool output out of the conversation.</p></div></div>
   <section className="rtk-runners" aria-label="Context Mode runners"><h4>Runners</h4>
-   {(['codex','claude','agy'] as const).map(runner=><ContextModeSettings key={w.host_id+':'+projectId+':'+runner} runner={runner} projectId={projectId} connected={connected} blocked={!!busy} onBusy={setBusy}/>)}
+   {contextModeRunners.map(runner=><ContextModeSettings key={w.host_id+':'+projectId+':'+runner} runner={runner} projectId={projectId} connected={connected} blocked={!!busy} beginChange={beginChange}/>)}
   </section>
  </section>
  </div><div ref={alert} hidden={!error} inert={!error}>{error&&<p className="error" role="alert">{error}</p>}</div></div>
  <StandaloneSkills key={w.host_id} hostId={w.host_id} connected={connected}/></>;
-}
-
-const contextModePath='/api/tools/context-mode';
-type ContextModeAction='install'|'update'|'migrate';
-type ContextModeOutcome='installed'|'updated'|'current';
-const contextModeStates=['not_installed','installed','incomplete','stale','standalone','migration_available','conflict','disabled','check_failed'] as const;
-type ContextModeStatus={
- state:typeof contextModeStates[number];
- version:string|null;
- detail:string;
- outcome:ContextModeOutcome|null;
-};
-
-function contextModeStatus(value:unknown):ContextModeStatus {
- const status=value as ContextModeStatus & {api:number};
- if(status?.api!==API||!contextModeStates.includes(status.state)
-   ||(status.version!==null&&typeof status.version!=='string')
-   ||typeof status.detail!=='string'
-   ||(status.outcome!==null&&(!['installed','updated','current'].includes(status.outcome)||status.state!=='installed'))) {
-  throw Error('Invalid Context Mode status');
- }
- return status;
-}
-
-function ContextModeSettings({runner,projectId,connected,blocked,onBusy}:{
- runner:RunnerId;projectId?:string;connected:boolean;blocked:boolean;onBusy:(busy:string|undefined)=>void;
-}) {
- const [status,setStatus]=useState<ContextModeStatus>();
- const [action,setAction]=useState<ContextModeAction>();
- const [restart,setRestart]=useState<'recommended'|'later'|'complete'>();
- const [error,setError]=useState('');
- const [checking,setChecking]=useState(false);
- const lifetime=useRef(0);
- const requestId=useRef(0);
- const projectQuery=projectId?`?projectId=${encodeURIComponent(projectId)}`:'';
-
- const name=runnerNames[runner];
- const runnerPath=`${contextModePath}/runners/${runner}`;
- const heading=React.useId();
-
- async function refresh(signal?:AbortSignal) {
-  const requestTurn=++requestId.current;
-  setChecking(true);
-  try {
-   const result=contextModeStatus(await request('GET',(runner==='codex'?contextModePath:runnerPath)+projectQuery,undefined,signal));
-   if(requestTurn===requestId.current)setStatus(result);
-  } catch(e) {
-   if(requestTurn===requestId.current)setError(settingsError(e));
-  } finally {
-   if(requestTurn===requestId.current)setChecking(false);
-  }
- }
-
- useEffect(()=>{
-  lifetime.current++;
-  setStatus(undefined);
-  setError('');
-  setChecking(false);
-  setAction(undefined);
-  const controller=new AbortController();
-  if(connected)void refresh(controller.signal);
-  return ()=>{
-   lifetime.current++;
-   requestId.current++;
-   controller.abort();
-  };
- },[connected]);
-
- async function change(next:ContextModeAction) {
-  if(blocked||checking||!connected)return;
-  const turn=lifetime.current;
-  setAction(next);
-  onBusy('context-mode:'+next);
-  setError('');
-  try {
-   const result=contextModeStatus(await request('POST',runnerPath+projectQuery,{api:API,action:next}));
-   if(turn===lifetime.current){
-    setStatus(result);
-    if(result.outcome==='installed'||result.outcome==='updated')setRestart('recommended');
-   }
-  } catch(e) {
-   if(turn===lifetime.current){
-    setError(settingsError(e));
-    setStatus(undefined);
-    await refresh();
-   }
-  } finally {
-   if(turn===lifetime.current)setAction(undefined);
-   onBusy(undefined);
-  }
- }
-
- const installing=status?.state==='not_installed'||status?.state==='incomplete';
- const installed=status?.state==='installed';
- const canMigrate=status?.state==='migration_available';
- const disabled=!connected||blocked||checking;
- return <section className="settings-row" data-setting-id={`context-mode-runner-${runner}`} aria-labelledby={heading}>
-  <div>
-   <h5 id={heading}>{name}</h5>
-   <p role="status">{action==='install'?`Setting up for ${name}…`:action==='update'?`Updating for ${name}…`:action==='migrate'?'Migrating Context Mode for Codex…':
-    !connected?'Waiting for connection':checking?`Checking ${name}…`:
-    installed?(status.version?`Installed · ${status.version}`:'MCP registered'):
-    (canMigrate||status?.state==='standalone')?'Standalone MCP configured':
-    status?.state==='conflict'?'Conflicting configuration':
-    status?.state==='stale'?'Integration needs an update':
-    status?.state==='incomplete'?'Plugin setup incomplete':status?.state==='disabled'?`Disabled in ${name}`:
-    status?.state==='not_installed'?'Not installed':`Couldn’t check ${name}`}</p>
-   {status&&!installed&&<p>{status.detail}</p>}
-   {restart==='recommended'&&runner==='claude'&&<p role="status">Restart Claude Code to load the plugin changes.</p>}
-   {restart==='recommended'&&runner==='agy'&&<p role="status">Start a new Antigravity turn to load the MCP changes.</p>}
-   {restart==='recommended'&&runner==='codex'&&<CodexRestartPrompt connected={connected} projectId={projectId}
-    onLater={()=>setRestart('later')} onRestart={()=>setRestart('complete')}/>}
-   {restart==='later'&&<p role="status">Restart Codex when you’re ready from Settings → Agents &amp; tools → Codex.</p>}
-   {restart==='complete'&&<p role="status">Codex server restarted.</p>}
-   {status?.outcome==='current'&&<p role="status">{name} already has the current plugin version.</p>}
-   {error&&<p className="error" role="alert">{error}</p>}
-  </div>
-  <div className="settings-row-actions">
-   {installing&&<button type="button" className="quiet settings-primary" disabled={disabled}
-    aria-label={status.state==='incomplete'?`Finish Context Mode setup for ${name}`:`Install Context Mode for ${name}`}
-    onClick={()=>void change('install')}>{status.state==='incomplete'?'Finish setup':'Install'}</button>}
-   {canMigrate&&<button type="button" className="quiet settings-primary" disabled={disabled}
-    aria-label="Install Context Mode for Codex"
-    onClick={()=>{
-     if(window.confirm('Install the official Context Mode plugin for Codex and replace the existing standalone MCP registration?')){
-      void change('migrate');
-     }
-    }}>Install</button>}
-   {(installed||status?.state==='stale')&&<button type="button" className="quiet" disabled={disabled}
-    aria-label={`Update Context Mode for ${name}`} onClick={()=>void change('update')}>Update</button>}
-   <button type="button" className="quiet" disabled={disabled} aria-label={`Refresh Context Mode status for ${name}`}
-    onClick={()=>{setError('');void refresh();}}>Refresh</button>
-  </div>
- </section>;
 }

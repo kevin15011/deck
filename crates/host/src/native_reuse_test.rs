@@ -765,6 +765,28 @@ if '--version' in sys.argv:"#)
         app.retire_native().await.unwrap();
     }
 
+    #[tokio::test]
+    async fn untrusted_lead_excludes_context_mode_without_disabling_other_servers() {
+        let (dir, app) = fixture_with_script(|script| {
+            script.replace("  if not p.get('serverName') and (root/'paginated-mcp').exists():", r#"  for entry in entries:
+   if entry['name']=='work-index' and entry['runtimeStatus']=='disabled':entry['tools']={}
+  if not p.get('serverName') and (root/'paginated-mcp').exists():"#)
+        });
+        enable_fixture_hooks(dir.path());
+        std::fs::write(dir.path().join("native-config.json"), json!({
+            "work-index":{"command":"node","args":["/fixture/context-mode/server.mjs"]},
+            "personal":{"command":"node","args":["/fixture/personal/server.mjs"]}
+        }).to_string()).unwrap();
+        let result = turn(&app, "context-untrusted").await;
+        assert_eq!(result.phase, Phase::Completed, "{}", result.detail);
+        let overrides = std::fs::read_to_string(dir.path().join("overrides")).unwrap();
+        let overrides: Value = serde_json::from_str(overrides.lines().last().unwrap()).unwrap();
+        assert_eq!(overrides["work-index"]["enabled"], false);
+        assert!(overrides.get("personal").is_none());
+        assert_eq!(std::fs::read_to_string(dir.path().join("dispatch-count")).unwrap().lines().count(), 1);
+        app.retire_native().await.unwrap();
+    }
+
     // Oracle: hooks (context-mode plugin, user hooks) must not disable warm
     // reuse. A changed hook inventory replaces the runtime once; never blocks.
     #[tokio::test]

@@ -1,206 +1,409 @@
 use super::{
-    Action, MARKET, Outcome, PLUGIN, SOURCE, State, Status, context_server, official_source,
-    read_json,
+    Outcome, PLUGIN, SOURCE, State, Status,
+    lifecycle::{self, Operation, Report},
 };
-use crate::external_tools::{home, run, runners::claude_home};
-use serde::Deserialize;
-use serde_json::Value;
+use crate::{
+    claude::context::{HOOKS, Inventory, Package, official_market, regular},
+    external_tools::{home, run, runners::claude_home},
+    managed_tools::Directory,
+    server::App,
+    tasks::digest,
+};
+use serde_json::{Value, json};
 use std::{
+    ffi::CString,
+    io::ErrorKind,
+    os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::{Path, PathBuf},
     time::Duration,
 };
 use tokio::process::Command;
 
-pub(super) struct Runner {
+struct Runner {
     home: PathBuf,
     root: PathBuf,
     binary: PathBuf,
 }
 
-struct Observation {
-    status: Status,
-    marketplace: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Plugin {
-    id: String,
-    scope: String,
-    version: Option<String>,
-    enabled: bool,
-    #[serde(default)]
-    errors: Vec<String>,
-}
+const CONFLICT: &str = "Review overlapping or custom Context Mode registrations in Claude Code.";
+const PARTIAL: &str =
+    "Claude Code selects an incomplete Context Mode package. Repair the native installation.";
+const UNOWNED: &str = "Claude Code Context Mode differs from the installation recorded by Deck.";
 
 impl Runner {
-    pub(super) fn for_host() -> Result<Self, String> {
+    fn for_host() -> Result<Self, String> {
         let home = home()?;
+        let root = claude_home(&home)?;
         Ok(Self {
-            root: claude_home(&home)?,
+            root: root.canonicalize().unwrap_or(root),
             home,
-            binary: crate::runner_management::path_tool("claude")
-                .map_err(|_| "Install Claude Code and make it available on the Deck host PATH.")?,
+            binary: crate::claude::executable()?,
         })
     }
 
-    async fn command(&self, args: &[&str], seconds: u64) -> Result<Vec<u8>, String> {
+    async fn command(&self, args: &[&str]) -> Result<(), String> {
         let mut cmd = Command::new(&self.binary);
         cmd.args(args)
             .env("HOME", &self.home)
             .env("CLAUDE_CONFIG_DIR", &self.root)
             .env("NO_COLOR", "1")
+            .env("DISABLE_AUTOUPDATER", "1")
             .current_dir(&self.home);
-        run(cmd, Duration::from_secs(seconds))
+        run(cmd, Duration::from_secs(90))
             .await
-            .map_err(|error| {
+            .map(|_| ())
+            .map_err(|_| {
                 format!(
-                    "Claude Code could not run `claude {}`. {error}",
+                    "Claude Code could not complete `claude {}`.",
                     args.join(" ")
                 )
             })
     }
 
-    async fn marketplace(&self) -> Result<Option<bool>, String> {
-        let output = self
-            .command(&["plugin", "marketplace", "list", "--json"], 8)
-            .await?;
-        let rows: Vec<Value> = serde_json::from_slice(&output)
-            .map_err(|_| "Claude Code returned an invalid marketplace inventory")?;
-        if rows.iter().any(|row| !row["name"].is_string()) {
-            return Err("Claude Code returned an invalid marketplace entry".into());
-        }
-        let mut matches = rows.iter().filter(|row| row["name"] == MARKET);
-        Ok(matches.next().map(|row| {
-            let source = match row["source"].as_str() {
-                Some("github") => row["repo"].as_str(),
-                Some("git") => row["url"].as_str(),
-                _ => None,
-            };
-            source.is_some_and(official_source)
-                && row["ref"].is_null()
-                && row["path"].is_null()
-                && matches.next().is_none()
-        }))
+    // The coordinator holds the cross-process installation lock. The marker
+    // records only this exact user installation, without copying native settings.
+    fn receipt(&self) -> (PathBuf, String) {
+        let directory = self.home.join(".local/share/deck2-context-mode-v1");
+        let scope = digest(self.root.as_os_str().as_encoded_bytes());
+        (directory, format!("claude-{scope}.ownership"))
     }
 
-    async fn standalone_server(path: &Path) -> Result<bool, String> {
-        let config = read_json(path).await?;
-        Ok(config["mcpServers"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .any(|(name, spec)| context_server(name, spec)))
-    }
-
-    async fn observe(&self) -> Result<Observation, String> {
-        let output = self.command(&["plugin", "list", "--json"], 8).await?;
-        let plugins: Vec<Plugin> = serde_json::from_slice(&output)
-            .map_err(|_| "Claude Code returned an invalid plugin inventory")?;
-        let marketplace = self.marketplace().await?;
-        let installed: Vec<_> = plugins
-            .iter()
-            .filter(|plugin| plugin.id == PLUGIN || plugin.id.starts_with("context-mode@"))
-            .collect();
-        let settings = read_json(&self.root.join("settings.json")).await?;
-        let standalone = Self::standalone_server(&self.home.join(".claude.json")).await?
-            || Self::standalone_server(&self.root.join(".claude.json")).await?;
-        let status = match installed.as_slice() {
-            _ if marketplace == Some(false) => Status::new(
-                State::Conflict,
-                "Review the custom Context Mode marketplace in Claude Code before continuing.",
-            ),
-            [] if standalone => Status::new(
-                State::Standalone,
-                "Claude Code has a standalone Context Mode MCP registration. Review it before installing the plugin.",
-            ),
-            [] => Status::new(
-                State::NotInstalled,
-                "Official Claude Code plugin is available to install.",
-            ),
-            [plugin] if plugin.id == PLUGIN && plugin.scope == "user" && !standalone => {
-                if marketplace != Some(true) {
-                    Status::new(
-                        State::Conflict,
-                        "The Context Mode plugin lacks its official marketplace in Claude Code.",
-                    )
-                } else if !plugin.enabled || settings["disableAllHooks"] == true {
-                    Status::new(
-                        State::Disabled,
-                        "Enable the Context Mode plugin and hooks in Claude Code before continuing.",
-                    )
-                } else if !plugin.errors.is_empty() {
-                    Status::new(
-                        State::CheckFailed,
-                        "Claude Code reported a Context Mode plugin error. Check `claude plugin list` for details.",
-                    )
-                } else {
-                    let version = plugin
-                        .version
-                        .as_deref()
-                        .and_then(|version| semver::Version::parse(version).ok())
-                        .ok_or("Claude Code did not report a valid Context Mode version")?;
-                    Status {
-                        version: Some(version),
-                        ..Status::new(
-                            State::Installed,
-                            "Claude Code reports the official user plugin enabled.",
-                        )
-                    }
-                }
+    fn saved(&self) -> Result<Option<String>, String> {
+        let (path, name) = self.receipt();
+        match path.join(&name).symlink_metadata() {
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(_) => Err("Cannot inspect Claude Code Context Mode ownership".into()),
+            Ok(_) => {
+                let bytes = Directory::existing_root(&path)?.bytes(&name, 128)?;
+                String::from_utf8(bytes)
+                    .map(Some)
+                    .map_err(|_| "Invalid Claude Code Context Mode ownership".into())
             }
-            _ => Status::new(
-                State::Conflict,
-                "Review the overlapping or non-user Context Mode registrations in Claude Code before continuing.",
-            ),
+        }
+    }
+
+    fn remember(&self, identity: &str) -> Result<(), String> {
+        let (path, name) = self.receipt();
+        let directory = Directory::existing_root(&path)?;
+        let staging = format!(".claude-{}", crate::server::secret());
+        directory.write(&staging, identity.as_bytes())?;
+        let staging = CString::new(staging).unwrap();
+        let name = CString::new(name).unwrap();
+        let fd = directory.0.as_raw_fd();
+        if unsafe { libc::renameat(fd, staging.as_ptr(), fd, name.as_ptr()) } != 0 {
+            unsafe { libc::unlinkat(fd, staging.as_ptr(), 0) };
+            return Err("Cannot publish Claude Code Context Mode ownership".into());
+        }
+        directory
+            .0
+            .sync_all()
+            .map_err(|_| "Cannot persist Claude Code Context Mode ownership".into())
+    }
+
+    async fn inspect(&self, project: Option<&Path>) -> Result<Inventory, String> {
+        Inventory::inspect(&self.home, &self.root, project).await
+    }
+
+    async fn verify(&self, project: Option<&Path>) -> Result<Inventory, String> {
+        let inventory = self.inspect(project).await?;
+        if report(&inventory).status.state != State::Installed {
+            return Err(
+                "Claude Code did not select the requested Context Mode installation.".into(),
+            );
+        }
+        Ok(inventory)
+    }
+}
+
+fn identity(inventory: &Inventory) -> Option<String> {
+    let package = inventory.selected.as_ref()?;
+    let files = [
+        ".claude-plugin/plugin.json",
+        "server.mjs",
+        "package.json",
+        HOOKS,
+        "hook.mjs",
+    ];
+    let mut artifacts = Vec::new();
+    for file in files {
+        let path = package.root.join(file);
+        let identity = match path.symlink_metadata() {
+            Ok(m) if regular(&path) && m.nlink() == 1 => json!([
+                m.dev(),
+                m.ino(),
+                m.len(),
+                m.mode(),
+                m.ctime(),
+                m.ctime_nsec()
+            ]),
+            Err(error) if error.kind() == ErrorKind::NotFound => Value::Null,
+            _ => return None,
         };
-        Ok(Observation {
-            status,
-            marketplace: marketplace == Some(true),
-        })
+        artifacts.push(identity);
     }
+    Some(digest(
+        json!([
+            inventory.entries,
+            inventory.marketplace,
+            inventory.native_enabled,
+            artifacts
+        ])
+        .to_string()
+        .as_bytes(),
+    ))
+}
 
-    pub(super) async fn status(&self) -> Result<Status, String> {
-        Ok(self.observe().await?.status)
+fn report(inventory: &Inventory) -> Report {
+    let market = official_market(&inventory.marketplace);
+    let registered = !inventory.entries.is_empty();
+    let plugin = inventory.selected.as_ref();
+    let collision = (!inventory.marketplace.is_null() && !market)
+        || inventory.entries.len() > 1
+        || inventory.plugins.iter().any(|id| id != PLUGIN)
+        || (registered && (!inventory.servers.is_empty() || inventory.direct_hooks))
+        || inventory.entries.first().is_some_and(|(id, row)| {
+            id != PLUGIN || row["scope"] != "user" || !row["projectPath"].is_null()
+        });
+    let (state, detail) = if collision || (registered && !market) {
+        (State::Conflict, CONFLICT)
+    } else if !inventory.servers.is_empty() || inventory.direct_hooks {
+        (State::Standalone, CONFLICT)
+    } else if !registered && inventory.enabled == true {
+        (State::Incomplete, PARTIAL)
+    } else if !registered {
+        (
+            State::NotInstalled,
+            "The official Claude Code plugin is available to install.",
+        )
+    } else if inventory.native_enabled != true || inventory.enabled != true {
+        (
+            State::Disabled,
+            "Claude Code has disabled the Context Mode plugin.",
+        )
+    } else if plugin.is_none()
+        || plugin.is_some_and(|package| !package.hooks && !inventory.hooks_disabled)
+    {
+        (State::Incomplete, PARTIAL)
+    } else {
+        (
+            State::Installed,
+            "Claude Code selects the official Context Mode user plugin.",
+        )
+    };
+    let mut report = Report::new(Status {
+        state,
+        detail,
+        version: inventory
+            .entries
+            .first()
+            .and_then(|(_, row)| row["version"].as_str()?.parse().ok()),
+    });
+    report.source = if market {
+        "official_marketplace"
+    } else if registered || !inventory.marketplace.is_null() {
+        "external"
+    } else {
+        "unknown"
     }
+    .into();
+    report.plugin = if registered { "user_scope" } else { "absent" }.into();
+    report.mcp = if collision {
+        "conflict"
+    } else if !inventory.servers.is_empty() {
+        "standalone"
+    } else if plugin.is_some() {
+        "declared"
+    } else {
+        "unverified"
+    }
+    .into();
+    report.hooks = if inventory.hooks_disabled || state == State::Disabled {
+        "disabled"
+    } else if inventory.direct_hooks {
+        "conflict"
+    } else if plugin.is_some_and(|p| p.hooks) {
+        "declared"
+    } else {
+        "unverified"
+    }
+    .into();
+    report.effective = match state {
+        State::Conflict | State::Standalone => "blocked",
+        State::Disabled => "disabled",
+        State::Incomplete => "degraded",
+        _ => "unverified",
+    }
+    .into();
+    match state {
+        State::NotInstalled => report.actions.push(Operation::Install),
+        State::Installed => report.actions.push(Operation::Update),
+        _ => {}
+    }
+    report
+}
 
-    pub(super) async fn apply(&self, action: Action) -> Result<(Status, Outcome), String> {
-        let before = self.observe().await?;
-        match (action, before.status.state) {
-            (Action::Install, State::Installed) => return Ok((before.status, Outcome::Current)),
-            (Action::Install, State::NotInstalled) => {
-                if !before.marketplace {
-                    self.command(&["plugin", "marketplace", "add", SOURCE], 90)
-                        .await?;
-                    if self.marketplace().await? != Some(true) {
-                        return Err(
-                            "Claude Code did not register the official Context Mode marketplace."
-                                .into(),
-                        );
-                    }
-                }
-                self.command(&["plugin", "install", PLUGIN], 90).await?;
-            }
-            (Action::Update, State::Installed) => {
-                self.command(&["plugin", "update", PLUGIN], 90).await?;
-            }
-            _ => return Err(before.status.detail.into()),
-        }
-        let after = self.status().await?;
-        if after.state != State::Installed || after.version < before.status.version {
-            return Err(format!(
-                "Claude Code could not verify the requested Context Mode installation. {}",
-                after.detail
+async fn probe_selected(package: &Package, report: &mut Report) {
+    let result = async {
+        let node = crate::runner_management::path_tool("node")
+            .map_err(|_| "Node is unavailable for the local MCP check.")?;
+        lifecycle::probe(&node, &package.server, "claude-code").await
+    }
+    .await;
+    match result {
+        Ok(probe) => {
+            report.mcp = "local_tools_verified".into();
+            let scope = if let Some(version) = probe.version {
+                format!(
+                    "Standalone MCP reported {version} and {} tools.",
+                    probe.tools.len()
+                )
+            } else {
+                format!("Standalone MCP reported {} tools.", probe.tools.len())
+            };
+            report.diagnostic = Some(format!(
+                "{scope} SDK and hook delivery await runtime evidence."
             ));
         }
-        let outcome = match action {
-            Action::Install => Outcome::Installed,
-            Action::Update if after.version == before.status.version => Outcome::Current,
-            Action::Update => Outcome::Updated,
-            Action::Migrate => unreachable!(),
-        };
-        Ok((after, outcome))
+        Err(error) => {
+            report.mcp = "probe_failed".into();
+            report.effective = "degraded".into();
+            report.diagnostic = Some(error);
+        }
     }
+}
+
+pub(super) async fn manage(
+    app: &App,
+    op: Option<Operation>,
+    owned: bool,
+) -> Result<Report, String> {
+    let runner = Runner::for_host()?;
+    let project = app
+        .store
+        .lock()
+        .unwrap()
+        .trusted_project(&app.project)?
+        .then(|| Path::new(&app.project));
+    let before = runner.inspect(project).await?;
+    let mut observed = report(&before);
+    let saved = runner.saved()?;
+    let identity_before = identity(&before);
+    let unchanged = owned && saved.is_some() && saved == identity_before;
+    let recover =
+        saved.as_deref() == Some("install-pending") && observed.status.state == State::NotInstalled;
+    let fresh_install = !owned
+        && op == Some(Operation::Install)
+        && matches!(saved.as_deref(), None | Some("removed"));
+    if recover {
+        observed.actions.push(Operation::Repair);
+    }
+    if unchanged {
+        observed.actions.push(Operation::Uninstall);
+    } else if owned || saved.as_deref() == Some("install-pending") && !recover {
+        observed.diagnostic = Some(UNOWNED.into());
+    }
+    let Some(op) = op else { return Ok(observed) };
+    if op == Operation::Refresh {
+        let generation = lifecycle::claude_runtime(&runner.root, &app.project);
+        app.claude_reuse
+            .retire_context_generation(&app.project, &generation)
+            .await?;
+        if observed.status.state == State::Installed
+            && let Some(package) = &before.selected
+        {
+            probe_selected(package, &mut observed).await;
+        }
+        observed.outcome = Some(Outcome::Current);
+        return Ok(observed);
+    }
+    let current = runner.inspect(project).await?;
+    if current.entries != before.entries
+        || current.marketplace != before.marketplace
+        || current.enabled != before.enabled
+        || identity(&current) != identity_before
+        || report(&current).status.state != observed.status.state
+    {
+        return Err("Claude Code Context Mode changed before the requested operation.".into());
+    }
+    let outcome = match op {
+        Operation::Install if observed.status.state == State::Installed => Outcome::Current,
+        Operation::Install | Operation::Repair
+            if observed.status.state == State::NotInstalled && (fresh_install || recover) =>
+        {
+            runner.remember("install-pending")?;
+            if before.marketplace.is_null() {
+                runner
+                    .command(&["plugin", "marketplace", "add", SOURCE])
+                    .await?;
+            }
+            let current = runner.inspect(project).await?;
+            if !official_market(&current.marketplace)
+                || report(&current).status.state != State::NotInstalled
+            {
+                return Err(
+                    "Claude Code marketplace or plugin selection changed before installation."
+                        .into(),
+                );
+            }
+            runner
+                .command(&["plugin", "install", PLUGIN, "--scope", "user"])
+                .await?;
+            let after = runner.verify(project).await?;
+            runner.remember(
+                &identity(&after).ok_or("Cannot establish Context Mode installation ownership")?,
+            )?;
+            Outcome::Installed
+        }
+        Operation::Update if observed.status.state == State::Installed && (!owned || unchanged) => {
+            runner
+                .command(&["plugin", "update", PLUGIN, "--scope", "user"])
+                .await?;
+            let after = runner.verify(project).await?;
+            let version = after.selected.as_ref().map(|package| &package.version);
+            let previous = before.selected.as_ref().map(|package| &package.version);
+            if version < previous {
+                return Err(
+                    "Claude Code selected an older Context Mode version after update.".into(),
+                );
+            }
+            if unchanged {
+                runner.remember(
+                    &identity(&after)
+                        .ok_or("Cannot establish Context Mode installation ownership")?,
+                )?;
+            }
+            if version == previous {
+                Outcome::Current
+            } else {
+                Outcome::Updated
+            }
+        }
+        Operation::Uninstall
+            if unchanged && matches!(observed.status.state, State::Installed | State::Disabled) =>
+        {
+            runner
+                .command(&["plugin", "uninstall", PLUGIN, "--scope", "user"])
+                .await?;
+            if !runner.inspect(project).await?.entries.is_empty() {
+                return Err(
+                    "Claude Code still reports a Context Mode plugin after uninstall.".into(),
+                );
+            }
+            runner.remember("removed")?;
+            Outcome::Current
+        }
+        _ => {
+            return Err(if owned && !unchanged {
+                UNOWNED
+            } else {
+                observed.status.detail
+            }
+            .into());
+        }
+    };
+    let mut after = report(&runner.inspect(project).await?);
+    after.outcome = Some(outcome);
+    Ok(after)
 }
 
 #[cfg(test)]
@@ -294,21 +497,62 @@ home = Path(os.environ['HOME'])
 root = Path(os.environ['CLAUDE_CONFIG_DIR'])
 assert root == home / 'custom-claude' and Path.cwd() == home
 args = sys.argv[1:]
-market, plugins = root / 'marketplaces', root / 'plugins'
+plugins = root / 'plugins'
+plugins.mkdir(exist_ok=True)
+market = plugins / 'known_marketplaces.json'
+registry = plugins / 'installed_plugins.json'
+plugin_id = 'context-mode@context-mode'
 with (home / 'claude-calls').open('a') as log:
     log.write(' '.join(args) + '\n')
-if args == ['plugin', 'list', '--json']:
-    print(plugins.read_text() if plugins.exists() else '[]')
-elif args == ['plugin', 'marketplace', 'list', '--json']:
-    print(market.read_text() if market.exists() else '[]')
-elif args == ['plugin', 'marketplace', 'add', 'mksglu/context-mode']:
-    market.write_text(json.dumps([{'name':'context-mode','source':'github','repo':'mksglu/context-mode'}]))
-elif args in [['plugin','install','context-mode@context-mode'], ['plugin','update','context-mode@context-mode']]:
+if args == ['plugin', 'marketplace', 'add', 'mksglu/context-mode']:
+    market.write_text(json.dumps({'context-mode': {'source': {'source':'github','repo':'mksglu/context-mode'}}}))
+elif len(args) == 5 and args[0] == 'plugin' and args[2:] == [plugin_id, '--scope', 'user']:
     assert market.exists()
     if (home / 'claude-no-effect').exists(): sys.exit()
-    plugins.write_text(json.dumps([{'id':'context-mode@context-mode','scope':'user','enabled':True,'version':'2.2.2' if args[1] == 'install' else '2.2.3'}]))
+    if args[1] == 'uninstall':
+        registry.write_text(json.dumps({'version': 2, 'plugins': {}}))
+        (root / 'settings.json').write_text('{}')
+        sys.exit()
+    assert args[1] in ('install', 'update')
+    version = '2.2.2' if args[1] == 'install' else '2.2.3'
+    selected = plugins / 'cache' / 'context-mode' / 'context-mode' / version
+    (selected / '.claude-plugin').mkdir(parents=True, exist_ok=True)
+    (selected / 'hooks').mkdir(exist_ok=True)
+    registry.write_text(json.dumps({'version':2, 'plugins':{plugin_id:[
+        {'scope':'user', 'installPath':str(selected), 'version':version}]}}))
+    (root / 'settings.json').write_text(json.dumps({'enabledPlugins':{plugin_id:True}}))
+    (selected / '.claude-plugin' / 'plugin.json').write_text(json.dumps({
+        'name':'context-mode', 'version':version, 'hooks':'./hooks/claude-code.json',
+        'mcpServers':{'context-mode':{'command':'node',
+            'args':['${CLAUDE_PLUGIN_ROOT}/server.mjs', '--agent', 'claude-code']}}}))
+    hook = {'hooks':[{'type':'command','command':'node "${CLAUDE_PLUGIN_ROOT}/hook.mjs" --agent claude-code'}]}
+    (selected / 'hooks' / 'claude-code.json').write_text(json.dumps({'hooks':{
+        'SessionStart':[hook], 'PreToolUse':[hook], 'PostToolUse':[hook]}}))
+    (selected / 'server.mjs').write_text('// fixture')
+    (selected / 'hook.mjs').write_text('// fixture')
 else:
     raise AssertionError(args)
+"#,
+        );
+        fake(
+            &bin.join("node"),
+            r#"#!/usr/bin/python3
+import json, sys
+from pathlib import Path
+assert sys.argv[2:] == ['--agent', 'claude-code']
+assert Path(sys.argv[1]).read_text() == '// fixture'
+for line in sys.stdin:
+    request = json.loads(line)
+    if request['method'] == 'initialize':
+        result = {'protocolVersion': '2025-11-25', 'capabilities': {'tools': {}},
+                  'serverInfo': {'name': 'context-mode', 'version': '2.2.3'}}
+    elif request['method'] == 'tools/list':
+        result = {'tools': [{'name': name, 'inputSchema': {'type': 'object'}}
+                           for name in ['ctx_execute', 'ctx_search', 'ctx_index']]}
+    else:
+        assert request['method'] == 'notifications/initialized'
+        continue
+    print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': result}), flush=True)
 "#,
         );
         fake(
@@ -379,6 +623,7 @@ else:
             request(&router, cookie, cm, None, ok).await["state"],
             "not_installed"
         );
+        assert!(!home.join("claude-calls").exists());
         fs::write(home.join("claude-no-effect"), "").unwrap();
         request(&router, cookie, cm, Some("install"), StatusCode::CONFLICT).await;
         fs::remove_file(home.join("claude-no-effect")).unwrap();
@@ -390,16 +635,33 @@ else:
         assert_eq!(updated["version"], "2.2.3");
         assert_eq!(updated["outcome"], "updated");
 
-        let plugins = root.join("plugins");
-        let installed = fs::read_to_string(&plugins).unwrap();
-        fs::write(&plugins, installed.replace("true", "false")).unwrap();
+        let refreshed = request(&router, cookie, cm, Some("refresh"), ok).await;
+        assert_eq!(refreshed["mcp"], "local_tools_verified");
+        assert!(refreshed["loaded_version"].is_null());
+
+        let settings = root.join("settings.json");
+        let original_settings = fs::read_to_string(&settings).unwrap();
+        assert_eq!(
+            request(&router, cookie, cm, Some("disable"), ok).await["state"],
+            "disabled"
+        );
+        assert_eq!(fs::read_to_string(&settings).unwrap(), original_settings);
+        assert_eq!(
+            request(&router, cookie, cm, Some("enable"), ok).await["state"],
+            "installed"
+        );
+        fs::write(&settings, original_settings.replace("true", "false")).unwrap();
         assert_eq!(
             request(&router, cookie, cm, None, ok).await["state"],
             "disabled"
         );
+        request(&router, cookie, cm, Some("uninstall"), StatusCode::CONFLICT).await;
+        fs::write(&settings, &original_settings).unwrap();
+        let registry = root.join("plugins/installed_plugins.json");
+        let original_registry = fs::read_to_string(&registry).unwrap();
         fs::write(
-            &plugins,
-            installed.replace("context-mode@context-mode", "context-mode@foreign"),
+            &registry,
+            original_registry.replace("context-mode@context-mode", "context-mode@foreign"),
         )
         .unwrap();
         assert_eq!(
@@ -407,17 +669,35 @@ else:
             "conflict"
         );
         request(&router, cookie, cm, Some("install"), StatusCode::CONFLICT).await;
-        let commands = fs::read_to_string(home.join("claude-calls")).unwrap();
+        fs::write(&registry, &original_registry).unwrap();
+
+        // Hold the shared mutation gate and demonstrate that a second writer
+        // cannot enter the native installer while passive inspection still works.
+        {
+            let lock = super::super::INSTALL.try_lock().unwrap();
+            request(&router, cookie, cm, Some("update"), StatusCode::CONFLICT).await;
+            assert_eq!(
+                request(&router, cookie, cm, None, ok).await["version"],
+                "2.2.3"
+            );
+            drop(lock);
+        }
         assert_eq!(
-            commands
+            request(&router, cookie, cm, Some("uninstall"), ok).await["state"],
+            "not_installed"
+        );
+        assert!(root.join("plugins/known_marketplaces.json").is_file());
+        assert_eq!(
+            fs::read_to_string(home.join("claude-calls"))
+                .unwrap()
                 .lines()
-                .filter(|line| !line.contains("list"))
                 .collect::<Vec<_>>(),
             [
                 "plugin marketplace add mksglu/context-mode",
-                "plugin install context-mode@context-mode",
-                "plugin install context-mode@context-mode",
-                "plugin update context-mode@context-mode",
+                "plugin install context-mode@context-mode --scope user",
+                "plugin install context-mode@context-mode --scope user",
+                "plugin update context-mode@context-mode --scope user",
+                "plugin uninstall context-mode@context-mode --scope user",
             ]
         );
 

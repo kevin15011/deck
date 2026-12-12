@@ -156,6 +156,11 @@ pub(super) fn key(
     );
     inputs.push_str(&format!("{user_config:?}:{}", user_config_key(&user_config)?));
     inputs.push_str(&crate::external_tools::context_mode::lifecycle::codex_runtime(&home));
+    inputs.push_str(if crate::external_tools::context_mode::lifecycle::enabled("codex") {
+        "|context-mode-enabled"
+    } else {
+        "|context-mode-disabled"
+    });
     for path in paths {
         inputs.push_str(&format!("{path:?}"));
         match std::fs::metadata(&path) {
@@ -279,6 +284,31 @@ impl App {
             self.claude_reuse.shutdown_sync();
         }
     }
+    // Idle Codex processes hold shared scope locks until their last thread
+    // settles. Retire parked entries under the checkout lock, without changing
+    // the epoch or touching an active lease.
+    pub(crate) async fn retire_context_idle(&self, current: Option<&str>) -> Result<(), String> {
+        let state = self.native_reuse.retirement.clone().lock_owned().await;
+        if let Some(error) = state.as_ref() { return Err(error.clone()); }
+        let victims = {
+            let mut entries = self.native_reuse.idle.lock().unwrap();
+            let mut victims = Vec::new();
+            let mut index = 0;
+            while index < entries.len() {
+                let generation = entries[index].native.context_mode.as_ref()
+                    .and_then(|mode| mode.runtime_generation.as_deref());
+                if current.is_none() || generation.is_some_and(|key| Some(key) != current) {
+                    victims.push(entries.remove(index));
+                } else {
+                    index += 1;
+                }
+            }
+            victims
+        };
+        if victims.is_empty() { return Ok(()); }
+        settle(self, victims, state).await
+    }
+
     pub async fn retire_native(&self) -> Result<(), String> {
         #[cfg(test)]
         self.native_reuse.retire_entered.notify_one();

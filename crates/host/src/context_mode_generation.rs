@@ -1,6 +1,43 @@
 use super::{Path, PathBuf};
 use sha2::{Digest, Sha256};
-use std::{fs, os::unix::fs::MetadataExt};
+use std::{
+    collections::HashMap,
+    fs,
+    os::unix::fs::MetadataExt,
+    sync::{Arc, Mutex, OnceLock},
+};
+
+type Directories = HashMap<PathBuf, (String, Arc<Vec<PathBuf>>)>;
+
+fn directory_entries(cache: &Path) -> Arc<Vec<PathBuf>> {
+    static DIRECTORIES: OnceLock<Mutex<Directories>> = OnceLock::new();
+    let mut identity = Identities(Sha256::new());
+    identity.path(cache);
+    let key = format!("{:x}", identity.0.finalize());
+    let directories = DIRECTORIES.get_or_init(Mutex::default);
+    {
+        let directories = directories.lock().unwrap();
+        if let Some((previous, paths)) = directories.get(cache)
+            && previous == &key
+        {
+            return Arc::clone(paths);
+        }
+    }
+    let mut paths: Vec<_> = fs::read_dir(cache)
+        .into_iter()
+        .flatten()
+        .take(64)
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .collect();
+    paths.sort_unstable();
+    let paths = Arc::new(paths);
+    let mut directories = directories.lock().unwrap();
+    if directories.len() >= 32 {
+        directories.clear();
+    }
+    directories.insert(cache.into(), (key, Arc::clone(&paths)));
+    paths
+}
 
 struct Identities(Sha256);
 
@@ -50,22 +87,8 @@ impl Identities {
 
     fn packages(&mut self, cache: &Path, entries: &[&str]) {
         self.path(cache);
-        let Ok(dir) = fs::read_dir(cache) else { return };
-        let mut paths = Vec::new();
-        for entry in dir.take(65) {
-            let Ok(entry) = entry else {
-                self.bytes(b"incomplete directory");
-                return;
-            };
-            if paths.len() == 64 {
-                self.bytes(b"directory limit");
-                return;
-            }
-            paths.push(entry.path());
-        }
-        paths.sort_unstable();
-        for path in paths {
-            self.paths(&path, entries);
+        for path in directory_entries(cache).iter() {
+            self.paths(path, entries);
         }
     }
 }
@@ -73,16 +96,19 @@ impl Identities {
 // Optional tool updates affect new process selection, not active authority.
 // The native config has its own normalized key, including future defaults.
 pub(crate) fn codex_runtime(root: &Path) -> String {
-    let mut id = Identities(Sha256::new());
-    codex_packages(&mut id, root);
-    format!("{:x}", id.0.finalize())
+    super::fingerprint("codex", root)
 }
 
 fn codex_packages(id: &mut Identities, root: &Path) {
+    id.bytes(root.as_os_str().as_encoded_bytes());
     id.paths(
         root,
         &[
             "hooks.json",
+            ".deck-context-mode-migration.json",
+            ".deck-context-mode-recovery.json",
+            ".tmp/marketplaces/context-mode/.agents/plugins/marketplace.json",
+            "plugins/installed_plugins.json",
             ".tmp/marketplaces/context-mode/.codex-plugin/marketplace.json",
         ],
     );
@@ -129,15 +155,13 @@ pub(super) fn artifacts(runner: &str, root: &Path) -> String {
                     ".claude-plugin/plugin.json",
                     ".mcp.json",
                     "hooks/hooks.json",
+                    "hooks/claude-code.json",
                     "package.json",
                     "server.mjs",
                     "hook.mjs",
                     "cli.mjs",
                 ],
             );
-            if let Some(home) = &home {
-                id.path(&home.join(".claude.json"));
-            }
         }
         "opencode" => {
             id.paths(
@@ -153,6 +177,16 @@ pub(super) fn artifacts(runner: &str, root: &Path) -> String {
             for folder in ["plugins", "plugin"] {
                 id.packages(&root.join(folder), &[""]);
             }
+            let store = root.join(crate::connected_opencode::source::context_mode::package::STORE);
+            id.path(&store.join("current.json"));
+            id.packages(
+                &store,
+                &[
+                    "node_modules/context-mode/package.json",
+                    "node_modules/context-mode/opencode/plugin.js",
+                    "node_modules/context-mode/server.mjs",
+                ],
+            );
             if let Some(file) = std::env::var_os("OPENCODE_CONFIG") {
                 id.path(&PathBuf::from(file));
             }
@@ -161,9 +195,32 @@ pub(super) fn artifacts(runner: &str, root: &Path) -> String {
             }
             if let Some(home) = &home {
                 let config = xdg("XDG_CONFIG_HOME", home, ".config").join("opencode");
-                id.paths(&config, &["opencode.json", "opencode.jsonc"]);
+                if &config != root {
+                    id.paths(&config, &["opencode.json", "opencode.jsonc"]);
+                    for folder in ["plugins", "plugin"] {
+                        id.packages(&config.join(folder), &[""]);
+                    }
+                }
                 let cache = xdg("XDG_CACHE_HOME", home, ".cache").join("opencode");
-                let entries = ["package.json", "server.mjs", "hook.mjs", "dist/index.js"];
+                id.path(&config.join("config.json"));
+                id.paths(
+                    &home.join(".opencode"),
+                    &["opencode.json", "opencode.jsonc"],
+                );
+                let entries = [
+                    "package.json",
+                    "server.mjs",
+                    "hook.mjs",
+                    "opencode/plugin.js",
+                ];
+                let packages = cache.join("packages");
+                id.path(&packages);
+                for package in directory_entries(&packages).iter().filter(|path| {
+                    path.file_name()
+                        .is_some_and(|name| name.as_encoded_bytes().starts_with(b"context-mode@"))
+                }) {
+                    id.paths(&package.join("node_modules/context-mode"), &entries);
+                }
                 id.paths(&cache.join("node_modules/context-mode"), &entries);
                 id.paths(&root.join("node_modules/context-mode"), &entries);
             }
@@ -181,6 +238,10 @@ pub(super) fn artifacts(runner: &str, root: &Path) -> String {
                         ".gemini/antigravity-cli/settings.json",
                     ],
                 );
+                id.packages(&home.join(".gemini/config/plugins"), &["mcp_config.json"]);
+                let packages = crate::agy::context_mode::root(home);
+                id.path(&packages.join("selection.json"));
+                id.packages(&packages, &["package.json", "server.mjs", "run.mjs"]);
             }
         }
         _ => {}
@@ -195,9 +256,116 @@ fn xdg(variable: &str, home: &Path, default: &str) -> PathBuf {
         .unwrap_or_else(|| home.join(default))
 }
 
-pub(super) fn selected(runner: &str, root: &Path, binary: Option<&Path>) -> String {
+pub(super) fn runtime(runner: &str, root: &Path, state: Option<&Path>) -> String {
+    let mut id = Identities(Sha256::new());
+    if runner == "codex" {
+        codex_packages(&mut id, root);
+    } else {
+        id.bytes(artifacts(runner, root).as_bytes());
+    }
+    // Intent changes reusable process inputs. Owning the same installation
+    // after a repair changes evidence, but does not itself change policy.
+    let desired = state
+        .map(|state| super::preferences::read(state, runner))
+        .transpose()
+        .map(|policy| policy.map(|policy| policy.desired).unwrap_or_default());
+    id.bytes(match desired {
+        Ok(super::Desired::Native) => b"native",
+        Ok(super::Desired::Enabled) => b"enabled",
+        Ok(super::Desired::Disabled) => b"disabled",
+        Err(_) => b"unavailable",
+    });
+    if let Ok(node) = crate::runner_management::path_tool("node") {
+        id.path(&node);
+    }
+    format!("{:x}", id.0.finalize())
+}
+
+// Claude rewrites pluginUsage and unrelated project metadata during normal
+// turns. Only the effective MCP declarations contribute to this identity.
+fn claude_inputs(id: &mut Identities, root: &Path, project: &Path) {
+    let mut paths = std::collections::BTreeSet::from([root.join(".claude.json")]);
+    if let Ok(home) = super::super::home() {
+        paths.insert(home.join(".claude.json"));
+    }
+    for path in paths {
+        id.bytes(path.as_os_str().as_encoded_bytes());
+        if path
+            .symlink_metadata()
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+        {
+            id.bytes(b"missing");
+            continue;
+        }
+        let parsed = crate::session_roles::read(&path, 1024 * 1024)
+            .ok()
+            .and_then(|body| serde_json::from_str::<serde_json::Value>(&body).ok());
+        let Some(config) = parsed.filter(|c| c.is_object()) else {
+            id.bytes(b"unreadable");
+            continue;
+        };
+        id.bytes(config["mcpServers"].to_string().as_bytes());
+        if let Some(key) = project.to_str() {
+            id.bytes(config["projects"][key]["mcpServers"].to_string().as_bytes());
+        }
+    }
+    id.paths(
+        project,
+        &[
+            ".claude/settings.json",
+            ".claude/settings.local.json",
+            ".mcp.json",
+        ],
+    );
+}
+
+pub(crate) fn claude_runtime(root: &Path, project: &str) -> String {
+    let mut id = Identities(Sha256::new());
+    id.bytes(super::fingerprint("claude", root).as_bytes());
+    claude_inputs(&mut id, root, Path::new(project));
+    format!("{:x}", id.0.finalize())
+}
+
+pub(super) fn selection(
+    runner: &str,
+    root: &Path,
+    state: &Path,
+    binary: Option<&Path>,
+    project: &Path,
+    trusted: bool,
+) -> String {
     let mut id = Identities(Sha256::new());
     id.bytes(artifacts(runner, root).as_bytes());
+    id.path(&state.join(format!("{runner}.json")));
+    id.bytes(project.as_os_str().as_encoded_bytes());
+    id.bytes(&[u8::from(trusted)]);
+    match runner {
+        "opencode" => {
+            use crate::connected_opencode::source::context_mode::project_dirs;
+            for dir in project_dirs(project, trusted) {
+                id.paths(&dir, &["opencode.json", "opencode.jsonc"]);
+                let local = dir.join(".opencode");
+                id.paths(&local, &["opencode.json", "opencode.jsonc"]);
+                for folder in ["plugins", "plugin"] {
+                    id.packages(&local.join(folder), &[""]);
+                }
+            }
+        }
+        "claude" => claude_inputs(&mut id, root, project),
+        "agy" => {
+            for name in [".agents", ".agent", "_agents", "_agent"] {
+                let dir = project.join(name);
+                id.path(&dir.join("mcp_config.json"));
+                id.packages(&dir.join("plugins"), &["mcp_config.json"]);
+            }
+        }
+        _ => {}
+    }
+    if runner == "opencode" {
+        id.bytes(
+            crate::connected_opencode::source::context_mode::package::generation(root).as_bytes(),
+        );
+    }
     if let Some(path) = binary {
         id.path(path);
     }

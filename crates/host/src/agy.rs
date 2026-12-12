@@ -28,6 +28,8 @@ use crate::{
 
 #[path = "agy_member.rs"]
 pub(crate) mod member;
+#[path = "agy_context_mode.rs"]
+pub(crate) mod context_mode;
 #[cfg_attr(target_os = "linux", path = "agy_sandbox.rs")]
 #[cfg_attr(target_os = "macos", path = "agy_sandbox_macos.rs")]
 mod sandbox;
@@ -631,7 +633,8 @@ pub(crate) async fn lead(
     if binding.storage != profile_key()? {
         return Err("Antigravity profile changed after admission.".into());
     }
-    let (session, project, trusted, external, prior_tokens) = {
+    crate::external_tools::context_mode::lifecycle::prepare(app, RUNNER).await;
+    let (session, project, trusted, mut external, prior_tokens) = {
         let store = app.store.lock().map_err(|_| "State lock failed")?;
         let project = store.execution_project(&root.session)?;
         let trusted = store.trusted_project(&project.root)?;
@@ -677,6 +680,12 @@ pub(crate) async fn lead(
     let images = prompt_images(app, &root)?;
     let bridge = Bridge::start(app, id).await?;
     let sandbox = !(trusted && lead_yolo(&root));
+    if !sandbox
+        && crate::external_tools::context_mode::enabled(RUNNER)
+        && let Some(spec) = context_mode::launch_spec(cwd)
+    {
+        external["deck-context-mode"] = spec;
+    }
     let auth = &bridge.config["http_headers"]["Authorization"];
     let bearer = auth
         .as_str()
