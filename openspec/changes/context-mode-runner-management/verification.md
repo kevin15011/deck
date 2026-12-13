@@ -1,6 +1,21 @@
 # Context Mode verification
 
-## Scope and reproduction
+## Codex registration ownership
+
+The follow-up to `82cf4b56` tests Git tree `eeec784765311d0ea6dc5bd2b5bf7e31715ab913` before the OpenSpec edits. A recognizable legacy registration can belong to the user. Startup and Refresh must preserve both files until the user chooses Repair. Later automatic updates require an intact fingerprint of the repaired entry. Plugin removal still requires separate ownership evidence.
+
+The isolated daemon check failed before the fix with `Unapproved registration rewrite` using a copy of Context Mode 2.2.17. The check compares file bytes and inodes across startup and two refreshes. The settings test also caught a repair request sent without confirmation. Cancelling must send zero requests.
+
+- The Rust Context Mode tests passed 39 cases with one marketplace case ignored. A separate run of ten focused cases passed in 0.82 s, including interrupted repair, same-version edits, hook ordering and plugin ownership.
+- The full Cargo command below passed 902 tests with 14 ignored, excluding two nested test invocations. The run took 10 min 15 s including dependency recompilation, exceeding the five-minute incremental target.
+- `bun test frontend/src --timeout 30000` passed 213 tests in 63 s. The five focused settings tests, `bun run typecheck` and `bun run build` passed.
+- `python3 -m unittest discover -s scripts -p 'test_*.py'` passed 19 tests in 11 s.
+- `python3 scripts/context-mode-continuity.py --binary target/debug/deck` passed in 39 s. Codex listed one enabled server with a private copy of Context Mode 2.2.18. Hook order and approval policy survived repair. Unapproved hooks remained untrusted. Codex warned that it could not create PATH aliases under the temporary home.
+- The same script simulated 2.2.1 → 2.2.13 with one Repair, then 99.1.0 after restart without user input. In a separate protocol fixture the Lead and three members completed during drift and the queued message ran once. These checks do not establish live provider execution or hook approval.
+
+## Original verification before the ownership fix
+
+The following results describe the earlier candidate. The ownership checks above supersede its behavior for automatic migration of legacy Codex registrations.
 
 This is a source verification on Linux, based on `9381c467` plus the existing execution continuity work. The digests identify the tested workspace even with unrelated, uncommitted changes. The candidate includes the two opt-in scripts. It does not include OpenSpec notes in the digest.
 

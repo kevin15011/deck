@@ -111,6 +111,33 @@ test('honors server actions and confirms removal before sending it', async () =>
  expect(changes).toEqual(['uninstall', 'enable', 'disable']);
 }, 20_000);
 
+test('an external Codex registration requires consent before the first repair', async () => {
+ const actions: string[] = [];
+ const stale = {...report, state: 'stale', actions: ['refresh', 'repair', 'disable']};
+ await mount(route => {
+  const req = route.request();
+  if (req.method() === 'GET') return route.fulfill({json: stale});
+  const {action} = req.postDataJSON();
+  actions.push(action);
+  return route.fulfill({json: action === 'repair' ? {...report, actions: ['refresh', 'disable']} : stale});
+ });
+ const repair = button('Repair Context Mode for Codex');
+ await button('Refresh Context Mode status for Codex').click();
+ let dismissed = false;
+ page.once('dialog', dialog => {
+  dismissed = true;
+  void dialog.dismiss();
+ });
+ await repair.click();
+ expect(dismissed).toBe(true);
+ expect(actions).toEqual(['refresh']);
+ page.once('dialog', dialog => void dialog.accept());
+ await repair.click();
+ await repair.waitFor({state: 'detached'});
+ expect(actions).toEqual(['refresh', 'repair']);
+ expect(await button('Uninstall Context Mode for Codex').count()).toBe(0);
+}, 20_000);
+
 test('keeps legacy install actions and leaves runtime evidence unknown', async () => {
  const changes: string[] = [];
  await mount(route => {

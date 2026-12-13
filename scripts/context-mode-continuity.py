@@ -81,6 +81,25 @@ def change(host, action):
     raise TimeoutError("Context Mode settings gate stayed busy")
 
 
+def registration(profile):
+    return tuple((path.stat().st_ino, path.read_bytes())
+                 for path in (profile / "config.toml", profile / "hooks.json"))
+
+
+def repair_external(host, profile, original):
+    # A complete legacy setup is recognizable even when created outside Deck.
+    # Neither startup nor an explicit Refresh may adopt it.
+    for _ in range(2):
+        report = change(host, "refresh")
+        assert registration(profile) == original, "Unapproved registration rewrite"
+        assert report["state"] == "stale" and not report["verified"], report["state"]
+        assert "repair" in report["actions"] and "uninstall" not in report["actions"]
+    report = change(host, "repair")
+    assert "uninstall" not in report["actions"]
+    assert "uninstall" not in host.request(ROUTE + "codex")["actions"]
+    return report
+
+
 def regression(root, binary, source, bundle, following_hook):
     # Simulate historical metadata on a copy. No downloaded or fabricated
     # release is reported as an actual 2.2.13 server.
@@ -100,7 +119,7 @@ def regression(root, binary, source, bundle, following_hook):
             "hooks": [{"type": "command", "command": "true"}]
         })
         hooks.write_text(json.dumps(declarations))
-    initial = (config.read_bytes(), hooks.read_bytes())
+    initial = registration(profile)
     host = private_host(root, binary, profile)
     try:
         host.start()
@@ -108,7 +127,7 @@ def regression(root, binary, source, bundle, following_hook):
             for action in ["refresh", "repair"]:
                 report = change(host, action)
                 assert report["state"] == "conflict", report["state"]
-                assert initial == (config.read_bytes(), hooks.read_bytes())
+                assert initial == registration(profile)
             print("PASS preserved later hook positions through Refresh and Repair")
             return
         def await_entry(target):
@@ -121,7 +140,10 @@ def regression(root, binary, source, bundle, following_hook):
             raise AssertionError("Automatic migration timed out")
         original = copy.deepcopy(expected)
         expected["args"][0] = str(fixture / "server.mjs")
+        repair_external(host, profile, initial)
         await_entry(expected)
+        host.stop()
+        host.start()
         replacement = fixture.with_name("99.1.0")
         staged = root / "next"
         shutil.copytree(fixture, staged, symlinks=True)
@@ -131,7 +153,8 @@ def regression(root, binary, source, bundle, following_hook):
         fixture.rename(root / "retired")
         original["args"][0] = str(replacement / "server.mjs")
         await_entry(original)
-        print("PASS simulated 2.2.1 -> 2.2.13 -> external 99.1.0 with old directory gone, no manual Refresh")
+        assert "uninstall" not in host.request(ROUTE + "codex")["actions"]
+        print("PASS one Repair for simulated 2.2.1 -> 2.2.13, automatic 99.1.0 after restart")
     finally:
         host.stop()
 
@@ -139,6 +162,7 @@ def regression(root, binary, source, bundle, following_hook):
 def exercise(root, binary, source, bundle):
     profile = root / ".codex"
     installed, expected = prepare(source, profile, bundle)
+    initial = registration(profile)
     host = private_host(root, binary, profile)
     codex = host.cmd[-1]
     host.start()
@@ -147,8 +171,8 @@ def exercise(root, binary, source, bundle):
             report = host.request(ROUTE + runner)
             assert "refresh" in report["actions"]
             print(runner, report["state"], report["verified"], flush=True)
-        report = change(host, "refresh")
-        print("Refresh", report["state"], report["hooks"], report["diagnostic"], flush=True)
+        report = repair_external(host, profile, initial)
+        print("Repair", report["state"], report["hooks"], report["diagnostic"], flush=True)
         config = profile / "config.toml"
         hooks = profile / "hooks.json"
         expected["args"][0] = str(installed / "server.mjs")

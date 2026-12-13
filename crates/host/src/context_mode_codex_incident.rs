@@ -147,16 +147,20 @@ fn projection_marker(server: &Value) -> String {
 
 // The marker and server are published in the same file exchange. Require
 // both the marker and the exact generated shape before following upgrades.
-pub(super) fn projection_version(
-    root: &FsPath,
-    body: &str,
-    server: &Value,
-) -> Option<semver::Version> {
+#[derive(PartialEq)]
+pub(super) struct Projection {
+    pub(super) version: semver::Version,
+    marker: String,
+}
+
+pub(super) fn projection(root: &FsPath, body: &str, server: &Value) -> Option<Projection> {
     let version = generated_server_version(root, server)?;
+    let marker = projection_marker(server);
     let mut markers = body
         .lines()
         .filter(|line| line.trim_start().starts_with(PROJECTION));
-    (markers.next()? == projection_marker(server) && markers.next().is_none()).then_some(version)
+    (markers.next()? == marker && markers.next().is_none())
+        .then_some(Projection { version, marker })
 }
 
 pub(super) fn rebind_server(
@@ -205,8 +209,8 @@ pub(super) fn rebind_server(
         toml::from_str(&candidate).map_err(|_| "Cannot safely rebind the Codex MCP entry")?;
     if !replaced
         || parsed != config
-        || projection_version(root, &candidate, &parsed["mcp_servers"][MARKET]).as_ref()
-            != Some(&bundle.version)
+        || projection(root, &candidate, &parsed["mcp_servers"][MARKET])
+            .is_none_or(|projection| projection.version != bundle.version)
     {
         return Err("Codex MCP declaration uses a customized TOML layout. Review its registration before repairing.".into());
     }
@@ -242,6 +246,10 @@ pub(super) fn without_direct_entry(body: &str) -> Result<String, String> {
         }
         if !owned || trimmed.is_empty() || trimmed.starts_with('#') {
             candidate.push_str(line);
+        } else if trimmed.contains('#') {
+            return Err(
+                "Review comments in the obsolete Codex MCP declaration before removing it.".into(),
+            );
         }
     }
     let parsed: Value =

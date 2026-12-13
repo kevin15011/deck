@@ -75,6 +75,33 @@ struct Edit {
 pub(super) struct Journal {
     pub(super) bundle: String,
     edits: Vec<Edit>,
+    #[serde(default)]
+    explicit_repair: bool,
+}
+
+impl Journal {
+    pub(super) fn permits_refresh(&self, root: &Path) -> bool {
+        if self.explicit_repair {
+            return true;
+        }
+        // A prior projection-only edit can recover from its recorded preimage.
+        // Older two-file journals could have been started by Refresh.
+        let [
+            Edit {
+                target: Target::Config,
+                before,
+                ..
+            },
+        ] = self.edits.as_slice()
+        else {
+            return false;
+        };
+        let Ok(config) = toml::from_str::<serde_json::Value>(&before.body) else {
+            return false;
+        };
+        super::incident::projection(root, &before.body, &config["mcp_servers"][super::MARKET])
+            .is_some()
+    }
 }
 
 pub(super) struct Home(File);
@@ -275,10 +302,12 @@ impl Home {
         &self,
         bundle: String,
         changes: Vec<(Target, Snapshot, String)>,
+        explicit_repair: bool,
     ) -> Result<Journal, String> {
         let mut journal = Journal {
             bundle,
             edits: Vec::new(),
+            explicit_repair,
         };
         let mut cleanup = Vec::new();
         let result = (|| {
@@ -362,6 +391,11 @@ impl Home {
             self.atomic_rename(&edit.stage, edit.target.name(), true)?;
         }
         Err(CONFLICT.into())
+    }
+
+    #[cfg(test)]
+    pub(super) fn publish_first(&self, journal: &Journal) -> Result<(), String> {
+        self.publish(&journal.edits[0])
     }
 
     // After an exchange the stage holds the original file. Only abandon a
@@ -448,7 +482,7 @@ mod tests {
             )
         })
         .collect();
-        let journal = home.prepare("replacement".into(), edits).unwrap();
+        let journal = home.prepare("replacement".into(), edits, true).unwrap();
         (home, journal)
     }
 

@@ -36,7 +36,7 @@ mod opencode;
 #[path = "context_mode_codex_transaction.rs"]
 mod transaction;
 
-use incident::Incident;
+use incident::{Incident, Projection};
 use transaction::{Home, Target};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -457,7 +457,7 @@ struct Observation {
     catalog_version: Option<semver::Version>,
     legacy: Option<Value>,
     incident: Option<Incident>,
-    projection: Option<semver::Version>,
+    projection: Option<Projection>,
 }
 
 impl Runner {
@@ -583,8 +583,8 @@ impl Runner {
             if !file_hook && projection_supported(bundle, &config) {
                 observed.projection = body
                     .as_deref()
-                    .and_then(|body| incident::projection_version(&self.root, body, direct))
-                    .filter(|version| version <= &bundle.version);
+                    .and_then(|body| incident::projection(&self.root, body, direct))
+                    .filter(|projection| projection.version <= bundle.version);
             }
         }
         let stale = observed.incident.is_some()
@@ -592,7 +592,7 @@ impl Runner {
                 .projection
                 .as_ref()
                 .zip(local.as_ref())
-                .is_some_and(|(version, bundle)| version < &bundle.version);
+                .is_some_and(|(projection, bundle)| projection.version < bundle.version);
         let standalone = !servers.is_empty() && !stale && observed.projection.is_none();
         if inline || file_hook && !stale {
             observed.status = Status::new(
@@ -654,7 +654,7 @@ impl Runner {
                         if observed.projection.is_some() {
                             "The Context Mode MCP entry needs to follow the selected Codex bundle."
                         } else {
-                            "Codex has obsolete Context Mode MCP and hook declarations."
+                            "Choose Repair once to replace the obsolete Codex MCP and hook declarations."
                         },
                     )
                 } else if hooks_approved(&config["hooks"]["state"], &bundle.hooks) {
@@ -938,32 +938,46 @@ impl Runner {
 
         let home = Home::open(&self.root)?;
         let pending = home.as_ref().map(Home::pending).transpose()?.flatten();
+        let mut outcome = operation.map(|_| Outcome::Current);
         if let Some(journal) = pending {
-            if !may_repair || !matches!(operation, Some(Refresh | Repair)) {
-                if !may_repair || matches!(operation, None | Some(Enable | Disable)) {
+            let refresh_repairs = journal.permits_refresh(&self.root);
+            if !may_repair
+                || !(operation == Some(Repair) || operation == Some(Refresh) && refresh_repairs)
+            {
+                if !may_repair || matches!(operation, None | Some(Enable | Disable | Refresh)) {
                     let mut report = lifecycle::Report::new(Status::new(
                         State::Incomplete,
-                        "A Context Mode configuration repair is pending.",
+                        if refresh_repairs {
+                            "A Context Mode configuration repair is pending."
+                        } else {
+                            "Choose Repair to authorize recovery of the obsolete Codex registration."
+                        },
                     ));
                     report.actions.push(Repair);
+                    report.refresh_repairs = refresh_repairs;
                     return Ok(report);
                 }
                 return Err("Finish the pending Codex repair before changing Context Mode.".into());
             }
             let directory = home.as_ref().unwrap();
-            if !directory.discard_unpublished(&journal)? {
+            let recovery = async {
                 let bundle = installed_bundle(&self.root)
                     .await?
                     .ok_or("The replacement Codex plugin is unavailable")?;
                 if bundle_fingerprint(&bundle.path)? != journal.bundle {
                     return Err("The replacement Codex plugin changed during a partially published repair. The recovery journal has been retained.".into());
                 }
-                directory.finish(&journal)?;
+                directory.finish(&journal)
+            }
+            .await;
+            match recovery {
+                Ok(()) => outcome = Some(Outcome::Updated),
+                Err(error) if !directory.discard_unpublished(&journal)? => return Err(error),
+                Err(_) => {}
             }
         }
 
         let mut observed = self.observe().await?;
-        let mut outcome = operation.map(|_| Outcome::Current);
         let mut policy_conflict = false;
         let prior_receipt = if owned && matches!(operation, Some(Uninstall | Update)) {
             self.owned_receipt(&observed).await?
@@ -978,9 +992,14 @@ impl Runner {
             let config = config(&self.root).await?;
             policy_conflict =
                 !self.equivalent_policy(bundle, &config) && !projection_supported(bundle, &config);
-            if may_repair && matches!(operation, Some(Refresh | Repair)) && !policy_conflict {
+            if may_repair
+                && !policy_conflict
+                && (operation == Some(Repair)
+                    || operation == Some(Refresh) && observed.projection.is_some())
+            {
                 let home = home.as_ref().ok_or("The Codex home was replaced")?;
-                self.repair_registration(home, bundle, &observed).await?;
+                self.repair_registration(home, bundle, &observed, operation == Some(Repair))
+                    .await?;
                 observed = self.observe().await?;
                 if !matches!(observed.status.state, State::Installed | State::Incomplete) {
                     return Err("Codex did not retain the reconciled registration.".into());
@@ -990,6 +1009,11 @@ impl Runner {
         }
         match operation {
             Some(Install | Update | Migrate) => {
+                if observed.status.state == State::Stale {
+                    return Err(
+                        "Repair the stale Codex registration before changing the plugin.".into(),
+                    );
+                }
                 if owned && operation == Some(Update) && prior_receipt.is_none() {
                     return Err("The Deck-owned Codex plugin changed outside Deck. Review its configuration and files before updating.".into());
                 }
@@ -1009,13 +1033,20 @@ impl Runner {
                 if matches!(action, Action::Install) && observed.bundle.is_none() && !cache_absent {
                     return Err("A pre-existing Context Mode cache needs review before installing in Codex.".into());
                 }
+                let prior_projection = observed.projection;
                 let (_, result) = self.apply(action).await?;
                 observed = self.observe().await?;
-                if observed.status.state == State::Stale
-                    && let (Some(bundle), Some(_)) = (&observed.bundle, &observed.projection)
-                {
+                if observed.status.state == State::Stale {
+                    if prior_projection.is_none() || prior_projection != observed.projection {
+                        return Err("The Codex registration changed during the native plugin operation. Refresh Settings and review the repair action.".into());
+                    }
+                    let bundle = observed
+                        .bundle
+                        .as_ref()
+                        .expect("a stale registration has a qualified bundle");
                     let home = home.as_ref().ok_or("The Codex home was replaced")?;
-                    self.repair_registration(home, bundle, &observed).await?;
+                    self.repair_registration(home, bundle, &observed, false)
+                        .await?;
                     observed = self.observe().await?;
                     if !matches!(observed.status.state, State::Installed | State::Incomplete) {
                         return Err("Codex did not retain the reconciled registration.".into());
@@ -1085,7 +1116,7 @@ impl Runner {
         if observed.bundle.is_some() && matches!(state, State::Installed | State::Incomplete) {
             report.actions.push(Update);
         }
-        if owned && observed.projection.is_none() {
+        if owned && observed.projection.is_none() && observed.incident.is_none() {
             report.actions.push(Uninstall);
         }
         if state == State::Stale {
@@ -1099,6 +1130,7 @@ impl Runner {
                 report.diagnostic = Some("The active bundle does not reproduce the obsolete entry's environment, tool omission or approval policy. The original configuration is intact.".into());
             } else {
                 report.actions.push(Repair);
+                report.refresh_repairs = observed.projection.is_some();
             }
         } else if let Some(bundle) = &observed.bundle {
             report.plugin = "declared".into();
@@ -1144,7 +1176,13 @@ impl Runner {
         home: &Home,
         bundle: &Bundle,
         observed: &Observation,
+        explicit_repair: bool,
     ) -> Result<(), String> {
+        if observed.projection.is_none() && !(explicit_repair && observed.incident.is_some()) {
+            return Err(
+                "Choose Repair to authorize replacing the obsolete Codex registration.".into(),
+            );
+        }
         let config_file = home
             .snapshot(Target::Config)?
             .ok_or("Codex configuration is unavailable")?;
@@ -1184,8 +1222,7 @@ impl Runner {
                 + "\n";
             changes.push((Target::Hooks, hooks_file, new_hooks));
         } else if latest.projection != observed.projection
-            || incident::projection_version(&self.root, &config_file.body, direct)
-                != observed.projection
+            || incident::projection(&self.root, &config_file.body, direct) != observed.projection
         {
             return Err("The Deck-managed Codex MCP entry changed during repair.".into());
         }
@@ -1219,7 +1256,7 @@ impl Runner {
                 "The selected Codex plugin changed during repair. Refresh and retry.".into(),
             );
         }
-        let journal = home.prepare(generation, changes)?;
+        let journal = home.prepare(generation, changes, explicit_repair)?;
         if bundle_fingerprint(&bundle.path)? != journal.bundle {
             return Err("The replacement Codex plugin changed before repair. The recovery journal has been retained.".into());
         }
@@ -1262,14 +1299,12 @@ impl Runner {
     fn equivalent_policy(&self, bundle: &Bundle, config: &Value) -> bool {
         let policy = &config["plugins"][PLUGIN]["mcp_servers"][MARKET];
         let environment = &config["mcp_servers"][MARKET]["env"];
-        (environment.is_null()
-            || self.root == self.home.join(".codex")
-            || environment == &bundle.mcp["env"])
+        policy.is_null()
+            && (environment.is_null()
+                || self.root == self.home.join(".codex")
+                || environment == &bundle.mcp["env"])
             && bundle.mcp["omit_tools_from"] == json!(["deferred"])
-            && (policy["default_tools_approval_mode"] == "approve"
-                || policy["default_tools_approval_mode"].is_null()
-                    && bundle.mcp["default_tools_approval_mode"] == "approve")
-            && policy["enabled"] != false
+            && bundle.mcp["default_tools_approval_mode"] == "approve"
     }
 
     async fn receipt_data(&self, observed: &Observation) -> Result<Option<String>, String> {

@@ -42,6 +42,8 @@ Separate current facts from available updates. Cache remote version checks outsi
 
 ## Safe migration and recovery
 
+Recognizing a vendor-generated registration does not prove who installed it. An external Codex registration with no ownership evidence requires one explicit Repair before Deck can migrate it. Startup, periodic reconciliation and Refresh report the pending choice without editing either file. An unchanged fingerprint on a previously repaired entry permits subsequent path updates. Keep that evidence separate from the installation receipt that authorizes package removal.
+
 For the Codex incident, classify direct MCP and hook entries by the entire known generated shape, canonical plugin ancestry, event, matcher, agent, command, and allowed fields. A matching name or cache prefix alone is insufficient. Prefer removing redundant owned projections in favor of a qualified native plugin. Where the installed runner requires a direct registration, resolve it from its selected bundle. Never manufacture trust hashes or silently approve new code. Leave disabled, ambiguous, modified or third-party entries untouched and explain what needs attention.
 
 Serialize by affected installation across processes. Capture preimages, file identity and expected content, avoiding symlink traversal and unbounded reads. Write private durable recovery data before the first change. Stage files beside their destination, compare current ownership again and atomically publish. Verify postconditions before discarding recovery state. Roll back only unchanged writes from that operation. Retain a resumable conflict if a user has edited a target or the vendor cannot undo an operation. Never hold a store lock across child processes or asynchronous I/O.

@@ -1,6 +1,12 @@
 # Context Mode in Deck
 
-Use Settings → Agents & tools → Context Mode to inspect each runner. **Refresh** checks local state and can reconcile a known Deck projection. **Update** uses the installation channel and can download software. **Repair** is for a recoverable incomplete installation or a pending local transaction. Only eligible actions appear. Follow the runner's approval flow when a hook requires review. A missing approval cannot be repaired by granting trust in the background.
+Use Settings → Agents & tools → Context Mode to inspect each runner. **Refresh** checks local state and can reconcile registrations Deck already manages. **Update** uses the installation channel and can download software. **Repair** can authorize a legacy registration migration or recover a pending local transaction. Only eligible actions appear.
+
+### Codex reports an obsolete registration
+
+If Deck recognizes an obsolete server and four obsolete hooks but cannot establish ownership, startup and Refresh leave both files intact. Review the Codex card and select **Repair** once to authorize this migration. Cancel to keep the current settings. Deck preserves tool approval and visibility settings, removes only matching obsolete handlers and leaves hook trust decisions to Codex.
+
+After repair, Codex can supply the server through its plugin. If the tool policy requires a separate entry, Deck records its fingerprint and follows future bundle replacements automatically while the entry remains unchanged. Editing the entry invalidates that evidence. Repair grants no right to uninstall an external plugin.
 
 ## Runner responsibilities
 

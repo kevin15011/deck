@@ -14,8 +14,15 @@ Deck SHALL distinguish desired state, package source and version, declared confi
 ### Requirement: Reconcile local drift
 Deck SHALL detect registration, package, executable, and hook changes at startup, on relevant external changes, after lifecycle actions, before new executions and following initialization failure. Unchanged turns SHALL avoid package network requests and repeated heavyweight probes.
 
+#### Scenario: First repair of an independent Codex registration
+- **GIVEN** an enabled Codex plugin, one stale direct MCP entry and four obsolete hook commands pointing into a deleted bundle, without proof of ownership
+- **WHEN** Deck starts, detects drift or receives Refresh
+- **THEN** Deck leaves both files unchanged and offers an explicit Repair
+- **WHEN** the user confirms Repair and the registration still matches the safe migration criteria
+- **THEN** Deck migrates the registration while preserving policy and independent plugin ownership
+
 #### Scenario: Plugin replaces a deleted release
-- **GIVEN** an enabled Codex plugin, one stale direct MCP entry and four obsolete hook commands pointing into the deleted bundle
+- **GIVEN** a Codex registration already managed by Deck with its fingerprint intact
 - **WHEN** the next release becomes available through the marketplace
 - **THEN** Deck resolves the current plugin without pinning another release, checks hook trust and avoids duplicate effective registrations
 - **AND** any ambiguous custom entries remain intact with a visible conflict

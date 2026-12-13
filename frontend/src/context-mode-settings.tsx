@@ -80,6 +80,7 @@ export function ContextModeSettings({runner,projectId,connected,blocked,beginCha
  const name=runnerNames[runner];
  const heading=React.useId();
  const actions=availableActions(status,runner);
+ const codexRepair=runner==='codex'&&status?.state==='stale'&&actions.includes('repair');
  const disabled=!connected||blocked||checking||!!action;
 
  async function inspect(signal?:AbortSignal) {
@@ -111,6 +112,7 @@ export function ContextModeSettings({runner,projectId,connected,blocked,beginCha
  async function change(next:Action) {
   if(disabled||!actions.includes(next))return;
   const confirm=next==='uninstall'?`Uninstall the Deck-managed Context Mode integration for ${name}?`:
+   next==='repair'&&codexRepair?'Repair the obsolete Context Mode server entry and remove matching obsolete hooks in Codex? Deck will keep the repaired path current. Codex retains control of the plugin and hook approvals.':
    next==='migrate'?`Install the official Context Mode plugin for ${name} and replace the existing standalone MCP registration?`:undefined;
   if(confirm&&!window.confirm(confirm))return;
   const release=beginChange('context-mode:'+next);
@@ -152,7 +154,7 @@ export function ContextModeSettings({runner,projectId,connected,blocked,beginCha
   <div>
    <h5 id={heading}>{name}</h5>
    <p role="status">{!connected?'Waiting for connection':action?`${action==='migrate'?'Migrate':labels[action]} in progress…`:
-    checking?'Checking…':status?verified?'Integration verified':stateLabels[status.state]:`Couldn’t check ${name}`}</p>
+    checking?'Checking…':codexRepair?'Registration needs repair':status?verified?'Integration verified':stateLabels[status.state]:`Couldn’t check ${name}`}</p>
    {connected&&status&&<>
     <p>Installed version <strong>{status.version||'Unknown'}</strong> · Active version <strong>{status.loaded_version||'Unknown'}</strong> · Available version <strong>{status.available_version||'Unknown'}</strong></p>
     <p>Source <strong>{evidence(status.source)}</strong> · Deck preference <strong>{status.desired==='native'?'Follow runner':evidence(status.desired)}</strong></p>

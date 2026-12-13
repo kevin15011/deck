@@ -33,6 +33,8 @@ pub(super) struct Report {
     pub verified: bool,
     pub actions: Vec<Operation>,
     pub diagnostic: Option<String>,
+    // Repair can be offered even when Refresh has no authority to write.
+    pub refresh_repairs: bool,
 }
 
 impl Report {
@@ -50,6 +52,7 @@ impl Report {
             verified: false,
             actions: vec![Operation::Refresh],
             diagnostic: None,
+            refresh_repairs: false,
         }
     }
 
@@ -71,6 +74,7 @@ impl Report {
             verified: self.verified,
             actions: self.actions.clone(),
             diagnostic: self.diagnostic.clone(),
+            refresh_repairs: self.refresh_repairs,
         }
     }
 }
@@ -580,7 +584,7 @@ async fn apply(app: &App, runner: &str, operation: Operation) -> Result<Snapshot
         let report = super::Runner::for_app(app)?
             .manage_inner(Some(operation), owned, false)
             .await?;
-        (!report.actions.contains(&Operation::Repair)).then_some(report)
+        (!report.refresh_repairs).then_some(report)
     } else {
         None
     };
@@ -709,6 +713,9 @@ async fn reconcile(app: &App, runner: &str) {
     }
     let needs_mutation_or_probe = policy.desired != Desired::Disabled
         && report.actions.contains(&Operation::Refresh)
+        && !(runner == "codex"
+            && report.actions.contains(&Operation::Repair)
+            && !report.refresh_repairs)
         && !matches!(report.status.state, State::NotInstalled | State::Disabled);
     publish(
         app,
