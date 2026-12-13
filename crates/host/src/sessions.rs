@@ -196,7 +196,14 @@ impl Store {
         let pending = self.pending_receipts()?;
         let Some(occupied) = self.occupied_roots(&pending, live)? else { return Ok(None) };
         let mut eligible = Vec::new();
-        for r in pending.into_iter().filter(|r| r.phase == Phase::Queued && (!paused || r.mode == Mode::SessionV1)) {
+        for mut r in pending.into_iter().filter(|r| r.phase == Phase::Queued && (!paused || r.mode == Mode::SessionV1)) {
+            if let Some(reason) = self.update_blocker_for_snapshot(r.configuration.as_ref())? {
+                if r.detail != reason {
+                    r.detail = reason;
+                    self.save(&mut r)?;
+                }
+                continue;
+            }
             if self.root_available_with_occupied(&r.mode, &r.session, &occupied, cap)?
                 && !self.member_blocks_root(&r.mode, &r.session)?
             {
@@ -266,6 +273,7 @@ impl Store {
                 .ok_or("Session contract missing")?
                 .approvals;
         }
+        self.refresh_undispatched_runner(&mut r)?;
         crate::claude::refresh_queued_bridge(&mut r);
         r.phase = Phase::Accepted;
         r.detail =

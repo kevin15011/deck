@@ -276,7 +276,8 @@ impl Store {
                 continue;
             }
             for (i, a) in t.attempts.iter().enumerate() {
-                if a.phase == Phase::Accepted && !a.cancel_requested && (!serial(t,a) || used == 0) {
+                if a.phase == Phase::Accepted && !a.cancel_requested && (!serial(t,a) || used == 0)
+                    && self.update_blocker_for_snapshot(a.configuration.as_ref())?.is_none() {
                     sessions
                         .entry(t.session.clone())
                         .or_default()

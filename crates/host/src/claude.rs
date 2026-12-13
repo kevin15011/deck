@@ -222,6 +222,10 @@ pub(crate) fn selection_key() -> Result<String, String> {
 }
 
 pub(crate) fn bind(snapshot: &mut AdmissionSnapshot) -> Result<(), String> {
+    bind_for_queue(snapshot, None)
+}
+
+pub(crate) fn bind_for_queue(snapshot: &mut AdmissionSnapshot, pin: Option<(PathBuf, String)>) -> Result<(), String> {
     let assignment = snapshot
         .session_contract
         .as_ref()
@@ -234,6 +238,7 @@ pub(crate) fn bind(snapshot: &mut AdmissionSnapshot) -> Result<(), String> {
         QUALIFICATION,
         digest(root.as_os_str().as_encoded_bytes()),
         digest(QUALIFICATION.as_bytes()),
+        pin,
     )?;
     snapshot.runner = Some(native.executable.clone());
     snapshot.native = Some(native);
@@ -251,15 +256,20 @@ fn binding(
     qualification: &str,
     storage: String,
     role: String,
+    pin: Option<(PathBuf, String)>,
 ) -> Result<NativeBinding, String> {
     if assignment.runner_id != RUNNER || !valid_model(&assignment.model_id)
         || !assignment.thinking.as_deref().is_none_or(valid_effort)
     {
         return Err("Invalid Claude Code model or effort".into());
     }
-    let path = executable()?;
+    let (path, hash) = if let Some(pin) = pin { pin } else {
+        let path = executable()?;
+        let hash = file_digest(&path).map_err(|_| "Claude Code executable unavailable")?;
+        (path, hash)
+    };
     let executable = RunnerBinding {
-        executable: file_digest(&path).map_err(|_| "Claude Code executable unavailable")?,
+        executable: hash,
         path: path.into_os_string().into_string().map_err(|_| "Invalid Claude Code executable path")?,
         ownership: "external_unknown".into(),
         model: Some(assignment.model_id.clone()),

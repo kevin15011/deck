@@ -146,6 +146,10 @@ fn profile_key() -> Result<String, String> {
 }
 
 pub(crate) fn bind(snapshot: &mut AdmissionSnapshot) -> Result<(), String> {
+    bind_for_queue(snapshot, None)
+}
+
+pub(crate) fn bind_for_queue(snapshot: &mut AdmissionSnapshot, pin: Option<(PathBuf, String)>) -> Result<(), String> {
     let assignment = snapshot
         .session_contract
         .as_ref()
@@ -156,6 +160,7 @@ pub(crate) fn bind(snapshot: &mut AdmissionSnapshot) -> Result<(), String> {
         QUALIFICATION,
         profile_key()?,
         digest(include_bytes!("../assets/session-roles.json")),
+        pin,
     )?;
     snapshot.runner = Some(native.executable.clone());
     snapshot.native = Some(native);
@@ -171,6 +176,7 @@ fn native_binding(
     qualification: &str,
     storage: String,
     role: String,
+    pin: Option<(PathBuf, String)>,
 ) -> Result<NativeBinding, String> {
     if assignment.runner_id != RUNNER
         || !valid_id(&assignment.model_id, 160)
@@ -181,9 +187,13 @@ fn native_binding(
     {
         return Err("Invalid Antigravity model or thinking level".into());
     }
-    let binary = executable()?;
+    let (binary, hash) = if let Some(pin) = pin { pin } else {
+        let binary = executable()?;
+        let hash = file_digest(&binary).map_err(|_| "Antigravity executable unavailable")?;
+        (binary, hash)
+    };
     let binding = RunnerBinding {
-        executable: file_digest(&binary).map_err(|_| "Antigravity executable unavailable")?,
+        executable: hash,
         path: binary
             .into_os_string()
             .into_string()

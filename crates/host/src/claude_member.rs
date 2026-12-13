@@ -26,7 +26,7 @@ pub(crate) fn bind(
             .map_err(|_| "Invalid Claude member storage")?,
     );
     let role = role_key(role)?;
-    let native = super::binding(assignment, QUALIFICATION, context, role)?;
+    let native = super::binding(assignment, QUALIFICATION, context, role, None)?;
     let provenance = provenance(&native);
     snapshot.runner = Some(native.executable.clone());
     snapshot.native = Some(native);

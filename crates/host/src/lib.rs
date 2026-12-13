@@ -52,6 +52,7 @@ pub mod ordinary;
 mod quota;
 pub mod rtk;
 pub mod runner_management;
+pub mod runner_updates;
 mod runner_compaction;
 mod agy;
 mod agy_acp;
@@ -698,6 +699,7 @@ impl Store {
         store.init_snapshots()?;
         store.init_lifecycle()?;
         store.init_runner_management()?;
+        store.init_runner_updates()?;
         store.init_cbm()?;
         store.init_images()?;
         store.init_session_epochs()?;
@@ -1062,8 +1064,16 @@ impl Store {
             );
         }
         self.check_admission_capacity(c, session, queued, fresh, &project.root)?;
-        let mut snapshot = self.select_admission_snapshot(c, session, &project.root)?;
+        let mut snapshot = self.select_admission_snapshot(c, session, &project.root, queued)?;
         let continued_model = self.continue_admission_snapshot(c, session, fresh, &mut snapshot)?;
+        let update_blocker = match snapshot.runner.as_ref() {
+            Some(binding) => self.runner_update_blocker(std::path::Path::new(&binding.path)),
+            None => self.configuration_for(&project.root)
+                .and_then(|c| c.runner.map_or(Ok(None), |b| self.runner_update_blocker(std::path::Path::new(&b.path)))),
+        }.map_err(storage_error)?;
+        if !queued && let Some(reason) = &update_blocker {
+            return Err(reason.clone().into());
+        }
         let requested_model = if c.mode == deck2_shared::Mode::SessionV1 {
             snapshot
                 .session_contract
@@ -1094,6 +1104,7 @@ impl Store {
             attachments,
             requested_model,
         );
+        if let Some(reason) = update_blocker { r.detail = reason; }
         self.save(&mut r).map_err(storage_error)?;
         if !queued {
             self.record_root_overlaps(&r).map_err(storage_error)?;
@@ -1156,6 +1167,7 @@ impl Store {
         c: &Submit,
         session: &str,
         project_root: &str,
+        queued: bool,
     ) -> Result<deck2_shared::AdmissionSnapshot, AdmissionError> {
         let mut snapshot = if c.mode.ordinary() {
             let selected = self
@@ -1194,9 +1206,15 @@ impl Store {
                 {
                     crate::claude_fixture::bind(&mut snapshot)
                 }
-                crate::agy::RUNNER => crate::agy::bind(&mut snapshot)?,
+                crate::agy::RUNNER => {
+                    let pin = if queued { self.waiting_runner_pin(crate::agy::RUNNER)? } else { None };
+                    if pin.is_some() { crate::agy::bind_for_queue(&mut snapshot, pin)?; }
+                    else { crate::agy::bind(&mut snapshot)?; }
+                }
                 crate::claude::RUNNER => {
-                    crate::claude::bind(&mut snapshot)?;
+                    let pin = if queued { self.waiting_runner_pin(crate::claude::RUNNER)? } else { None };
+                    if pin.is_some() { crate::claude::bind_for_queue(&mut snapshot, pin)?; }
+                    else { crate::claude::bind(&mut snapshot)?; }
                 }
                 _ => return Err("Selected Lead runner is unavailable".into()),
             }

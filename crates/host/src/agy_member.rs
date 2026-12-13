@@ -28,6 +28,7 @@ pub(crate) fn bind(
         MEMBER_QUALIFICATION,
         storage,
         digest(instructions.as_bytes()),
+        None,
     )?;
     let provenance = provenance(&native);
     snapshot.runner = Some(native.executable.clone());
