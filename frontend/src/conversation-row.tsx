@@ -14,6 +14,7 @@ import {isPendingPermission} from './permission-dock';
 import {Review} from './review';
 import {RunnerMark} from './runner-mark';
 import {SkillsLoaded} from './skills-loaded';
+import {ExecutionNotice} from './execution-issue';
 
 type DisplayedReplies=ReturnType<typeof useDisplayedReplies>;
 type ConversationRowOptions={
@@ -79,6 +80,7 @@ export function renderConversationRow(row:TimelineRow,{
       timestamp={partitionLeadSegments(r.text,r.message_times)?.answers[0]?.at_ms??(partitionLeadSegments(r.text,r.message_times)?null:r.message_times?.[0]?.at_ms??r.first_output_ms)}/>
     <MessageCopy text={partitionLeadSegments(r.text,r.message_times)?.answers.map(part=>part.text).join('\n\n')??leadMessageText(r.text,0,r.message_times?.[1]?.start)}/>
    </div>
+   <ExecutionNotice record={r} className="activity-meta"/>
    <div className="answer">
     <LeadReplyText screenshots={{session:r.session,images:r.leadImages,onPreview:setPreview}}
       times={r.message_times} text={r.text} running={active(r)} live={liveChatVisible&&active(r)}
@@ -96,7 +98,6 @@ export function renderConversationRow(row:TimelineRow,{
    {r.decisions.filter(d=>!isPendingPermission(d)).map(d=><Review conversation onResize={()=>{followTranscript();}}
      storageScope={storageScope.current} key={d.id} d={d} onError={setError} connected={connected}/>)}
    {r.native_reset&&<p role="status" className="activity-meta">{r.native_reset}</p>}
-   {['failed','uncertain','cancelled','dispatching'].includes(r.phase)&&r.detail&&<p role="status" className="activity-meta">{r.detail}</p>}
   </article>
  </div>;
 }

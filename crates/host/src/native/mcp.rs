@@ -5,6 +5,14 @@ use serde_json::{Value, json};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+pub(super) const UNVERIFIED_CONTEXT: &str =
+    "Context Mode MCP could not be verified before dispatch";
+
+// Scoped to a single cold pre-dispatch retry. Never apply a fallback to
+// another session or a member, or mutate a native profile to obtain it.
+tokio::task_local! { pub(super) static ISOLATE_CONTEXT: (); }
+pub(super) fn isolated() -> bool { ISOLATE_CONTEXT.try_with(|_| ()).is_ok() }
+
 impl Native {
     pub(super) fn prepare_overrides(
         &mut self,
@@ -84,6 +92,39 @@ impl Native {
         }
         self.prepare_managed_codebase(project, configured_servers, servers, &mut disabled)?;
         self.prepare_external_tools(project, servers, &mut disabled)?;
+        self.excluded_context_servers.clear();
+        self.context_catalog_eligible = false;
+        if let Some(mode) = &self.context_mode {
+            let mut declared = servers.iter().filter(|(name, spec)| {
+                crate::external_tools::context_mode::context_server(name, spec)
+            });
+            if !mode.allowed {
+                self.excluded_context_servers.insert("context-mode".into());
+                for (name, _) in declared {
+                    disabled.insert(name.clone(), json!({"enabled":false}));
+                    self.excluded_context_servers.insert(name.clone());
+                }
+            } else {
+                self.context_catalog_eligible = match declared.next() {
+                    // Native plugin registrations may be absent from config/read.
+                    None => mode.plugin_configured,
+                    Some((name, spec)) => {
+                        name == "context-mode" && spec["enabled"] != false && declared.next().is_none()
+                    }
+                };
+            }
+        }
+        if isolated() {
+            if !self.connected || self.session_member || self.read_only_role
+                || !servers.get("context-mode").is_some_and(|server| {
+                    server.is_object() && server.get("required").is_none_or(|v| v.is_null() || v == false)
+                })
+            {
+                return Err("Unable to prove Context Mode is an optional direct server".into());
+            }
+            disabled.insert("context-mode".into(), json!({"enabled":false}));
+            self.capability_note.push_str(" Context Mode MCP is unavailable for this turn. Use the remaining verified tools.");
+        }
         // config/read serializes absent optional durations as null. Native's
         // JSON-to-TOML override path cannot represent null; omission preserves
         // that effective absence without turning it into the string "null".
@@ -326,6 +367,17 @@ impl Native {
                         .collect();
                     self.mcp_catalog.push(json!({"name":name,
                         "status":entry["runtimeStatus"].as_str().unwrap_or("unknown"), "tools":tools}));
+                    if self.excluded_context_servers.contains(name)
+                        && (entry["runtimeStatus"] != "disabled"
+                            || !entry["tools"].as_object().is_some_and(|tools| tools.is_empty()))
+                    {
+                        return Err("Codex still exposes Context Mode after it was disabled. Check its registration in Settings → External Tools.".into());
+                    }
+                    if isolated() && name == "context-mode"
+                        && (entry["runtimeStatus"] != "disabled"
+                            || !entry["tools"].as_object().is_some_and(|tools|tools.is_empty())) {
+                        return Err("Context Mode isolation could not be confirmed before dispatch".into());
+                    }
                     if entry["runtimeStatus"] == "disabled" {
                         continue;
                     }
@@ -408,6 +460,7 @@ impl Native {
                             Some("connected")
                                 if entry["tools"].is_object() && entry["toolsError"].is_null() => {}
                             Some("failed" | "cancelled" | "authenticationRequired") => {}
+                            _ if name == "context-mode" && !isolated() => return Err(UNVERIFIED_CONTEXT.into()),
                             _ => {
                                 return Err(
                                     "Optional MCP runtime could not be verified before dispatch"
@@ -446,6 +499,7 @@ impl Native {
                 return Err("Managed session MCP is absent from runtime".into());
             }
             if !starting && !optional_starting {
+                self.record_context_mode_runtime();
                 return Ok(());
             }
             if tokio::time::Instant::now() >= deadline {
@@ -461,6 +515,29 @@ impl Native {
             tokio::time::sleep(Duration::from_millis(50)).await;
             self.timing.mcp_retry_wait_ms += started.elapsed().as_millis() as u64;
         }
+    }
+
+    fn record_context_mode_runtime(&mut self) {
+        use crate::external_tools::context_mode::lifecycle;
+        if !self.context_catalog_eligible || isolated() || self.timing.process_reused {
+            return;
+        }
+        let Some(mode) = &self.context_mode else { return };
+        let Some(generation) = &mode.runtime_generation else { return };
+        let mut observed = self.mcp_catalog.iter().filter(|entry| entry["name"] == "context-mode");
+        let Some(entry) = observed.next() else { return };
+        if observed.next().is_some()
+            || generation != &lifecycle::fingerprint("codex", &mode.home)
+            || !lifecycle::enabled("codex")
+        {
+            return;
+        }
+        let verified = entry["status"] == "connected"
+            && self.admitted_mcp.get("context-mode").is_some_and(|tools| {
+                ["ctx_execute", "ctx_search", "ctx_index"].iter().all(|tool| tools.contains(*tool))
+            });
+        // Codex reports tool status and names here. It exposes no MCP server version.
+        self.context_observation = Some(mode.runtime.record("codex", &mode.project, generation, None, verified));
     }
 }
 impl Native {

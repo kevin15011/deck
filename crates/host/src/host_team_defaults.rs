@@ -36,12 +36,13 @@ impl Store {
             )
             .optional()
             .map_err(|_| "Cannot read host team defaults")?;
-        let defaults: HostTeamDefaults = match value {
+        let mut defaults: HostTeamDefaults = match value {
             Some(value) => {
                 serde_json::from_str(&value).map_err(|_| "Invalid host team defaults")?
             }
             None => HostTeamDefaults::default(),
         };
+        defaults.members.remove(crate::session_contract::RETIRED_SETUP);
         defaults.validate()?;
         Ok(defaults)
     }
@@ -75,11 +76,12 @@ mod tests {
             .conn
             .execute(
                 "INSERT INTO meta VALUES('host_team_defaults_v1', ?1)",
-                [r#"{"maxConcurrentTasks":2,"futureUiPolicy":{"layout":"compact"}}"#],
+                [r#"{"maxConcurrentTasks":2,"futureUiPolicy":{"layout":"compact"},"members":{"setup":{"runnerId":"codex","modelId":"fixture"}}}"#],
             )
             .unwrap();
         let defaults = store.host_team_defaults().unwrap();
         assert_eq!(defaults.max_concurrent_tasks, Some(2));
+        assert!(defaults.members.is_empty());
         store
             .set_host_team_defaults(&HostTeamDefaults::default())
             .unwrap();

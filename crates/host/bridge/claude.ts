@@ -1,11 +1,11 @@
-import {getSessionInfo, query, type EffortLevel, type McpHttpServerConfig, type Options, type SDKMessage, type SDKUserMessage} from '@anthropic-ai/claude-agent-sdk/core';
+import {getSessionInfo, query, type EffortLevel, type McpHttpServerConfig, type McpServerStatus, type Options, type SDKMessage, type SDKUserMessage} from '@anthropic-ai/claude-agent-sdk/core';
 import {randomUUID} from 'node:crypto';
 import {lstat, realpath} from 'node:fs/promises';
 import {join} from 'node:path';
 import {createInterface} from 'node:readline';
 import {looksSecret, plainPath, summarizeCommand} from './command-summary';
 
-const [binary, requestedThread, operation, sources, rawSettings, model, effort] = process.argv.slice(2);
+const [binary, requestedThread, operation, sources, rawSettings, model, effort, rawContext] = process.argv.slice(2);
 const input = createInterface({input: process.stdin, crlfDelay: Infinity});
 const abortController = new AbortController();
 const inbox = input[Symbol.asyncIterator]();
@@ -64,7 +64,35 @@ const deckToolPrefix = `mcp__${deckServer}__`;
 const isUserMcpTool = (tool: string) => tool.startsWith('mcp__') && !tool.startsWith(deckToolPrefix);
 const sameTools = (actual: string[], expected: string[]) =>
   actual.length === expected.length && expected.every(name => actual.includes(name));
-type Bootstrap = {type: 'bootstrap'; transcriptStorage?: string; instructions: string; server: McpHttpServerConfig; toolNames: string[]; workspaceTools: string[]; leadYolo: boolean};
+const contextPlugin = 'context-mode@context-mode';
+const contextServer = 'plugin:context-mode:context-mode';
+const contextPrefix = 'mcp__plugin_context-mode_context-mode__';
+const contextTools = ['ctx_execute', 'ctx_index', 'ctx_search'];
+const contextName = (name: string) => name.split(/[:/\s@]+/).some(part => /^context[-_]mode(?:\.cmd)?$/i.test(part));
+const toolPrefix = (name: string) => 'mcp__' + name.replace(/[^a-z0-9_-]/gi, '_') + '__';
+type ContextPolicy = {
+  serverPath?: string | null;
+  plugins?: string[];
+  servers?: string[];
+  strictMcp?: boolean;
+  suppressOptional?: boolean;
+};
+function contextOptions(context: ContextPolicy, eligible: boolean) {
+  const servers = ['context-mode', 'context_mode', ...(context.servers ?? []), ...(eligible ? [] : [contextServer])];
+  const blockedPrefixes = [...new Set(servers.map(toolPrefix))];
+  const blockedPlugins = Object.fromEntries([contextPlugin, ...(context.plugins ?? [])].map(id => [id, false]));
+  return {
+    blockedPrefixes,
+    disallowedTools: blockedPrefixes.map(prefix => prefix + '*'),
+    ...(context.strictMcp ? {strictMcpConfig: true} : {}),
+    settings: {
+      ...settings,
+      ...(!eligible ? {enabledPlugins: blockedPlugins} : {}),
+      deniedMcpServers: [...new Set(servers)].map(serverName => ({serverName})),
+    },
+  };
+}
+type Bootstrap = {type: 'bootstrap'; contextMode?: ContextPolicy; transcriptStorage?: string; instructions: string; server: McpHttpServerConfig; toolNames: string[]; workspaceTools: string[]; leadYolo: boolean};
 
 async function subscription(native: ReturnType<typeof query>) {
   const {account, claude_code_version} = await native.initializationResult();
@@ -115,7 +143,10 @@ async function accountRead() {
   // yielding a user message. An iterable that immediately ends closes stdin.
   const {promise: done, resolve: finish} = Promise.withResolvers<void>();
   async function* noMessages(): AsyncGenerator<SDKUserMessage> { await done; }
-  const native = query({prompt: noMessages(), options: {...options, persistSession: false, tools: [], permissionMode: 'dontAsk'}});
+  const {blockedPrefixes: _blocked, ...restricted} = contextOptions(rawContext ? JSON.parse(rawContext) : {}, false);
+  const native = query({prompt: noMessages(), options: {
+    ...options, ...restricted, persistSession: false, tools: [], permissionMode: 'dontAsk',
+  }});
   try {
     const plan = await subscription(native);
     if (!plan) emit({type: 'unqualified'});
@@ -175,7 +206,19 @@ async function run() {
       resume = false;
     }
   }
+  await runNative(bootstrap, member, leadYolo, thread, resume, bootstrap.contextMode?.suppressOptional === true);
+}
+
+async function runNative(
+  bootstrap: Bootstrap, member: boolean, leadYolo: boolean, thread: string, resume: boolean, fallback: boolean,
+): Promise<void> {
   const deckTools = bootstrap.toolNames.map(name => deckToolPrefix + name);
+  const context = bootstrap.contextMode ?? {};
+  const eligible = !member && !fallback && !!context.serverPath;
+  const {blockedPrefixes, ...restricted} = contextOptions(context, eligible);
+  const blockContextTool = (tool: string) => blockedPrefixes.some(prefix => tool.startsWith(prefix));
+  let contextVerified = false;
+  let retry = false;
   let stopped = false;
   let sent = false;
   let turnActive = false;
@@ -263,12 +306,17 @@ async function run() {
       persistSession: true,
       permissionMode: 'default',
       tools,
-      allowedTools: [...deckTools, 'Skill', 'mcp__plugin_context-mode_context-mode'],
-      // Deck validates each workspace tool request in the host.
-      settings: {...settings, permissions: {ask: bootstrap.workspaceTools}},
+      allowedTools: [...deckTools, 'Skill'],
+      ...restricted,
+      // Deck still checks the authority of any Context Mode call.
+      settings: {
+        ...restricted.settings,
+        permissions: {ask: [...bootstrap.workspaceTools, ...(eligible ? [contextPrefix + '*'] : [])]},
+      },
       canUseTool: async (tool, input, {signal, toolUseID, requestId}) => {
         const deny = {behavior: 'deny', message: 'Deck did not authorize this tool call.'} as const;
         const userMcp = isUserMcpTool(tool);
+        if (blockContextTool(tool) || (tool.startsWith(contextPrefix) && !contextVerified)) return deny;
         if (!turnActive || !sent || stopped || signal.aborted || (!bootstrap.workspaceTools.includes(tool) && !userMcp) ||
             typeof toolUseID !== 'string' || !toolUseID || toolUseID.length > 128) return deny;
         const edit = tool === 'Edit' || tool === 'Write';
@@ -344,7 +392,7 @@ async function run() {
       }
       return {quota};
     }
-    async function verifyDeckInventory(quota: ReturnType<typeof quotaMetadata>) {
+    async function inventory(quota: ReturnType<typeof quotaMetadata>) {
       const verified = readiness("deck_inventory");
       // One native snapshot verifies the Deck server. Other servers can still be pending.
       const servers = await native.mcpServerStatus();
@@ -356,9 +404,41 @@ async function run() {
           server.source !== 'dynamic' || !advertised ||
           !sameTools(advertised, bootstrap.toolNames)) {
         emit({type: 'coordination_unavailable', quota});
-        return false;
+        return undefined;
       }
-      return true;
+      return servers;
+    }
+    function contextInventory(servers: McpServerStatus[]) {
+      const candidates = servers.filter(server => {
+        const config = server.config;
+        return contextName(server.name) || context.servers?.includes(server.name) ||
+          (!!config && (('command' in config && typeof config.command === 'string' &&
+            [config.command, ...(Array.isArray(config.args) ? config.args : [])]
+              .some(arg => typeof arg === 'string' && contextName(arg))) ||
+            ('url' in config && typeof config.url === 'string' && contextName(config.url))));
+      }).filter(server => server.status !== 'disabled');
+      const [candidate] = candidates;
+      const config = candidate?.config;
+      const advertised = Array.isArray(candidate?.tools) && candidate.tools.flatMap(tool =>
+        typeof tool.name === 'string'
+          ? [tool.name.startsWith(contextPrefix) ? tool.name.slice(contextPrefix.length) : tool.name]
+          : []);
+      contextVerified = eligible && candidates.length === 1 && candidate.name === contextServer &&
+        candidate.source === 'plugin' && candidate.status === 'connected' &&
+        !!config && 'command' in config && typeof config.command === 'string' &&
+        (config.command === 'node' || config.command.endsWith('/node')) &&
+        Array.isArray(config.args) && config.args.length === 3 &&
+        config.args[0] === context.serverPath && config.args[1] === '--agent' && config.args[2] === 'claude-code' &&
+        !!advertised && new Set(advertised).size === advertised.length &&
+        contextTools.every(name => advertised.includes(name)) &&
+        (candidate.serverInfo === undefined || candidate.serverInfo?.name === 'context-mode');
+      if (eligible ? !contextVerified : candidates.length !== 0) return undefined;
+      return {
+        verified: contextVerified,
+        version: contextVerified && typeof candidate?.serverInfo?.version === 'string'
+          ? candidate.serverInfo.version.slice(0, 128) : undefined,
+        degraded: fallback,
+      };
     }
     const usageCheck = await verifyUsage();
     if (!usageCheck) return;
@@ -370,8 +450,15 @@ async function run() {
       emit({type: 'coordination_unavailable', quota: usageCheck.quota});
       return;
     }
-    if (!(await verifyDeckInventory(usageCheck.quota))) return;
-    emit({type: 'ready', quota: usageCheck.quota});
+    const servers = await inventory(usageCheck.quota);
+    if (!servers) return;
+    const contextMode = contextInventory(servers);
+    if (!contextMode) {
+      if (eligible) retry = true;
+      else emit({type: 'context_mode_blocked'});
+      return;
+    }
+    emit({type: 'ready', quota: usageCheck.quota, contextMode});
     // Current-request occupancy comes from the CLI itself: 'summary' answers from
     // the last response's usage (input + cache read/creation) and local estimates,
     // with no token-count API calls. Reads are serialized and coalesced, never block
@@ -516,13 +603,16 @@ async function run() {
               return;
             }
             const nextUsage = await verifyUsage();
-            if (!nextUsage || !(await verifyDeckInventory(nextUsage.quota))) {
+            const servers = nextUsage && await inventory(nextUsage.quota);
+            const contextMode = servers && contextInventory(servers);
+            if (!nextUsage || !contextMode) {
+              if (servers) emit({type: eligible ? 'context_mode_retry' : 'context_mode_blocked'});
               closing = true;
               closeUsers();
               native.close();
               return;
             }
-            emit({type: 'ready', quota: nextUsage.quota});
+            emit({type: 'ready', quota: nextUsage.quota, contextMode});
             continue;
           }
           if (message.type === 'send') {
@@ -729,10 +819,13 @@ async function run() {
     closeSteering();
     for (const resolve of pending.values()) resolve(null);
     pending.clear();
-    input.close();
-    process.stdin.pause();
+    if (!retry) {
+      input.close();
+      process.stdin.pause();
+    }
     native.close();
     if (stdinLoop) await stdinLoop.catch(() => {});
+    if (retry) await runNative(bootstrap, member, leadYolo, thread, resume, true);
   }
   if (stdinError !== undefined) throw stdinError;
 }

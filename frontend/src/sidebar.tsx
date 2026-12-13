@@ -15,6 +15,7 @@ import './indicators.css';
 import './sidebar.css';
 import {orderedRows,useSidebarOrder} from './sidebar-order';
 import {DirectoryInput} from './directory-input';
+import {replyDisplayedEvent} from './lead-replies';
 interface Entry {title?:string;hidden:boolean}
 export interface Navigation {projects:Record<string,Entry>;sessions:Record<string,Entry>;decisions?:Record<string,number>;adopted_order_keys?:Record<string,string>;order_revision?:number;project_order?:string[];session_order?:Record<string,string[]>}
 function orderPreferences({order_revision,project_order,session_order}:Navigation){
@@ -113,11 +114,74 @@ function MutationDialog({value,onClose,onSave}:{value:Mutation;onClose:()=>void;
  </div>
  </>:<label>Name<input required autoFocus value={text} maxLength={160} onChange={e=>setText(e.target.value)}/></label>}{error&&<p role="alert" className="error">{error}</p>}<div className="dialog-actions"><button type="button" className="quiet" disabled={pending} onClick={onClose}>Cancel</button><button type="submit" disabled={pending}>{pending?'Saving…':value.kind==='add'?'Add project':value.action==='remove'?'Remove':'Save'}</button></div></form></dialog>;
 }
+function useSidebarUnread(connected:boolean,hostId:string|undefined,selection:string){
+ const [latest,setLatest]=useState<Map<string,number>>(new Map());
+ const [visited,setVisited]=useState<Map<string,number>>(new Map());
+ const storageKey=(id:string)=>'sidebar-viewed-through.'+JSON.stringify([hostId,id]);
+ const viewedThrough=(key:string)=>Math.max(visited.get(key)??0,Number(load(key))||0);
+
+ useLayoutEffect(()=>{
+  const seq=latest.get(selection);
+  if(!connected||!hostId||!seq)return;
+  const key=storageKey(selection);
+  const record=()=>{
+   if(document.visibilityState!=='visible'||!document.hasFocus()||document.querySelector('dialog:modal'))return;
+   const pane=document.querySelector<HTMLElement>('[data-sidebar-reply-session]');
+   if(pane?.dataset.sidebarReplySession!==selection||pane.closest('[hidden],[inert]')||!pane.clientHeight)return;
+   if(seq<=viewedThrough(key))return;
+   // This boundary only controls the sidebar. Individual display receipts still
+   // require the reply itself to be visible.
+   try{save(key,String(seq));}catch{/* Keep the visit for this page if storage is unavailable. */}
+   setVisited(previous=>new Map(previous).set(key,Math.max(previous.get(key)??0,seq)));
+  };
+  record();
+  window.addEventListener('focus',record);
+  document.addEventListener('visibilitychange',record);
+  return()=>{
+   window.removeEventListener('focus',record);
+   document.removeEventListener('visibilitychange',record);
+  };
+ });
+
+ useEffect(()=>{
+  if(!connected)return;
+  let pending:AbortController|undefined;
+  let timer:ReturnType<typeof setTimeout>;
+  const poll=async()=>{
+   clearTimeout(timer);
+   pending?.abort();
+   const controller=pending=new AbortController();
+   try{
+    let cursor:number|undefined;
+    const sequences=new Map<string,number>();
+    do{
+     const page=await request('GET','/api/replies'+(cursor?'?cursor='+cursor:''),undefined,controller.signal) as {replies:{sessionId:string;completedSeq:number}[];nextCursor?:number};
+     if(controller.signal.aborted)return;
+     for(const {sessionId,completedSeq} of page.replies){
+      sequences.set(sessionId,Math.max(sequences.get(sessionId)??0,completedSeq));
+     }
+     cursor=page.nextCursor;
+    }while(cursor);
+    setLatest(sequences);
+   }catch{/* Keep the previous snapshot if the device request fails. */}
+   if(!controller.signal.aborted)timer=setTimeout(poll,2000);
+  };
+  window.addEventListener(replyDisplayedEvent,poll);
+  void poll();
+  return()=>{
+   window.removeEventListener(replyDisplayedEvent,poll);
+   pending?.abort();
+   clearTimeout(timer);
+  };
+ },[connected,hostId]);
+ return new Set([...latest].filter(([id,seq])=>seq>viewedThrough(storageKey(id))).map(([id])=>id));
+}
 export function Sidebar({terminalsSelected,terminalCount,onTerminals,meta,setMeta,w,history:h,selected,connected,busy,collapsed=false,attention,onSelect,onHistory,onNew,onChanged}:{terminalsSelected:boolean;terminalCount:number;onTerminals:()=>void;meta:Navigation;setMeta:React.Dispatch<React.SetStateAction<Navigation>>;w?:Workspace;history:Original;selected:string;connected:boolean;busy:boolean;collapsed?:boolean;attention:ReturnType<typeof useSidebarAttention>;onSelect:(id:string)=>void;onHistory:(v:HistorySelection)=>void;onNew:(project:string)=>void;onChanged:()=>Promise<void>}){
  const ref=useRef<HTMLDivElement>(null);useSelectionMotion(ref,collapsed);
  const [mutation,setMutation]=useState<Mutation>(),[error,setError]=useState(''),[settings,setSettings]=useState<{name:string;root:string}>();
- const [expansion,setOpen]=useState<string[]|undefined>(()=>{try{const stored=JSON.parse(load('sidebar-expanded')||'null');return Array.isArray(stored)?stored.filter(value=>typeof value==='string'):undefined;}catch{return undefined;}}),[unread,setUnread]=useState<Set<string>>(new Set()),[checked,setChecked]=useState(0);
+ const [expansion,setOpen]=useState<string[]|undefined>(()=>{try{const stored=JSON.parse(load('sidebar-expanded')||'null');return Array.isArray(stored)?stored.filter(value=>typeof value==='string'):undefined;}catch{return undefined;}}),[checked,setChecked]=useState(0);
  const visibleSelection=h.selection?.session??selected;
+ const unread=useSidebarUnread(connected,w?.host_id,visibleSelection);
  const open=expansion??[];
  const naturalProjects=sidebarProjects(w,h,meta);
  const projects=orderedRows(naturalProjects,meta.project_order,p=>p.id);
@@ -134,7 +198,20 @@ export function Sidebar({terminalsSelected,terminalCount,onTerminals,meta,setMet
   const owner=projects.find(p=>w?.sessions.some(s=>s.id===visibleSelection&&s.project?.id===p.id))?.id??h.selection?.project??projects[0]!.id;
   setOpen([owner]);
  },[expansion,projects,visibleSelection,w,h.selection?.project]);
- useEffect(()=>{if(!connected)return;const controller=new AbortController();let timer:ReturnType<typeof setTimeout>;const poll=async()=>{try{const n=await request('GET','/api/sidebar',undefined,controller.signal) as Navigation;if(!controller.signal.aborted){setMeta(previous=>acceptNavigation(previous,n));setChecked(Date.now());}}catch(e){if(!controller.signal.aborted)setError(String(e));}try{let cursor:number|undefined;const ids=new Set<string>();do{const n=await request('GET','/api/replies'+(cursor?'?cursor='+cursor:''),undefined,controller.signal) as {replies:{sessionId:string}[];nextCursor?:number};n.replies.forEach(r=>ids.add(r.sessionId));cursor=n.nextCursor;}while(cursor&&!controller.signal.aborted);if(!controller.signal.aborted)setUnread(ids);}catch{/* No inferred read receipts on unavailable device context. */}if(!controller.signal.aborted)timer=setTimeout(poll,2000);};void poll();return()=>{controller.abort();clearTimeout(timer);};},[connected]);
+ useEffect(()=>{
+  if(!connected)return;
+  const controller=new AbortController();
+  let timer:ReturnType<typeof setTimeout>;
+  const poll=async()=>{
+   try{
+    const next=await request('GET','/api/sidebar',undefined,controller.signal) as Navigation;
+    if(!controller.signal.aborted){setMeta(previous=>acceptNavigation(previous,next));setChecked(Date.now());}
+   }catch(e){if(!controller.signal.aborted)setError(String(e));}
+   if(!controller.signal.aborted)timer=setTimeout(poll,2000);
+  };
+  void poll();
+  return()=>{controller.abort();clearTimeout(timer);};
+ },[connected]);
  async function mutate(text:string,trusted:boolean){if(!mutation)return;let url:string,body:object={api:API};if(mutation.kind==='add'){url='/api/projects';body={api:API,root:text,trusted};}else if(mutation.kind==='project'){url=`/api/projects/${encodeURIComponent(mutation.id)}/${mutation.action}`;body={api:API,title:mutation.action==='rename'?text:undefined};}else if(mutation.kind==='history'){url=`/api/sidebar/projects/${encodeURIComponent(mutation.project!)}/sessions/${encodeURIComponent(mutation.id)}/${mutation.action}`;body={api:API,title:mutation.action==='rename'?text:undefined};}else{url=`/api/sessions/${encodeURIComponent(mutation.id)}/${mutation.action}`;body={api:API,title:mutation.action==='rename'?text:undefined};}await request('POST',url,body);const nextMeta=await request('GET','/api/sidebar') as Navigation;setMeta(previous=>acceptNavigation(previous,nextMeta));await onChanged();if(mutation.action==='remove'&&mutation.kind!=='add'){
  const current=w?.sessions.find(s=>s.id===visibleSelection);
  if(visibleSelection===mutation.id||mutation.kind==='project'&&(current?.project?.id===mutation.id||h.selection?.project===mutation.id)){

@@ -85,6 +85,9 @@ impl Store {
             .members
             .as_ref()
             .map(|members| {
+                if !crate::session_contract::valid_members(members) {
+                    return Err("Invalid member assignments".into());
+                }
                 let contract = deck2_shared::SessionContract {
                     grants_revoked_at: 0,
                     version: 1,
@@ -444,6 +447,7 @@ impl Store {
             "decision_commands",
             "decision_replies",
             "activity_steps",
+            "execution_issues",
             "session_events",
             "original_events",
             "original_messages",

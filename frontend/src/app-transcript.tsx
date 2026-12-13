@@ -11,10 +11,23 @@ import { LiveTranscriptWindow } from './transcript-window';
 import { ContextWindowIndicator, contextCompactLimit } from './context-window';
 import { useAutoCompact } from './auto-compact';
 import type { Preview } from './images';
-import React, { useEffect, useLayoutEffect, useRef } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { receipt, type Workspace, type Receipt, type Mode } from './api';
 import { DeckBrand } from './deck-logo';
 import { quotaApi } from './app-workspace';
+import { MobileComposerStatus, type useQuota } from './quota';
+import type { useConversationScroll } from './use-conversation-scroll';
+
+export function useTranscriptState(retainedHistory: boolean) {
+ const transcript = useRef<HTMLElement>(null);
+ const following = useRef(true);
+ const [historyReady, setHistoryReady] = useState(false);
+ const [positionedHistoryTarget, setPositionedHistoryTarget] = useState<string>();
+ return {
+  transcript, following, historyReady, setHistoryReady, positionedHistoryTarget, setPositionedHistoryTarget,
+  loadingHistory: retainedHistory && !historyReady,
+ };
+}
 
 type UseTranscriptPresenceOptions = {
  w: Workspace | undefined;
@@ -22,14 +35,12 @@ type UseTranscriptPresenceOptions = {
  openingSession: { id: string; name: string; error?: string } | undefined;
  original: ReturnType<typeof useOriginalHistory>;
  selected: string;
- sessionDialog: 'new' | 'assignments' | 'transition' | null;
+ overlaysClosed: boolean;
  globalTerminals: boolean;
- settingsOpen: boolean;
- nav: boolean;
  transcript: React.RefObject<HTMLElement | null>;
  following: React.RefObject<boolean>;
  receipts: Receipt[];
- notificationSession: string;
+ chatPaneVisible: boolean;
  terminalScope: string | undefined;
 };
 
@@ -39,19 +50,17 @@ export function useTranscriptPresence({
  openingSession,
  original,
  selected,
- sessionDialog,
+ overlaysClosed,
  globalTerminals,
- settingsOpen,
- nav,
  transcript,
  following,
  receipts,
- notificationSession,
+ chatPaneVisible,
  terminalScope,
 }: UseTranscriptPresenceOptions) {
- const notificationVisible =
-  connected && !openingSession && !settingsOpen && !nav && !sessionDialog && (!!original.selection || true);
+ const notificationVisible = connected && !openingSession && overlaysClosed;
  const liveChatVisible = notificationVisible && !original.selection;
+ const notificationSession = original.selection?.session || selected;
  const transcriptSnapshot = useRef<{ session: string; workspace: Workspace | undefined } | undefined>(undefined);
  const priorTranscript = transcriptSnapshot.current;
  const newLiveSnapshot =
@@ -65,7 +74,7 @@ export function useTranscriptPresence({
   connected,
   notificationSession,
   notificationVisible,
-  !original.selection && notificationSession === selected
+  !original.selection
    ? Math.max(
       0,
       ...receipts.flatMap((r) =>
@@ -73,62 +82,63 @@ export function useTranscriptPresence({
       ),
      )
    : 0,
-  !settingsOpen && !nav && !sessionDialog && (globalTerminals || !original.selection) ? terminalScope : undefined,
+  overlaysClosed && (globalTerminals || !original.selection) ? terminalScope : undefined,
  );
  const displayReplies = useDisplayedReplies(
   quotaApi,
-  notificationVisible && !original.selection,
+  liveChatVisible,
   selected,
   receipts.filter((r) => r.phase === 'completed').map((r) => r.id),
   receipts.reduce((a, r) => a + r.revision, 0),
  );
  const visibleReplyTarget = new URL(location.href).searchParams.get('reply') || '';
- const replyCommand = displayReplies.visibleReplies.find((r) => r.replyId === visibleReplyTarget)?.commandId;
+ const replyTarget = displayReplies.visibleReplies.find((reply) => reply.replyId === visibleReplyTarget);
  useEffect(() => {
-  if (
-   notificationVisible &&
-   !original.selection &&
-   displayReplies.visibleReplies.some((r) => r.replyId === visibleReplyTarget)
-  )
+  if (liveChatVisible && replyTarget)
    transcript.current
     ?.querySelector<HTMLElement>(`[data-reply-id="${visibleReplyTarget}"]`)
     ?.scrollIntoView({ block: 'center' });
- }, [notificationVisible, selected, displayReplies.visibleReplies, visibleReplyTarget]);
+ }, [liveChatVisible, selected, displayReplies.visibleReplies, visibleReplyTarget]);
  return {
-  notificationVisible,
-  liveChatVisible,
+  liveTranscriptActive: chatPaneVisible && liveChatVisible,
   newLiveSnapshot,
   captureSendMotion,
   displayReplies,
   visibleReplyTarget,
-  replyCommand,
+  replyCommand: replyTarget?.commandId,
  };
+}
+
+export function ConversationPane({ visible, liveTranscriptActive, sessionBodyVisible, conversation, loadingHistory, children }: {
+ visible: boolean;
+ liveTranscriptActive: boolean;
+ sessionBodyVisible: boolean;
+ conversation: Workspace['sessions'][number] | undefined;
+ loadingHistory: boolean;
+ children: React.ReactNode;
+}) {
+ const replySession = liveTranscriptActive && sessionBodyVisible && !loadingHistory ? conversation?.id : undefined;
+ return <main className="chat-pane" id="panel-conversation" aria-label="Conversation" hidden={!visible}
+  data-sidebar-reply-session={replySession}>{children}</main>;
 }
 
 type SessionTranscriptProps = {
  mobile: boolean;
- setHistoryReady: React.Dispatch<React.SetStateAction<boolean>>;
- positionedHistoryTarget: string | undefined;
- setPositionedHistoryTarget: React.Dispatch<React.SetStateAction<string | undefined>>;
+ history: Pick<ReturnType<typeof useTranscriptState>, 'setHistoryReady' | 'positionedHistoryTarget' | 'setPositionedHistoryTarget'>;
  w: Workspace | undefined;
  setError: React.Dispatch<React.SetStateAction<string>>;
  connected: boolean;
- original: ReturnType<typeof useOriginalHistory>;
  selected: string;
  scope: React.RefObject<string>;
  setPreview: React.Dispatch<React.SetStateAction<Preview | undefined>>;
  mode: Mode;
  transcript: React.RefObject<HTMLElement | null>;
  following: React.RefObject<boolean>;
- jumpToken: number;
- followTranscript: () => void;
- onNewest: (newest: boolean) => void;
- onGap: (gap: boolean) => void;
+ scroll: Pick<ReturnType<typeof useConversationScroll>, 'jumpToken' | 'followTranscript' | 'onNewest' | 'onGap'>;
  receipts: Receipt[];
  terminalInventory: ReturnType<typeof useTerminalInventory>;
  runSnippet: (snippet: string) => void;
- notificationVisible: boolean;
- liveChatVisible: boolean;
+ liveTranscriptActive: boolean;
  newLiveSnapshot: boolean;
  displayReplies: ReturnType<typeof useDisplayedReplies>;
  visibleReplyTarget: string;
@@ -143,28 +153,21 @@ type SessionTranscriptProps = {
 
 export function SessionTranscript({
  mobile,
- setHistoryReady,
- positionedHistoryTarget,
- setPositionedHistoryTarget,
+ history: { setHistoryReady, positionedHistoryTarget, setPositionedHistoryTarget },
  w,
  setError,
  connected,
- original,
  selected,
  scope,
  setPreview,
  mode,
  transcript,
  following,
- jumpToken,
- followTranscript,
- onNewest,
- onGap,
+ scroll: { jumpToken, followTranscript, onNewest, onGap },
  receipts,
  terminalInventory,
  runSnippet,
- notificationVisible,
- liveChatVisible,
+ liveTranscriptActive,
  newLiveSnapshot,
  displayReplies,
  visibleReplyTarget,
@@ -242,11 +245,11 @@ export function SessionTranscript({
        receipts,
        setPreview,
        setError,
-       liveChatVisible,
+       liveChatVisible: liveTranscriptActive,
        newLiveSnapshot,
        followTranscript,
        visibleReplies: displayReplies.visibleReplies,
-       replyVisible: notificationVisible && !original.selection,
+       replyVisible: liveTranscriptActive,
        transcript,
        onDisplayed: displayReplies.displayed,
        storageScope: scope,
@@ -266,8 +269,7 @@ type ConversationFeedbackProps = {
  pending: string;
  selected: string;
  conversationFloat: React.RefObject<HTMLDivElement | null>;
- awayFromLatest: boolean;
- jumpToLatest: () => void;
+ scroll: Pick<ReturnType<typeof useConversationScroll>, 'awayFromLatest' | 'jumpToLatest'>;
  receipts: Receipt[];
  contextReceipt: Receipt | undefined;
  leadContext: import('./context-window').ContextReading | undefined;
@@ -282,8 +284,7 @@ export function ConversationFeedback({
  pending,
  selected,
  conversationFloat,
- awayFromLatest,
- jumpToLatest,
+ scroll: { awayFromLatest, jumpToLatest },
  receipts,
  contextReceipt,
  leadContext,
@@ -306,7 +307,19 @@ export function ConversationFeedback({
  );
 }
 
-export function JumpToLatest({ onClick }: { onClick: () => void }) {
+export function MobileConversationStatus({
+ selected, quota, connected, leadContext, autoCompact, contextReceipt, receipts, scroll,
+}: Pick<ConversationFeedbackProps, 'selected' | 'connected' | 'leadContext' | 'autoCompact' | 'contextReceipt' |
+ 'receipts' | 'scroll'> & { quota: ReturnType<typeof useQuota> }) {
+ return <div className="mobile-composer-status-row">
+  <MobileComposerStatus key={selected} quota={quota} connected={connected} observation={leadContext}
+   compactLimit={contextCompactLimit(leadContext, autoCompact.data)}
+   resetKey={String(contextReceipt ? receipts.indexOf(contextReceipt) + 1 : 1)}/>
+  {scroll.awayFromLatest && <JumpToLatest onClick={scroll.jumpToLatest}/>}
+ </div>;
+}
+
+function JumpToLatest({ onClick }: { onClick: () => void }) {
  return (
   <button
    type="button"

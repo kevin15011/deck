@@ -36,8 +36,15 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
     let (_, version) = crate::native::qualify_version(Path::new(&binding.path)).await?;
     let supports_guidance = version >= semver::Version::new(0, 170, 0);
     validate_original_task(app, &t)?;
+    let role_root = app.native_role_root.lock().unwrap().clone();
+    let project_trusted = app.store.lock().unwrap().trusted_project(&app.project)?;
+    let read_only = matches!(t.owner.as_str(), "investigate" | "quality");
+    let context_mode =
+        crate::native::ContextModeLaunch::for_app(app, role_root.clone(), project_trusted, read_only)
+            .await;
+    validate_original_task(app, &t)?;
     let bridge = crate::session_mcp::Bridge::start_member(app, task, attempt).await?;
-    let role = crate::session_roles::Role::at(&app.native_role_root.lock().unwrap(), &t.owner)?;
+    let role = crate::session_roles::Role::at_project(&role_root, &t.owner, Path::new(&app.project))?;
     bridge.set_role(role.clone());
     let artifacts = app.artifact_root()?;
     let approvals = a
@@ -47,12 +54,13 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
         .ok_or("Admitted contract missing")?
         .approvals
         .clone();
-    let mut native = crate::native::Native::start_member(
+    let mut native = crate::native::Native::start_member_at(
         Path::new(&binding.path),
         &t.owner,
         assignment,
         bridge.config.clone(),
         role,
+        Some(context_mode),
     )
     .await?;
     native.set_approval_mode(&approvals);
@@ -127,6 +135,7 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
             )?
         };
         app.check_original_context(&session)?;
+        native.verify_context_mode_intent(app)?;
         {
             let store = app.store.lock().unwrap();
             let mut current = store.task(task)?;
@@ -223,9 +232,22 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
     crate::member_guidance::resolve(app,task,attempt,&command,Some(&value))?;
     continue;
    }
+   // Unmatched RPC responses are never notifications or permission requests.
+   let Some(method) = value.get("method").and_then(Value::as_str) else { continue };
    let p=&value["params"];
-   if value.get("id").is_some()&&value.get("method").is_some(){
-    let method=value["method"].as_str().unwrap_or("");
+   if p["threadId"] == thread {
+    let event_turn = if matches!(method,"turn/started"|"turn/completed") { &p["turn"]["id"] } else { &p["turnId"] };
+    if let Some(prior) = event_turn.as_str().filter(|v| !v.is_empty() && *v != turn)
+        && t.attempts.iter().any(|old| {
+            old.id != attempt && old.settled_ms.is_some() && old.acknowledgment_ms.is_some()
+            && matches!(old.phase, Phase::Completed|Phase::Failed|Phase::Cancelled)
+            && old.native_session.as_deref() == Some(thread.as_str())
+            && old.native_message.as_deref() == Some(prior)
+        }) {
+        continue;
+    }
+   }
+   if value.get("id").is_some(){
     native.verify_role()?;
     if p["threadId"]!=thread||p["turnId"]!=turn{return Err("Foreign member request identity".into());}
     if matches!(t.owner.as_str(),"investigate"|"quality") && crate::codex_protocol::native_method(method) {
@@ -273,6 +295,7 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
     }
     native.write(json!({"id":value["id"],"error":{"code":-32601,"message":"Member native approval relay not yet qualified"}})).await?;return Err("Member requested an unqualified approval boundary".into());}
    app.observe_quota(&value)?;
+   if !crate::codex_protocol::identity::notification(method,p,&thread,&turn,false)? { continue; }
    if let Some(next) = crate::codex_protocol::provider_retry_event(&value, &thread, &turn)
        && (active.context.provider_retry != next || next.is_none() && active.first_activity_ms.is_none())
    {
@@ -290,15 +313,10 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
     continue;
    }
    if crate::observations::advances(&value) {update(app,task,attempt,|a|{crate::observations::observe(&mut a.context,&value,&thread,&turn,attempt,a.observed_model.as_deref());crate::codex_protocol::observe_input(a,&value);})?;}
-   if p.get("threadId").is_some_and(|id|id!=&json!(thread))||p.get("turnId").is_some_and(|id|id!=&json!(turn)){return Err("Foreign member event identity".into());}
    if matches!(value["method"].as_str(), Some("item/started" | "item/completed")) {
     app.record_activity(&authority,task,attempt,&thread,&turn,&value);
    }
-   if value["method"]=="item/started" && p["item"]["type"]=="fileChange" {
-    if p["threadId"]!=thread || p["turnId"]!=turn {return Err("Uncorrelated member file proposal".into());}
-    let id=p["item"]["id"].as_str().ok_or("Member file proposal lacks identity")?;
-    if proposals.len()>=16 || proposals.insert(id.into(),p["item"].clone()).is_some() {return Err("Member file proposal correlation invalid".into());}
-   }
+   record_file_event(&mut proposals,method,p,&thread,&turn)?;
    if value["method"]=="item/agentMessage/delta"{report.push_str(p["delta"].as_str().ok_or("Missing member delta")?);if report.len()>1024*1024{return Err("Member report exceeds bound".into());}update(app,task,attempt,|a|{
        if !report.is_empty() { a.first_output_ms.get_or_insert_with(crate::now); }
        a.text.clone_from(&report);
@@ -374,25 +392,23 @@ pub(crate) fn settle_recovered(
     store: &mut crate::Store,
     live: &std::collections::HashSet<String>,
 ) -> Result<bool, String> {
-    let waiting: std::collections::HashSet<String> = store
-        .pending_receipts()?
-        .into_iter()
-        .filter(|r| r.phase == Phase::Queued && r.mode == deck2_shared::Mode::SessionV1)
-        .map(|r| r.session)
-        .collect();
+    // Settlement must also wake admitted members when no Lead message
+    // has arrived. Both transports use an independently owned process group.
     let mut retry = false;
     for mut task in store.tasks()? {
-        if !waiting.contains(&task.session) {
-            continue;
-        }
         for index in 0..task.attempts.len() {
             let a = &task.attempts[index];
-            if a.phase != Phase::Uncertain
-                || a.provenance.integration != INTEGRATION
-                || live.contains(&a.id)
-            {
+            if a.phase != Phase::Uncertain || live.contains(&a.id) {
                 continue;
             }
+            let runner = if a.provenance.integration == INTEGRATION {
+                "Codex"
+            } else if crate::member_integration::Integration::for_attempt(&task, a)
+                == Ok(crate::member_integration::Integration::OpenCode) {
+                "OpenCode"
+            } else {
+                continue;
+            };
             let Some(pid) = a.native_pid.and_then(|p| i32::try_from(p).ok()).filter(|p| *p > 1)
             else {
                 continue;
@@ -402,9 +418,9 @@ pub(crate) fn settle_recovered(
                 continue;
             }
             let a = &mut task.attempts[index];
-            a.phase = Phase::Failed;
+            a.phase = if a.cancel_requested {Phase::Cancelled} else {Phase::Failed};
             a.settled_ms = Some(crate::now());
-            a.detail = "Host restarted and the previous Codex member process stopped without a confirmed result. Outcome unknown; the assignment will never replay.".into();
+            a.detail.push_str(&format!(" Previous {runner} member process stopped. Outcome unknown. The assignment will never replay."));
             let attempt = a.id.clone();
             save_recovered(store, &task, &attempt)?;
         }
@@ -462,4 +478,85 @@ fn save_recovered(store: &mut crate::Store, task: &deck2_shared::Task, attempt: 
             .execute_batch("ROLLBACK TO codex_member_recovery; RELEASE codex_member_recovery");
     }
     result
+}
+
+// Only in-flight proposals need correlation. Native auto-applied edits
+// finish without an intervening approval request.
+fn record_file_event(
+    pending: &mut std::collections::HashMap<String, Value>,
+    method: &str,
+    params: &Value,
+    thread: &str,
+    turn: &str,
+) -> Result<(), String> {
+    let item = &params["item"];
+    if item["type"] != "fileChange" || !matches!(method, "item/started" | "item/completed") {
+        return Ok(());
+    }
+    if params["threadId"] != thread || params["turnId"] != turn {
+        return Err("Uncorrelated member file proposal".into());
+    }
+    let id = item["id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or("Member file proposal lacks identity")?;
+    if method == "item/completed" {
+        pending.remove(id);
+        return Ok(());
+    }
+    if pending.len() >= 16 {
+        return Err("Member has too many simultaneous file proposals".into());
+    }
+    let std::collections::hash_map::Entry::Vacant(slot) = pending.entry(id.into()) else {
+        return Err("Member received a duplicate unresolved file proposal".into());
+    };
+    slot.insert(item.clone());
+    Ok(())
+}
+
+#[cfg(test)]
+mod file_event_tests {
+    use super::*;
+
+    fn event(id: usize) -> Value {
+        json!({"threadId":"thread","turnId":"turn","item":{"type":"fileChange","id":id.to_string(),"changes":[{"diff":"original"}]}})
+    }
+
+    #[test]
+    fn completed_edits_without_approval_release_their_slots() {
+        let mut pending = std::collections::HashMap::new();
+        for id in 0..18 {
+            let p = event(id);
+            record_file_event(&mut pending, "item/started", &p, "thread", "turn").unwrap();
+            record_file_event(&mut pending, "item/completed", &p, "thread", "turn").unwrap();
+        }
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn pending_edits_keep_their_bound_and_correlation() {
+        let mut pending = std::collections::HashMap::new();
+        let mut replacement = event(0);
+        replacement["item"]["changes"][0]["diff"] = json!("replacement");
+        record_file_event(&mut pending, "item/started", &event(0), "thread", "turn").unwrap();
+        assert!(
+            record_file_event(&mut pending, "item/started", &replacement, "thread", "turn")
+                .is_err()
+        );
+        assert_eq!(pending["0"], event(0)["item"]);
+        for id in 1..16 {
+            record_file_event(&mut pending, "item/started", &event(id), "thread", "turn").unwrap();
+        }
+        assert!(
+            record_file_event(&mut pending, "item/completed", &event(0), "thread", "other")
+                .is_err()
+        );
+        assert!(
+            record_file_event(&mut pending, "item/started", &event(16), "thread", "turn").is_err()
+        );
+        record_file_event(&mut pending, "item/completed", &event(0), "thread", "turn").unwrap();
+        record_file_event(&mut pending, "item/started", &event(16), "thread", "turn").unwrap();
+        assert!(!pending.contains_key("0"));
+        assert_eq!(pending.len(), 16);
+    }
 }

@@ -5,7 +5,7 @@ import React,{useEffect,useLayoutEffect,useRef,useState} from 'react';
 import {gsap} from 'gsap';
 import {API,request,load,save as persist,HttpError,sessionContract,workspace,type Session,type SessionContract,type MemberAssignment as Assignment} from './api';
 import {transitionPreview,transitionCommand,transitionedSession,type TransitionCommand} from './session-transition';
-import {lastAssignmentsKey,restoreAssignments} from './last-assignments';
+import {lastAssignmentsKey,memberIds,restoreAssignments} from './last-assignments';
 interface RunnerOption {runnerId:string;label:string;available:boolean;reasonCode?:string;reason?:string;models:{modelId:string;label:string;thinkingLevels:string[]}[]}
 export function AssignmentFields({ runners, value, onChange, role, disabled = false }: { runners: RunnerOption[]; value: Assignment; onChange: (assignment: Assignment) => void; role?: string; disabled?: boolean }) {
     const runner = runners.find(item => item.runnerId === value.runnerId), model = runner?.models.find(item => item.modelId === value.modelId);
@@ -21,7 +21,6 @@ export function AssignmentFields({ runners, value, onChange, role, disabled = fa
     </div>;
 }
 
-const memberIds = ['lead', 'investigate', 'architect', 'apply-fast', 'apply-deep', 'quality', 'setup'];
 const unassigned: Assignment = {runnerId: '', modelId: ''};
 const sameAssignment = (a: Assignment, b: Assignment) => a.runnerId === b.runnerId && a.modelId === b.modelId && (a.thinking || '') === (b.thinking || '');
 

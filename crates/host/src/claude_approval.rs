@@ -524,7 +524,7 @@ pub(super) fn settle(r: &mut Receipt) {
         r,
         "Claude Code stopped before permission release.",
     );
-    for d in &mut r.decisions {
+    for d in r.decisions.iter_mut().filter(|d| d.task.is_none()) {
         if d.state == DecisionState::Dispatching {
             d.state = DecisionState::Uncertain;
             d.detail = "Claude Code stopped before response delivery was confirmed.".into();

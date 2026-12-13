@@ -21,12 +21,15 @@ mod startup;
 pub(crate) mod transport;
 
 pub use dispatch::run;
+#[cfg(test)]
+pub(crate) use dispatch::finish_execution;
 #[cfg(target_os = "linux")]
 pub use probes::start_zombie_reaper;
 pub use probes::version;
 
 pub(crate) use hooks::HOOKS_CHANGED;
 pub(crate) use probes::{
+    ProbeGroup,
     PROBE_RESERVATION, PROBE_TIMED_OUT, agy_update_help, claude_auth_probe, claude_catalog_probe,
     claude_quota_probe, codex_version, command_probe, executable_identity,
     invalidate_qualifications, qualify_version, read_command_probe, reap_group,
@@ -138,7 +141,7 @@ pub struct Native {
     input: Option<ChildStdin>,
     shared: Option<std::sync::Arc<process::Process>>,
     route: String,
-    events: Option<tokio::sync::mpsc::Receiver<Result<Value, String>>>,
+    events: Option<process::Events>,
     lines: Option<BufReader<ChildStdout>>,
     transport: Option<std::sync::Arc<transport::Transport>>,
     partial: Vec<u8>,
@@ -159,6 +162,10 @@ pub struct Native {
     read_only_role: bool,
     role: Option<crate::session_roles::Role>,
     hook_state: Option<Value>,
+    context_mode: Option<ContextModeLaunch>,
+    excluded_context_servers: std::collections::BTreeSet<String>,
+    context_catalog_eligible: bool,
+    context_observation: Option<crate::external_tools::context_mode::lifecycle::Observation>,
     /// Last acknowledged `thread/resume` for the loaded retained thread: a
     /// digest of its exact parameters and instruction files, and native's ack.
     loaded_resume: Option<(String, Value)>,
@@ -170,6 +177,46 @@ pub struct Native {
     codebase_artifacts: Option<PathBuf>,
     capability_note: String,
     external_tools: Option<(crate::external_tools::Settings, bool, PathBuf)>,
+}
+
+#[derive(Clone)]
+pub(crate) struct ContextModeLaunch {
+    runtime: std::sync::Arc<crate::external_tools::context_mode::lifecycle::Runtime>,
+    project: String,
+    home: PathBuf,
+    allowed: bool,
+    plugin_configured: bool,
+    runtime_generation: Option<String>,
+}
+
+impl ContextModeLaunch {
+    pub(crate) async fn for_app(
+        app: &crate::server::App,
+        home: PathBuf,
+        project_trusted: bool,
+        read_only: bool,
+    ) -> Self {
+        use crate::external_tools::context_mode::lifecycle;
+        if project_trusted && !read_only && lifecycle::enabled("codex") {
+            lifecycle::prepare(app, "codex").await;
+        }
+        let plugin_configured = crate::external_tools::context_mode::configured_at(&home).await;
+        let allowed = project_trusted && !read_only && lifecycle::enabled("codex");
+        let runtime_generation = allowed.then(|| lifecycle::fingerprint("codex", &home));
+        Self { runtime: app.context_mode.clone(), project: app.project.clone(), home, allowed, plugin_configured, runtime_generation }
+    }
+}
+
+impl Native {
+    pub(crate) fn verify_context_mode_intent(&self, app: &crate::server::App) -> Result<(), String> {
+        if self.context_mode.as_ref().is_some_and(|mode| mode.allowed)
+            && (!crate::external_tools::context_mode::lifecycle::enabled("codex")
+                || !crate::latency::locked(&app.store).trusted_project(&app.project)?)
+        {
+            return Err("Context Mode permissions changed before dispatch. Submit again to use the current settings.".into());
+        }
+        Ok(())
+    }
 }
 
 // This cache qualifies only the CLI version. Every attempt still verifies its

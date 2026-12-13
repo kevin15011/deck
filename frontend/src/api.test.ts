@@ -1,5 +1,6 @@
 import {test,expect} from 'bun:test';
 import {API,workspace,receipt,boundedAnswers,answersNotAccepted,HttpError,type Resolve} from './api';
+import {processingState} from './processing-progress';
 // Protects runtime admission UI: untyped JSON cannot masquerade as a compatible
 // workspace/receipt. Oracle: crates/shared + Sprint 1 scenario 9.
 const r={fresh:false,session:'fixture-session',id:'fixture',prompt:'Explain a file',phase:'completed',text:'Public answer',detail:'Completed',native_pid:null,model:null,local_tool_calls:0,thread:null,turn:null,accepted_ms:1,handshake_ms:null,dispatch_ms:null,first_output_ms:null,revision:1,policy:'deck2-readonly-v1',runner:'codex',delivery:'Observed'};
@@ -67,6 +68,14 @@ test('foreign reports and stale Lead treatments are rejected',()=>{
  expect(()=>workspace({...w,tasks:[{...t,root:'foreign'}]})).toThrow();
 });
 
+test('workspace requires a task root receipt in the same session',()=>{
+ const t={id:'task',session:r.session,root:r.id,parent_attempt:'lead',owner:'investigator',scope:['src'],acceptance:'trace',revision:1,attempts:[]};
+ const foreignSession={id:'foreign-session',title:'Foreign session',native:null};
+ const projection={...w,sessions:[...w.sessions,foreignSession],tasks:[t]};
+ expect(workspace(projection).tasks).toEqual([t]);
+ expect(()=>workspace({...projection,receipts:[{...r,session:foreignSession.id}]})).toThrow('Task root ownership mismatch');
+});
+
 // Protects untyped configuration/operation projections and exact-content identity.
 // Oracle: S5a admissions are immutable references; historical absence is unknown.
 test('configuration snapshots reject malformed identity and preserve historical unknowns',async()=>{
@@ -109,4 +118,20 @@ test('host settings requests do not inherit active project context',async()=>{
  globalThis.fetch=(async(input:RequestInfo|URL)=>{urls.push(String(input));return new Response('{}',{status:200});}) as typeof fetch;
  try{setProjectContext('another-project');await request('GET','/api/configuration',undefined,undefined,'host');await request('GET','/api/configuration');expect(urls).toEqual(['/api/configuration','/api/configuration?projectId=another-project']);}
  finally{globalThis.fetch=original;setProjectContext('');}
+});
+
+// A recorded recovery state controls the current progress without reactivating a stopped attempt.
+test('Lead progress distinguishes settlement from a stopped uncertain outcome',()=>{
+ const phase='uncertain';
+ const issue={kind:'transport',source:'runtime',recovery:'settling'};
+ const settling=receipt({...r,phase,executionIssue:issue});
+ const stopped=receipt({...r,phase,executionIssue:{...issue,recovery:'review'}});
+ expect(processingState([settling],true,false).phase).toBe('waiting');
+ expect(processingState([stopped],true,false).phase).toBe('idle');
+ expect(processingState([receipt({...r,phase,settling:true})],true,false).phase).toBe('waiting');
+});
+
+test('recorded wait pauses Lead progress even while the receipt is running',()=>{
+ const waiting=receipt({...r,phase:'running',executionIssue:{kind:'waiting',source:'task',recovery:'wait'}});
+ expect(processingState([waiting],true,false).phase).toBe('waiting');
 });

@@ -10,7 +10,21 @@ const steeringStates=['pending','dispatching','accepted','rejected','uncertain']
 export type QueuedSteeringSource={id:string;attempt:string};
 export type SteeringReceipt=SteeringCommand&{state:typeof steeringStates[number];admittedMs:number;queuedSource?:QueuedSteeringSource;resendRequested?:boolean};
 export interface LoadedSkill {name:string;references:string[]}
+const issueKinds=['transport','identity','configuration','cancelled','interrupted','uncertain','failure','waiting'] as const;
+const issueSources=['user','lead','task','authority','shutdown','runtime','unknown'] as const;
+const issueRecoveries=['settling','continue','review','wait'] as const;
+export interface ExecutionIssue {
+ kind:typeof issueKinds[number];
+ source:typeof issueSources[number];
+ recovery:typeof issueRecoveries[number];
+ category?:string;
+ method?:string;
+ queuedFrames?:number;
+ queuedBytes?:number;
+ oldestMs?:number;
+}
 export interface Receipt {
+ executionIssue?:ExecutionIssue;
  skillsLoaded?:LoadedSkill[];
  can_steer?:boolean;
  settling?:boolean;
@@ -44,6 +58,13 @@ export function sessionStorageScope(workspace:Workspace,session:Session){
 }
 const object=(v:unknown):v is Record<string,unknown>=>typeof v==='object' && v!==null && !Array.isArray(v);
 const integer=(v:unknown)=>typeof v==='number' && Number.isSafeInteger(v) && v>=0;
+function validateExecutionIssue(v:unknown){
+ if(v===undefined)return;
+ if(!object(v)||!issueKinds.some(kind=>kind===v.kind)||!issueSources.some(source=>source===v.source)
+  ||!issueRecoveries.some(recovery=>recovery===v.recovery)
+  ||!['category','method'].every(k=>v[k]===undefined||typeof v[k]==='string')
+  ||!['queuedFrames','queuedBytes','oldestMs'].every(k=>v[k]===undefined||integer(v[k])))throw Error('Invalid execution issue');
+}
 function validateLoadedSkills(value:unknown){
  if(value===undefined)return;
  if(!Array.isArray(value)||value.some(skill=>!object(skill)||typeof skill.name!=='string'
@@ -91,6 +112,7 @@ export function receipt(v:unknown):Receipt {
  || !['native_pid','handshake_ms','dispatch_ms','first_output_ms'].every(k=>v[k]===null || integer(v[k]))
  || !['accepted_ms','revision','local_tool_calls'].every(k=>integer(v[k]))) throw new Error('Incompatible host receipt. Reload a compatible Deck client; draft retained.');
  if(v.first_activity_ms!==undefined&&!integer(v.first_activity_ms))throw Error('Invalid native activity time');
+ validateExecutionIssue(v.executionIssue);
  validateLoadedSkills(v.skillsLoaded);
  validateReceiptDelivery(v);
 
@@ -123,6 +145,12 @@ export function workspace(v:unknown, receiptCache?:WeakMap<object,Receipt>):Work
   receiptCache.set(item,parsed);
   return parsed;
  });
+ const tasks=workspaceTasks(v.tasks,v.sessions as Session[],receipts);
+ for(const s of v.sessions)if(object(s)){sessionContract(s.contract);if(s.project!==undefined&&(!object(s.project)||typeof s.project.id!=='string'||typeof s.project.root!=='string'||!(s.project.identity===null||typeof s.project.identity==='string')))throw Error('Invalid session project');}
+ if(v.projects!==undefined&&(!Array.isArray(v.projects)||v.projects.some(p=>!object(p)||typeof p.id!=='string'||typeof p.root!=='string')))throw Error('Invalid project catalog');
+ return {...v,trusted:v.trusted??false,receipts,tasks} as unknown as Workspace;
+}
+function workspaceTasks(rawTasks:unknown[],sessions:Session[],receipts:Receipt[]):Task[] {
  const roots=new Map(receipts.map(r=>[r.id,r.session]));
  const parentAttempts=new Map<string,Set<string>>();
  for(const r of receipts){
@@ -132,14 +160,12 @@ export function workspace(v:unknown, receiptCache?:WeakMap<object,Receipt>):Work
   parentAttempts.set(r.session,attempts);
  }
  const noAttempts=new Set<string>();
- const tasks=v.tasks.map(t=>task(t,object(t)&&typeof t.session==='string'?(parentAttempts.get(t.session)??noAttempts):noAttempts));
+ const tasks=rawTasks.map(t=>task(t,object(t)&&typeof t.session==='string'?(parentAttempts.get(t.session)??noAttempts):noAttempts));
  if(tasks.some(t=>roots.get(t.root)!==t.session)||new Set(tasks.map(t=>t.id)).size!==tasks.length)throw new Error('Task root ownership mismatch');
- if(receipts.some(r=>!(v.sessions as Session[]).some(s=>s.id===r.session))||new Set((v.sessions as Session[]).map(s=>s.id)).size!==v.sessions.length)throw new Error('Conversation ownership mismatch');
- if(receipts.some(r=>{const owner=(v.sessions as Session[]).find(s=>s.id===r.session)?.project;const admitted=r.configuration?.project;return owner&&admitted&&(owner.id!==admitted.id||owner.root!==admitted.root||owner.identity!==admitted.identity);}))throw Error('Admission project differs from conversation');
+ if(receipts.some(r=>!sessions.some(s=>s.id===r.session))||new Set(sessions.map(s=>s.id)).size!==sessions.length)throw new Error('Conversation ownership mismatch');
+ if(receipts.some(r=>{const owner=sessions.find(s=>s.id===r.session)?.project;const admitted=r.configuration?.project;return owner&&admitted&&(owner.id!==admitted.id||owner.root!==admitted.root||owner.identity!==admitted.identity);}))throw Error('Admission project differs from conversation');
  if(new Set(receipts.map(r=>r.id)).size!==receipts.length) throw new Error('Host returned duplicate receipt identities; dispatch blocked.');
- for(const s of v.sessions)if(object(s)){sessionContract(s.contract);if(s.project!==undefined&&(!object(s.project)||typeof s.project.id!=='string'||typeof s.project.root!=='string'||!(s.project.identity===null||typeof s.project.identity==='string')))throw Error('Invalid session project');}
- if(v.projects!==undefined&&(!Array.isArray(v.projects)||v.projects.some(p=>!object(p)||typeof p.id!=='string'||typeof p.root!=='string')))throw Error('Invalid project catalog');
- return {...v,trusted:v.trusted??false,receipts,tasks} as unknown as Workspace;
+ return tasks;
 }
 export class HttpError extends Error {constructor(public status:number,message:string,public problem:unknown=undefined){super(message)}}
 let projectContext='';
@@ -215,7 +241,7 @@ export function commandNotAccepted(e:unknown,id:string,session:string):boolean {
 export interface Provenance {runner:string;integration:string;executable:string;storage:string;content:string}
 export interface FailureDismissal {command_id:string;at_ms:number;revision:number}
 const failureDismissalBlockers = ['cleanup_running', 'outcome_unsettled', 'decision_unsettled'] as const;
-export interface TaskAttempt {skillsLoaded?:LoadedSkill[];failure_dismissal_blocker?:typeof failureDismissalBlockers[number];authority?:{root:string;attempt:string};failure_dismissal?:FailureDismissal;number?:number;context?:unknown;preparation_ms:number|null;tool_connection_ms:number|null;id:string;prompt:string;source_report:string|null;phase:Phase;detail:string;requested_model:string;observed_model:string|null;provenance:Provenance;native_session:string|null;native_message:string|null;generation:string;accepted_ms:number;dispatch_ms:number|null;acknowledgment_ms:number|null;first_output_ms:number|null; first_activity_ms?:number;settled_ms:number|null;cancel_requested:boolean;report:{attempt:string;digest:string;text:string}|null;treatments:{report:string|null;lead_attempt:string;disposition:string;reason:string}[]}
+export interface TaskAttempt {executionIssue?:ExecutionIssue;skillsLoaded?:LoadedSkill[];failure_dismissal_blocker?:typeof failureDismissalBlockers[number];authority?:{root:string;attempt:string};failure_dismissal?:FailureDismissal;number?:number;context?:unknown;preparation_ms:number|null;tool_connection_ms:number|null;id:string;prompt:string;source_report:string|null;phase:Phase;detail:string;requested_model:string;observed_model:string|null;provenance:Provenance;native_session:string|null;native_message:string|null;generation:string;accepted_ms:number;dispatch_ms:number|null;acknowledgment_ms:number|null;first_output_ms:number|null; first_activity_ms?:number;settled_ms:number|null;cancel_requested:boolean;report:{attempt:string;digest:string;text:string}|null;treatments:{report:string|null;lead_attempt:string;disposition:string;reason:string}[]}
 export interface Task {original?:{display_id:string;task_id:string;fingerprint:string;maximum:number};id:string;session:string;root:string;parent_attempt:string;owner:string;scope:string[];acceptance:string;revision:number;attempts:TaskAttempt[]}
 export function task(v:unknown,leadAttempts?:Set<string>):Task {
  if(!object(v)||!['id','session','root','parent_attempt','owner','acceptance'].every(k=>typeof v[k]==='string')||!integer(v.revision)||!Array.isArray(v.scope)||!v.scope.every(s=>typeof s==='string')||!Array.isArray(v.attempts))throw new Error('Invalid task projection');
@@ -224,6 +250,7 @@ export function task(v:unknown,leadAttempts?:Set<string>):Task {
   if(!object(a)||!['id','prompt','detail','requested_model','generation'].every(k=>typeof a[k]==='string')||!phases.includes(a.phase as Phase)||!['source_report','observed_model','native_session','native_message'].every(k=>a[k]===null||typeof a[k]==='string')||!integer(a.accepted_ms)||!['preparation_ms','tool_connection_ms','dispatch_ms','acknowledgment_ms','first_output_ms','settled_ms'].every(k=>a[k]===null||integer(a[k]))||typeof a.cancel_requested!=='boolean'||!object(a.provenance)||!['runner','integration','executable','storage','content'].every(k=>typeof (a.provenance as Record<string,unknown>)[k]==='string')||!Array.isArray(a.treatments))throw new Error('Invalid task attempt');
   if(a.authority!==undefined&&(!object(a.authority)||typeof a.authority.root!=='string'||typeof a.authority.attempt!=='string'))throw new Error('Invalid task attempt authority');
   if(a.first_activity_ms!==undefined&&!integer(a.first_activity_ms))throw Error('Invalid native activity time');
+  validateExecutionIssue(a.executionIssue);
   validateLoadedSkills(a.skillsLoaded);
   if(a.failure_dismissal_blocker!==undefined&&!failureDismissalBlockers.some(blocker=>blocker===a.failure_dismissal_blocker))throw Error('Invalid failure dismissal blocker');
   if(a.failure_dismissal!==undefined&&(!object(a.failure_dismissal)||typeof a.failure_dismissal.command_id!=='string'||(!integer(a.failure_dismissal.at_ms)||Number(a.failure_dismissal.at_ms)>8640000000000000)||!integer(a.failure_dismissal.revision)||Number(a.failure_dismissal.revision)>Number(v.revision)||a.phase!=='failed'))throw Error('Invalid failure dismissal');

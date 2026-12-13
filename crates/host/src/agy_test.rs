@@ -504,6 +504,12 @@ async fn agy_acp_normal_entrypoint_and_restart() {
         browser.send("agy-untrusted", "untrusted-yolo", false).await;
         let denied = receipt(&host, "agy-untrusted", |r| r.phase == Phase::Completed).await;
         assert!(denied.decisions.is_empty());
+        wait(|| (!host.active.lock().unwrap().contains_key("agy-untrusted")).then_some(())).await;
+        browser.send("provider-stop", "provider-stop", false).await;
+        let interrupted = receipt(&host, "provider-stop", |r| r.phase == Phase::Failed).await;
+        assert!(!interrupted.cancel_requested);
+        assert_eq!(interrupted.text, "Partial");
+        assert!(wire(&dir, "cancel").is_empty());
         return;
     }
     if action == "crash" {
@@ -1206,6 +1212,15 @@ async fn exercise_phase2(
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
     std::fs::write(dir.join("project/member-input.txt"), "read fixture").unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "--quiet", "--initial-branch=agy-fixture"])
+            .current_dir(dir.join("project"))
+            .status()
+            .await
+            .unwrap()
+            .success()
+    );
     std::fs::write(dir.join("outside.txt"), "outside fixture").unwrap();
     std::fs::create_dir_all(dir.join(".gemini/antigravity-cli")).unwrap();
     std::fs::write(dir.join(".gemini/antigravity-cli/settings.json"), "{}").unwrap();
@@ -1285,7 +1300,6 @@ async fn exercise_phase2(
         "apply-fast",
         "apply-deep",
         "quality",
-        "setup",
     ]
     .iter()
     .enumerate()
@@ -1351,13 +1365,18 @@ async fn exercise_phase2(
             .collect::<Vec<_>>();
         let done = tasks
             .iter()
-            .filter(|t| matches!(t.owner.as_str(), "investigate" | "apply-fast" | "quality"))
+            .filter(|t| {
+                matches!(
+                    t.owner.as_str(),
+                    "investigate" | "architect" | "apply-fast" | "quality"
+                )
+            })
             .map(|t| (&t.owner, &t.attempts[0]))
             .collect::<Vec<_>>();
         for (role, a) in &done {
             assert_ne!(a.phase, Phase::Failed, "{role}: {}", a.detail);
         }
-        (done.len() == 3 && done.iter().all(|(_, a)| a.phase == Phase::Completed)).then_some(tasks)
+        (done.len() == 4 && done.iter().all(|(_, a)| a.phase == Phase::Completed)).then_some(tasks)
     })
     .await;
     for task in &reports {
@@ -1453,4 +1472,36 @@ async fn exercise_phase2(
     );
     assert_eq!(std::fs::read_to_string(auth).unwrap(), "fixture account");
     host.retire_native().await.unwrap();
+}
+
+#[test]
+fn context_mode_acp_has_only_the_scoped_alias_and_vetted_tool_names() {
+    use crate::agy_approval::ToolIdentity;
+
+    let mcp = Mcp::new(
+        &json!({"url":"http://127.0.0.1:1234"}),
+        &json!("Bearer fixture"),
+        &json!({"deck-context-mode":{
+            "enabled":true, "command":"/bin/sh",
+            "args":["/private/fixture/server.mjs","--agent","antigravity"],
+            "enabled_tools":["ctx_search"]
+        }}),
+        None,
+    )
+    .unwrap();
+    let name = mcp.servers[1]["name"].as_str().unwrap();
+    let tools = TrustedTools {
+        session: HashSet::new(),
+        external: mcp.external_permissions.clone(),
+        external_namespaces: mcp.external_namespaces.clone(),
+    };
+    let lazy = |alias: &str, name: &str| {
+        json!({
+            "kind":"execute","name":"call_mcp_tool",
+            "rawInput":{"ServerName":alias,"ToolName":name,"Arguments":{}}
+        })
+    };
+    assert!(tools.identity(&lazy(name, "ctx_search")) == ToolIdentity::External);
+    assert!(tools.identity(&lazy(name, "ctx_upgrade")) == ToolIdentity::UnrecognizedMcp);
+    assert!(tools.identity(&lazy("contextmode", "ctx_search")) == ToolIdentity::UnrecognizedMcp);
 }

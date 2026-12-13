@@ -1,4 +1,4 @@
-use super::Native;
+use super::{ContextModeLaunch, Native};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::time::Duration;
@@ -57,14 +57,16 @@ impl Native {
         binary: &Path,
         project: &str,
         role: Option<&crate::session_roles::Role>,
+        context_mode: Option<ContextModeLaunch>,
     ) -> Result<Value, String> {
-        let mut probe =
-            Self::start_policy(binary, None, true, false, false, Some(json!({})), None).await?;
+        let mut probe = Self::start_policy_at(
+            binary, None, true, false, false, Some(json!({})), None, None, context_mode,
+        ).await?;
         let result = tokio::time::timeout(Duration::from_secs(30), async {
             probe.initialize().await?;
             let inventory = probe.hook_inventory(project).await?;
             let expected = role.map(|r| r.hooks.clone()).unwrap_or_default();
-            let context_mode = crate::external_tools::context_mode::configured().await;
+            let context_mode = probe.context_mode_hooks().await;
             hook_policy(&inventory, &expected, context_mode).map(Value::Object)
         })
         .await;
@@ -93,6 +95,7 @@ impl Native {
             Some(json!({})),
             None,
             Some(&cwd),
+            None,
         )
         .await?;
         let result = tokio::time::timeout(Duration::from_secs(8), async {
@@ -176,6 +179,16 @@ impl Native {
     }
 }
 impl Native {
+    async fn context_mode_hooks(&self) -> bool {
+        if self.read_only_role {
+            return false;
+        }
+        match &self.context_mode {
+            Some(mode) => mode.allowed && mode.plugin_configured,
+            None => crate::external_tools::context_mode::configured().await,
+        }
+    }
+
     pub(super) async fn prepare_hooks(
         &mut self,
         project: &str,
@@ -190,8 +203,7 @@ impl Native {
                 .map(|r| r.hooks.clone())
                 .unwrap_or_default();
             let before = self.hook_inventory(project).await?;
-            let context_mode =
-                !self.read_only_role && crate::external_tools::context_mode::configured().await;
+            let context_mode = self.context_mode_hooks().await;
             let states = hook_policy(&before, &expected, context_mode)?;
             if let Some(role) = &self.role {
                 role.verify()?;
@@ -222,7 +234,7 @@ impl Native {
                 // Unretained process launched without a resolved policy (members):
                 // relaunch once with the exact inventory-derived hook state.
                 self.terminate().await?;
-                let mut next = Self::start_policy(
+                let mut next = Self::start_policy_at(
                     &self.binary,
                     None,
                     true,
@@ -230,6 +242,8 @@ impl Native {
                     self.read_only_role,
                     Some(Value::Object(states)),
                     self.session_authorization.clone(),
+                    None,
+                    self.context_mode.clone(),
                 )
                 .await?;
                 next.model = self.model.clone();

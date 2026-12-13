@@ -1,8 +1,9 @@
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use super::Native;
+use super::{ContextModeLaunch, Native};
 
 impl Native {
+    #[cfg(test)]
     pub(crate) async fn start_member(
         binary: &Path,
         member: &str,
@@ -10,19 +11,34 @@ impl Native {
         spec: Value,
         role: crate::session_roles::Role,
     ) -> Result<Self, String> {
+        Self::start_member_at(binary, member, assignment, spec, role, None).await
+    }
+
+    pub(crate) async fn start_member_at(
+        binary: &Path,
+        member: &str,
+        assignment: &deck2_shared::MemberAssignment,
+        spec: Value,
+        role: crate::session_roles::Role,
+        context_mode: Option<ContextModeLaunch>,
+    ) -> Result<Self, String> {
         let read_only = matches!(member, "investigate" | "quality");
-        let mut n = Self::start_policy(
+        let plugin_hooks = !read_only && match &context_mode {
+            Some(mode) => mode.allowed && mode.plugin_configured,
+            None => crate::external_tools::context_mode::configured().await,
+        };
+        let mut n = Self::start_policy_at(
             binary,
             None,
             true,
             true,
             read_only,
-            (!role.hooks.is_empty()
-                || !read_only && crate::external_tools::context_mode::configured().await)
-                .then(|| json!({})),
+            (!role.hooks.is_empty() || plugin_hooks).then(|| json!({})),
             spec["http_headers"]["Authorization"]
                 .as_str()
                 .map(str::to_owned),
+            None,
+            context_mode,
         )
         .await?;
         let default_effort = role.effort.clone();

@@ -20,7 +20,7 @@ type SessionComposerProps = {
  connected: boolean;
  busy: boolean;
  quota: ReturnType<typeof useQuota>;
- statusLine?: React.ReactNode;
+ mobileStatus: React.ReactNode;
  original: ReturnType<typeof useOriginalHistory>;
  draft: string;
  setDraft: React.Dispatch<React.SetStateAction<string>>;
@@ -81,7 +81,7 @@ export function SessionComposer({
  connected,
  busy,
  quota,
- statusLine,
+ mobileStatus,
  original,
  draft,
  setDraft,
@@ -133,6 +133,8 @@ export function SessionComposer({
  send,
  queueControl,
 }: SessionComposerProps) {
+ const statusLine = narrow ? mobileStatus : undefined;
+ const acceptsImages = !pending && (mode === 'session_v1' || mode === 'read_only' || mode.startsWith('ordinary_'));
  const [dictationPreview, setDictationPreview] = React.useState('');
  const dictationPreviewNode = React.useRef<HTMLOutputElement>(null);
  React.useLayoutEffect(() => {
@@ -150,10 +152,7 @@ export function SessionComposer({
      revision={
       (w?.decision_revisions?.[selected] ?? 0) +
       ':' +
-      (w?.receipts
-       .filter((r) => r.session === selected)
-       .map((r) => r.id + ':' + r.revision)
-       .join(',') ?? '')
+      receipts.map((receipt) => receipt.id + ':' + receipt.revision).join(',')
      }
      selection={decisionSelection}
      onReply={selectDecision}
@@ -295,7 +294,7 @@ export function SessionComposer({
         .filter((v): v is File => !!v);
        if (files.length) {
         if (!e.clipboardData.getData('text/plain')) e.preventDefault();
-        if (pending || (mode !== 'session_v1' && mode !== 'read_only' && !mode.startsWith('ordinary_'))) {
+        if (!acceptsImages) {
          setError(
           'Resolve pending input and choose read-only or a configured developer session before attaching images.',
          );
@@ -346,13 +345,7 @@ export function SessionComposer({
       <div className="composer-actions">
        <ImagePicker
         owner={scope.current + '|' + selected}
-        disabled={
-         !connected ||
-         !selected ||
-         busy ||
-         !!pending ||
-         (mode !== 'session_v1' && mode !== 'read_only' && !mode.startsWith('ordinary_'))
-        }
+        disabled={!connected || !selected || busy || !acceptsImages}
         onFiles={(files, owner) => {
          const [source, session] = owner.split('|');
          if (source && session) images.add(source, session, files);

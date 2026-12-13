@@ -123,6 +123,7 @@ pub struct Inner {
     #[cfg(test)]
     pub(super) release_probe: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub(crate) runner_runtime: Mutex<crate::runner_management::Runtime>,
+    pub(crate) context_mode: Arc<crate::external_tools::context_mode::lifecycle::Runtime>,
     pub team: Mutex<Option<Arc<crate::opencode::Runner>>>,
     pub team_unavailable: Mutex<String>,
 }
@@ -221,6 +222,7 @@ impl App {
             #[cfg(test)]
             release_probe:Mutex::new(None),
             runner_runtime:Mutex::new(Default::default()),
+            context_mode: Arc::default(),
             cookie,
             admin,
             recovery,
@@ -326,6 +328,9 @@ impl App {
                     .as_bytes(),
             )
         })
+    }
+    pub fn start_context_mode_lifecycle(&self) {
+        crate::external_tools::context_mode::lifecycle::start(self);
     }
     pub fn persistence_available(&self) -> bool {
         !self.broken.load(Ordering::SeqCst)
@@ -645,7 +650,7 @@ impl App {
                     Err(_) => self.mark_broken(),
                 }
             }
-            if store.cancel_tasks_for_shutdown().is_err() {
+            if store.cancel_tasks_for_shutdown(forced).is_err() {
                 self.mark_broken();
             }
         }
@@ -663,8 +668,17 @@ impl App {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
         };
-        if tokio::time::timeout(std::time::Duration::from_secs(15), drain).await.is_err() {
-            eprintln!("Deck shutdown: native settlement is still unconfirmed");
+        // A thread's normal retirement can take the whole shutdown budget.
+        // Keep the same drain future alive through escalation so its workers
+        // can collect exit status and release the actual reservations.
+        tokio::pin!(drain);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+        let grace = deadline - std::time::Duration::from_secs(5);
+        if tokio::time::timeout_at(grace, &mut drain).await.is_err() {
+            self.interrupt_stalled_shutdown();
+            if tokio::time::timeout_at(deadline, drain).await.is_err() {
+                eprintln!("Deck shutdown: native settlement is still unconfirmed");
+            }
         }
     }
     pub fn write_restart_cookie(&self, stream: &mut impl std::io::Write) -> std::io::Result<()> {

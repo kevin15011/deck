@@ -8,8 +8,10 @@ pub const MEMBERS: &[&str] = &[
     "apply-fast",
     "apply-deep",
     "quality",
-    "setup",
 ];
+// Keep the retired ID readable in stored contracts and task history.
+pub(crate) const RETIRED_SETUP: &str = "setup";
+
 pub(crate) fn configured_member_ids(contract: &SessionContract) -> impl Iterator<Item = &str> {
     MEMBERS
         .iter()
@@ -24,7 +26,7 @@ pub fn validate(c: &SessionContract) -> Result<(), String> {
         || c.lead_task.is_empty()
         || !matches!(c.approvals.as_str(), "relay" | "yolo")
         || !c.members.contains_key("lead")
-        || !valid_members(&c.members)
+        || !validate_members(&c.members, true)
     {
         return Err("Invalid connected session assignment or unsupported approval contract".into());
     }
@@ -32,8 +34,15 @@ pub fn validate(c: &SessionContract) -> Result<(), String> {
 }
 
 pub(crate) fn valid_members(members: &std::collections::BTreeMap<String, MemberAssignment>) -> bool {
+    validate_members(members, false)
+}
+
+fn validate_members(
+    members: &std::collections::BTreeMap<String, MemberAssignment>,
+    historical: bool,
+) -> bool {
     members.iter().all(|(id, assignment)| {
-        MEMBERS.contains(&id.as_str())
+        (MEMBERS.contains(&id.as_str()) || (historical && id == RETIRED_SETUP))
             && !assignment.runner_id.is_empty()
             && assignment.runner_id.len() <= 64
             && !assignment.model_id.trim().is_empty()
@@ -94,6 +103,9 @@ impl Store {
         assignment: MemberAssignment,
         expected: u64,
     ) -> Result<deck2_shared::Session, String> {
+        if !MEMBERS.contains(&member) {
+            return Err("Unsupported member assignment".into());
+        }
         let mut s = self.session_by_id(session)?;
         let c = s
             .contract
@@ -504,6 +516,9 @@ pub async fn creation_members(
     app: &App,
     members: &std::collections::BTreeMap<String, MemberAssignment>,
 ) -> Result<std::collections::BTreeMap<String, MemberAssignment>, String> {
+    if !valid_members(members) {
+        return Err("Invalid member assignments".into());
+    }
     let mut next = app.store.lock().unwrap().host_team_defaults()?.members;
     next.extend(members.clone());
     let lead=next.get("lead").cloned().ok_or("Choose a Lead assignment for the canonical team")?;
@@ -594,7 +609,7 @@ mod assignment_tests {
         app.store.lock().unwrap().set_host_team_defaults(&defaults).unwrap();
         *app.native_role_root.lock().unwrap()=f.path().join("native");
         let explicit=serde_json::from_value(json!({"lead":{"runnerId":"codex","modelId":"gpt-6.1-sol","thinking":"high"}})).unwrap();
-        let members=creation_members(&app,&explicit).await.unwrap();assert_eq!(members.len(),7,"New canonical sessions provision every role");assert_eq!(members["lead"].model_id,"gpt-6.1-sol");assert_eq!(members["investigate"].model_id,"openai-codex/recorded-worker");assert_eq!(members["quality"].model_id,"unavailable-quality");assert_eq!(members["quality"].thinking.as_deref(),Some("ultra"));
+        let members=creation_members(&app,&explicit).await.unwrap();assert_eq!(members.len(),MEMBERS.len(),"New canonical sessions provision every role");assert_eq!(members["lead"].model_id,"gpt-6.1-sol");assert_eq!(members["investigate"].model_id,"openai-codex/recorded-worker");assert_eq!(members["quality"].model_id,"unavailable-quality");assert_eq!(members["quality"].thinking.as_deref(),Some("ultra"));
         let c=serde_json::from_value(json!({"api":deck2_shared::API,"id":"configured-members","title":"Configured session","members":members})).unwrap();let session=app.store.lock().unwrap().create_session(&c).unwrap();assert_eq!(session.contract.unwrap().members,members);
         assert!(validate_available(&app,&members).await.is_err(),"unavailable inherited assignment stays visibly blocked");
     }

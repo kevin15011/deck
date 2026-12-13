@@ -45,6 +45,19 @@ pub(super) struct Registry {
     changed: tokio::sync::Notify,
 }
 impl Registry {
+    // Only a daemon-wide stop can expire all leases. Recovered PIDs have
+    // no owned child handle and must never be signalled from this path.
+    pub fn interrupt_for_shutdown(&self) {
+        let owned: Vec<_> = self.entries.lock().unwrap().values()
+            .filter_map(|entry| entry.template.as_ref()?.process.upgrade())
+            .collect();
+        for process in owned {
+            // fail_with is idempotent across leases of the same process.
+            // Wake blocked RPCs while their owning workers can still reap.
+            process.fail_with("Host shutdown interrupted an unresponsive native process".into());
+        }
+    }
+
     pub fn retiring(&self) -> bool {
         self.entries.lock().unwrap().values().any(|entry| entry.state == State::Retiring)
     }
@@ -74,7 +87,8 @@ impl Registry {
     pub fn recover(&self, store: &crate::Store) -> Result<(), String> {
         let mut entries = self.entries.lock().unwrap();
         for r in store.all()?.into_iter().filter(|r| {
-            r.phase == deck2_shared::Phase::Uncertain && r.mode == deck2_shared::Mode::SessionV1
+            (r.phase == deck2_shared::Phase::Uncertain && r.mode == deck2_shared::Mode::SessionV1)
+                || (r.phase == deck2_shared::Phase::Cancelling && crate::tasks::undispatched_codex_input(r))
         }) {
             if !crate::member_integration::Integration::for_receipt(&r)
                 .is_ok_and(|i| i.supports_retained_lead())

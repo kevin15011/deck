@@ -16,6 +16,7 @@ pub(super) enum ToolIdentity {
     Session,
     External,
     Native,
+    UnrecognizedMcp,
 }
 
 pub(super) enum Permission {
@@ -504,10 +505,7 @@ pub(super) fn record(
         return Ok(Permission::Allow);
     }
     // A foreign MCP identity cannot inherit native YOLO authority.
-    if tool["name"]
-        .as_str()
-        .is_some_and(|name| name.starts_with("mcp_"))
-    {
+    if tool_identity == ToolIdentity::UnrecognizedMcp {
         return Ok(Permission::Deny);
     }
     if crate::agy::lead_yolo(&receipt) || workspace_write(tool, project) {
@@ -710,7 +708,7 @@ pub(super) fn settle(receipt: &mut Receipt) {
         receipt,
         "Antigravity stopped before permission release.",
     );
-    for decision in &mut receipt.decisions {
+    for decision in receipt.decisions.iter_mut().filter(|d| d.task.is_none()) {
         if decision.state == DecisionState::Dispatching {
             decision.state = DecisionState::Uncertain;
             decision.detail = "Antigravity stopped before response delivery was confirmed.".into();

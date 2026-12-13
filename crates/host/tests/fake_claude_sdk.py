@@ -274,7 +274,7 @@ for line in sys.stdin:
         allowed = set(value("--allowedTools").split(","))
         assert allowed == {
             "mcp__deck-session__" + tool["name"] for tool in inventory
-        } | {"Skill", "mcp__plugin_context-mode_context-mode"}
+        } | {"Skill"}
         response(message["request_id"], {"added": ["deck-session"], "removed": [], "errors": {}})
         continue  # Credentials never go to the fixture's wire log.
     with (home / "wire").open("a") as wire:
@@ -296,7 +296,11 @@ for line in sys.stdin:
             assert set(value("--tools").replace(",", " ").split()) == set(tools)
             assert value("--permission-mode") == ("dontAsk" if catalog else "default")
             if not catalog:
-                assert set(settings["permissions"]["ask"]) == set(workspace_tools)
+                context_enabled = (home / "context-mode-fixture").exists() and "context-mode@context-mode" not in settings.get("enabledPlugins", {})
+                expected_ask = set(workspace_tools)
+                if context_enabled:
+                    expected_ask.add("mcp__plugin_context-mode_context-mode__*")
+                assert set(settings["permissions"]["ask"]) == expected_ask
                 assert "--replay-user-messages" in args
             account = {"subscriptionType": "Claude Team"}
             if (home / "reject-billing").exists():
@@ -338,6 +342,16 @@ for line in sys.stdin:
                 "name": "deck-session", "status": "connected", "source": "dynamic",
                 "tools": [{"name": tool["name"]} for tool in inventory],
             }]
+            if (home / "context-mode-fixture").exists() and "context-mode@context-mode" not in settings.get("enabledPlugins", {}):
+                server_path = home / ".claude/plugins/cache/context-mode/context-mode/2.2.7/server.mjs"
+                statuses.append({
+                    "name": "plugin:context-mode:context-mode",
+                    "status": "failed" if (home / "context-mode-failed").exists() else "connected",
+                    "source": "plugin",
+                    "config": {"command": "node", "args": [str(server_path), "--agent", "claude-code"]},
+                    "serverInfo": {"name": "context-mode", "version": "2.2.7"},
+                    "tools": [{"name": "ctx_execute"}, {"name": "ctx_index"}, {"name": "ctx_search"}],
+                })
             if (home / "pending-foreign-mcp").exists():
                 statuses.append({"name": "unrelated", "status": "pending", "source": "user"})
             if (home / "unexpected-mcp").exists():

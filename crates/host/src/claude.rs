@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 use crate::{
     Store,
+    external_tools::context_mode::lifecycle as context_lifecycle,
     claude_readiness::{Launch, SETTINGS, Status},
     now,
     server::App,
@@ -33,6 +34,8 @@ use crate::{
 pub(crate) mod approval;
 #[path = "claude_bash.rs"]
 mod bash;
+#[path = "claude_context.rs"]
+pub(crate) mod context;
 #[path = "claude_member.rs"]
 pub(crate) mod member;
 #[path = "claude_reuse.rs"]
@@ -93,8 +96,9 @@ pub(crate) fn node_runtime() -> Result<PathBuf, String> {
 
 pub(crate) async fn inventory(app: &App) -> Result<Value, String> {
     let trusted = app.store.lock().unwrap().trusted_project(&app.project)?;
-    let launch = Launch::new(trusted.then(|| Path::new(&app.project))).map_err(|s| s.message())?;
-    let frame = account_read(launch, "catalog").await?;
+    let project = trusted.then(|| Path::new(&app.project));
+    let launch = Launch::new(project).map_err(|s| s.message())?;
+    let frame = account_read(launch, project, "catalog").await?;
     let mut ids = HashSet::new();
     let models = frame["models"]
         .as_array()
@@ -124,14 +128,14 @@ pub(crate) async fn inventory(app: &App) -> Result<Value, String> {
 
 pub(crate) async fn read_quota() -> Result<Value, String> {
     let launch = Launch::new(None).map_err(|s| s.message())?;
-    let frame = account_read(launch, "quota").await?;
+    let frame = account_read(launch, None, "quota").await?;
     if frame["type"] == "quota" && frame["quota"].is_object() {
         return Ok(frame["quota"].clone());
     }
     Err("Claude Code did not report subscription quota.".into())
 }
 
-async fn account_read(launch: Launch, operation: &str) -> Result<Value, String> {
+async fn account_read(launch: Launch, project: Option<&Path>, operation: &str) -> Result<Value, String> {
     let binary = executable()?;
     let node = node_runtime()?;
     let (version, status) = tokio::join!(
@@ -154,10 +158,13 @@ async fn account_read(launch: Launch, operation: &str) -> Result<Value, String> 
         return Err(status.message().into());
     }
     let script = bridge_script()?;
+    let storage = launch.storage().map_err(|s| s.message())?;
+    let home = crate::external_tools::home()?;
+    let context_mode = context::launch(&home, &storage, project, true).await.to_string();
     let mut command = launch.command(&node);
     command
         .args([script.path(), &binary])
-        .args(["", operation, launch.sources(), SETTINGS]);
+        .args(["", operation, launch.sources(), SETTINGS, "", "", &context_mode]);
     let bytes = if operation == "quota" {
         crate::native::claude_quota_probe(command).await
     } else {
@@ -507,6 +514,20 @@ fn bootstrap_with_server(
     })
 }
 
+fn record_context_mode(app: &App, generation: &str, ready: &Value) -> Option<context_lifecycle::Observation> {
+    let evidence = &ready["contextMode"];
+    if let Some(verified) = evidence["verified"].as_bool()
+        && (verified || evidence["degraded"] == true)
+    {
+        let version = evidence["version"].as_str()
+            .filter(|value| value.len() <= 128)
+            .and_then(|value| semver::Version::parse(value).ok())
+            .map(|value| value.to_string());
+        return Some(app.context_mode.record(RUNNER, &app.project, generation, version, verified));
+    }
+    None
+}
+
 fn check_ready(app: &App, ready: &Value, assignment: &str) -> Result<(), String> {
     if ready["quota"].is_object() {
         let _ = app.observe_claude_quota(&ready["quota"]);
@@ -518,6 +539,7 @@ fn check_ready(app: &App, ready: &Value, assignment: &str) -> Result<(), String>
         Some("plan_limit") => "Claude's included plan limit has been reached. Try again after it resets.",
         Some("usage_unverified") => "Claude did not confirm that paid usage credits are disabled. Try again when plan usage is available.",
         Some("coordination_unavailable") => "Claude Code could not verify its scoped Deck session tools. No input was sent.",
+        Some("context_mode_blocked") => "Claude Code could not isolate an unexpected Context Mode registration. No input was sent.",
         _ => "Claude SDK did not attest the subscription profile. No input was sent.",
     };
     Err(message.into())
@@ -587,6 +609,7 @@ pub(crate) async fn lead(
     binary: &Path,
     cancel: &mut watch::Receiver<bool>,
 ) -> Result<(), String> {
+    context_lifecycle::prepare(app, RUNNER).await;
     let started = Instant::now();
     let receipt = app.receipt(id)?;
     let admission_ms = now().saturating_sub(receipt.accepted_ms);
@@ -650,6 +673,7 @@ pub(crate) async fn lead(
         .map(|context| context.thread.clone())
         .unwrap_or_else(|| Uuid::new_v4().to_string());
 
+    let context_generation = context_lifecycle::claude_runtime(&storage, &app.project);
     let reuse_epoch = app.claude_reuse.epoch();
     let contract = snapshot.session_contract.as_ref().unwrap();
     let instructions = lead_instructions(contract)?;
@@ -675,9 +699,11 @@ pub(crate) async fn lead(
     // Attempt to reuse a parked Claude Lead process for this exact session,
     // thread and launch profile. Fresh executions retire any parked process.
     let mut warm_parts: Option<(reuse::ParkedParts, deck2_shared::StartupTiming, u64)> = None;
+    let mut context_observation = None;
+    let mut suppress_optional = false;
     if let Some(parked) = app
         .claude_reuse
-        .take(&receipt.session, &thread, &reuse_key, receipt.fresh || resume.is_none())
+        .take(&receipt.session, &thread, &reuse_key, &context_generation, receipt.fresh || resume.is_none())
         .await?
     {
         let mut parts = parked.into_parts();
@@ -719,6 +745,7 @@ pub(crate) async fn lead(
             }
             Ok(Some(ready)) if ready["type"] == "ready" => {
                 check_ready(app, &ready, "Lead")?;
+                context_observation = record_context_mode(app, &context_generation, &ready);
                 let ready_ms = ready_started.elapsed().as_millis() as u64;
                 warm_parts = Some((parts, warm_timing, ready_ms));
             }
@@ -745,7 +772,8 @@ pub(crate) async fn lead(
                 app.change(id, |r| r.startup_timing = Some(warm_timing.clone()))?;
                 return requeue_startup(app, id, &message);
             }
-            _ => {
+            fallback => {
+                suppress_optional = matches!(fallback, Ok(Some(event)) if event["type"] == "context_mode_retry");
                 // Stale, disconnected or exited idle process: retire cleanly and fall back to cold start.
                 let _ = reuse::retire_process(reuse::Parked::new(parts)).await;
             }
@@ -847,19 +875,21 @@ pub(crate) async fn lead(
                 biased;
                 _ = cancel.wait_for(|active| *active) => return Ok(None),
                 ready = tokio::time::timeout_at(deadline, async {
-                    send(
-                        &mut stdin,
-                        bootstrap_with_server(
-                            mcp_proxy.config.clone(),
-                            &inventory,
-                            instructions.clone(),
-                            trusted,
-                            trusted,
-                            trusted,
-                            trusted && contract.approvals == "yolo",
-                        ),
-                    )
-                    .await?;
+                    let mut config = bootstrap_with_server(
+                        mcp_proxy.config.clone(),
+                        &inventory,
+                        instructions.clone(),
+                        trusted,
+                        trusted,
+                        trusted,
+                        trusted && contract.approvals == "yolo",
+                    );
+                    let home = crate::external_tools::home()?;
+                    config["contextMode"] = context::launch(
+                        &home, &storage, trusted.then(|| Path::new(&project.root)), false,
+                    ).await;
+                    config["contextMode"]["suppressOptional"] = json!(suppress_optional);
+                    send(&mut stdin, config).await?;
                     loop {
                         let event = frame(&mut stdout, &mut partial).await?;
                         if event["type"] != "readiness" {
@@ -882,6 +912,7 @@ pub(crate) async fn lead(
                 return Err("Claude SDK stopped during readiness".into());
             }
             check_ready(app, &ready, "Lead")?;
+            context_observation = record_context_mode(app, &context_generation, &ready);
             ready_started.elapsed().as_millis() as u64
         };
         let prompt = {
@@ -949,6 +980,7 @@ pub(crate) async fn lead(
         && !*cancel.borrow()
         && !app.shutdown_requested.load(std::sync::atomic::Ordering::Acquire)
         && child.try_wait().ok().flatten().is_none()
+        && context_generation == context_lifecycle::claude_runtime(&storage, &app.project)
         && reuse::reuse_key(
             binary,
             &receipt,
@@ -981,6 +1013,9 @@ pub(crate) async fn lead(
             session: receipt.session.clone(),
             thread,
             key: reuse_key,
+            context_generation,
+            context_project: app.project.clone(),
+            _context_observation: context_observation,
             epoch: reuse_epoch,
             expires: Instant::now() + reuse::IDLE_TIMEOUT,
             pid,

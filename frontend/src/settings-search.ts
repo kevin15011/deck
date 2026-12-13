@@ -44,8 +44,9 @@ const index = [
    [`runner-${id}`, name, 'Check runner readiness.', 'agents runners status authentication subscription quota'],
    [`auto-compact-${id}`, 'Auto-compact', `${name} summarizes the conversation when its context reaches the token limit.`, 'tokens context window summarization compaction'],
    [`rtk-runner-${id}`, name, 'RTK changes the selected runner’s configuration. Restart it after a change.', 'rtk runners integration install update remove'],
-   [`context-mode-runner-${id}`, name, `Install or update Context Mode for ${name}.`, 'mcp plugin runners setup migration refresh'],
+   [`context-mode-runner-${id}`, name, `Install or update Context Mode for ${name}.`, 'mcp plugin runners setup migration refresh repair enable disable uninstall'],
   ] as const),
+  ['context-mode-runner-opencode', 'OpenCode', 'Manage Context Mode for OpenCode.', 'mcp plugin runner refresh repair enable disable uninstall'],
   ['restart-codex-server', 'Restart Codex server', 'Restarting disconnects all sessions using this Codex server and can interrupt active turns.', 'daemon reload process'],
  ]),
  ...settings('Notifications', [

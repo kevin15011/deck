@@ -132,7 +132,7 @@ the namespace.
 - **`agy_readiness.rs`**: resolución de `agy` en `PATH`, validación del directorio de estado (`~/.gemini/antigravity-cli`), probe de readiness/auth vía `agy acp` y endpoint `/api/agy/readiness`.
 - **`agy_approval.rs`**: traducción de `session/request_permission` a `Decision` + `NativeApproval` + `PermissionScope`, validación de paths contra `ProjectBinding` y resolución `AllowOnce` / `AllowSession` / `Deny`.
 - **`agy.rs`**: `RUNNER = "agy"`, `QUALIFICATION`, `inventory()`, `bind()`, `admitted()`, `selection_key()`, `lead()`, `settle_recovered()`.
-- **`agy_member.rs`**: ejecución de roles delegados (`investigate`, `architect`, `apply-fast`, `apply-deep`, `quality`, `setup`) con `session_mcp::Bridge::start_member`, `handoff` y `compatible_predecessor`.
+- **`agy_member.rs`**: ejecución de roles delegados (`investigate`, `architect`, `apply-fast`, `apply-deep`, `quality`) con `session_mcp::Bridge::start_member`, `handoff` y `compatible_predecessor`.
 
 ### C. Cableado en módulos existentes (`crates/host/src/`)
 - `native_identity.rs`: mapear `NativeRunner::Agy => "acp"` en `validate_binding()` y aceptar `NativeTransport::AgyAcp` en `inspect()`.

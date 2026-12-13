@@ -1055,6 +1055,56 @@ async fn run_sdk_case(dir: &Path, action: &str) {
 }
 
 #[tokio::test]
+async fn claude_sdk_degrades_context_mode_before_dispatch_and_retires_stale_reuse() {
+    if BRIDGE.is_empty() {
+        return;
+    }
+    let dir = sdk_fixture();
+    context::fixture(&dir.path().join(".claude"), "2.2.7");
+    std::fs::write(dir.path().join("context-mode-fixture"), "").unwrap();
+    std::fs::write(dir.path().join("context-mode-failed"), "").unwrap();
+    run_sdk_case(dir.path(), "context-mode").await;
+}
+
+async fn verify_context_mode(host: &App, dir: &Path) {
+    host.store.lock().unwrap()
+        .select_project_folder_with_trust(host.project.as_str(), true).unwrap();
+    let browser = Browser::open(host).await;
+    browser.request("POST", "/api/sessions", json!({
+        "api": API, "id": SESSION, "title": "Claude Context Mode fixture",
+        "members": {"lead": {"runnerId": "claude", "modelId": "default"}}
+    })).await;
+    browser.request("POST", "/api/commands",
+        send_command("optional-broken", "persistent-batch:1")).await;
+    let first = wait_for(host, "optional-broken", |r| r.phase == Phase::Completed).await;
+    let rows = sdk_messages(dir);
+    assert_eq!(rows.iter().filter(|row| row["message"]["type"] == "user").count(), 1);
+    // The model catalog starts a separate SDK process without a session.
+    assert_eq!(rows.iter().filter(|row| row["catalog"] == false &&
+        row["message"]["request"]["subtype"] == "initialize").count(), 2);
+    assert_eq!(rows.iter().filter(|row| row["catalog"] == false &&
+        row["message"]["request"]["subtype"] == "mcp_status").count(), 2);
+    assert!(host.claude_reuse.loaded_session(SESSION));
+
+    std::fs::remove_file(dir.join("context-mode-failed")).unwrap();
+    // Replace the entry point without changing the selected version.
+    let server = dir.join(".claude/plugins/cache/context-mode/context-mode/2.2.7/server.mjs");
+    let replacement = server.with_extension("replacement");
+    std::fs::write(&replacement, "// repaired fixture").unwrap();
+    std::fs::rename(replacement, server).unwrap();
+    browser.request("POST", "/api/commands",
+        send_command("optional-repaired", "persistent-batch:1")).await;
+    let second = wait_for(host, "optional-repaired", |r| r.phase == Phase::Completed).await;
+    assert_eq!(first.thread, second.thread);
+    assert!(!second.startup_timing.unwrap().process_reused);
+    let rows = wire_rows(dir);
+    assert_eq!(rows.iter().filter(|row| row["message"]["type"] == "user").count(), 2);
+    let status = browser.request("GET", "/api/tools/context-mode/runners/claude", Value::Null).await;
+    assert_eq!(status["effective"], "tools_observed");
+    assert_eq!(status["loaded_version"], "2.2.7");
+}
+
+#[tokio::test]
 async fn claude_sdk_startup_retries_and_recovers_undelivered_input() {
     if BRIDGE.is_empty() {
         return;
@@ -1165,6 +1215,10 @@ async fn claude_sdk_normal_entrypoint_streams_stops_and_resumes_once() {
     const REJECTED: &str = "claude-sdk-rejected-command";
     let action = std::env::var("DECK2_SDK_CASE").unwrap();
     let host = app(&dir);
+    if action == "context-mode" {
+        verify_context_mode(&host, &dir).await;
+        return;
+    }
     if action == "startup" {
         verify_startup_retry(&host, &dir).await;
         return;
@@ -2915,9 +2969,14 @@ fn driven(reply: &Value) -> Result<Value, String> {
     Ok(serde_json::from_str(&text).unwrap())
 }
 
-fn wire_rows(dir: &Path) -> Vec<Value> {
+fn sdk_messages(dir: &Path) -> Vec<Value> {
     std::fs::read_to_string(dir.join("wire")).unwrap().lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect()
+}
+
+fn wire_rows(dir: &Path) -> Vec<Value> {
+    sdk_messages(dir).into_iter()
         .filter(|row| row["message"]["type"] == "user")
         .collect()
 }

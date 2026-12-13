@@ -418,9 +418,13 @@ impl Member<'_> {
                         }));
                         continue;
                     }
-                    let allow = authorized && (identity == approval::ToolIdentity::Session
-                        || self.trusted && (identity == approval::ToolIdentity::External
-                            || approval::member_workspace_permission(tool, self.project, can_write)));
+                    let allow = authorized && match identity {
+                        approval::ToolIdentity::Session => true,
+                        approval::ToolIdentity::External => self.trusted,
+                        approval::ToolIdentity::Native => self.trusted
+                            && approval::member_workspace_permission(tool, self.project, can_write),
+                        approval::ToolIdentity::UnrecognizedMcp => false,
+                    };
                     let outcome = approval::outcome(options, allow);
                     permission_denied |= !allow || outcome["outcome"]["outcome"] != "selected";
                     client.reply(id.clone(), outcome).await?;
@@ -545,6 +549,7 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
         trusted,
     };
     member.check_live()?;
+    crate::external_tools::context_mode::lifecycle::prepare(app, RUNNER).await;
     let bridge = Bridge::start_member(app, &task.id, &attempt.id).await?;
     let binary = Path::new(&binding.executable.path);
     let cwd = if trusted {
