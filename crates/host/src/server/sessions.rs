@@ -582,6 +582,12 @@ pub(super) fn routes() -> Router<App> {
             "/api/sessions/{session}/review/stats",
             get(crate::review_panel::stats),
         )
+        .route(
+            "/api/sessions/{session}/review/save",
+            post(crate::review_panel::save).layer(axum::extract::DefaultBodyLimit::max(
+                crate::review_panel::BODY_LIMIT,
+            )),
+        )
         .route("/api/sidebar", get(sidebar_navigation))
         .route("/api/sidebar/order", post(reorder_sidebar))
         .route(

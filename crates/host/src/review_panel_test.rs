@@ -1,5 +1,6 @@
 use super::*;
 use http_body_util::BodyExt;
+use serde_json::Value;
 use tower::ServiceExt;
 
 struct ReviewFixture {
@@ -740,4 +741,231 @@ async fn review_large_catalog_keeps_header_exact_and_searches_beyond_first_page(
     eprintln!(
         "Review 10000 paths and 100 edits: Changes header {changes_elapsed:?}, All {all_elapsed:?}, cached search {filtered_elapsed:?}"
     );
+}
+
+impl ReviewFixture {
+    fn set_review_trust(&self, trusted: bool) {
+        let mut store = self.app.store.lock().unwrap();
+        let project = store.session_project("review-session").unwrap();
+        store.set_trust(&project.root, trusted).unwrap();
+    }
+
+    async fn save_review(&self, path: &str, content: &str, digest: &str) -> (StatusCode, Value) {
+        let request = axum::http::Request::post("/api/sessions/review-session/review/save")
+            .header("host", &self.app.host)
+            .header("origin", format!("http://{}", self.app.host))
+            .header(
+                "cookie",
+                format!("{}={}", self.app.cookie_name, self.app.cookie),
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "path": path, "content": content, "baseDigest": digest
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let response = router(self.app.clone()).oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let payload = serde_json::from_slice(&body)
+            .unwrap_or_else(|_| panic!("{path}: {status} {}", String::from_utf8_lossy(&body)));
+        (status, payload)
+    }
+}
+
+fn review_digest(bytes: impl AsRef<[u8]>) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+#[tokio::test]
+async fn review_save_rejects_escapes_links_special_files_and_invalid_content() {
+    use std::{
+        ffi::CString,
+        os::unix::{ffi::OsStrExt, fs::symlink},
+    };
+    let f = ReviewFixture::new();
+    f.set_review_trust(true);
+    let outside = tempfile::tempdir().unwrap();
+    let victim = outside.path().join("victim");
+    std::fs::write(&victim, "original").unwrap();
+    symlink(&victim, f.dir.path().join("file-link")).unwrap();
+    symlink(outside.path(), f.dir.path().join("dir-link")).unwrap();
+    let fifo = f.dir.path().join("fifo");
+    let fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    f.write("regular", "original");
+    f.write("binary", b"x\0y");
+    f.write("large", vec![b'x'; 1024 * 1024 + 1]);
+    let digest = review_digest("original");
+    for (path, content, status, code) in [
+        (
+            victim.to_str().unwrap(),
+            "replacement",
+            StatusCode::BAD_REQUEST,
+            "review_path",
+        ),
+        (
+            "dir/../regular",
+            "replacement",
+            StatusCode::BAD_REQUEST,
+            "review_path",
+        ),
+        (
+            "../victim",
+            "replacement",
+            StatusCode::BAD_REQUEST,
+            "review_path",
+        ),
+        (
+            ".GIT/config",
+            "replacement",
+            StatusCode::BAD_REQUEST,
+            "review_path",
+        ),
+        (
+            "file-link",
+            "replacement",
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "review_target",
+        ),
+        (
+            "dir-link/victim",
+            "replacement",
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "review_target",
+        ),
+        (
+            "fifo",
+            "replacement",
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "review_target",
+        ),
+        (
+            "missing",
+            "replacement",
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "review_target",
+        ),
+        (
+            "binary",
+            "replacement",
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "review_text",
+        ),
+        (
+            "regular",
+            "x\0y",
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "review_text",
+        ),
+        (
+            "large",
+            "replacement",
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "review_size",
+        ),
+    ] {
+        let result = f.save_review(path, content, &digest).await;
+        assert_eq!(result.0, status, "{path} {}", result.1);
+        assert_eq!(result.1["code"], code, "{path}");
+    }
+    let large_edit = "x".repeat(1024 * 1024 + 1);
+    let result = f.save_review("regular", &large_edit, &digest).await;
+    assert_eq!(result.0, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(result.1["code"], "review_size");
+    assert_eq!(std::fs::read_to_string(victim).unwrap(), "original");
+    assert_eq!(
+        std::fs::read_to_string(f.dir.path().join("regular")).unwrap(),
+        "original"
+    );
+    assert!(!f.dir.path().join("missing").exists());
+}
+
+#[tokio::test]
+async fn review_save_requires_trust_detects_conflicts_and_publishes_atomically() {
+    use std::{
+        io::Read,
+        os::unix::fs::{MetadataExt, PermissionsExt},
+    };
+
+    let f = ReviewFixture::new();
+    let second_session = "second-review-session";
+    f.session(second_session);
+    f.init();
+    let path = f.dir.path().join("draft");
+    f.write("draft", "original\r\n");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o751)).unwrap();
+    f.set_review_trust(false);
+    let tree = f.get("tree?view=all").await;
+    let generation = parameter(&tree, "generation");
+    let id = parameter(row(&tree, "draft"), "id");
+    let query = format!("file?view=all&generation={generation}&id={id}");
+    let untrusted = f.get(&query).await;
+    assert_eq!(untrusted["edit"]["reason"], "untrusted");
+    let digest = review_digest("original\r\n");
+
+    let denied = f.save_review("draft", "replacement", &digest).await;
+    assert_eq!(denied.0, StatusCode::FORBIDDEN);
+    assert_eq!(denied.1["code"], "review_untrusted");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "original\r\n");
+
+    f.set_review_trust(true);
+    let known = format!("{query}&knownVersion={}", parameter(&untrusted, "version"));
+    let loaded = f.get(&known).await;
+    assert_eq!(loaded["kind"], "unchanged");
+    assert_eq!(loaded["edit"], json!({"path":"draft","baseDigest":digest}));
+    let changes = f.get("tree?view=changes").await;
+    let changes_file = f
+        .get(&format!(
+            "file?view=changes&generation={}&id={}",
+            parameter(&changes, "generation"),
+            parameter(row(&changes, "draft"), "id")
+        ))
+        .await;
+    assert!(changes_file["edit"].is_null());
+
+    let (status, other_tree) = f.request(second_session, "tree?view=all", true).await;
+    assert_eq!(status, StatusCode::OK);
+    let stale_generation = parameter(&other_tree, "generation");
+    f.write("draft", "external edit\r\n");
+    let conflict = f.save_review("draft", "replacement", &digest).await;
+    let current = review_digest("external edit\r\n");
+    assert_eq!(conflict.0, StatusCode::CONFLICT);
+    assert_eq!(conflict.1["code"], "review_conflict");
+    assert_eq!(conflict.1["currentDigest"], current);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "external edit\r\n");
+
+    let mut previous = std::fs::File::open(&path).unwrap();
+    let replacement = format!("{}\n", "a".repeat(2000)).repeat(66);
+    let saved = f.save_review("draft", &replacement, &current).await;
+    assert_eq!(saved.0, StatusCode::OK, "{}", saved.1);
+    assert_eq!(saved.1["digest"], review_digest(&replacement));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), replacement);
+    let metadata = std::fs::metadata(&path).unwrap();
+    assert_eq!(metadata.mode() & 0o7777, 0o751);
+    assert_ne!(metadata.ino(), previous.metadata().unwrap().ino());
+    let mut old_contents = String::new();
+    previous.read_to_string(&mut old_contents).unwrap();
+    assert_eq!(old_contents, "external edit\r\n");
+    assert!(!std::fs::read_dir(f.dir.path()).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".deck-review-")
+    }));
+
+    let stale = f
+        .request(
+            second_session,
+            &format!("tree?view=all&generation={stale_generation}"),
+            true,
+        )
+        .await;
+    assert_eq!(stale.0, StatusCode::CONFLICT);
+    assert_eq!(stale.1["code"], "review_stale");
+    assert_ne!(f.get("tree?view=all").await["generation"], generation);
 }

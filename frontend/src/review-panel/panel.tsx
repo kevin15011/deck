@@ -2,7 +2,9 @@ import React, {useCallback,useEffect,useLayoutEffect,useMemo,useRef,useState,use
 import {Markdown} from '../markdown';
 import {readPreference,savePreference} from '../preferences';
 import {views,type Entry,type Tree,type View} from './api';
-import ReviewEditor, {type Layout} from './editor';
+import ReviewEditor, {sideLabels,type Layout} from './editor';
+import {changeEdit,finishSave,startEdit,startSave,type ReviewEdit} from './edit';
+import {guardReviewNavigation} from './edit-navigation';
 import {resolveReviewPresentation} from './presentation';
 import type {ReviewStore} from './store';
 import {buildTree,visibleRows} from './tree';
@@ -39,6 +41,73 @@ export default function ReviewPanel({store,scope,visible}:{store:ReviewStore;sco
  const viewer = useRef<HTMLDivElement>(null);
  const bookmarks = useRef<React.ComponentProps<typeof ReviewEditor>['bookmarks']>(new Map());
  const layout = width >= splitWidth ? preferred : 'inline';
+ const [edit,setEdit] = useState<ReviewEdit>();
+ const activeEdit = useRef<ReviewEdit|undefined>(undefined);
+ const [saveError,setSaveError] = useState<string>();
+ const [saved,setSaved] = useState(false);
+ const [reloading,setReloading] = useState(false);
+ const updateEdit = useCallback((next:ReviewEdit|undefined) => {
+  activeEdit.current = next;
+  setEdit(next);
+ },[]);
+ const allowNavigation = useCallback(() => {
+  const current = activeEdit.current;
+  return !current || current.phase === 'clean' ||
+   (current.phase !== 'saving' && window.confirm('Discard your unsaved file changes?'));
+ },[]);
+ const leaveFile = useCallback(() => {
+  if (!allowNavigation()) return false;
+  updateEdit(undefined);
+  setSaveError(undefined);
+  setSaved(false);
+  return true;
+ },[allowNavigation,updateEdit]);
+
+ useLayoutEffect(()=>guardReviewNavigation(allowNavigation),[allowNavigation]);
+ useEffect(() => {
+  if (!edit || edit.phase === 'clean') return;
+  const beforeUnload = (event:BeforeUnloadEvent) => {
+   event.preventDefault();
+   event.returnValue = '';
+  };
+  window.addEventListener('beforeunload',beforeUnload);
+  return () => window.removeEventListener('beforeunload',beforeUnload);
+ },[edit?.phase]);
+
+ const updateText = useCallback((text:string) => {
+  if (activeEdit.current) updateEdit(changeEdit(activeEdit.current,text));
+ },[updateEdit]);
+ const saveEdit = useCallback(async () => {
+  const current = activeEdit.current;
+  const saving = current && startSave(current);
+  if (!saving) return;
+  updateEdit(saving);
+  setSaveError(undefined);
+  try {
+   const result = await store.save(saving.target,saving.text);
+   updateEdit(finishSave(saving,result));
+   if (result.kind === 'saved') {
+    setSaved(true);
+    setReloading(true);
+    try { await store.refreshAfterEdit(); }
+    finally { setReloading(false); }
+   }
+  } catch (error) {
+   if (activeEdit.current === saving) updateEdit({...saving,phase:'dirty'});
+   setSaveError(error instanceof Error ? error.message : String(error));
+  }
+ },[store,updateEdit]);
+
+ useEffect(() => {
+  if (!visible || !edit) return;
+  const shortcut = (event:KeyboardEvent) => {
+   if ((!event.metaKey && !event.ctrlKey) || event.altKey || event.shiftKey || event.key.toLowerCase() !== 's') return;
+   event.preventDefault();
+   void saveEdit();
+  };
+  window.addEventListener('keydown',shortcut);
+  return () => window.removeEventListener('keydown',shortcut);
+ },[visible,!!edit,saveEdit]);
 
  useLayoutEffect(() => {
   for (const candidate of views) store.restoreSelection(candidate,readPreference(scope+'.review-path.'+candidate));
@@ -67,9 +136,10 @@ export default function ReviewPanel({store,scope,visible}:{store:ReviewStore;sco
  const rows = useMemo(()=>visibleRows(root,expansions[view] ?? new Set(),query,matching),
   [root,expansions,view,query,matching]);
  const select = useCallback((entry:Entry) => {
+  if (entry.path !== selection?.path && !leaveFile()) return;
   savePreference(scope+'.review-path.'+view,entry.path);
   store.select(entry);
- },[scope,store,view]);
+ },[scope,store,view,selection?.path,leaveFile]);
  const artifactEntries = useMemo(()=>new Map((tree?.entries ?? [])
   .filter(entry=>entry.kind !== 'directory').map(entry=>[entry.path,entry])),[tree]);
  const artifactPaths = useMemo(()=>Array.from(artifactEntries.keys()),[artifactEntries]);
@@ -113,14 +183,33 @@ export default function ReviewPanel({store,scope,visible}:{store:ReviewStore;sco
   ? error.message || "Deck cannot use Apple's Git toolchain."
   : error && (unavailable[error.code ?? ''] ?? error.message);
  const splitAvailable = width >= splitWidth;
+ const editAccess = document?.edit;
+ const editReason = document?.after.kind !== 'text'
+  ? document && sideLabels[document.after.kind]
+  : editAccess && 'reason' in editAccess
+   ? editAccess.reason === 'untrusted' ? 'Trust the project to edit files.' : 'This file path cannot be edited.'
+   : !editAccess ? 'Editing is unavailable.' : undefined;
+ const openEdit = () => {
+  if (document?.after.kind !== 'text' || !editAccess || !('path' in editAccess)) return;
+  setSaved(false);
+  updateEdit(startEdit(editAccess,document.after.text));
+ };
+ const reload = async () => {
+  updateEdit(undefined);
+  setSaveError(undefined);
+  setReloading(true);
+  try {await store.refreshAfterEdit();}
+  finally {setReloading(false);}
+ };
+ const keepEditing = () => viewer.current?.querySelector<HTMLElement>('.cm-content')?.focus();
 
  return <div className="review-panel">
   <div className="review-toolbar">
    <div className="review-views" role="group" aria-label="Review view">
     {views.map(option=><button className="quiet" type="button" key={option} aria-pressed={option===view}
-     onClick={()=>store.setView(option)}>{titles[option]} <small>{counts[option] ?? '—'}</small></button>)}
+     onClick={()=>{if (option !== view && leaveFile()) store.setView(option);}}>{titles[option]} <small>{counts[option] ?? '—'}</small></button>)}
    </div>
-   <button className="quiet review-refresh" type="button" onClick={()=>void store.refresh()}>Refresh</button>
+   <button className="quiet review-refresh" type="button" disabled={reloading || edit?.phase === 'saving'} onClick={()=>{if (leaveFile()) void store.refresh();}}>Refresh</button>
   </div>
   {view === 'diff' && tree?.origin && tree.base && <div className="review-comparison">
    <span>{tree.origin.ref}</span><span>Merge base <code>{tree.base.oid}</code></span>
@@ -140,14 +229,22 @@ export default function ReviewPanel({store,scope,visible}:{store:ReviewStore;sco
     </p>}
    </div>
    <div ref={viewer} className="review-viewer">
-    {document && <div className="review-file-heading">
-     <div className="review-file-path" title={document.entry.path}>
-      {document.entry.oldPath && <span className="review-old-path">{document.entry.oldPath} → </span>}
-      {document.entry.path}
+    {(document || edit) && <div className="review-file-heading">
+     <div className="review-file-path" title={edit?.target.path ?? document?.entry.path}>
+      {document?.entry.oldPath && <span className="review-old-path">{document.entry.oldPath} → </span>}
+      {edit?.target.path ?? document?.entry.path}
      </div>
-     {(document.before || presentation?.preview) && <div className="review-layouts" role="group"
-      aria-label={document.before ? 'Diff layout' : 'Markdown view'}>
-      {document.before ? <>
+     {view === 'all' && <div className="review-layouts" role="group" aria-label="File editing">
+      {edit ? <>
+       <button type="button" className="quiet" disabled={edit.phase !== 'dirty'} onClick={()=>void saveEdit()}>Save</button>
+       <button type="button" className="quiet" disabled={edit.phase === 'saving'} onClick={leaveFile}>Discard</button>
+      </> : <button type="button" className="quiet"
+       disabled={!!editReason || state.reading || !!fileError || reloading || selection?.path !== document?.entry.path}
+       onClick={openEdit}>Edit</button>}
+     </div>}
+     {!edit && (document?.before || presentation?.preview) && <div className="review-layouts" role="group"
+      aria-label={document?.before ? 'Diff layout' : 'Markdown view'}>
+      {document?.before ? <>
        <button type="button" className="quiet" aria-pressed={!previewing && layout==='inline'}
         onClick={()=>chooseLayout('inline')}>Inline</button>
        <button type="button" className="quiet" aria-pressed={!previewing && layout==='split'} disabled={!splitAvailable}
@@ -159,10 +256,27 @@ export default function ReviewPanel({store,scope,visible}:{store:ReviewStore;sco
        onClick={()=>choosePresentation('preview')}>Preview</button>}
      </div>}
     </div>}
+    {view === 'all' && !edit && document?.after.kind === 'text' && editReason &&
+     <p className="review-message">{editReason}</p>}
+    {(edit?.phase === 'dirty' || edit?.phase === 'saving' || saved) && <p className="review-message" role="status">
+     {edit?.phase === 'saving' ? 'Saving…' : edit?.phase === 'dirty' ? 'Unsaved changes' : 'Saved'}
+    </p>}
+    {edit?.phase === 'conflict' && <div className="review-side-notice">
+     <span role="alert">The file changed on disk. Reload to discard your unsaved changes.</span>
+     <div className="review-layouts">
+      <button type="button" className="quiet" onClick={()=>void reload()}>Reload</button>
+      <button type="button" className="quiet" onClick={keepEditing}>Keep editing</button>
+     </div>
+    </div>}
+    {saveError && <p className="review-message" role="alert">{saveError}</p>}
     {fileError && <p className="review-message" role="status">{selection?.path} · {fileError.message}</p>}
     {state.reading && selection?.path !== document?.entry.path &&
      <p className="review-message" role="status">Opening {selection?.path}…</p>}
-    {document && presentation?.mode === 'preview' ? <div key={document.entry.path} className="review-markdown-preview"
+    {edit ? <ReviewEditor path={edit.target.path} oldPath={null} before={null}
+     after={{kind:'text',text:edit.original,bytes:0,mode:''}} layout="inline"
+     bookmarkKey={JSON.stringify(['edit',edit.target.path])} bookmarks={bookmarks.current}
+     editing={{initialText:edit.original,disabled:edit.phase==='saving',onChange:updateText}}/>
+    : document && presentation?.mode === 'preview' ? <div key={document.entry.path} className="review-markdown-preview"
      tabIndex={0} role="region" aria-label="Markdown preview">
      {presentation.preview.deleted && <p className="review-markdown-notice">Previewing deleted version</p>}
      <Markdown text={presentation.preview.text} basePath={document.entry.path}

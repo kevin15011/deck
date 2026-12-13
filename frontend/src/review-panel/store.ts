@@ -1,3 +1,4 @@
+import type {EditTarget} from './api';
 import {useEffect, useSyncExternalStore} from 'react';
 import {HttpError} from '../api';
 import {accessLost, problemCode, reviewApi, views, type Entry, type ReviewApi, type ReviewDocument, type Stat, type Tree, type View} from './api';
@@ -160,6 +161,18 @@ export class ReviewStore {
   if (this.scheduled === undefined) {
    this.scheduled = setTimeout(() => {this.scheduled = undefined; void this.runRefresh();},100);
   }
+ }
+
+ save(target:EditTarget, content:string) {
+  if (!this.api.save) throw Error('Review editing is unavailable.');
+  return this.api.save(target,content);
+ }
+
+ async refreshAfterEdit() {
+  this.cache.drop(this.scope);
+  // If a scan was already underway, finish it and start a new one after the write.
+  if (this.cycle) await this.cycle;
+  await this.refresh();
  }
 
  refresh() {
@@ -328,7 +341,7 @@ export class ReviewStore {
     throw Error('Review file identity changed. Refresh to retry.');
    }
    const next = result.kind === 'document' ? result : previous && {
-    ...previous, id:result.id, generation:result.generation, entry:selection,
+    ...previous, id:result.id, generation:result.generation, entry:selection, edit:result.edit,
    };
    if (next) this.cache.write(this.scope,view,next);
    this.update({document:next,fileError:undefined});
