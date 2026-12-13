@@ -3,7 +3,7 @@ use super::{
     Desired, Mode, Observation, RemoteAccess, TransportStatus, VerifiedProxy, remote_port,
     system::{
         Client, ClientOs, Fault, LeaseState, Outcome, OwnedServeLease, RemoteSystem, ServeConfig,
-        System, WINDOWS_FOREGROUND_STARTUP,
+        ServiceManager, System, WINDOWS_FOREGROUND_STARTUP,
     },
 };
 use axum::http::HeaderMap;
@@ -141,6 +141,7 @@ struct State {
     owned: Option<Owned>,
     retry: u32,
     starting: u8,
+    macos: bool,
     manual_disabled: bool,
     last_check: Option<Instant>,
     revision: Option<u64>,
@@ -193,6 +194,11 @@ impl State {
     }
 
     fn should_retry(&mut self, phase: &str) -> bool {
+        // On macOS, installation, login, approval and reconnect can all happen
+        // outside Deck. Keep observing without attempting to fix those prerequisites.
+        if self.macos {
+            return !matches!(phase, "disabled" | "operatorRequired");
+        }
         match phase {
             "starting" => {
                 self.starting = self.starting.saturating_add(1);
@@ -497,7 +503,20 @@ impl Engine {
         }
         // Revoke authority and pairing before waiting on child cleanup.
         self.publish(revision, enabled, report.clone(), None);
+        // A failed network probe closes admission, but does not invalidate
+        // the exact owned mapping just checked. Revalidate it on every retry.
+        let keep_listener = state.macos
+            && matches!(
+                report.status.issue.as_deref(),
+                Some("httpsHop" | "loopbackHop")
+            )
+            && state
+                .owned
+                .as_ref()
+                .is_some_and(|owned| owned.lease.state() == LeaseState::Running)
+            && self.current(revision, true);
         if enabled
+            && !keep_listener
             && report.status.phase != "cleanupPending"
             && state.owned.is_some()
             && self.cleanup(state).await.is_err()
@@ -519,7 +538,9 @@ impl Engine {
         if self.closing.load(Ordering::Acquire) {
             return Report::phase("disabled", "Deck is stopping.");
         }
-        let route = match ObservedRoute::discover(&*self.system, desired).await {
+        let platform = self.system.discover().await;
+        state.macos = platform.service_manager == ServiceManager::Launchd;
+        let route = match ObservedRoute::discover(&*self.system, &platform, desired).await {
             Ok(route) => route,
             Err(RouteDiscoveryError::Observation(report)) => {
                 return disabled_manual(state, desired, report);
