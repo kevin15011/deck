@@ -116,7 +116,7 @@ export function RunnerUpdates({target, connected, revision, prepare, inspect}: {
   setIntent(undefined);
  }
  const status = presentation?.status ?? 'unknown';
- const installed = row?.operation?.installed ?? row?.installed;
+ const installed = row?.installed ?? (row?.blocked ? row.operation?.installed : undefined);
  return <>
   <p role="status">
    <strong>{installed || 'Installed version unavailable'}</strong>

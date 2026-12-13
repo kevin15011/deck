@@ -196,14 +196,19 @@ impl Store {
         let pending = self.pending_receipts()?;
         let Some(occupied) = self.occupied_roots(&pending, live)? else { return Ok(None) };
         let mut eligible = Vec::new();
+        let mut maintenance_wait = std::collections::HashSet::new();
         for mut r in pending.into_iter().filter(|r| r.phase == Phase::Queued && (!paused || r.mode == Mode::SessionV1)) {
-            if let Some(reason) = self.update_blocker_for_snapshot(r.configuration.as_ref())? {
+            if let Some(reason) = self.update_blocker_for_snapshot(r.configuration.as_ref(), crate::runner_updates::lead_runner(r.configuration.as_ref()))? {
                 if r.detail != reason {
                     r.detail = reason;
                     self.save(&mut r)?;
                 }
+                if r.continuation.is_none() || r.dispatch_ms.is_some() {
+                    maintenance_wait.insert(r.session);
+                }
                 continue;
             }
+            if maintenance_wait.contains(&r.session) { continue; }
             if self.root_available_with_occupied(&r.mode, &r.session, &occupied, cap)?
                 && !self.member_blocks_root(&r.mode, &r.session)?
             {
@@ -273,13 +278,13 @@ impl Store {
                 .ok_or("Session contract missing")?
                 .approvals;
         }
-        self.refresh_undispatched_runner(&mut r)?;
+        let original_pin = self.refresh_undispatched_runner(&mut r)?;
         crate::claude::refresh_queued_bridge(&mut r);
         r.phase = Phase::Accepted;
         r.detail =
             "Queued input claimed; rechecking native context and capabilities before dispatch"
                 .into();
-        self.save(&mut r)?;
+        self.save_with_runner_pin(&mut r, original_pin)?;
         self.record_root_overlaps(&r)?;
         self.conn.execute("INSERT INTO meta(key,value) VALUES('lead_cursor',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [&r.session]).map_err(|_| "Cannot persist Lead cursor")?;
         Ok(Some(r))

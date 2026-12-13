@@ -297,7 +297,7 @@ impl Store {
         let mut actual = snapshot.clone();
         actual.delivery_observed = false;
         actual.exclusions = s.snapshot.exclusions.clone();
-        if actual != s.snapshot {
+        if !matches_runner_transition(&self.conn, &s.snapshot, &actual)? {
             return Err("Admission differs from frozen session selection".into());
         }
         for d in &snapshot.definitions {
@@ -306,6 +306,27 @@ impl Store {
         Ok(())
     }
 }
+fn matches_runner_transition(
+    conn: &rusqlite::Connection,
+    original: &AdmissionSnapshot,
+    actual: &AdmissionSnapshot,
+) -> Result<bool, String> {
+    if actual == original {
+        return Ok(true);
+    }
+    let (Some(from), Some(to)) = (&original.runner, &actual.runner) else { return Ok(false); };
+    if original.codex_executable.as_ref() != Some(&from.executable)
+        || actual.codex_executable.as_ref() != Some(&to.executable)
+        || !crate::runner_updates::matches_qualified_codex_pin(conn, from, to)?
+    {
+        return Ok(false);
+    }
+    let mut expected = original.clone();
+    expected.runner.clone_from(&actual.runner);
+    expected.codex_executable.clone_from(&actual.codex_executable);
+    Ok(expected == *actual)
+}
+
 pub fn inspect_snapshot(
     conn: &rusqlite::Connection,
     snapshot: &AdmissionSnapshot,
@@ -330,7 +351,7 @@ pub fn inspect_snapshot(
     let mut actual = snapshot.clone();
     actual.delivery_observed = false;
     actual.exclusions = s.snapshot.exclusions.clone();
-    if actual != s.snapshot || !s.mode.ordinary() || &s.mode != mode || s.revision != id.revision {
+    if !matches_runner_transition(conn, &s.snapshot, &actual)? || !s.mode.ordinary() || &s.mode != mode || s.revision != id.revision {
         return Err("Invalid frozen session admission".into());
     }
     Ok(())

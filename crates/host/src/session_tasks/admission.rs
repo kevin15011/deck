@@ -206,7 +206,12 @@ fn admitted_attempt(
     let integration = crate::member_integration::Integration::select(&runner_id)?;
     let assignment = assignment.clone();
     let trusted = store.trusted_project(&snapshot.project.root)?;
-    let provenance = integration.provenance(&mut snapshot, &assignment, member, trusted)?;
+    let pin = if matches!(runner_id.as_str(), "claude" | "agy") {
+        store.waiting_runner_pin(&runner_id)?
+    } else {
+        None
+    };
+    let provenance = integration.provenance(&mut snapshot, &assignment, member, trusted, pin)?;
     Ok(TaskAttempt {
         failure_dismissal: None,
         number: task

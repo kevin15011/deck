@@ -15,6 +15,7 @@ pub(crate) fn bind(
     assignment: &MemberAssignment,
     role: &str,
     trusted: bool,
+    pin: Option<(PathBuf, String)>,
 ) -> Result<NativeProvenance, String> {
     let launch =
         Launch::new(trusted.then(|| Path::new(&snapshot.project.root))).map_err(|s| s.message())?;
@@ -26,7 +27,7 @@ pub(crate) fn bind(
             .map_err(|_| "Invalid Claude member storage")?,
     );
     let role = role_key(role)?;
-    let native = super::binding(assignment, QUALIFICATION, context, role, None)?;
+    let native = super::binding(assignment, QUALIFICATION, context, role, pin)?;
     let provenance = provenance(&native);
     snapshot.runner = Some(native.executable.clone());
     snapshot.native = Some(native);
@@ -135,7 +136,7 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
         .as_ref()
         .ok_or("Claude member binding missing")?;
     let mut checked = snapshot.clone();
-    bind(&mut checked, assignment, &t.owner, trusted)?;
+    bind(&mut checked, assignment, &t.owner, trusted, None)?;
     if checked.native.as_ref() != Some(bound) || snapshot.project != project {
         return Err(
             "Claude member executable, role or workspace profile changed since delegation".into(),

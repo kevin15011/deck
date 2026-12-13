@@ -591,7 +591,8 @@ impl Store {
         if !c.modes.values().any(|ids| ids == &s.definitions)
             || s.definitions.is_empty()
             || s.definitions.iter().any(|id| !c.definitions.contains(id))
-            || !crate::member_integration::snapshot_runner_matches(s, &c)
+            || !(crate::member_integration::snapshot_runner_matches(s, &c)
+                || crate::runner_updates::codex_configuration_transition(&self.conn, s, &c, self.default_codex.as_deref())?)
             || s.cbm.is_some() && s.cbm != c.cbm
             || s.investigator.is_some() && s.investigator != c.investigator
             || s.helper.is_some() && s.helper != c.helper
@@ -1098,7 +1099,8 @@ fn inspect_receipt_snapshots(
             };
             let legacy_failed = legacy_failed_continuation(&r, s, mode, &prior);
             if (c.modes.get(mode) != Some(&s.definitions) && !legacy_failed)
-                || !crate::member_integration::snapshot_runner_matches(s, c)
+                || !(crate::member_integration::snapshot_runner_matches(s, c)
+                    || inspect_runner_transition(conn, &r, s, c, &prior)?)
                 || s.cbm.is_some() && s.cbm != c.cbm
                 || (mode == "team" && (s.investigator != c.investigator || s.helper != c.helper))
                 || (mode != "team" && (s.investigator.is_some() || s.helper.is_some()))
@@ -1109,6 +1111,35 @@ fn inspect_receipt_snapshots(
         prior.push(r);
     }
     Ok(())
+}
+
+fn inspect_runner_transition(
+    conn: &rusqlite::Connection,
+    receipt: &deck2_shared::Receipt,
+    snapshot: &AdmissionSnapshot,
+    config: &Configuration,
+    prior: &[deck2_shared::Receipt],
+) -> Result<bool, String> {
+    let pin = if config.runner.is_none() && snapshot.runner.is_none() {
+        crate::runner_updates::original_runner_pin(conn, &receipt.id)?
+    } else {
+        None
+    };
+    if crate::runner_updates::codex_configuration_transition(
+        conn, snapshot, config, pin.as_ref().map(|pin| std::path::Path::new(&pin.path)),
+    )? {
+        return Ok(true);
+    }
+    // Legacy continuation copies the previous snapshot verbatim, including
+    // the executable of any qualified transition already verified above.
+    Ok(config.runner.is_none() && snapshot.runner.is_none() && !receipt.fresh
+        && receipt.mode != deck2_shared::Mode::SessionV1
+        && prior.iter().rev().any(|previous| {
+            previous.session == receipt.session
+                && previous.mode == receipt.mode
+                && previous.thread.is_some()
+                && previous.configuration.as_ref() == Some(snapshot)
+        }))
 }
 
 // The former continuation admission copied the preceding native

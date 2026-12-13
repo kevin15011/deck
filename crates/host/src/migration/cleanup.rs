@@ -148,6 +148,7 @@ impl Store {
             session: self.session.clone(),
             project: self.project.clone(),
             workspace_updates: self.workspace_updates.clone(),
+            default_codex: self.default_codex.clone(),
         })
     }
 }

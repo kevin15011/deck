@@ -5,11 +5,11 @@ use crate::{
     server::App,
     tasks::{digest, file_digest},
 };
-use deck2_shared::{AdmissionSnapshot, Phase, Receipt};
+use deck2_shared::{AdmissionSnapshot, Phase, Receipt, RunnerBinding, Task, TaskAttempt};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{
-    io::{Read, Seek},
+    io::Read,
     os::{
         fd::AsRawFd,
         unix::fs::{MetadataExt, PermissionsExt},
@@ -174,7 +174,7 @@ pub(crate) struct Update {
     #[serde(default)]
     result_qualified: bool,
     #[serde(default)]
-    process_start: Option<u64>,
+    process_settled: bool,
     #[serde(default)]
     recovery_deadline_ms: Option<u64>,
     installed: Option<String>,
@@ -195,6 +195,34 @@ impl Update {
                 .result
                 .as_ref()
                 .is_some_and(|new| new.matches_path(path))
+            || self.identity.path.canonicalize().ok().is_some_and(|resolved| resolved == path)
+    }
+
+    fn blocker_detail(&self) -> String {
+        if self.requires_qualification && self.phase == "failed" {
+            format!("Waiting for {} maintenance: {}", self.target, self.detail)
+        } else {
+            format!("Waiting for {} update", self.target)
+        }
+    }
+
+    fn advance_pin(&self, pin: &mut RunnerBinding) -> bool {
+        let Some(result) = &self.result else { return false; };
+        let path = Path::new(&pin.path);
+        if pin.ownership != "external_unknown" || pin.executable != self.identity.digest
+            || !self.identity.matches_path(path) || result.path != self.identity.path
+        {
+            return false;
+        }
+        // Antigravity always admits the canonical executable, including
+        // installations that only became symlinks during this update.
+        if self.target == "agy"
+            || path == self.identity.resolved && self.identity.resolved != self.identity.path
+        {
+            pin.path = result.resolved.to_string_lossy().into_owned();
+        }
+        pin.executable.clone_from(&result.digest);
+        true
     }
 
     fn view(&self) -> serde_json::Value {
@@ -203,16 +231,118 @@ impl Update {
     }
 }
 
-impl Store {
-    pub(crate) fn init_runner_updates(&self) -> Result<(), String> {
-        self.conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS runner_update_checks (id TEXT PRIMARY KEY, body TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS runner_updates (id TEXT PRIMARY KEY, body TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS runner_update_queue_pins (id TEXT PRIMARY KEY, body TEXT NOT NULL);",
-        ).map_err(|_| "Cannot migrate external runner maintenance".into())
-    }
+pub(crate) fn lead_runner(snapshot: Option<&AdmissionSnapshot>) -> &str {
+    snapshot.and_then(|s| s.session_contract.as_ref())
+        .and_then(|c| c.members.get("lead")).map_or("codex", |a| a.runner_id.as_str())
+}
 
+pub(crate) fn member_runner<'a>(task: &Task, attempt: &'a TaskAttempt) -> &'a str {
+    attempt.configuration.as_ref().and_then(|s| s.session_contract.as_ref())
+        .and_then(|c| c.members.get(&task.owner)).map_or("", |a| a.runner_id.as_str())
+}
+
+pub(crate) fn undispatched_member(attempt: &TaskAttempt) -> bool {
+    attempt.phase == Phase::Accepted && attempt.dispatch_ms.is_none()
+        && attempt.native_pid.is_none() && attempt.native_session.is_none()
+        && attempt.preparation_ms.is_none()
+}
+
+fn default_pin(path: Option<&Path>, executable: Option<&str>) -> Option<RunnerBinding> {
+    Some(RunnerBinding {
+        path: path?.to_str()?.to_owned(),
+        executable: executable?.into(),
+        ownership: "external_unknown".into(),
+        model: None,
+        qualification: crate::runner_management::QUALIFICATION.into(),
+        catalog: None,
+    })
+}
+
+// Runner maintenance tables are created independently by their first writes.
+fn runner_table_exists(conn: &rusqlite::Connection, table: &str) -> rusqlite::Result<bool> {
+    conn.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+    )?
+    .query_row([table], |row| row.get(0))
+}
+
+fn qualified_updates(conn: &rusqlite::Connection, target: &str) -> Result<Vec<Update>, String> {
+    if !runner_table_exists(conn, "runner_updates")
+        .map_err(|_| "Cannot inspect runner maintenance history")?
+    {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare_cached("SELECT body FROM runner_updates
+        WHERE json_extract(body,'$.target')=?1 AND json_extract(body,'$.result_qualified')=1
+        ORDER BY rowid").map_err(|_| "Cannot read qualified runner updates")?;
+    stmt.query_map([target], |r| r.get::<_, String>(0)).map_err(|_| "Cannot read qualified runner updates")?
+        .map(|row| serde_json::from_str(&row.map_err(|_| "Cannot read qualified runner update")?)
+            .map_err(|_| "Invalid qualified runner update".into()))
+        .collect()
+}
+
+pub(crate) fn matches_qualified_codex_pin(
+    conn: &rusqlite::Connection,
+    original: &RunnerBinding,
+    actual: &RunnerBinding,
+) -> Result<bool, String> {
+    let mut pin = original.clone();
+    for operation in qualified_updates(conn, "codex")? {
+        if operation.advance_pin(&mut pin) && pin == *actual {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn original_runner_pin(
+    conn: &rusqlite::Connection,
+    id: &str,
+) -> Result<Option<RunnerBinding>, String> {
+    if !runner_table_exists(conn, "runner_update_queue_pins")
+        .map_err(|_| "Cannot inspect original runner pins")?
+    {
+        return Ok(None);
+    }
+    conn.query_row("SELECT body FROM runner_update_queue_pins WHERE id=?1", [id],
+        |row| row.get::<_, String>(0)).optional().map_err(|_| "Cannot read original runner pin")?
+        .map(|body| serde_json::from_str(&body).map_err(|_| "Invalid original runner pin".into()))
+        .transpose()
+}
+
+pub(crate) fn codex_configuration_transition(
+    conn: &rusqlite::Connection,
+    snapshot: &AdmissionSnapshot,
+    config: &crate::configuration::Configuration,
+    fallback: Option<&Path>,
+) -> Result<bool, String> {
+    if snapshot.native.is_some() || lead_runner(Some(snapshot)) != "codex" && snapshot.runner.is_none() {
+        return Ok(false);
+    }
+    let (original, actual) = match (config.runner.as_ref(), snapshot.runner.as_ref()) {
+        (Some(original), Some(actual)) => (original.clone(), actual.clone()),
+        (None, None) => {
+            let Some(original) = default_pin(fallback, config.codex_executable.as_deref()) else { return Ok(false); };
+            let Some(actual) = default_pin(fallback, snapshot.codex_executable.as_deref()) else { return Ok(false); };
+            (original, actual)
+        }
+        _ => return Ok(false),
+    };
+    if config.codex_executable.as_ref() != Some(&original.executable)
+        || snapshot.codex_executable.as_ref() != Some(&actual.executable)
+    {
+        return Ok(false);
+    }
+    matches_qualified_codex_pin(conn, &original, &actual)
+}
+
+impl Store {
     fn update_checks(&self, id: &str) -> Result<Option<Installation>, String> {
+        if !runner_table_exists(&self.conn, "runner_update_checks")
+            .map_err(|_| "Cannot read runner check")?
+        {
+            return Ok(None);
+        }
         let body: Option<String> = self
             .conn
             .query_row(
@@ -227,6 +357,11 @@ impl Store {
     }
 
     fn save_update_check(&self, check: &Installation) -> Result<(), String> {
+        self.conn
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS runner_update_checks (id TEXT PRIMARY KEY, body TEXT NOT NULL)",
+            )
+            .map_err(|_| "Cannot initialize runner checks")?;
         self.conn.execute(
             "INSERT INTO runner_update_checks VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET body=excluded.body",
             params![check.id, serde_json::to_string(check).map_err(|_| "Cannot encode runner check")?],
@@ -235,6 +370,11 @@ impl Store {
     }
 
     fn query_updates(&self, query: &str) -> Result<Vec<Update>, String> {
+        if !runner_table_exists(&self.conn, "runner_updates")
+            .map_err(|_| "Cannot read runner updates")?
+        {
+            return Ok(Vec::new());
+        }
         let mut q = self
             .conn
             .prepare_cached(query)
@@ -260,6 +400,12 @@ impl Store {
     }
 
     fn save_update(&self, op: &Update) -> Result<(), String> {
+        // History is ordered by insertion rowid, including after an upsert.
+        self.conn
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS runner_updates (id TEXT PRIMARY KEY, body TEXT NOT NULL)",
+            )
+            .map_err(|_| "Cannot initialize runner updates")?;
         self.conn.execute(
             "INSERT INTO runner_updates VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET body=excluded.body",
             params![op.id, serde_json::to_string(op).map_err(|_| "Cannot encode runner update")?],
@@ -284,86 +430,124 @@ impl Store {
             .held_updates()?
             .into_iter()
             .find(|op| op.holds() && op.affects(path))
-            .map(|op| {
-                if op.requires_qualification && op.phase == "failed" {
-                    format!("Waiting for {} qualification: {}", op.target, op.detail)
-                } else {
-                    format!("Waiting for {} update", op.target)
-                }
-            }))
+            .map(|op| op.blocker_detail()))
     }
 
     pub(crate) fn update_blocker_for_snapshot(
         &self,
         snapshot: Option<&AdmissionSnapshot>,
+        target: &str,
     ) -> Result<Option<String>, String> {
-        match snapshot.and_then(|s| s.runner.as_ref()) {
-            Some(binding) => self.runner_update_blocker(Path::new(&binding.path)),
-            None => Ok(None),
+        let Some(path) = self.snapshot_runner_path(snapshot, target) else { return Ok(None); };
+        let held = self.held_updates()?;
+        if held.is_empty() {
+            return Ok(None);
         }
+        let mut refreshed = snapshot.cloned();
+        if let Some(refreshed) = refreshed.as_mut() {
+            self.refresh_runner_pin(refreshed, target)?;
+        }
+        let current = self.snapshot_runner_path(refreshed.as_ref(), target);
+        Ok(held.into_iter().find(|op| op.holds() && (op.affects(path)
+            || current.is_some_and(|path| op.affects(path))))
+            .map(|op| op.blocker_detail()))
+    }
+
+    fn snapshot_runner_path<'a>(
+        &'a self,
+        snapshot: Option<&'a AdmissionSnapshot>,
+        target: &str,
+    ) -> Option<&'a Path> {
+        snapshot.and_then(|s| s.runner.as_ref()).map(|b| Path::new(&b.path))
+            .or_else(|| (target == "codex").then_some(self.default_codex.as_deref()).flatten())
     }
 
     pub fn runner_update_blocks_launcher(&self, path: &Path) -> Result<bool, String> {
-        Ok(self
-            .held_updates()?
-            .iter()
+        Ok(self.held_updates()?.iter()
             .any(|op| op.target == "codex" && op.holds() && op.affects(path)))
     }
 
-    pub(crate) fn refresh_undispatched_runner(&self, receipt: &mut Receipt) -> Result<(), String> {
-        if receipt.phase != Phase::Queued
-            || receipt.dispatch_ms.is_some()
-            || receipt.native_pid.is_some()
-        {
-            return Ok(());
+    pub(crate) fn retain_runner_pin(&self, id: &str, original: &RunnerBinding) -> Result<(), String> {
+        self.conn
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS runner_update_queue_pins (id TEXT PRIMARY KEY, body TEXT NOT NULL)",
+            )
+            .map_err(|_| "Cannot initialize original runner pins")?;
+        self.conn.execute(
+            "INSERT OR IGNORE INTO runner_update_queue_pins VALUES (?1,?2)",
+            params![id, serde_json::to_string(original).map_err(|_| "Cannot encode original runner identity")?],
+        ).map_err(|_| "Cannot retain original runner identity")?;
+        Ok(())
+    }
+
+    pub(crate) fn save_with_runner_pin(&mut self, receipt: &mut Receipt, original: Option<RunnerBinding>) -> Result<(), String> {
+        let Some(pin) = original else { return self.save(receipt); };
+        self.conn.execute_batch("SAVEPOINT runner_receipt_pin")
+            .map_err(|_| "Cannot begin runner receipt pin")?;
+        let saved = self.retain_runner_pin(&receipt.id, &pin).and_then(|_| self.save(receipt));
+        if let Err(error) = saved {
+            let _ = self.conn.execute_batch("ROLLBACK TO runner_receipt_pin; RELEASE runner_receipt_pin");
+            return Err(error);
         }
-        let Some(snapshot) = receipt.configuration.as_mut() else {
-            return Ok(());
+        self.conn.execute_batch("RELEASE runner_receipt_pin")
+            .map_err(|_| "Cannot commit runner receipt pin".into())
+    }
+
+    pub(crate) fn refresh_undispatched_runner(&self, receipt: &mut Receipt) -> Result<Option<RunnerBinding>, String> {
+        if receipt.phase != Phase::Queued || receipt.dispatch_ms.is_some() || receipt.native_pid.is_some() {
+            return Ok(None);
+        }
+        let target = lead_runner(receipt.configuration.as_ref()).to_owned();
+        receipt.configuration.as_mut().map_or(Ok(None), |s| self.refresh_runner_pin(s, &target))
+    }
+
+    pub(crate) fn refresh_undispatched_member(&self, task: &mut Task, index: usize) -> Result<Option<RunnerBinding>, String> {
+        let target = member_runner(task, &task.attempts[index]).to_owned();
+        let attempt = &mut task.attempts[index];
+        if !undispatched_member(attempt) {
+            return Ok(None);
+        }
+        let Some(snapshot) = attempt.configuration.as_mut() else { return Ok(None); };
+        let original = self.refresh_runner_pin(snapshot, &target)?;
+        if original.is_some() {
+            if let Some(executable) = snapshot.runner.as_ref().map(|b| &b.executable).or(snapshot.codex_executable.as_ref()) {
+                attempt.provenance.executable.clone_from(executable);
+            }
+        }
+        Ok(original)
+    }
+
+    pub(crate) fn refresh_runner_pin(&self, snapshot: &mut AdmissionSnapshot, target: &str) -> Result<Option<RunnerBinding>, String> {
+        if !matches!(target, "codex" | "claude" | "agy") {
+            return Ok(None);
+        }
+        let original = match snapshot.runner.clone() {
+            Some(binding) => binding,
+            None if target == "codex" => {
+                let Some(binding) = default_pin(self.default_codex.as_deref(), snapshot.codex_executable.as_deref()) else {
+                    return Ok(None);
+                };
+                binding
+            }
+            None => return Ok(None),
         };
-        let Some(binding) = snapshot.runner.as_mut() else {
-            return Ok(());
-        };
-        let original = binding.clone();
-        // Only an explicitly qualified updater result can replace the binding
-        // of a queue entry that has never crossed the dispatch boundary.
-        for op in self
-            .updates()?
-            .into_iter()
-            .rev()
-            .filter(|op| op.result_qualified)
-        {
-            if op.identity.digest != binding.executable
-                || !op.identity.matches_path(Path::new(&binding.path))
-            {
-                continue;
-            }
-            let Some(new) = op.result else { continue };
-            if Path::new(&binding.path) == op.identity.resolved
-                && op.identity.path != op.identity.resolved
-            {
-                binding.path = new.resolved.to_string_lossy().into_owned();
-            }
-            binding.executable = new.digest;
-            if op.target == "codex" {
-                snapshot.codex_executable = Some(binding.executable.clone());
-            }
+        let mut binding = original.clone();
+        for operation in qualified_updates(&self.conn, target)? {
+            operation.advance_pin(&mut binding);
+        }
+        if binding == original {
+            return Ok(None);
+        }
+        if target == "codex" {
+            snapshot.codex_executable = Some(binding.executable.clone());
+        }
+        if snapshot.runner.is_some() {
             if let Some(native) = snapshot.native.as_mut() {
                 native.executable = binding.clone();
             }
+            snapshot.runner = Some(binding);
         }
-        if *binding != original {
-            self.conn
-                .execute(
-                    "INSERT OR IGNORE INTO runner_update_queue_pins VALUES (?1,?2)",
-                    params![
-                        receipt.id,
-                        serde_json::to_string(&original)
-                            .map_err(|_| "Cannot encode queued runner identity")?
-                    ],
-                )
-                .map_err(|_| "Cannot retain queued runner identity")?;
-        }
-        Ok(())
+        Ok(Some(original))
     }
 
     pub(crate) fn qualified_runner_transition(
@@ -373,22 +557,18 @@ impl Store {
         before: &str,
         after: &str,
     ) -> Result<bool, String> {
-        let mut current = before.to_owned();
-        for op in self
-            .updates()?
-            .into_iter()
-            .rev()
-            .filter(|op| op.result_qualified && op.target == target)
-        {
-            if op.identity.digest == current
-                && op.affects(path)
-                && let Some(result) = op.result
+        let mut witnessed = std::collections::HashMap::new();
+        for op in qualified_updates(&self.conn, target)? {
+            let Some(result) = op.result else { continue; };
+            if result.path != op.identity.path
+                || op.identity.digest != before && witnessed.get(&op.identity.path) != Some(&op.identity.digest)
             {
-                current = result.digest;
-                if current == after {
-                    return Ok(true);
-                }
+                continue;
             }
+            if result.digest == after && result.matches_path(path) {
+                return Ok(true);
+            }
+            witnessed.insert(op.identity.path, result.digest);
         }
         Ok(false)
     }
@@ -400,7 +580,8 @@ impl Store {
         Ok(self
             .held_updates()?
             .into_iter()
-            .find(|op| op.target == target && op.holds())
+            .find(|op| op.target == target && op.holds()
+                && crate::runner_management::path_tool(target).map_or(true, |selected| op.affects(&selected)))
             .map(|op| {
                 let path = if target == "agy" {
                     op.identity.resolved
@@ -810,13 +991,17 @@ async fn check(app: &App, target: &str, force: bool) -> Result<(), String> {
     }
     if cached.is_none() {
         let store = app.store.lock().unwrap();
-        store
-            .conn
-            .execute(
-                "DELETE FROM runner_update_checks WHERE id=?1",
-                [installation_id(target, &identity.path)],
-            )
-            .map_err(|_| "Cannot invalidate stale update check")?;
+        if runner_table_exists(&store.conn, "runner_update_checks")
+            .map_err(|_| "Cannot invalidate stale update check")?
+        {
+            store
+                .conn
+                .execute(
+                    "DELETE FROM runner_update_checks WHERE id=?1",
+                    [installation_id(target, &identity.path)],
+                )
+                .map_err(|_| "Cannot invalidate stale update check")?;
+        }
     }
     let time = now();
     if !force
@@ -879,43 +1064,22 @@ async fn check(app: &App, target: &str, force: bool) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) async fn start_checks(app: &App, force: bool) {
+pub(crate) fn start_checks(app: &App, force: bool) {
     if force && app.persistence_available() {
         let pending = {
             let _admission = app.active.lock().unwrap();
             let store = app.store.lock().unwrap();
-            store
-                .updates()
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|op| {
-                    op.project == app.project
-                        && op.phase == "failed"
-                        && op.requires_qualification
-                        && op.pid.is_none()
-                })
+            store.updates().unwrap_or_default().into_iter()
+                .filter(|op| op.project == app.project && op.phase == "failed" && op.requires_qualification)
                 .filter_map(|mut op| {
-                    op.phase = "qualifying".into();
+                    op.phase = "recovering".into();
                     store.save_update(&op).ok()?;
                     Some(op)
                 })
                 .collect::<Vec<_>>()
         };
         for op in pending {
-            let owner = app.clone();
-            tokio::spawn(async move {
-                let mut op = op;
-                match qualify(&owner, &mut op).await {
-                    Ok(()) => owner.pump_queue(),
-                    Err(error) => {
-                        op.phase = "failed".into();
-                        op.detail = error;
-                        if owner.store.lock().unwrap().save_update(&op).is_err() {
-                            owner.storage_failed();
-                        }
-                    }
-                }
-            });
+            tokio::spawn(work(app.clone(), op, true));
         }
     }
     for target in TARGETS {
@@ -1017,22 +1181,18 @@ fn in_use(
     active: &std::collections::HashMap<String, tokio::sync::watch::Sender<bool>>,
     op: &Update,
 ) -> Result<bool, String> {
-    let same = |snapshot: Option<&AdmissionSnapshot>| {
-        snapshot.and_then(|s| s.runner.as_ref()).map_or_else(
-            || op.affects(&app.binary),
-            |b| op.affects(Path::new(&b.path)),
-        )
-    };
+    let same = |snapshot: Option<&AdmissionSnapshot>, target: &str| store.snapshot_runner_path(snapshot, target)
+        .is_some_and(|path| op.affects(path));
     let pending = store.pending_receipts()?;
     for row in &pending {
-        if same(row.configuration.as_ref()) && (row.phase.active() || row.phase == Phase::Uncertain)
+        if same(row.configuration.as_ref(), lead_runner(row.configuration.as_ref())) && (row.phase.active() || row.phase == Phase::Uncertain)
         {
             return Ok(true);
         }
     }
     for task in store.tasks()? {
-        for attempt in task.attempts {
-            if same(attempt.configuration.as_ref())
+        for attempt in &task.attempts {
+            if same(attempt.configuration.as_ref(), member_runner(&task, attempt))
                 && (attempt.phase.active() && attempt.phase != Phase::Accepted
                     || attempt.phase == Phase::Uncertain
                     || active.contains_key(&format!("child:{}", attempt.id)))
@@ -1043,7 +1203,7 @@ fn in_use(
     }
     for id in active.keys().filter(|id| !id.starts_with("child:")) {
         match store.get(id)? {
-            Some(row) if same(row.configuration.as_ref()) => return Ok(true),
+            Some(row) if same(row.configuration.as_ref(), lead_runner(row.configuration.as_ref())) => return Ok(true),
             Some(_) => {}
             None if id.starts_with("quota:")
                 && id.strip_prefix("quota:") != Some(op.target.as_str()) => {}
@@ -1113,7 +1273,7 @@ pub(crate) async fn submit(app: &App, req: Request) -> Result<serde_json::Value,
             requires_qualification: false,
             recovery_deadline_ms: None,
             result_qualified: false,
-            process_start: None,
+            process_settled: false,
         };
         store.save_update(&op)?;
         op
@@ -1161,19 +1321,28 @@ async fn qualify(app: &App, op: &mut Update) -> Result<(), String> {
         return Err("Runner changed during qualification".into());
     }
     let store = app.store.lock().unwrap();
-    if op.target == "codex" {
-        crate::runner_management::publish_qualified_update(
-            &store,
-            &op.identity.path,
-            &op.identity.resolved,
-            &actual.digest,
-        )?;
+    store.conn.execute_batch("SAVEPOINT qualify_runner_update")
+        .map_err(|_| "Cannot begin runner qualification")?;
+    let result = (|| {
+        if op.target == "codex" {
+            crate::runner_management::publish_qualified_update(
+                &store, &op.identity.path, &op.identity.resolved, &op.identity.digest, &actual.digest,
+            )?;
+        }
+        op.phase = "applied".into();
+        op.detail = "Runner update and Deck readiness check completed".into();
+        op.requires_qualification = false;
+        op.result_qualified = true;
+        store.save_update(op)?;
+        store.conn.execute_batch("RELEASE qualify_runner_update")
+            .map_err(|_| "Cannot commit runner qualification".into())
+    })();
+    if result.is_err() {
+        let _ = store.conn.execute_batch("ROLLBACK TO qualify_runner_update; RELEASE qualify_runner_update");
+        op.requires_qualification = true;
+        op.result_qualified = false;
     }
-    op.phase = "applied".into();
-    op.detail = "Runner update and Deck readiness check completed".into();
-    op.requires_qualification = false;
-    op.result_qualified = true;
-    store.save_update(op)
+    result
 }
 
 async fn update(app: &App, op: &mut Update) -> Result<(), String> {
@@ -1194,7 +1363,11 @@ async fn update(app: &App, op: &mut Update) -> Result<(), String> {
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    app.retire_native().await?;
+    match op.target.as_str() {
+        "codex" => app.retire_codex_installation(|path| op.identity.matches_path(path)).await?,
+        "claude" => app.claude_reuse.retire_all().await?,
+        _ => {}
+    }
     if identify(app, &op.target).await? != op.identity {
         return Err("Runner installation changed; check again before updating".into());
     }
@@ -1229,11 +1402,11 @@ async fn update(app: &App, op: &mut Update) -> Result<(), String> {
             .sync_all()
             .map_err(|_| "Cannot persist updater process record")?;
         record_process(&mut command, file);
+        op.boot =
+            Some(crate::platform::process::boot_id().map_err(|_| "Cannot identify host boot")?);
         op.phase = "spawning".into();
         op.requires_qualification = true;
         op.recovery_deadline_ms = Some(now() + TIMEOUT.as_millis() as u64);
-        op.boot =
-            Some(crate::platform::process::boot_id().map_err(|_| "Cannot identify host boot")?);
         store.save_update(op)?;
     }
 
@@ -1247,10 +1420,6 @@ async fn update(app: &App, op: &mut Update) -> Result<(), String> {
                 .id()
                 .and_then(|id| i32::try_from(id).ok())
                 .filter(|pid| *pid > 1);
-            op.process_start = op
-                .pid
-                .and_then(|pid| crate::platform::process::stat(pid).ok())
-                .map(|stat| stat.starttime);
             op.phase = "updating".into();
             op.detail = "Runner updater is running".into();
             app.store.lock().unwrap().save_update(&op)
@@ -1274,6 +1443,7 @@ async fn update(app: &App, op: &mut Update) -> Result<(), String> {
         return result;
     }
     op.pid = None;
+    op.process_settled = true;
     if result.is_err() && identify(app, &op.target).await.as_ref() == Ok(&op.identity) {
         // A launcher can retain its bytes while npm replaces its companion
         // executable. Check actual runtime readiness before releasing Codex.
@@ -1310,32 +1480,27 @@ fn record_process(command: &mut Command, file: std::fs::File) {
 async fn previous_pid(app: &App, op: &Update) -> Result<Option<i32>, String> {
     let dir = app.store.lock().unwrap().updater_processes()?;
     loop {
-        match dir.lock(&op.id) {
-            Ok(mut file) => {
-                file.rewind()
-                    .map_err(|_| "Cannot read updater process identity")?;
-                let mut record = Vec::new();
-                file.take(5)
-                    .read_to_end(&mut record)
-                    .map_err(|_| "Cannot read updater process identity")?;
-                if record.is_empty() {
-                    return Ok(None);
-                }
-                let bytes = record
-                    .try_into()
-                    .map_err(|_| "Invalid updater process identity")?;
-                let pid = i32::from_ne_bytes(bytes);
-                if pid <= 1 {
-                    return Err("Invalid updater process identity".into());
-                }
-                return Ok(Some(pid));
+        let file = dir.file(&op.id, false)
+            .map_err(|_| "Updater process record is unavailable. Use Check now to recheck.")?;
+        if fs2::FileExt::try_lock_shared(&file).is_ok() {
+            let mut record = Vec::new();
+            file.take(5).read_to_end(&mut record)
+                .map_err(|_| "Cannot read updater process identity")?;
+            if record.is_empty() {
+                return Ok(None);
             }
-            Err(e) if e == "Shared artifact operation is busy; retry this same operation" => {}
-            Err(e) => return Err(e),
+            let bytes = record.try_into().map_err(|_| "Invalid updater process identity")?;
+            let pid = i32::from_ne_bytes(bytes);
+            if pid <= 1 {
+                return Err("Invalid updater process identity".into());
+            }
+            return Ok(Some(pid));
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
+
+const RECOVERY_RECHECK: Duration = Duration::from_secs(2);
 
 async fn recover(app: &App, op: &mut Update) -> Result<(), String> {
     if op.phase == "waiting" {
@@ -1343,34 +1508,37 @@ async fn recover(app: &App, op: &mut Update) -> Result<(), String> {
         op.detail = "Deck restarted before the updater started".into();
         return app.store.lock().unwrap().save_update(op);
     }
-    if op.boot.as_ref() == crate::platform::process::boot_id().ok().as_ref() {
+    let new_boot = op.boot.as_ref().zip(crate::platform::process::boot_id().ok().as_ref())
+        .is_some_and(|(previous, current)| previous != current);
+    if !op.process_settled && !new_boot {
+        op.requires_qualification = true;
         let pid = match op.pid {
-            Some(pid) => Some(pid),
-            None if op.phase == "spawning" => previous_pid(app, op).await?,
-            None => None,
+            Some(pid) if pid > 1 => Some(pid),
+            Some(_) => return Err("Invalid updater process identity. Check now to recheck.".into()),
+            None => tokio::time::timeout(RECOVERY_RECHECK, previous_pid(app, op)).await
+                .map_err(|_| "Updater process record is still locked. Check now to recheck.")??,
         };
         if let Some(pid) = pid {
             op.phase = "recovering".into();
             op.pid = Some(pid);
             op.detail = "Waiting for the previous updater process group to stop".into();
             app.store.lock().unwrap().save_update(op)?;
+            // A persisted PID can be recycled and the leader can exit before its
+            // children. Only observe the group after restart. Never signal it.
+            let wait = op.recovery_deadline_ms
+                .map(|deadline| Duration::from_millis(deadline.saturating_sub(now())))
+                .unwrap_or(RECOVERY_RECHECK).min(RECOVERY_RECHECK);
+            let deadline = tokio::time::Instant::now() + wait;
             while !crate::claude::process_group_stopped(pid) {
-                if op
-                    .recovery_deadline_ms
-                    .is_some_and(|deadline| now() >= deadline)
-                    && let Ok(stat) = crate::platform::process::stat(pid)
-                    && Some(stat.starttime) == op.process_start
-                    && stat.group == pid
-                {
-                    unsafe {
-                        libc::kill(-pid, libc::SIGKILL);
-                    }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(format!("Updater process or group {pid} is still active or unverifiable. Use Check now to recheck."));
                 }
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + Duration::from_millis(100))).await;
             }
         }
     }
     op.pid = None;
+    op.process_settled = true;
     op.phase = "qualifying".into();
     op.detail = "Checking runner readiness after the interrupted update".into();
     app.store.lock().unwrap().save_update(op)?;
@@ -1400,18 +1568,26 @@ async fn work(app: App, mut op: Update, recovering: bool) {
     }
     app.runner_runtime.lock().unwrap().observation_invalidated = true;
     app.pump_queue();
-    start_checks(&app, false).await;
+    start_checks(&app, false);
 }
 
 pub fn recover_updates(app: &App) -> Result<(), String> {
-    for op in app
-        .store
-        .lock()
-        .unwrap()
-        .updates()?
-        .into_iter()
-        .filter(|op| op.holds() && op.phase != "failed")
-    {
+    let pending = {
+        let store = app.store.lock().unwrap();
+        let pending = store.updates()?.into_iter()
+            .filter(|op| op.holds() && (op.phase != "failed" || !op.process_settled));
+        let mut claimed = Vec::new();
+        for mut op in pending {
+            // A startup check and Check now must not both claim a failed receipt.
+            if op.phase == "failed" {
+                op.phase = "recovering".into();
+                store.save_update(&op)?;
+            }
+            claimed.push(op);
+        }
+        claimed
+    };
+    for op in pending {
         let mut owner = app.clone();
         owner.project.clone_from(&op.project);
         tokio::spawn(work(owner, op, true));

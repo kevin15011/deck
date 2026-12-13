@@ -163,6 +163,7 @@ pub struct Store {
     pub session: String,
     pub project: String,
     workspace_updates: workspace_events::Updates,
+    default_codex: Option<std::path::PathBuf>,
 }
 impl Store {
     pub fn open(path: &Path, project: &str) -> Result<Self, String> {
@@ -693,13 +694,13 @@ impl Store {
             project: conn.query_row("SELECT value FROM meta WHERE key='project'", [], |r| r.get(0)).map_err(|_| "Recorded project missing")?,
             conn,
             workspace_updates: Default::default(),
+            default_codex: None,
         };
         execution_issue::init(&store.conn)?;
         store.init_configuration()?;
         store.init_snapshots()?;
         store.init_lifecycle()?;
         store.init_runner_management()?;
-        store.init_runner_updates()?;
         store.init_cbm()?;
         store.init_images()?;
         store.init_session_epochs()?;
@@ -1066,14 +1067,18 @@ impl Store {
         self.check_admission_capacity(c, session, queued, fresh, &project.root)?;
         let mut snapshot = self.select_admission_snapshot(c, session, &project.root, queued)?;
         let continued_model = self.continue_admission_snapshot(c, session, fresh, &mut snapshot)?;
-        let update_blocker = match snapshot.runner.as_ref() {
-            Some(binding) => self.runner_update_blocker(std::path::Path::new(&binding.path)),
-            None => self.configuration_for(&project.root)
-                .and_then(|c| c.runner.map_or(Ok(None), |b| self.runner_update_blocker(std::path::Path::new(&b.path)))),
-        }.map_err(storage_error)?;
+        let update_blocker = self.update_blocker_for_snapshot(
+            Some(&snapshot), crate::runner_updates::lead_runner(Some(&snapshot)),
+        ).map_err(storage_error)?;
         if !queued && let Some(reason) = &update_blocker {
             return Err(reason.clone().into());
         }
+        let original_pin = if queued {
+            None
+        } else {
+            let target = crate::runner_updates::lead_runner(Some(&snapshot)).to_owned();
+            self.refresh_runner_pin(&mut snapshot, &target).map_err(storage_error)?
+        };
         let requested_model = if c.mode == deck2_shared::Mode::SessionV1 {
             snapshot
                 .session_contract
@@ -1105,7 +1110,7 @@ impl Store {
             requested_model,
         );
         if let Some(reason) = update_blocker { r.detail = reason; }
-        self.save(&mut r).map_err(storage_error)?;
+        self.save_with_runner_pin(&mut r, original_pin).map_err(storage_error)?;
         if !queued {
             self.record_root_overlaps(&r).map_err(storage_error)?;
         }

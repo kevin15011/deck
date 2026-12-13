@@ -56,7 +56,7 @@ fn operation(app: &App, phase: &str) -> Update {
         installed: None,
         requires_qualification: false,
         result_qualified: false,
-        process_start: None,
+        process_settled: false,
         recovery_deadline_ms: None,
     }
 }
@@ -194,11 +194,47 @@ fn release_response_is_tied_to_package_and_cache_to_exact_digest() {
 }
 
 #[tokio::test]
+async fn first_check_and_update_history_survive_reopening() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = fixture(dir.path());
+    let mut first = operation(&app, "waiting");
+    first.id = "z-first".into();
+    let mut second = operation(&app, "waiting");
+    second.id = "a-second".into();
+
+    assert!(app.store.lock().unwrap().held_updates().unwrap().is_empty());
+    check(&app, "codex", true).await.unwrap();
+    {
+        let store = app.store.lock().unwrap();
+        assert!(store.updates().unwrap().is_empty());
+        store.save_update(&first).unwrap();
+        store.save_update(&second).unwrap();
+        first.phase = "qualifying".into();
+        store.save_update(&first).unwrap();
+    }
+    drop(app);
+
+    let reopened = Store::open(&dir.path().join("state.db"), dir.path().to_str().unwrap()).unwrap();
+    let cached = reopened
+        .update_checks(&first.installation_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(cached.installed.as_deref(), Some("codex-cli 0.166.0"));
+    let held = reopened.held_updates().unwrap();
+    assert_eq!(
+        held.iter().map(|op| op.id.as_str()).collect::<Vec<_>>(),
+        [second.id.as_str(), first.id.as_str()]
+    );
+    assert_eq!(held[1].phase, "qualifying");
+}
+
+#[tokio::test]
 async fn successful_updater_exit_with_failed_qualification_keeps_dispatch_held() {
     let dir = tempfile::tempdir().unwrap();
     let app = fixture(dir.path());
     let mut op = operation(&app, "qualifying");
     op.requires_qualification = true;
+    op.process_settled = true;
     let updater = dir.path().join("updater");
     executable(&updater, "exit 0");
     run_process(
@@ -305,10 +341,11 @@ async fn persisted_reservation_blocks_queue_and_restart_settles_once() {
     assert!(app.store.lock().unwrap().claim_next().unwrap().is_none());
     recover(&app, &mut op).await.unwrap();
     let mut store = app.store.lock().unwrap();
-    let claimed = store.claim_next().unwrap().unwrap();
+    let mut claimed = store.claim_next().unwrap().unwrap();
     assert_eq!(claimed.id, scoped.id);
+    store.validate_snapshot(claimed.configuration.as_ref().unwrap()).unwrap();
     assert_eq!(
-        claimed.configuration.unwrap().codex_executable.as_deref(),
+        claimed.configuration.as_ref().unwrap().codex_executable.as_deref(),
         Some(updated.as_str())
     );
     assert_eq!(
@@ -328,4 +365,270 @@ async fn persisted_reservation_blocks_queue_and_restart_settles_once() {
         store.get("interrupted-turn").unwrap().unwrap().phase,
         Phase::Failed
     );
+    assert_eq!(original_runner_pin(&store.conn, &scoped.id).unwrap().unwrap().executable,
+        op.identity.digest);
+    claimed.phase = Phase::Completed;
+    claimed.dispatch_ms = Some(now());
+    store.save(&mut claimed).unwrap();
+    drop(store);
+    drop(app);
+    let mut reopened = Store::open(&dir.path().join("state.db"), dir.path().to_str().unwrap()).unwrap();
+    let durable = reopened.get(&scoped.id).unwrap().unwrap();
+    assert_eq!(durable.phase, Phase::Completed);
+    assert_eq!(durable.attempt, claimed.attempt);
+    assert!(reopened.claim_next().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn default_codex_admission_and_claim_respect_maintenance() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = fixture(dir.path());
+    let mut op = operation(&app, "waiting");
+    let input = {
+        let mut store = app.store.lock().unwrap();
+        // A persisted Codex registration can have a digest before an explicit
+        // launcher selection exists, while execution uses the daemon launcher.
+        let mut configuration = store.configuration().unwrap();
+        configuration.runner = None;
+        configuration.revision = store.next_configuration_revision().unwrap();
+        store.save_configuration(&configuration).unwrap();
+        op.expected_revision = configuration.revision;
+        let session = store.create_session(&serde_json::from_value(serde_json::json!({
+            "api": API, "id": "default-codex", "title": "Default Codex",
+            "members": {"lead": {"runnerId":"codex","modelId":"gpt-6.1-sol"}}
+        })).unwrap()).unwrap();
+        let input = ScopedSubmit {
+            api: API, id: "default-queued-input".into(), session: session.id,
+            mode: Mode::SessionV1, prompt: "First".into(), fresh: true,
+            queue: true, attachments: vec![],
+        };
+        let queued = store.admit(&input).unwrap();
+        assert!(queued.configuration.as_ref().unwrap().runner.is_none());
+        let mut second = input.clone();
+        second.id = "default-next-input".into();
+        second.prompt = "Second".into();
+        store.admit(&second).unwrap();
+        let alternate = dir.path().join("other/codex");
+        executable(&alternate, "exit 0");
+        let mut other = configuration.clone();
+        other.revision = store.next_configuration_revision().unwrap();
+        let other_pin = default_pin(Some(&alternate), Some(&file_digest(&alternate).unwrap())).unwrap();
+        other.codex_executable = Some(other_pin.executable.clone());
+        other.runner = Some(other_pin);
+        store.save_configuration(&other).unwrap();
+        let other_session = store.create_session(&serde_json::from_value(serde_json::json!({
+            "api": API, "id": "other-codex", "title": "Other Codex",
+            "members": {"lead": {"runnerId":"codex","modelId":"gpt-6.1-sol"}}
+        })).unwrap()).unwrap();
+        let mut independent = input.clone();
+        independent.id = "other-queued-input".into();
+        independent.session = other_session.id;
+        store.admit(&independent).unwrap();
+        configuration.revision = store.next_configuration_revision().unwrap();
+        store.save_configuration(&configuration).unwrap();
+        op.expected_revision = configuration.revision;
+        store.save_update(&op).unwrap();
+        let mut unblocked = store.claim_next().unwrap().unwrap();
+        assert_eq!(unblocked.id, independent.id);
+        unblocked.phase = Phase::Completed;
+        store.save(&mut unblocked).unwrap();
+        assert!(store.claim_next().unwrap().is_none());
+        let mut direct = input.clone();
+        direct.id = "default-direct-input".into();
+        direct.queue = false;
+        assert!(store.admit(&direct).is_err());
+        assert!(store.get(&direct.id).unwrap().is_none());
+        input
+    };
+    drop(app);
+    let app = App::new(
+        Store::open(&dir.path().join("state.db"), dir.path().to_str().unwrap()).unwrap(),
+        "fixture".into(), dir.path().join("codex"), None, "admin".into(), "recovery".into(),
+    );
+    assert!(app.store.lock().unwrap().configuration().unwrap().runner.is_none());
+    assert!(app.store.lock().unwrap().claim_next().unwrap().is_none());
+    recover(&app, &mut op).await.unwrap();
+    let mut store = app.store.lock().unwrap();
+    let mut first = store.claim_next().unwrap().unwrap();
+    assert_eq!(first.id, input.id);
+    assert!(store.claim_next().unwrap().is_none());
+    first.phase = Phase::Completed;
+    store.save(&mut first).unwrap();
+    assert_eq!(store.claim_next().unwrap().unwrap().id, "default-next-input");
+    assert!(store.claim_next().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn expired_recovery_without_process_identity_keeps_the_reservation() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = fixture(dir.path());
+    let mut op = operation(&app, "updating");
+    op.pid = Some(std::process::id() as i32);
+    op.requires_qualification = true;
+    op.recovery_deadline_ms = Some(0);
+    app.store.lock().unwrap().save_update(&op).unwrap();
+    tokio::time::timeout(Duration::from_millis(500), work(app.clone(), op, true))
+        .await.expect("ambiguous recovery must settle to an actionable state");
+    let store = app.store.lock().unwrap();
+    let pending = store.updates().unwrap().remove(0);
+    assert_eq!(pending.phase, "failed");
+    assert!(pending.pid.is_some());
+    assert!(store.runner_update_blocker(&app.binary).unwrap().is_some());
+}
+
+#[tokio::test]
+async fn recovery_rechecks_a_spawning_record_with_no_boot_or_leader_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = fixture(dir.path());
+    let mut op = operation(&app, "spawning");
+    op.boot = None;
+    op.requires_qualification = true;
+    op.recovery_deadline_ms = Some(0);
+    // An absent record does not prove there was no fork.
+    assert!(recover(&app, &mut op).await.is_err());
+    let updater = dir.path().join("fake-updater");
+    let marker = dir.path().join("invocations");
+    executable(&updater, &format!("echo once >> '{}'\nexec /bin/sleep 30", marker.display()));
+    let mut command = update_command(&updater, dir.path()).unwrap();
+    record_process(&mut command, app.store.lock().unwrap().updater_processes().unwrap().lock(&op.id).unwrap());
+    app.store.lock().unwrap().save_update(&op).unwrap();
+    let mut child = command.spawn().unwrap();
+    drop(command);
+    let pid = child.id().unwrap() as i32;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !marker.exists() { tokio::time::sleep(Duration::from_millis(10)).await; }
+    }).await.unwrap();
+    let held = recover(&app, &mut op).await;
+    assert!(held.is_err());
+    assert_eq!(op.pid, Some(pid));
+    assert!(child.try_wait().unwrap().is_none());
+    assert!(app.store.lock().unwrap().runner_update_blocker(&app.binary).unwrap().is_some());
+
+    child.kill().await.unwrap();
+    child.wait().await.unwrap();
+    std::fs::write(&app.binary, include_bytes!("../../../scripts/fixtures/s7-codex.py")).unwrap();
+    recover(&app, &mut op).await.unwrap();
+    assert!(app.store.lock().unwrap().runner_update_blocker(&app.binary).unwrap().is_none());
+    assert_eq!(std::fs::read_to_string(marker).unwrap(), "once\n");
+}
+
+#[test]
+fn member_claim_follows_qualified_symlink_transition() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = fixture(dir.path());
+    let old = dir.path().join("old/codex");
+    std::fs::create_dir(old.parent().unwrap()).unwrap();
+    std::fs::rename(&app.binary, &old).unwrap();
+    symlink(&old, &app.binary).unwrap();
+    let mut op = operation(&app, "updating");
+
+    let mut store = app.store.lock().unwrap();
+    let mut c = store.configuration().unwrap();
+    c.runner.as_mut().unwrap().path = old.to_str().unwrap().into();
+    c.revision = store.next_configuration_revision().unwrap();
+    store.save_configuration(&c).unwrap();
+    let session = store.create_session(&serde_json::from_value(serde_json::json!({
+        "api": API, "id": "waiting-member", "title": "Waiting member",
+        "members": {
+            "lead": {"runnerId":"codex","modelId":"gpt-6.1-sol"},
+            "apply-deep": {"runnerId":"codex","modelId":"gpt-6.1-sol"}
+        }
+    })).unwrap()).unwrap();
+    let mut lead = store.admit(&ScopedSubmit {
+        api: API, id: "member-lead".into(), session: session.id,
+        mode: Mode::SessionV1, prompt: "Coordinate".into(), fresh: true,
+        queue: false, attachments: vec![],
+    }).unwrap();
+    lead.phase = Phase::Running;
+    lead.generation = "fixture-generation".into();
+    lead.thread = Some("member-thread".into());
+    lead.turn = Some("member-turn".into());
+    store.save(&mut lead).unwrap();
+    let accepted = crate::session_tasks::tool(
+        &mut store, &lead.id, "deck_delegate",
+        &serde_json::json!({"agent":"apply-deep","task":"Inspect the fixture"}), "update-member",
+    ).unwrap();
+    let task = store.task(accepted["taskId"].as_str().unwrap()).unwrap();
+    let original = &task.attempts[0];
+    lead.phase = Phase::Completed;
+    store.save(&mut lead).unwrap();
+    store.save_update(&op).unwrap();
+    let live = Default::default();
+    assert!(store.claim_configured_member("", &live, 1, Some(1)).unwrap().is_none());
+
+    let new = dir.path().join("new/codex");
+    executable(&new, "exit 0");
+    std::fs::remove_file(&app.binary).unwrap();
+    symlink(&new, &app.binary).unwrap();
+    op.result = Some(Identity::read(app.binary.clone()).unwrap());
+    op.result_qualified = true;
+    op.phase = "applied".into();
+    store.save_update(&op).unwrap();
+    let mut next = op.clone();
+    next.id = uuid::Uuid::new_v4().to_string();
+    next.identity = op.result.clone().unwrap();
+    next.result_qualified = false;
+    next.result = None;
+    next.phase = "waiting".into();
+    store.save_update(&next).unwrap();
+    assert!(store.claim_configured_member("", &live, 1, Some(1)).unwrap().is_none());
+    next.phase = "interrupted".into();
+    store.save_update(&next).unwrap();
+    let claimed = store.claim_configured_member("", &live, 1, Some(1)).unwrap().unwrap();
+    let attempt = &claimed.attempts[0];
+    assert_eq!(attempt.id, original.id);
+    assert_eq!(attempt.authority, original.authority);
+    let snapshot = attempt.configuration.as_ref().unwrap();
+    let binding = snapshot.runner.as_ref().unwrap();
+    assert_eq!(Path::new(&binding.path), new);
+    assert_eq!(binding.executable, file_digest(&new).unwrap());
+    assert_eq!(binding.executable, attempt.provenance.executable);
+    store.validate_snapshot(snapshot).unwrap();
+    assert!(store.claim_configured_member("", &live, 1, Some(1)).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn qualifying_codex_reprobes_when_the_launcher_bytes_stay_equal() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = fixture(dir.path());
+    let runtime = dir.path().join("native-codex");
+    executable(&runtime, "echo 'codex-cli 0.166.0'");
+    executable(&app.binary, &format!(r#"exec '{}' "$@""#, runtime.display()));
+    let (_, before) = crate::native::qualify_version(&app.binary).await.unwrap();
+    assert_eq!(before.to_string(), "0.166.0");
+    let mut op = operation(&app, "qualifying");
+    op.requires_qualification = true;
+    op.process_settled = true;
+    executable(&runtime, "echo 'codex-cli 0.172.0'");
+    assert_eq!(Identity::read(app.binary.clone()).unwrap(), op.identity);
+    qualify(&app, &mut op).await.expect_err("version alone cannot qualify the runtime");
+    assert_eq!(op.installed.as_deref(), Some("codex-cli 0.172.0"));
+    assert!(op.requires_qualification);
+    std::fs::write(&runtime, include_bytes!("../../../scripts/fixtures/s7-codex.py")).unwrap();
+    qualify(&app, &mut op).await.unwrap();
+    assert!(op.result_qualified);
+    assert_eq!(op.result.unwrap().digest, op.identity.digest);
+}
+
+#[test]
+fn native_installations_retain_their_launcher_path_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = fixture(dir.path());
+    let new = dir.path().join("new/runner");
+    executable(&new, "exit 0");
+
+    for (target, expect_canonical) in [("agy", true), ("claude", false)] {
+        let launcher = dir.path().join(target);
+        executable(&launcher, "exit 1");
+        let mut op = operation(&app, "applied");
+        op.target = target.into();
+        op.identity = Identity::read(launcher.clone()).unwrap();
+        let mut pin = default_pin(Some(&launcher), Some(&op.identity.digest)).unwrap();
+        std::fs::remove_file(&launcher).unwrap();
+        symlink(&new, &launcher).unwrap();
+        op.result = Some(Identity::read(launcher.clone()).unwrap());
+        assert!(op.advance_pin(&mut pin));
+        assert_eq!(Path::new(&pin.path), if expect_canonical { &new } else { &launcher });
+        assert_eq!(pin.executable, file_digest(&new).unwrap());
+    }
 }

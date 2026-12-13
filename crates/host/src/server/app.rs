@@ -147,7 +147,9 @@ impl App {
         cookie: String,
     ) -> Self {
         let selected = store.configuration().ok().and_then(|c| c.runner);
-        if selected.is_none() {
+        store.default_codex = Some(binary.clone());
+        let maintenance = store.runner_update_blocks_launcher(&binary);
+        if selected.is_none() && matches!(maintenance, Ok(false)) {
             let resolved = if binary.is_absolute() {
                 Some(binary.clone())
             } else {
@@ -179,7 +181,9 @@ impl App {
                     availability = Some(e);
                 }
             }
-        } else {
+        } else if let Err(error) = maintenance {
+            availability = Some(error);
+        } else if selected.is_some() {
             // The persisted browser selection is authoritative. Startup overrides
             // are inspection candidates, never permission to replace it.
             availability = None;

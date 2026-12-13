@@ -638,17 +638,23 @@ pub async fn follow_codex_launcher(app: &App, launcher: &Path, previous: &mut Op
     Ok(())
 }
 
-fn publish_launcher(store: &Store, launcher: &Path, target: &Path, old: Option<&Path>, hash: &str) -> Result<(), String> {
+fn publish_launcher(store: &Store, launcher: &Path, target: &Path, old: Option<(&Path, &str)>, hash: &str) -> Result<(), String> {
     let mut roots = std::collections::BTreeSet::from([store.project.clone()]);
     roots.extend(store.projects()?.into_iter().map(|p| p.root));
     for root in roots {
         let mut c = store.configuration_for(&root)?;
-        let Some(binding) = c.runner.as_mut() else { continue; };
-        if !follows_launcher(binding, launcher, target) && old.is_none_or(|old| Path::new(&binding.path) != old || binding.ownership != "external_unknown") { continue; }
-        let path = launcher.to_str().ok_or("Codex path must be UTF-8")?;
-        if binding.path == path && binding.executable == hash { continue; }
-        binding.path = path.into();
-        binding.executable = hash.into();
+        if let Some(binding) = c.runner.as_mut() {
+            if !follows_launcher(binding, launcher, target) && old.is_none_or(|(old, _)| Path::new(&binding.path) != old || binding.ownership != "external_unknown") { continue; }
+            let path = launcher.to_str().ok_or("Codex path must be UTF-8")?;
+            if binding.path == path && binding.executable == hash { continue; }
+            binding.path = path.into();
+            binding.executable = hash.into();
+        } else if !old.is_some_and(|(old, before)| {
+            c.codex_executable.as_deref() == Some(before) && before != hash
+                && store.default_codex.as_deref().is_some_and(|path| path == launcher || path == old)
+        }) {
+            continue;
+        }
         c.codex_executable = Some(hash.into());
         c.revision = store.next_configuration_revision()?;
         store.save_configuration(&c)?;
@@ -656,9 +662,9 @@ fn publish_launcher(store: &Store, launcher: &Path, target: &Path, old: Option<&
     Ok(())
 }
 
-pub(crate) fn publish_qualified_update(store: &Store, launcher: &Path, old: &Path, hash: &str) -> Result<(), String> {
+pub(crate) fn publish_qualified_update(store: &Store, launcher: &Path, old: &Path, before: &str, hash: &str) -> Result<(), String> {
     let resolved = launcher.canonicalize().map_err(|_| "Cannot resolve updated launcher")?;
-    publish_launcher(store, launcher, &resolved, Some(old), hash)
+    publish_launcher(store, launcher, &resolved, Some((old, before)), hash)
 }
 
 impl App {
@@ -1449,7 +1455,7 @@ struct UpdateCheck { force: bool }
 
 async fn update_check(crate::server::ProjectState(app): crate::server::ProjectState<App>, Json(req): Json<UpdateCheck>) -> Response {
     if let Some(r) = crate::web_identity::effect_denied() { return r; }
-    crate::runner_updates::start_checks(&app, req.force).await;
+    crate::runner_updates::start_checks(&app, req.force);
     response(crate::runner_updates::view(&app))
 }
 

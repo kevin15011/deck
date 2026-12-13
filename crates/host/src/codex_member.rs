@@ -23,17 +23,14 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
         .and_then(|s| s.session_contract.as_ref())
         .and_then(|c| c.members.get(&t.owner))
         .ok_or("Immutable assignment missing")?;
-    let binding = a
-        .configuration
-        .as_ref()
-        .and_then(|s| s.runner.as_ref())
-        .ok_or("Admitted runner missing")?;
-    if digest(&std::fs::read(&binding.path).map_err(|_| "Member executable missing")?)
+    let binary = a.configuration.as_ref().and_then(|s| s.runner.as_ref())
+        .map_or(app.binary.as_path(), |binding| Path::new(&binding.path));
+    if digest(&std::fs::read(binary).map_err(|_| "Member executable missing")?)
         != a.provenance.executable
     {
         return Err("Member executable changed".into());
     }
-    let (_, version) = crate::native::qualify_version(Path::new(&binding.path)).await?;
+    let (_, version) = crate::native::qualify_version(binary).await?;
     let supports_guidance = version >= semver::Version::new(0, 170, 0);
     validate_original_task(app, &t)?;
     let role_root = app.native_role_root.lock().unwrap().clone();
@@ -55,7 +52,7 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
         .approvals
         .clone();
     let mut native = crate::native::Native::start_member_at(
-        Path::new(&binding.path),
+        binary,
         &t.owner,
         assignment,
         bridge.config.clone(),
