@@ -3,6 +3,24 @@ use crate::{Store, server::App};
 use deck2_shared::{API, Phase};
 use std::{os::unix::fs::PermissionsExt, path::PathBuf};
 
+// The provider never confirmed the result. The durable history must keep
+// that fact while a confirmed-dead server must release the execution slot.
+fn assert_unknown_outcome_and_released_slot(store: &Store, id: &str) {
+    let receipt = store.get(id).unwrap().unwrap();
+    assert_eq!(receipt.phase, Phase::Failed);
+    assert!(receipt.dispatch_ms.is_some());
+    let pid = i32::try_from(receipt.native_pid.unwrap()).unwrap();
+    assert!(pid > 1 && crate::claude::process_group_stopped(pid));
+    let phases: Vec<String> = store.conn.prepare(
+        "SELECT json_extract(body,'$.phase') FROM session_events
+         WHERE kind LIKE 'receipt:%' AND attempt=?1 AND json_extract(body,'$.receiptId')=?2 ORDER BY seq"
+    ).unwrap().query_map(rusqlite::params![receipt.attempt, id], |row| row.get(0))
+        .unwrap().collect::<Result<_,_>>().unwrap();
+    assert!(phases.iter().any(|phase| phase == "uncertain"));
+    assert_eq!(phases.last().map(String::as_str), Some("failed"));
+    assert!(store.pending_receipts().unwrap().iter().all(|r| r.id != id));
+}
+
 // Preserve only synthetic request traces; no native configuration/passwords.
 fn preserve_witness(root: &std::path::Path, name: &str) {
     let Some(target) = std::env::var_os("DECK2_OPENCODE_EVIDENCE_DIR") else {
@@ -498,20 +516,11 @@ async fn ordinary_catalog_execution_and_restart_with_codex_absent() {
         rx,
     )
     .await;
-    let lost = app.receipt("opencode-lost-ack-command").unwrap();
-    assert_eq!(lost.phase, Phase::Uncertain);
-    assert!(lost.dispatch_ms.is_some());
+    assert_unknown_outcome_and_released_slot(&app.store.lock().unwrap(), "opencode-lost-ack-command");
     drop(app);
     let store = Store::open(&path, project).unwrap();
     assert_eq!(store.all().unwrap().len(), 8);
-    assert_eq!(
-        store
-            .get("opencode-lost-ack-command")
-            .unwrap()
-            .unwrap()
-            .phase,
-        Phase::Uncertain
-    );
+    assert_unknown_outcome_and_released_slot(&store, "opencode-lost-ack-command");
     assert_eq!(
         store
             .session_by_id("opencode-composed-session")
@@ -641,16 +650,10 @@ async fn abort_drains_descendants_before_releasing_storage() {
         "Owned descendant must be drained before the attempt settles"
     );
     assert!(scopes.lock_mode(&storage, true).is_ok());
-    assert_eq!(
-        app.receipt("abort-owned-command").unwrap().phase,
-        Phase::Uncertain
-    );
+    assert_unknown_outcome_and_released_slot(&app.store.lock().unwrap(), "abort-owned-command");
     drop(app);
     let reopened = Store::open(&db, project).unwrap();
-    assert_eq!(
-        reopened.get("abort-owned-command").unwrap().unwrap().phase,
-        Phase::Uncertain
-    );
+    assert_unknown_outcome_and_released_slot(&reopened, "abort-owned-command");
     let wire = std::fs::read_to_string(d.join("opencode-wire")).unwrap();
     assert_eq!(
         wire.lines()

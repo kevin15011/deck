@@ -175,6 +175,7 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
             selection["reason"].as_str().unwrap_or("unqualified")
         ));
     }
+    context_lifecycle::prepare(app, RUNNER).await;
     let started = Instant::now();
     let launch = Launch::new(trusted.then(|| Path::new(&project.root))).map_err(|s| s.message())?;
     let binary = Path::new(&bound.executable.path);
@@ -209,8 +210,12 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
         update(app, task, attempt, |a| a.native_pid = Some(pid))?;
         app.history.lock().map_err(|_| "Original ownership unavailable")?.track_process(pid)?;
         let mut config = bootstrap(&bridge, instructions, trusted, can_write, allow_bash, yolo);
+        let storage = launch.storage().map_err(|s| s.message())?;
+        let home = crate::external_tools::home()?;
+        config["contextMode"] = context::launch(
+            &home, &storage, trusted.then(|| Path::new(&project.root)), true,
+        ).await;
         if resume {
-            let storage = launch.storage().map_err(|s| s.message())?;
             config["transcriptStorage"] = json!(storage.to_str().ok_or("Claude transcript storage path is invalid")?);
         }
         send(&mut stdin, config).await?;

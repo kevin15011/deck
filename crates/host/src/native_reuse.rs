@@ -30,15 +30,45 @@ impl Slot {
     ) -> Result<bool, String> {
         let mut retry = false;
         for mut r in store.pending_receipts()?.into_iter()
-            .filter(|r| r.phase == Phase::Uncertain && r.mode == Mode::SessionV1)
+            .filter(|r| r.mode == Mode::SessionV1 && matches!(r.phase, Phase::Uncertain | Phase::Cancelling))
         {
+            if r.phase == Phase::Cancelling {
+                if live.contains(&r.id) || !crate::tasks::undispatched_codex_input(&r) { continue; }
+                let Some(pid) = r.native_pid.and_then(|p| i32::try_from(p).ok()).filter(|p| *p > 1) else { continue };
+                if !crate::claude::process_group_stopped(pid)
+                    || !self.registry.release_stopped(&r.session, pid) {
+                    retry = true;
+                    continue;
+                }
+                r.phase = Phase::Queued;
+                r.native_pid = None;
+                r.detail = "Startup stopped before dispatch. Original input retained in the queue.".into();
+                store.save(&mut r)?;
+                continue;
+            }
+            // OpenCode has a dedicated server per connected execution.
+            // Never apply the retained Codex registry or its thread key to it.
+            if crate::member_integration::Integration::for_receipt(&r)
+                == Ok(crate::member_integration::Integration::OpenCode) {
+                if live.contains(&r.id) { continue; }
+                let Some(pid) = r.native_pid.and_then(|p| i32::try_from(p).ok()).filter(|p| *p > 1) else { continue };
+                if !crate::claude::process_group_stopped(pid) {
+                    retry = true;
+                    continue;
+                }
+                crate::decisions::invalidate_native_attempt(&mut r, "OpenCode process stopped before response release");
+                r.phase = Phase::Failed;
+                r.detail.push_str(" OpenCode process stopped. Outcome unknown. Input will not replay.");
+                store.save(&mut r)?;
+                continue;
+            }
             // The intent names the process and thread before turn/start. A
             // missing reply leaves the result unknown but cannot keep owning
             // the queue once the recorded process group is gone.
             if live.contains(&r.id)
                 || r.dispatch_ms.is_none()
-                || !r.decisions.iter().all(|d| matches!(d.state,
-                    deck2_shared::DecisionState::Settled | deck2_shared::DecisionState::Invalidated))
+                // Delivery uncertainty survives settlement as evidence.
+                // It cannot keep a confirmed-dead process in the queue.
                 || crate::member_integration::Integration::for_receipt(&r)
                     != Ok(crate::member_integration::Integration::Codex)
             { continue; }
@@ -54,6 +84,7 @@ impl Slot {
                 retry = true;
                 continue;
             }
+            crate::decisions::invalidate_native_attempt(&mut r, "Native process stopped before response release");
             r.phase = Phase::Failed;
             r.detail = format!("{} · Native process stopped before reporting the outcome. Context retained for the next message.", r.detail);
             store.save(&mut r)?;
@@ -124,6 +155,12 @@ pub(super) fn key(
         crate::runner_compaction::codex_override(crate::runner_compaction::codex_enabled())
     );
     inputs.push_str(&format!("{user_config:?}:{}", user_config_key(&user_config)?));
+    inputs.push_str(&crate::external_tools::context_mode::lifecycle::codex_runtime(&home));
+    inputs.push_str(if crate::external_tools::context_mode::lifecycle::enabled("codex") {
+        "|context-mode-enabled"
+    } else {
+        "|context-mode-disabled"
+    });
     for path in paths {
         inputs.push_str(&format!("{path:?}"));
         match std::fs::metadata(&path) {
@@ -193,6 +230,7 @@ pub(super) fn process_key(app: &App, common: &str) -> Result<String, String> {
     // registration get an up-to-date process without retiring an active sibling.
     let config = home.join("config.toml");
     inputs.push_str(&user_config_key(&config)?);
+    inputs.push_str(&crate::external_tools::context_mode::lifecycle::codex_runtime(&home));
     for parent in Path::new(&app.project).ancestors() {
         for path in [parent.join(".codex/config.toml"), parent.join(crate::session_codebase::PROJECT_INTENT)] {
             if path == config { continue; }
@@ -222,6 +260,12 @@ impl App {
         self.native_reuse.registry.retiring() || self.claude_reuse.is_retiring()
     }
 
+    pub(crate) fn interrupt_stalled_shutdown(&self) {
+        if self.shutdown_requested.load(Ordering::SeqCst) {
+            self.native_reuse.registry.interrupt_for_shutdown();
+        }
+    }
+
     pub(crate) fn shutdown_native(&self) {
         self.native_reuse.epoch.fetch_add(1, Ordering::SeqCst);
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
@@ -240,6 +284,31 @@ impl App {
             self.claude_reuse.shutdown_sync();
         }
     }
+    // Idle Codex processes hold shared scope locks until their last thread
+    // settles. Retire parked entries under the checkout lock, without changing
+    // the epoch or touching an active lease.
+    pub(crate) async fn retire_context_idle(&self, current: Option<&str>) -> Result<(), String> {
+        let state = self.native_reuse.retirement.clone().lock_owned().await;
+        if let Some(error) = state.as_ref() { return Err(error.clone()); }
+        let victims = {
+            let mut entries = self.native_reuse.idle.lock().unwrap();
+            let mut victims = Vec::new();
+            let mut index = 0;
+            while index < entries.len() {
+                let generation = entries[index].native.context_mode.as_ref()
+                    .and_then(|mode| mode.runtime_generation.as_deref());
+                if current.is_none() || generation.is_some_and(|key| Some(key) != current) {
+                    victims.push(entries.remove(index));
+                } else {
+                    index += 1;
+                }
+            }
+            victims
+        };
+        if victims.is_empty() { return Ok(()); }
+        settle(self, victims, state).await
+    }
+
     pub async fn retire_native(&self) -> Result<(), String> {
         #[cfg(test)]
         self.native_reuse.retire_entered.notify_one();

@@ -216,6 +216,41 @@
         assert_eq!(app.receipt(&first.id).unwrap(), first);
     }
 
+    // Run the real reader and persistence path against a second SQLite
+    // writer. The fake runner emits ordered, distinguishable frames while
+    // holding the write lock. A timer releases the lock even on a full pipe.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn health2_sqlite_stall_drains_ordered_burst_and_terminal_once() {
+        let (dir, app) = fixture_with_store(|script| {
+            script.replace("  def tool(name,args):", r#"  import sqlite3,threading
+  locked=threading.Event()
+  def hold_writer():
+   db=sqlite3.connect(str(root/'turn-state.db'),timeout=3)
+   db.execute('BEGIN IMMEDIATE')
+   locked.set()
+   time.sleep(.35)
+   db.rollback()
+   db.close()
+  writer=threading.Thread(target=hold_writer)
+  writer.start()
+  assert locked.wait(4)
+  for index in range(2048):
+   if index==256:
+    out({'method':'hook/completed','params':{'threadId':thread,'turnId':None}})
+   out({'method':'item/agentMessage/delta','params':{'threadId':thread,'turnId':turn,'itemId':'reply','delta':str(index)+','}})
+  out({'method':'turn/completed','params':{'threadId':thread,'turn':{'id':turn,'status':'completed'}}})
+  writer.join()
+  continue
+  def tool(name,args):"#)
+        }, true);
+        let result = turn(&app, "sqlite-burst").await;
+        assert_eq!(result.phase, Phase::Completed, "{}", result.detail);
+        let expected = (0..2048).map(|i| format!("{i},")).collect::<String>();
+        assert_eq!(result.text, expected);
+        assert_eq!(std::fs::read_to_string(dir.path().join("dispatch-count")).unwrap().lines().count(), 1);
+        app.retire_native().await.unwrap();
+    }
+
     #[tokio::test]
     async fn unknown_codex_turn_preserves_partial_output_and_dispatches_queued_input_once() {
         use std::sync::atomic::Ordering;
@@ -515,7 +550,7 @@
     }
 
     #[tokio::test]
-    async fn role_config_change_after_dispatch_leaves_uncertain_without_retry() {
+    async fn role_config_change_after_dispatch_retires_thread_without_retry() {
         let (dir, app) = fixture_with_script(|script| {
             script.replace(
                 "  result(v,{'turn':{'id':turn}})",
@@ -526,8 +561,10 @@
         });
         enable_fixture_hooks(dir.path());
         let receipt = turn(&app, "dispatched-config-change").await;
-        assert_eq!(receipt.phase, Phase::Uncertain, "{}", receipt.detail);
-        assert_eq!(receipt.detail, crate::session_roles::CONFIG_CHANGED);
+        // The attempt is unknown, but an acknowledged unload releases its slot.
+        assert_eq!(receipt.phase, Phase::Failed, "{}", receipt.detail);
+        assert!(receipt.detail.contains("[configuration=features]"));
+        assert_eq!(app.native_reuse.registry.counts(), (0, 0));
         assert!(receipt.acknowledgment_ms.is_some());
         assert_eq!(
             std::fs::read_to_string(dir.path().join("dispatch-count")).unwrap(),
@@ -667,6 +704,87 @@ if '--version' in sys.argv:"#)
             app.native_reuse.registry.session_state("reuse-session"),
             Some("idle")
         );
+    }
+
+    fn fixture_context_server(home: &Path) -> PathBuf {
+        let bundle = home.join("plugins/cache/context-mode/context-mode/2.2.14");
+        std::fs::create_dir_all(&bundle).unwrap();
+        let server = bundle.join("server.mjs");
+        std::fs::write(&server, "// installed fixture generation\n").unwrap();
+        server
+    }
+
+    fn replace_fixture_context_server(server: &Path) {
+        let stage = server.with_extension("stage");
+        std::fs::write(&stage, "// replacement fixture generation\n").unwrap();
+        std::fs::rename(stage, server).unwrap();
+    }
+
+    #[tokio::test]
+    async fn context_mode_same_version_replacement_retires_lead_inventory() {
+        let (dir, app) = fixture();
+        enable_fixture_hooks(dir.path());
+        let server = fixture_context_server(&dir.path().join("native-home"));
+        let first = turn(&app, "context-generation-first").await;
+        let warm = turn(&app, "context-generation-warm").await;
+        assert_eq!(first.phase, Phase::Completed, "{}", first.detail);
+        assert_eq!(warm.phase, Phase::Completed, "{}", warm.detail);
+        assert_eq!(first.native_pid, warm.native_pid);
+
+        replace_fixture_context_server(&server);
+        let next = turn(&app, "context-generation-next").await;
+        assert_eq!(next.phase, Phase::Completed, "{}", next.detail);
+        assert_eq!(next.thread, first.thread);
+        assert_ne!(next.native_pid, first.native_pid);
+        assert!(next.startup_timing.unwrap().mcp_inventory_passes > 0);
+        assert_eq!(std::fs::read_to_string(dir.path().join("dispatch-count")).unwrap().lines().count(), 3);
+        app.retire_native().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unverified_context_mode_is_isolated_before_lead_dispatch() {
+        let (dir, app) = fixture_with_script(|script| {
+            script.replace("  if not p.get('serverName') and (root/'paginated-mcp').exists():", r#"  for entry in entries:
+   if entry['name']=='context-mode':
+    if entry['runtimeStatus']=='disabled':entry['tools']={}
+    else:
+     entry['runtimeStatus']='unknown'
+     entry['toolsError']='fixture initialization failed'
+  if not p.get('serverName') and (root/'paginated-mcp').exists():"#)
+        });
+        app.store.lock().unwrap().set_trust(&app.project, true).unwrap();
+        std::fs::write(dir.path().join("native-config.json"), r#"{"context-mode":{"command":"node"}}"#).unwrap();
+        let result = turn(&app, "context-isolate-first").await;
+        assert_eq!(result.phase, Phase::Completed, "{}", result.detail);
+        let overrides = std::fs::read_to_string(dir.path().join("overrides")).unwrap();
+        let overrides: Vec<Value> = overrides.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(overrides.len(), 2);
+        assert!(overrides[0]["context-mode"].is_null());
+        assert_eq!(overrides[1]["context-mode"]["enabled"], false);
+        assert_eq!(std::fs::read_to_string(dir.path().join("dispatch-count")).unwrap().lines().count(), 1);
+        app.retire_native().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn untrusted_lead_excludes_context_mode_without_disabling_other_servers() {
+        let (dir, app) = fixture_with_script(|script| {
+            script.replace("  if not p.get('serverName') and (root/'paginated-mcp').exists():", r#"  for entry in entries:
+   if entry['name']=='work-index' and entry['runtimeStatus']=='disabled':entry['tools']={}
+  if not p.get('serverName') and (root/'paginated-mcp').exists():"#)
+        });
+        enable_fixture_hooks(dir.path());
+        std::fs::write(dir.path().join("native-config.json"), json!({
+            "work-index":{"command":"node","args":["/fixture/context-mode/server.mjs"]},
+            "personal":{"command":"node","args":["/fixture/personal/server.mjs"]}
+        }).to_string()).unwrap();
+        let result = turn(&app, "context-untrusted").await;
+        assert_eq!(result.phase, Phase::Completed, "{}", result.detail);
+        let overrides = std::fs::read_to_string(dir.path().join("overrides")).unwrap();
+        let overrides: Value = serde_json::from_str(overrides.lines().last().unwrap()).unwrap();
+        assert_eq!(overrides["work-index"]["enabled"], false);
+        assert!(overrides.get("personal").is_none());
+        assert_eq!(std::fs::read_to_string(dir.path().join("dispatch-count")).unwrap().lines().count(), 1);
+        app.retire_native().await.unwrap();
     }
 
     // Oracle: hooks (context-mode plugin, user hooks) must not disable warm
@@ -876,6 +994,16 @@ if '--version' in sys.argv:"#)
         old.turn = turn.map(str::to_owned);
         old.dispatch_ms = Some(crate::now());
         old.text = "partial reply".into();
+        if let Some(turn) = turn {
+            old.decisions.push(deck2_shared::Decision {
+                task: None, native: None, id: "effect".into(), session: old.session.clone(),
+                command: old.id.clone(), attempt: old.attempt.clone(), generation: old.generation.clone(),
+                thread: old.thread.clone().unwrap(), turn: turn.into(), item: "item".into(),
+                request: "1".into(), revision: 1, state: deck2_shared::DecisionState::Uncertain,
+                file: None, questions: vec![], resolution: None, dispatch_ms: old.dispatch_ms,
+                delivered_ms: None, grant_consumed: true, detail: "Effect unknown".into(),
+            });
+        }
         store.save(&mut old).unwrap();
         let mut session = store.session_by_id("reuse-session").unwrap();
         session.native = Some(deck2_shared::NativeContext {
@@ -897,6 +1025,7 @@ if '--version' in sys.argv:"#)
         let previous = store.get("previous").unwrap().unwrap();
         assert_eq!(previous.phase, Phase::Failed);
         assert_eq!(previous.text, old.text);
+        assert_eq!(previous.decisions, old.decisions);
         assert_eq!(store.session_by_id("reuse-session").unwrap().native, session.native);
         if !queued_before_stop {
             store.admit(&command("next-message", true)).unwrap();
@@ -1036,6 +1165,87 @@ if '--version' in sys.argv:"#)
         }
         app.retire_native().await.unwrap();
     }
+    #[tokio::test]
+    async fn health2_turn_start_rejection_retires_only_the_rejected_thread() {
+        let (dir, app) = fixture_with_script(|script| script.replace("  thread=p['threadId']",
+            r#"  thread=p['threadId']
+  if (root/'reject-one').exists():
+   (root/'reject-one').unlink()
+   out({'id':v['id'],'error':{'code':-32600,'message':'rejected'}})
+   continue"#));
+        let b = add_project(&app, &dir.path().join("project-b"), "session-b");
+        let first = turn_for(&b, "healthy-first", "session-b").await;
+        assert_eq!(first.phase, Phase::Completed, "{}", first.detail);
+        std::fs::write(dir.path().join("reject-one"), "").unwrap();
+        let failed = turn(&app, "rejected-start").await;
+        assert_eq!(failed.phase, Phase::Failed, "{}", failed.detail);
+        assert_eq!(failed.native_pid, first.native_pid);
+        assert!(failed.acknowledgment_ms.is_none());
+        let next = turn_for(&b, "healthy-next", "session-b").await;
+        assert_eq!(next.phase, Phase::Completed, "{}", next.detail);
+        assert_eq!(next.native_pid, first.native_pid);
+        assert_eq!(next.thread, first.thread);
+        app.retire_native().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn health2_shutdown_during_failed_qualification_preserves_fifo() {
+        let (dir, app) = fixture_with_store(|script| script.replace("if '--version' in sys.argv:", r#"if '--version' in sys.argv:
+ (root/'version-entered').touch()
+ while not (root/'release-version').exists():time.sleep(.005)
+ sys.exit(143)
+if '--version' in sys.argv:"#), true);
+        let submit = |id,queue| serde_json::from_value(json!({"api":API,"id":id,"session":"reuse-session",
+            "prompt":"Continue once","mode":"session_v1","queue":queue})).unwrap();
+        let original = app.store.lock().unwrap().admit(&submit("startup-first",false)).unwrap();
+        let next = app.store.lock().unwrap().admit(&submit("startup-second",true)).unwrap();
+        let (tx,rx) = watch::channel(false);
+        app.active.lock().unwrap().insert(original.id.clone(),tx);
+        let task = tokio::spawn(super::super::run(app.clone(),original.id.clone(),app.binary.clone(),rx));
+        tokio::time::timeout(Duration::from_secs(10),async {
+            while !dir.path().join("version-entered").exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+        app.shutdown();
+        std::fs::write(dir.path().join("release-version"), "").unwrap();
+        task.await.unwrap();
+        assert_eq!(app.receipt(&original.id).unwrap().phase, Phase::Queued);
+        drop(app);
+        let mut store = Store::open(&dir.path().join("turn-state.db"),dir.path().to_str().unwrap()).unwrap();
+        let first = store.claim_next().unwrap().unwrap();
+        assert_eq!(first.attempt, original.attempt);
+        assert!(first.dispatch_ms.is_none() && !first.cancel_requested);
+        assert_eq!(store.get(&next.id).unwrap().unwrap().phase, Phase::Queued);
+        assert!(store.claim_next().unwrap().is_none());
+        assert!(!dir.path().join("dispatch-count").exists());
+    }
+
+    #[tokio::test]
+    async fn health2_orderly_shutdown_preserves_preparing_codex_input() {
+        let (dir, app) = fixture();
+        std::fs::write(dir.path().join("hold-preparation"), "").unwrap();
+        let submit = serde_json::from_value(json!({"api":API,"id":"shutdown-startup","session":"reuse-session",
+            "prompt":"Continue after restart","mode":"session_v1"})).unwrap();
+        let original = app.store.lock().unwrap().admit(&submit).unwrap();
+        let (tx, rx) = watch::channel(false);
+        app.active.lock().unwrap().insert(original.id.clone(),tx);
+        let task = tokio::spawn(super::super::run(app.clone(),original.id.clone(),app.binary.clone(),rx));
+        tokio::time::timeout(Duration::from_secs(10),async {
+            while !dir.path().join("preparation-entered").exists() { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        app.shutdown();
+        std::fs::write(dir.path().join("release-preparation"), "").unwrap();
+        tokio::time::timeout(Duration::from_secs(10),task).await.unwrap().unwrap();
+        let queued = app.receipt(&original.id).unwrap();
+        assert_eq!(queued.phase, Phase::Queued, "{}", queued.detail);
+        assert!(!queued.cancel_requested && queued.dispatch_ms.is_none() && queued.native_pid.is_none());
+        assert!(!dir.path().join("dispatch-count").exists());
+        let mut s = app.store.lock().unwrap();
+        assert_eq!(s.claim_next().unwrap().unwrap().attempt, original.attempt);
+        assert!(s.claim_next().unwrap().is_none());
+    }
+
     // Q84-02: Stop while thread/start or thread/resume is awaiting its reply
     // must retain ownership until that reply settles, then unload only A.
     #[tokio::test]

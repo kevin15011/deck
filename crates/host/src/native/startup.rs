@@ -3,18 +3,25 @@ use deck2_shared::Mode;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::time::Instant;
-use super::{Native, provenance, reuse, transport};
+use super::{ContextModeLaunch, Native, provenance, reuse, transport};
 
 pub(super) struct BridgeSetup {
     pub(super) bridge: Option<crate::session_mcp::Bridge>,
     pub(super) selected_role: Option<crate::session_roles::Role>,
     pub(super) inventory_hooks: Option<Value>,
+    pub(super) context_mode: Option<ContextModeLaunch>,
     pub(super) bridge_start_ms: u64,
     pub(super) bridge_role_ms: u64,
 }
 
-pub(super) async fn start_bridge_role(app: &App, id: &str, connected: bool) -> Result<BridgeSetup, String> {
+pub(super) async fn start_bridge_role(app: &App, id: &str, connected: bool, project_trusted: bool) -> Result<BridgeSetup, String> {
     let bridge_role_started = Instant::now();
+    let role_root = app.native_role_root.lock().unwrap().clone();
+    let context_mode = if connected {
+        Some(ContextModeLaunch::for_app(app, role_root.clone(), project_trusted, false).await)
+    } else {
+        None
+    };
     let mut bridge_start_ms = 0;
     let bridge = if connected {
         let started = Instant::now();
@@ -24,23 +31,25 @@ pub(super) async fn start_bridge_role(app: &App, id: &str, connected: bool) -> R
     } else {
         None
     };
-    let role_root = app.native_role_root.lock().unwrap().clone();
     let selected_role = if connected {
-        Some(crate::session_roles::Role::at(&role_root, "lead")?)
+        Some(crate::session_roles::Role::at_project(&role_root, "lead", Path::new(&app.project))?)
     } else {
         None
     };
     if let (Some(bridge), Some(role)) = (&bridge, &selected_role) {
         bridge.set_role(role.clone());
     }
+    // Even an excluded plugin requires inventory to detect changes to other
+    // hooks. Native::context_mode_hooks checks eligibility before enabling any.
     let inventory_hooks = (selected_role.as_ref().is_some_and(|r| !r.hooks.is_empty())
-        || connected && crate::external_tools::context_mode::configured_at(&role_root).await)
+        || context_mode.as_ref().is_some_and(|mode| mode.plugin_configured))
         .then(|| json!({}));
     let bridge_role_ms = bridge_role_started.elapsed().as_millis() as u64;
     Ok(BridgeSetup {
         bridge,
         selected_role,
         inventory_hooks,
+        context_mode,
         bridge_start_ms,
         bridge_role_ms,
     })
@@ -63,6 +72,7 @@ pub(super) async fn acquire_native(
     project_trusted: bool,
     inventory_hooks: Option<Value>,
     selected_role: Option<&crate::session_roles::Role>,
+    context_mode: Option<ContextModeLaunch>,
 ) -> Result<AcquiredNative, String> {
     let receipt = app.receipt(id)?;
     let reuse_epoch = app
@@ -78,6 +88,12 @@ pub(super) async fn acquire_native(
     };
     let common = reuse::common_key(app, binary)?;
     let mut group_key = reuse::process_key(app, &common)?;
+    if context_mode.as_ref().is_some_and(|mode| !mode.allowed) {
+        group_key = crate::tasks::digest(format!("{group_key}|context-mode-disabled").as_bytes());
+    }
+    if super::mcp::isolated() {
+        group_key = crate::tasks::digest(format!("{group_key}|isolated|{id}").as_bytes());
+    }
     if inventory_hooks.is_some() {
         // Hook policy is fixed at launch and a drifted runtime is retired whole,
         // so a hook-enabled process never hosts another session's thread.
@@ -116,7 +132,8 @@ pub(super) async fn acquire_native(
     let (reused, mut lease) = checkout
         .map(|c| (c.native, c.reservation))
         .unwrap_or_default();
-    let native = if let Some(native) = reused {
+    let native = if let Some(mut native) = reused {
+        native.context_mode = context_mode;
         native
     } else {
         let reservation = if connected {
@@ -126,12 +143,12 @@ pub(super) async fn acquire_native(
         };
         let hook_state = match inventory_hooks {
             Some(_) if connected => {
-                Some(Native::resolve_hook_state(binary, &app.project, selected_role).await?)
+                Some(Native::resolve_hook_state(binary, &app.project, selected_role, context_mode.clone()).await?)
             }
             other => other,
         };
         let mut native =
-            Native::start_policy(binary, None, connected, false, false, hook_state, None).await?;
+            Native::start_policy_at(binary, None, connected, false, false, hook_state, None, None, context_mode).await?;
         native.settlement_owner = reservation;
         if let Some(mut lease) = lease.take() {
             lease.started();

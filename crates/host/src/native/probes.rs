@@ -25,7 +25,7 @@ pub(crate) struct ProbeCleanupFault {
 tokio::task_local! {
     pub(crate) static PROBE_CLEANUP_FAULT: std::sync::Arc<ProbeCleanupFault>;
 }
-struct ProbeGroup {
+pub(crate) struct ProbeGroup {
     pid: u32,
     armed: bool,
     reservation: Option<std::sync::Arc<dyn Send + Sync>>,
@@ -33,6 +33,53 @@ struct ProbeGroup {
     fault: Option<std::sync::Arc<ProbeCleanupFault>>,
 }
 impl ProbeGroup {
+    pub(crate) fn spawn(
+        cmd: &mut Command,
+        _version: bool,
+    ) -> Result<(tokio::process::Child, Self), String> {
+        crate::platform::child::own(cmd.as_std_mut(), libc::SIGKILL)
+            .map_err(|_| "Cannot establish native process ownership")?;
+        cmd.kill_on_drop(true);
+        let child = crate::platform::child::spawn_async(cmd)
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => "Selected native executable missing",
+                std::io::ErrorKind::PermissionDenied => "Selected native executable permission denied",
+                _ => "Selected native executable unavailable",
+            })?;
+        let group = ProbeGroup {
+            pid: child.id().ok_or("Native probe identity unavailable")?,
+            armed: true,
+            reservation: PROBE_RESERVATION.try_with(Clone::clone).ok(),
+            #[cfg(test)]
+            fault: PROBE_CLEANUP_FAULT
+                .try_with(Clone::clone)
+                .ok()
+                .filter(|f| !f.help_only || !_version),
+        };
+        Ok((child, group))
+    }
+
+    pub(crate) async fn finish(mut self, mut child: tokio::process::Child) -> Result<(), String> {
+        // Kill the entire group even when the direct child already exited.
+        unsafe {
+            libc::kill(-(self.pid as i32), libc::SIGKILL);
+        }
+        child
+            .wait()
+            .await
+            .map_err(|_| "Cannot reap native command probe")?;
+        #[cfg(test)]
+        if let Some(fault) = &self.fault
+            && fault.pause
+        {
+            fault.reached.notify_one();
+            std::future::pending::<()>().await;
+        }
+        self.settle().await?;
+        self.armed = false;
+        Ok(())
+    }
+
     async fn settle(&self) -> Result<(), String> {
         #[cfg(test)]
         if let Some(fault) = &self.fault {
@@ -280,28 +327,10 @@ pub(super) async fn probe(
     _version: bool,
     timeout: Duration,
 ) -> Result<(bool, Vec<u8>), String> {
-    crate::platform::child::own(cmd.as_std_mut(), libc::SIGKILL)
-        .map_err(|_| "Cannot establish native process ownership")?;
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let mut child = crate::platform::child::spawn_async(&mut cmd)
-        .map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => "Selected native executable missing",
-            std::io::ErrorKind::PermissionDenied => "Selected native executable permission denied",
-            _ => "Selected native executable unavailable",
-        })?;
-    let mut group = ProbeGroup {
-        pid: child.id().ok_or("Native probe identity unavailable")?,
-        armed: true,
-        reservation: PROBE_RESERVATION.try_with(Clone::clone).ok(),
-        #[cfg(test)]
-        fault: PROBE_CLEANUP_FAULT
-            .try_with(Clone::clone)
-            .ok()
-            .filter(|f| !f.help_only || !_version),
-    };
+        .stderr(Stdio::piped());
+    let (mut child, group) = ProbeGroup::spawn(&mut cmd, _version)?;
     let stdout = child
         .stdout
         .take()
@@ -338,23 +367,7 @@ pub(super) async fn probe(
     })
     .await
     .unwrap_or_else(|_| Err(PROBE_TIMED_OUT.into()));
-    // Kill the entire group even when the direct child already exited.
-    unsafe {
-        libc::kill(-(group.pid as i32), libc::SIGKILL);
-    }
-    child
-        .wait()
-        .await
-        .map_err(|_| "Cannot reap native command probe")?;
-    #[cfg(test)]
-    if let Some(fault) = &group.fault
-        && fault.pause
-    {
-        fault.reached.notify_one();
-        std::future::pending::<()>().await;
-    }
-    group.settle().await?;
-    group.armed = false;
+    group.finish(child).await?;
     result
 }
 #[cfg(test)]

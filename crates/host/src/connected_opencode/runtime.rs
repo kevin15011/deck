@@ -43,6 +43,7 @@ impl Process {
         project: &str,
         config: Value,
         trusted: bool,
+        context: &source::context_mode::Launch,
         storage: &str,
         tool_runtime: tempfile::TempDir,
         track: impl FnOnce(u32) -> Result<(), String>,
@@ -73,7 +74,7 @@ impl Process {
             cmd.env("OPENCODE_DISABLE_PROJECT_CONFIG", "true")
                 .env("OPENCODE_DISABLE_EXTERNAL_SKILLS", "true");
         }
-        source::isolate_legacy_profile(&mut cmd, tool_runtime.path(), Path::new(project), trusted)?;
+        source::isolate_legacy_profile(&mut cmd, tool_runtime.path(), Path::new(project), trusted, context.omit)?;
         for (k, _) in std::env::vars_os() {
             if k.to_string_lossy().starts_with("DECK_SESSION_START_") {
                 cmd.env_remove(k);
@@ -255,7 +256,13 @@ impl Process {
         self.output.abort();
         result
     }
-    pub async fn attest(&mut self, config: &Value, agent: &str, yolo: bool) -> Result<(), String> {
+    pub async fn attest(
+        &mut self,
+        config: &Value,
+        agent: &str,
+        yolo: bool,
+        context: &source::context_mode::Launch,
+    ) -> Result<bool, String> {
         let actual = self
             .client
             .request(reqwest::Method::GET, "/config", None)
@@ -291,6 +298,20 @@ impl Process {
         if status["deck"]["status"] != "connected" {
             return Err("OpenCode Deck MCP is not connected".into());
         }
+        let mut declarations = source::context_mode::ContextModeDeclarations::default();
+        declarations.observe(&actual);
+        if declarations.conflict()
+            || (context.omit && (!declarations.plugins.is_empty() || !declarations.servers.is_empty()))
+        {
+            return Err("OpenCode could not isolate conflicting or excluded Context Mode registrations".into());
+        }
+        let context_tools = if context.expected && declarations.plugins.len() == 1 {
+            self.client.request(reqwest::Method::GET, "/experimental/tool/ids", None)
+                .await
+                .is_ok_and(|ids| source::context_mode::context_tools_verified(&ids))
+        } else {
+            false
+        };
         let agents = self
             .client
             .request(reqwest::Method::GET, "/agent", None)
@@ -352,7 +373,7 @@ impl Process {
         }
         self.permissions
             .push(json!({"permission":"task","pattern":"*","action":"deny"}));
-        Ok(())
+        Ok(context_tools)
     }
     pub async fn session(&self, resume: Option<&str>, project: &str) -> Result<String, String> {
         if let Some(id) = resume {
@@ -415,6 +436,7 @@ pub fn launch_config(
     bridge: &Value,
     trusted: bool,
     yolo: bool,
+    context: &source::context_mode::Launch,
 ) -> Result<Value, String> {
     let mut config = match std::env::var("OPENCODE_CONFIG_CONTENT") {
         Ok(s) => source::jsonc(&s)?,
@@ -442,6 +464,14 @@ pub fn launch_config(
                 plugins.push(json!(url));
             }
         }
+        config["plugin"] = json!(plugins);
+    }
+    if context.omit {
+        source::context_mode::remove_context_mode(&mut config);
+    }
+    if let Some(plugin) = &context.managed_plugin {
+        let mut plugins = config["plugin"].as_array().cloned().unwrap_or_default();
+        plugins.push(json!(plugin));
         config["plugin"] = json!(plugins);
     }
     let instructions = format!(
@@ -478,7 +508,7 @@ mod cleanup_tests {
         let fixture=tempfile::tempdir().unwrap();
         let runtime=tempfile::Builder::new().prefix("d2oc-tool-").tempdir_in("/tmp").unwrap();
         let path=runtime.path().to_owned();
-        let result=Process::start(&fixture.path().join("missing"),fixture.path().to_str().unwrap(),json!({}),false,"unused",runtime,|_|Ok(())).await;
+        let result=Process::start(&fixture.path().join("missing"),fixture.path().to_str().unwrap(),json!({}),false,&source::context_mode::Launch::default(),"unused",runtime,|_|Ok(())).await;
         assert!(result.is_err());
         assert!(!path.exists(),"pre-spawn refusal leaked {}",path.display());
     }

@@ -630,6 +630,42 @@ mod tests {
     }
 
     #[test]
+    fn health2_reopen_keeps_only_unclaimed_work_and_rechecks_grants() {
+        for (revoke, graceful) in [(false,false),(true,false),(false,true),(true,true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("state.db");
+            let mut s = Store::open(&db, "/fixture").unwrap();
+            s.register_codex("a".repeat(64)).unwrap();
+            session(&mut s, "session-a", "root-alpha");
+            let task = delegate(&mut s,"root-alpha","not-yet-launched");
+            let mut lead=s.get("root-alpha").unwrap().unwrap();
+            lead.dispatch_ms=Some(crate::now());
+            lead.text="partial".into();
+            s.save(&mut lead).unwrap();
+            if graceful {
+                s.request_receipt_cancel("root-alpha").unwrap();
+                s.cancel_tasks_for_shutdown(false).unwrap();
+            }
+            drop(s);
+            let mut s=Store::open(&db,"/fixture").unwrap();
+            let prior=s.get("root-alpha").unwrap().unwrap();
+            assert_eq!(prior.phase,Phase::Uncertain);
+            assert!(!prior.cancel_requested);
+            assert_eq!(prior.text,"partial");
+            assert_eq!(s.task(&task.id).unwrap().attempts[0].phase,Phase::Accepted);
+            if revoke {s.revoke_session_grants("session-a").unwrap();}
+            let claim=s.claim_configured_member("",&HashSet::new(),4,Some(4)).unwrap();
+            assert_eq!(claim.is_some(),!revoke);
+            assert!(s.claim_configured_member("",&HashSet::new(),4,Some(4)).unwrap().is_none());
+            let current=s.task(&task.id).unwrap();
+            let a=&current.attempts[0];
+            assert_eq!(a.id,task.attempts[0].id);
+            assert_eq!(a.phase,if revoke {Phase::Cancelled} else {Phase::Preparing});
+            assert!(a.dispatch_ms.is_none());
+        }
+    }
+
+    #[test]
     fn legacy_crlf_dependency_is_claimed_once_after_reopen() {
         // Protects admitted queue work across a restart. Fails if the scheduler
         // cancels a historically valid action or grants two preparation slots.
@@ -974,7 +1010,13 @@ mod tests {
         assert!(settled.attempts[0].settled_ms.is_some());
         assert_eq!(settled.attempts[0].text, "partial member output");
         assert_eq!(settled.attempts.len(), 1, "no replay attempt");
-        assert_eq!(s.task(&unrecorded.id).unwrap().attempts[0].phase, Phase::Cancelled, "undispatched work is stopped, never replayed");
+        // An unclaimed admission is distinct from a possibly dispatched
+        // attempt. Preserve its identity and require a fresh authority check.
+        let pending = s.task(&unrecorded.id).unwrap();
+        assert_eq!(pending.attempts.len(), 1);
+        assert_eq!(pending.attempts[0].id, unrecorded.attempts[0].id);
+        assert_eq!(pending.attempts[0].phase, Phase::Accepted);
+        assert!(pending.attempts[0].dispatch_ms.is_none());
         s.explain_member_wait().unwrap();
         assert_eq!(s.get("queued-after-reboot").unwrap().unwrap().detail, "Waiting in the durable queue; definitely undispatched");
         assert_eq!(s.claim_next().unwrap().unwrap().id, "queued-after-reboot");
@@ -984,6 +1026,17 @@ mod tests {
         assert_eq!(notices[0].phase, Phase::Queued);
         assert!(!crate::codex_member::settle_recovered(&mut s, &none).unwrap());
         assert_eq!(s.all().unwrap().iter().filter(|r| r.continuation.is_some()).count(), 1, "notice is not duplicated");
+        complete_root(&mut s, "queued-after-reboot");
+        let original = s.claim_next().unwrap().unwrap();
+        assert_eq!(original.id, notices[0].id);
+        s.request_receipt_cancel(&original.id).unwrap();
+        drop(s);
+        let mut s = Store::open(&db, "/fixture").unwrap();
+        let recovered = s.claim_next().unwrap().unwrap();
+        assert_eq!(recovered.id, original.id);
+        assert_eq!(recovered.attempt, original.attempt);
+        assert_eq!(recovered.continuation, original.continuation);
+        assert!(s.claim_next().unwrap().is_none());
     }
 
     // A member that never recorded its process stays owned; the queue explains

@@ -168,6 +168,9 @@ pub(crate) struct ParkedParts {
     pub(crate) session: String,
     pub(crate) thread: String,
     pub(crate) key: String,
+    pub(crate) context_generation: String,
+    pub(crate) context_project: String,
+    pub(crate) _context_observation: Option<super::context_lifecycle::Observation>,
     pub(crate) epoch: u64,
     pub(crate) expires: Instant,
     pub(crate) pid: u32,
@@ -274,6 +277,7 @@ impl Slot {
         session: &str,
         thread: &str,
         key: &str,
+        context_generation: &str,
         fresh: bool,
     ) -> Result<Option<Parked>, String> {
         let _guard = self.retirement.lock().await;
@@ -284,9 +288,10 @@ impl Slot {
             let now = Instant::now();
             let mut idx = 0;
             while idx < entries.len() {
-                let expired_or_dead = entries[idx].inner().expires <= now || !entries[idx].alive();
-                let same_session = entries[idx].inner().session == session;
-                if expired_or_dead {
+                let entry = entries[idx].inner();
+                let obsolete = entry.expires <= now || (entry.session == session && entry.context_generation != context_generation);
+                let same_session = entry.session == session;
+                if obsolete || !entries[idx].alive() {
                     stale.push(entries.remove(idx));
                 } else if same_session {
                     let entry = entries.remove(idx);
@@ -361,6 +366,24 @@ impl Slot {
             }
         });
         Ok(())
+    }
+
+    pub(crate) async fn retire_context_generation(&self, project: &str, current: &str) -> Result<(), String> {
+        let _guard = self.retirement.lock().await;
+        let stale = {
+            let mut entries = self.idle.lock().unwrap();
+            let mut stale = Vec::new();
+            let mut index = 0;
+            while index < entries.len() {
+                if entries[index].inner().context_project == project && entries[index].inner().context_generation != current {
+                    stale.push(entries.remove(index));
+                } else {
+                    index += 1;
+                }
+            }
+            stale
+        };
+        self.retire_entries(stale).await
     }
 
     pub(crate) async fn retire_all(&self) -> Result<(), String> {

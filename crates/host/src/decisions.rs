@@ -195,8 +195,22 @@ impl Store {
         self.request_cancel_inner(command, true)
     }
     pub(crate) fn request_receipt_cancel(&mut self, command: &str) -> Result<Receipt, String> {
-        // Shutdown handles every task in a single sweep after cancelling receipts.
-        self.request_cancel_inner(command, false)
+        // Shutdown stops current workers. It cannot revoke a session's
+        // pending admissions or recursively cancel queued outcome receipts.
+        let mut r = self.get(command)?.ok_or("Unknown shutdown owner")?;
+        if r.mode == deck2_shared::Mode::SessionV1 && !r.cancel_requested {
+            invalidate_native_attempt(&mut r, "Host shutdown before response release");
+            r.phase = deck2_shared::Phase::Cancelling;
+            r.detail = "Host shutdown. Waiting for execution to stop.".into();
+            if crate::tasks::undispatched_codex_input(&r) {
+                self.save(&mut r)?;
+            } else {
+                self.save_with_stop_source(&mut r, Some("shutdown"))?;
+            }
+            Ok(r)
+        } else {
+            self.request_cancel_inner(command, false)
+        }
     }
     fn request_cancel_inner(&mut self, command: &str, cancel_tasks: bool) -> Result<Receipt, String> {
         self.get(command)?.ok_or("Unknown command")?;
@@ -222,7 +236,8 @@ impl Store {
             // outcome turns. Revoke future authority without rewriting its result.
             r.cancel_requested=true;
             invalidate(&mut r,"Cancellation requested; prior effects may already have occurred");
-            self.save(&mut r)?;
+            let source = if !cancel_tasks { "shutdown" } else if id == command { "user" } else { "lead" };
+            self.save_with_stop_source(&mut r, Some(source))?;
             if cancel_tasks {
                 self.cancel_tasks(&id)?;
             }

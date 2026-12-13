@@ -686,6 +686,7 @@ async fn run(cli: Cli, deferred: &mut Option<DeferredRestart>) -> Result<(), Str
                 ready.write_all(&[1]).map_err(|_| "Startup client disconnected")?;
             }
             app.pump_queue();
+            app.start_context_mode_lifecycle();
             use std::future::{Future, IntoFuture};
             let mut server = Box::pin(server.into_future());
             let mut serving = false;

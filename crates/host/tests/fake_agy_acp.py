@@ -261,6 +261,10 @@ for line in sys.stdin:
         if prompt == "untrusted-yolo":
             allow("untrusted-shell", {"name": "run_command", "kind": "execute",
                                       "rawInput": {"CommandLine": "touch untrusted.txt"}}, False)
+        if prompt == "provider-stop":
+            text("Partial")
+            send(id=request_id, result={"stopReason": "cancelled"})
+            continue
         if prompt in {"hold", "crash"}:
             if prompt == "crash":
                 marker = root / "hold-group"

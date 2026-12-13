@@ -173,6 +173,7 @@ impl Store {
         t: &Task,
         prior: Option<&Task>,
     ) -> Result<(), String> {
+        let started = std::time::Instant::now();
         let mut normalized;
         let t = if t.attempts.iter().any(crate::member_guidance::needs_close) {
             normalized = t.clone();
@@ -187,7 +188,15 @@ impl Store {
         let prior = match prior {
             Some(prior) => Some(prior),
             None => {
-                loaded = self.tasks()?.into_iter().find(|old| old.id == t.id);
+                // Reading every historical report on each member delta can
+                // stall unrelated sessions behind the SQLite writer.
+                loaded = self.conn.query_row("SELECT body FROM tasks WHERE id=?1", [&t.id],
+                    |row| row.get::<_, String>(0)).optional().map_err(|_| "Cannot read task")?
+                    .map(|raw| serde_json::from_str::<Task>(&raw).map_err(|_| "Corrupt task evidence"))
+                    .transpose()?;
+                if loaded.as_ref().is_some_and(|old| old.id != t.id) {
+                    return Err("Task identity mismatch".into());
+                }
                 loaded.as_ref()
             }
         };
@@ -198,6 +207,7 @@ impl Store {
                 "INSERT INTO tasks VALUES (?1,?2) ON CONFLICT(id) DO UPDATE SET body=excluded.body",
                 params![t.id, serde_json::to_string(t).map_err(|_| "Cannot encode task")?],
             ).map_err(|_| "Task persistence failed; dispatch stopped")?;
+            crate::execution_issue::best_effort(crate::execution_issue::member(&self.conn, t, prior, started));
             self.conn.execute_batch("RELEASE task_public_exchange").map_err(|_| "Cannot commit task write")?;
             Ok(())
         })();
@@ -470,12 +480,12 @@ impl Store {
         for mut t in self.tasks()? {
             let ids=t.attempts.iter().filter(|a|t.authority_root(a)==root).map(|a|a.id.clone()).collect::<Vec<_>>();
             if ids.is_empty() {continue;}
-            for a in &mut t.attempts {if ids.contains(&a.id) {cancel_attempt(a);}}
+            for a in &mut t.attempts {if ids.contains(&a.id) {cancel_from(a, "lead");}}
             self.save_cancelled_task(&t, None)?;
         }
         Ok(())
     }
-    pub(crate) fn cancel_tasks_for_shutdown(&self) -> Result<(), String> {
+    pub(crate) fn cancel_tasks_for_shutdown(&self, forced: bool) -> Result<(), String> {
         let mut result = Ok(());
         for prior in self.tasks()? {
             if !prior.attempts.iter().any(|a| a.phase.active()) {
@@ -483,7 +493,10 @@ impl Store {
             }
             let mut task = prior.clone();
             for attempt in &mut task.attempts {
-                cancel_attempt(attempt);
+                if !forced && unclaimed_session_admission(attempt) {
+                    continue;
+                }
+                cancel_from(attempt, "shutdown");
             }
             // A failure to save one task must not prevent cancellation of others.
             if task != prior && let Err(error) = self.save_cancelled_task(&task, Some(&prior)) {
@@ -554,6 +567,44 @@ impl Store {
 }
 use rusqlite::OptionalExtension;
 pub(crate) fn cancel_attempt(a: &mut TaskAttempt) {
+    cancel_from(a, "task");
+}
+pub(crate) fn undispatched_codex_input(r: &deck2_shared::Receipt) -> bool {
+    r.mode == Mode::SessionV1
+        && matches!(r.phase, Phase::Accepted | Phase::Preparing | Phase::Cancelling)
+        && !r.cancel_requested
+        && r.dispatch_ms.is_none()
+        && r.acknowledgment_ms.is_none()
+        && r.first_output_ms.is_none()
+        && r.turn.is_none()
+        && r.text.is_empty()
+        && r.decisions.is_empty()
+        && r.steered_to.is_none()
+        && r.recalled_ms.is_none()
+        && crate::member_integration::Integration::for_receipt(r)
+            == Ok(crate::member_integration::Integration::Codex)
+}
+
+// Only a durable, never-claimed admission can cross either a crash or a
+// graceful stop. A worker may have had effects before emitting any output.
+pub(crate) fn unclaimed_session_admission(a: &TaskAttempt) -> bool {
+    a.phase == Phase::Accepted
+        && a.preparation_ms.is_none()
+        && a.tool_connection_ms.is_none()
+        && a.native_session.is_none()
+        && a.native_message.is_none()
+        && !a.cancel_requested
+        && a.dispatch_ms.is_none()
+        && a.native_pid.is_none()
+        && a.acknowledgment_ms.is_none()
+        && a.first_output_ms.is_none()
+        && a.report.is_none()
+        && a.text.is_empty()
+        && a.settled_ms.is_none()
+        && a.configuration.as_ref().is_some_and(|c| c.session_contract.is_some())
+}
+
+pub(crate) fn cancel_from(a: &mut TaskAttempt, source: &str) {
     if a.phase.active() {
         a.cancel_requested = true;
         crate::member_guidance::close(a);
@@ -565,6 +616,7 @@ pub(crate) fn cancel_attempt(a: &mut TaskAttempt) {
             a.phase = Phase::Cancelling;
             a.detail = "Cancellation requested; settlement pending".into()
         }
+        a.detail.push_str(&format!(" [source={source}]"));
     }
 }
 pub fn validate_relative(p: &str) -> Result<(), String> {
