@@ -124,7 +124,11 @@ pub(super) fn file(
             Side::Text { .. } if !trusted => json!({"reason":"untrusted"}),
             Side::Text { text, .. } => match std::str::from_utf8(&row.path) {
                 Ok(path) if super::save::valid_path(path) => {
-                    json!({"path":path, "baseDigest":digest(text)})
+                    if super::save::editable(observation.root(), path) {
+                        json!({"path":path, "baseDigest":digest(text)})
+                    } else {
+                        Value::Null
+                    }
                 }
                 _ => json!({"reason":"unsupportedPath"}),
             },

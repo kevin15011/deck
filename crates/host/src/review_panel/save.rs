@@ -3,11 +3,11 @@ use crate::{platform::fs, web_identity};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
-    ffi::{CString, OsStr},
+    ffi::{CStr, CString, OsStr},
     io::{Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd},
-        unix::fs::PermissionsExt,
+        unix::{ffi::OsStrExt, fs::PermissionsExt},
     },
 };
 
@@ -19,7 +19,7 @@ const PATH: Error = Error::new(
 );
 const TARGET: Error = Error::unavailable(
     "review_target",
-    "Only existing regular working-tree files can be edited",
+    "Only writable regular files owned by the Deck user without protected metadata can be edited",
 );
 const SIZE: Error = Error::new(
     StatusCode::PAYLOAD_TOO_LARGE,
@@ -114,17 +114,7 @@ fn save_request(app: &App, session: &str, edit: Edit) -> Result<Saved> {
     let root = bound_root(&project)?;
 
     web_identity::authorize().map_err(|_| DEVICE)?;
-    replace(&root, edit, |temp, name| {
-        let store = app.store.lock().unwrap();
-        if store.execution_project(session).map_err(|_| PROJECT)? != project {
-            return Err(PROJECT);
-        }
-        trusted(&store, &project)?;
-        web_identity::admit().map_err(|_| DEVICE)?;
-        temp.publish(name)?;
-        runtime.invalidate(&project);
-        Ok(())
-    })
+    replace(app, session, &project, &root, edit)
 }
 
 fn validate_text(text: &str) -> Result<()> {
@@ -140,13 +130,16 @@ fn validate_text(text: &str) -> Result<()> {
 fn parent(root: &File, path: &FsPath) -> Result<File> {
     let mut dir = root.try_clone().map_err(|_| TARGET)?;
     for part in path.components() {
-        dir = fs::open_beneath(
+        let child = fs::open_beneath(
             &dir,
             part.as_os_str(),
             libc::O_RDONLY | libc::O_DIRECTORY,
             true,
         )
         .map_err(|_| TARGET)?;
+        let entry = fs::EntryMetadata::from(&child.metadata().map_err(|_| TARGET)?);
+        reject_git_entry(&dir, entry)?;
+        dir = child;
         if !git_review::is_missing(&dir, FsPath::new(".git")) {
             return Err(TARGET);
         }
@@ -154,21 +147,113 @@ fn parent(root: &File, path: &FsPath) -> Result<File> {
     Ok(dir)
 }
 
-fn read(dir: &File, name: &OsStr) -> Result<(String, fs::EntryMetadata)> {
-    let name = fs::name(name).map_err(|_| PATH)?;
-    let pinned = fs::pin_entry(dir, &name).map_err(|_| TARGET)?;
+// The filesystem can resolve spellings of .git that ASCII case folding misses.
+fn reject_git_entry(dir: &File, entry: fs::EntryMetadata) -> Result<()> {
+    match fs::probe_entry(dir, OsStr::new(".git"), false) {
+        Ok(git) if !same_inode(git, entry) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err(TARGET),
+    }
+}
+
+fn eligible(dir: &File, name: &CStr) -> Result<(File, fs::EntryMetadata)> {
+    let pinned = fs::pin_entry(dir, name).map_err(|_| TARGET)?;
     let meta = fs::EntryMetadata::from(&pinned.metadata().map_err(|_| TARGET)?);
-    if !meta.is_file() || meta.dev != dir.metadata().map_err(|_| TARGET)?.dev() {
+    reject_git_entry(dir, meta)?;
+    if !meta.is_file()
+        || meta.dev != dir.metadata().map_err(|_| TARGET)?.dev()
+        || meta.uid != unsafe { libc::geteuid() }
+        || meta.mode & 0o222 == 0
+        || meta.mode & 0o7000 != 0
+        || meta.links != 1
+        || !can_write(dir, name, libc::W_OK)
+        || !can_write(dir, c".", libc::W_OK | libc::X_OK)
+    {
         return Err(TARGET);
     }
     if meta.len > document::DISPLAY as u64 {
         return Err(SIZE);
     }
-    let mut file = fs::read_pinned(&pinned).map_err(|_| TARGET)?;
+    let file = fs::read_pinned(&pinned).map_err(|_| TARGET)?;
+    if !plain_metadata(&file)? {
+        return Err(TARGET);
+    }
     let opened = fs::EntryMetadata::from(&file.metadata().map_err(|_| TARGET)?);
     if !same_revision(meta, opened) {
         return Err(STALE);
     }
+    Ok((file, meta))
+}
+
+fn can_write(dir: &File, name: &CStr, mode: libc::c_int) -> bool {
+    (unsafe {
+        libc::faccessat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            mode,
+            libc::AT_EACCESS | libc::AT_SYMLINK_NOFOLLOW,
+        )
+    }) == 0
+}
+
+fn plain_metadata(file: &File) -> Result<bool> {
+    let fd = file.as_raw_fd();
+    // Replacing the inode would otherwise drop attributes such as ACLs, file
+    // capabilities, quarantine, and resource forks.
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt as _;
+        let mut names = [0u8; b"com.apple.provenance\0".len()];
+        let size = unsafe { libc::flistxattr(fd, names.as_mut_ptr().cast(), names.len(), 0) };
+        Ok(
+            (size == 0 || (size as usize == names.len() && names == *b"com.apple.provenance\0"))
+                && file.metadata().map_err(|_| TARGET)?.st_flags() == 0
+                && fs::has_empty_acl(file).map_err(|_| TARGET)?,
+        )
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Ok(unsafe { libc::flistxattr(fd, std::ptr::null_mut(), 0) } == 0)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn provenance(file: &File) -> Result<Option<Vec<u8>>> {
+    // macOS may stamp both files automatically. Never replace an existing
+    // provenance attribute with a missing or different stamp.
+    let mut value = [0u8; 64];
+    let length = unsafe {
+        libc::fgetxattr(
+            file.as_raw_fd(),
+            c"com.apple.provenance".as_ptr(),
+            value.as_mut_ptr().cast(),
+            value.len(),
+            0,
+            0,
+        )
+    };
+    if length >= 0 {
+        Ok(Some(value[..length as usize].to_vec()))
+    } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOATTR) {
+        Ok(None)
+    } else {
+        Err(TARGET)
+    }
+}
+
+pub(super) fn editable(root: &File, path: &str) -> bool {
+    let path = FsPath::new(path);
+    let Some((relative, name)) = path.parent().zip(path.file_name()) else {
+        return false;
+    };
+    let (Ok(dir), Ok(name)) = (parent(root, relative), fs::name(name)) else {
+        return false;
+    };
+    eligible(&dir, &name).is_ok()
+}
+
+fn read(dir: &File, name: &CStr) -> Result<(String, fs::EntryMetadata, File)> {
+    let (mut file, meta) = eligible(dir, name)?;
     let mut bytes = Vec::new();
     (&mut file)
         .take(document::DISPLAY as u64 + 1)
@@ -177,13 +262,14 @@ fn read(dir: &File, name: &OsStr) -> Result<(String, fs::EntryMetadata)> {
     if bytes.len() > document::DISPLAY {
         return Err(SIZE);
     }
-    let after = fs::EntryMetadata::from(&file.metadata().map_err(|_| TARGET)?);
-    if !same_revision(opened, after) || after.len != bytes.len() as u64 {
+    let after_metadata = file.metadata().map_err(|_| TARGET)?;
+    let after = fs::EntryMetadata::from(&after_metadata);
+    if !same_revision(meta, after) || after.len != bytes.len() as u64 {
         return Err(STALE);
     }
     let text = String::from_utf8(bytes).map_err(|_| TEXT)?;
     validate_text(&text)?;
-    Ok((text, meta))
+    Ok((text, meta, file))
 }
 
 fn same_inode(a: fs::EntryMetadata, b: fs::EntryMetadata) -> bool {
@@ -192,13 +278,16 @@ fn same_inode(a: fs::EntryMetadata, b: fs::EntryMetadata) -> bool {
 
 fn same_revision(a: fs::EntryMetadata, b: fs::EntryMetadata) -> bool {
     same_inode(a, b)
-        && (a.mode, a.len, a.modified, a.changed) == (b.mode, b.len, b.modified, b.changed)
+        && (a.mode, a.uid, a.links, a.len, a.modified, a.changed)
+            == (b.mode, b.uid, b.links, b.len, b.modified, b.changed)
 }
 
 fn replace(
+    app: &App,
+    session: &str,
+    project: &ProjectBinding,
     root: &File,
     edit: Edit,
-    publish: impl FnOnce(&Temp<'_>, &CString) -> Result<()>,
 ) -> Result<Saved> {
     if !valid_path(&edit.path)
         || edit.base_digest.len() != 64
@@ -212,9 +301,11 @@ fn replace(
     validate_text(&edit.content)?;
     let path = FsPath::new(&edit.path);
     let name = path.file_name().ok_or(PATH)?;
+    let filename = fs::name(name).map_err(|_| PATH)?;
     let parent_path = path.parent().ok_or(PATH)?;
     let dir = parent(root, parent_path)?;
-    let (current, meta) = read(&dir, name)?;
+    let (current, meta, original) = read(&dir, &filename)?;
+    let group = original.metadata().map_err(|_| TARGET)?.gid();
     let current = document::digest(&current);
     if current != edit.base_digest {
         return Ok(Saved::Conflict(current));
@@ -222,11 +313,33 @@ fn replace(
 
     let (temp, mut file) = Temp::create(&dir)?;
     file.write_all(edit.content.as_bytes()).map_err(|_| WRITE)?;
+    if file.metadata().map_err(|_| WRITE)?.gid() != group
+        && unsafe { libc::fchown(file.as_raw_fd(), !0, group) } != 0
+    {
+        return Err(TARGET);
+    }
     file.set_permissions(std::fs::Permissions::from_mode(meta.mode & 0o7777))
         .map_err(|_| WRITE)?;
     file.sync_all().map_err(|_| WRITE)?;
 
-    // Rewalk the parent and re-read the target after staging the new bytes.
+    if !plain_metadata(&file)? {
+        return Err(TARGET);
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(value) = provenance(&original)?
+        && provenance(&file)?.as_ref() != Some(&value)
+    {
+        return Err(TARGET);
+    }
+    let staged = fs::EntryMetadata::from(&file.metadata().map_err(|_| WRITE)?);
+    let store = app.store.lock().unwrap();
+    if &store.execution_project(session).map_err(|_| PROJECT)? != project {
+        return Err(PROJECT);
+    }
+    trusted(&store, project)?;
+    web_identity::admit().map_err(|_| DEVICE)?;
+
+    // Check the current path and target after checking authority.
     let checked_dir = parent(root, parent_path)?;
     let dir_metadata = |dir: &File| {
         dir.metadata()
@@ -236,16 +349,27 @@ fn replace(
     if !same_inode(dir_metadata(&dir)?, dir_metadata(&checked_dir)?) {
         return Err(STALE);
     }
-    let (current, checked) = read(&checked_dir, name)?;
+    let (current, checked, _) = read(&checked_dir, &filename)?;
     let current = document::digest(&current);
     if current != edit.base_digest {
         return Ok(Saved::Conflict(current));
     }
-    if !same_revision(meta, checked) {
+    let named_temp = fs::probe_entry(&dir, OsStr::from_bytes(temp.name.as_bytes()), true);
+    let named_target = fs::probe_entry(&dir, name, true);
+    if !same_revision(meta, checked)
+        || !named_temp.is_ok_and(|entry| same_revision(staged, entry))
+        || !named_target.is_ok_and(|entry| same_revision(checked, entry))
+    {
         return Err(STALE);
     }
-    let name = fs::name(name).map_err(|_| PATH)?;
-    publish(&temp, &name)?;
+    temp.publish(&filename)?;
+    drop(store);
+    // A failed post-rename sync cannot undo the write. Report it in the host
+    // log while returning the actual publication result to the editor.
+    if let Err(error) = dir.sync_all() {
+        eprintln!("Review save could not sync the containing directory: {error}");
+    }
+    app.review_panel.invalidate(project);
     Ok(Saved::Written(document::digest(&edit.content)))
 }
 

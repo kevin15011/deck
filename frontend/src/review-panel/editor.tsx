@@ -1,4 +1,4 @@
-import React, {useLayoutEffect,useRef} from 'react';
+import React, {useImperativeHandle,useLayoutEffect,useRef} from 'react';
 import {Compartment, EditorSelection, EditorState, type SelectionRange} from '@codemirror/state';
 import {drawSelection, EditorView, keymap, lineNumbers, type KeyBinding} from '@codemirror/view';
 import {HighlightStyle, syntaxHighlighting} from '@codemirror/language';
@@ -8,6 +8,7 @@ import type {Side} from './api';
 import {loadLanguage} from './languages';
 
 export type Layout = 'inline'|'split';
+export type ReviewEditorHandle = {focus:()=>void};
 type Bookmark = {
  range:SelectionRange; before?:SelectionRange; anchor:number; offset:number; left:number; expanded:Set<number>;
 };
@@ -77,12 +78,22 @@ type Props = {
  path:string; oldPath:string|null; before:Side|null; after:Side; layout:Layout;
  bookmarkKey:string; bookmarks:Map<string,Bookmark>;
  editing?:{initialText:string; disabled:boolean; onChange:(text:string)=>void};
+ ref?:React.Ref<ReviewEditorHandle>;
 };
 
-export default function ReviewEditor({path,oldPath,before,after,layout,bookmarkKey,bookmarks,editing}:Props) {
+export default function ReviewEditor({path,oldPath,before,after,layout,bookmarkKey,bookmarks,editing,ref}:Props) {
  const mount = useRef<HTMLDivElement>(null);
  const editorRef = useRef<{view:EditorView; mode:Compartment}>(null);
  const editChange = useRef(editing?.onChange);
+ useImperativeHandle(ref,()=>({
+  focus() {
+   const view = editorRef.current?.view;
+   if (!view?.contentDOM.isContentEditable) return;
+   // Dismissing the software keyboard can leave the editor focused.
+   if (view.contentDOM.matches(':focus')) view.contentDOM.blur();
+   view.focus();
+  },
+ }),[]);
  useLayoutEffect(()=>{editChange.current = editing?.onChange;},[editing?.onChange]);
  const editable = editing !== undefined;
  const oldText = content(before), newText = editing?.initialText ?? content(after);
@@ -145,9 +156,17 @@ export default function ReviewEditor({path,oldPath,before,after,layout,bookmarkK
    destroy = () => editor.destroy();
   }
 
+  let editResize:ResizeObserver|undefined;
   if (editable) {
    editorRef.current = {view:editor,mode};
-   editor.focus();
+   if (!matchMedia('(any-pointer: coarse)').matches) editor.focus();
+   let height = scroller.clientHeight;
+   editResize = new ResizeObserver(() => {
+    const next = scroller.clientHeight;
+    if (next < height && editor.hasFocus) editor.dispatch({scrollIntoView:true});
+    height = next;
+   });
+   editResize.observe(scroller);
   }
 
   if (diff && expanded.size) {
@@ -201,6 +220,7 @@ export default function ReviewEditor({path,oldPath,before,after,layout,bookmarkK
   return () => {
    alive = false;
    editorRef.current = null;
+   editResize?.disconnect();
    contextObserver.disconnect();
    parent.removeEventListener('keydown',activateContext);
    if (parent.getClientRects().length) {
@@ -231,6 +251,7 @@ export default function ReviewEditor({path,oldPath,before,after,layout,bookmarkK
    <SideNotice side={before} label="Before"/><SideNotice side={after} label={before ? 'After' : 'Current'}/>
   </div>}
   {split && <div className="review-side-labels" aria-hidden="true"><span>Before</span><span>After</span></div>}
-  {hasText && <div ref={mount} className="review-code" aria-label={split ? 'Side-by-side diff' : editable ? undefined : label}/>}
+  {hasText && <div ref={mount} className={editable ? 'review-code review-code-editing' : 'review-code'}
+   aria-label={split ? 'Side-by-side diff' : editable ? undefined : label}/>}
  </>;
 }

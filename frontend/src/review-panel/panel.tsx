@@ -2,7 +2,7 @@ import React, {useCallback,useEffect,useLayoutEffect,useMemo,useRef,useState,use
 import {Markdown} from '../markdown';
 import {readPreference,savePreference} from '../preferences';
 import {views,type Entry,type Tree,type View} from './api';
-import ReviewEditor, {sideLabels,type Layout} from './editor';
+import ReviewEditor, {sideLabels,type Layout,type ReviewEditorHandle} from './editor';
 import {changeEdit,finishSave,startEdit,startSave,type ReviewEdit} from './edit';
 import {guardReviewNavigation} from './edit-navigation';
 import {resolveReviewPresentation} from './presentation';
@@ -21,6 +21,37 @@ const unavailable:Record<string,string> = {
  unsupported_repository:'This repository layout cannot be reviewed.',
 };
 
+function ConflictNotice({text,copyButton,onReload,onKeepEditing}:{
+ text:string; copyButton:React.Ref<HTMLButtonElement>; onReload:()=>void; onKeepEditing:()=>void;
+}) {
+ const [copyResult,setCopyResult] = useState<{kind:'copied'|'manual'; text:string}>();
+ const selectDraft = useCallback((field:HTMLTextAreaElement|null) => {
+  if (!field) return;
+  field.focus();
+  field.select();
+ },[]);
+ const copy = async () => {
+  try {
+   await navigator.clipboard.writeText(text);
+   setCopyResult({kind:'copied',text});
+  } catch {
+   setCopyResult({kind:'manual',text});
+  }
+ };
+ return <div className="review-side-notice">
+  <span role="alert">The file changed on disk. Copy your unsaved version before reloading, then review the disk version before applying your edits.</span>
+  <div className="review-layouts">
+   <button type="button" className="quiet" ref={copyButton} onClick={()=>void copy()}>Copy my version</button>
+   <button type="button" className="quiet" onClick={onReload}>Reload</button>
+   <button type="button" className="quiet" onClick={onKeepEditing}>Keep editing</button>
+  </div>
+  <span role="status">{copyResult?.kind === 'manual' ? 'Clipboard unavailable. Copy your draft manually below.'
+   : copyResult?.text === text ? 'Draft copied.' : ''}</span>
+  {copyResult?.kind === 'manual' && <textarea ref={selectDraft} className="review-draft-copy"
+   aria-label="Your draft" readOnly rows={3} value={text}/>}
+ </div>;
+}
+
 export default function ReviewPanel({store,scope,visible}:{store:ReviewStore;scope:string;visible:boolean}) {
  const state = useSyncExternalStore(store.subscribe,store.snapshot);
  const {view,tree,document,selection,error,fileError,counts} = state;
@@ -38,14 +69,44 @@ export default function ReviewPanel({store,scope,visible}:{store:ReviewStore;sco
  const [allPresentation,setAllPresentation] = useState(()=>readPreference(scope+'.review-markdown-all'));
  const [diffPresentation,setDiffPresentation] = useState(()=>readPreference(scope+'.review-markdown-diff'));
  const [width,setWidth] = useState(0);
+ const panel = useRef<HTMLDivElement>(null);
  const viewer = useRef<HTMLDivElement>(null);
+ const editor = useRef<ReviewEditorHandle>(null);
  const bookmarks = useRef<React.ComponentProps<typeof ReviewEditor>['bookmarks']>(new Map());
  const layout = width >= splitWidth ? preferred : 'inline';
  const [edit,setEdit] = useState<ReviewEdit>();
  const activeEdit = useRef<ReviewEdit|undefined>(undefined);
+ const conflictCopy = useRef<HTMLButtonElement>(null);
  const [saveError,setSaveError] = useState<string>();
  const [saved,setSaved] = useState(false);
  const [reloading,setReloading] = useState(false);
+ const editingFile = view === 'all' && !!edit;
+ useLayoutEffect(() => {
+  const element = panel.current;
+  const viewport = window.visualViewport;
+  if (!visible || !editingFile || !element || !viewport) return;
+  const touch = matchMedia('(any-pointer: coarse)');
+  const fitViewport = () => {
+   // Mobile browsers can shrink the visual viewport without resizing the layout.
+   if (touch.matches && viewport.scale === 1 && innerHeight - viewport.height > 100) {
+    const top = Math.max(element.getBoundingClientRect().top,viewport.offsetTop);
+    element.style.setProperty('--review-visible-height',Math.max(0,viewport.offsetTop + viewport.height - top)+'px');
+    element.dataset.keyboardViewport = 'true';
+   } else {
+    element.style.removeProperty('--review-visible-height');
+    delete element.dataset.keyboardViewport;
+   }
+  };
+  fitViewport();
+  viewport.addEventListener('resize',fitViewport);
+  viewport.addEventListener('scroll',fitViewport);
+  return () => {
+   viewport.removeEventListener('resize',fitViewport);
+   viewport.removeEventListener('scroll',fitViewport);
+   element.style.removeProperty('--review-visible-height');
+   delete element.dataset.keyboardViewport;
+  };
+ },[editingFile,visible]);
  const updateEdit = useCallback((next:ReviewEdit|undefined) => {
   activeEdit.current = next;
   setEdit(next);
@@ -79,6 +140,10 @@ export default function ReviewPanel({store,scope,visible}:{store:ReviewStore;sco
  },[updateEdit]);
  const saveEdit = useCallback(async () => {
   const current = activeEdit.current;
+  if (current?.phase === 'conflict') {
+   conflictCopy.current?.focus();
+   return;
+  }
   const saving = current && startSave(current);
   if (!saving) return;
   updateEdit(saving);
@@ -195,15 +260,14 @@ export default function ReviewPanel({store,scope,visible}:{store:ReviewStore;sco
   updateEdit(startEdit(editAccess,document.after.text));
  };
  const reload = async () => {
-  updateEdit(undefined);
-  setSaveError(undefined);
+  if (!leaveFile()) return;
   setReloading(true);
   try {await store.refreshAfterEdit();}
   finally {setReloading(false);}
  };
- const keepEditing = () => viewer.current?.querySelector<HTMLElement>('.cm-content')?.focus();
+ const focusEditor = () => editor.current?.focus();
 
- return <div className="review-panel">
+ return <div ref={panel} className="review-panel" data-editing={editingFile || undefined}>
   <div className="review-toolbar">
    <div className="review-views" role="group" aria-label="Review view">
     {views.map(option=><button className="quiet" type="button" key={option} aria-pressed={option===view}
@@ -234,8 +298,10 @@ export default function ReviewPanel({store,scope,visible}:{store:ReviewStore;sco
       {document?.entry.oldPath && <span className="review-old-path">{document.entry.oldPath} → </span>}
       {edit?.target.path ?? document?.entry.path}
      </div>
-     {view === 'all' && <div className="review-layouts" role="group" aria-label="File editing">
+     {view === 'all' && (edit || editAccess) && <div className="review-layouts" role="group" aria-label="File editing">
       {edit ? <>
+       <button type="button" className="quiet review-show-keyboard" disabled={edit.phase === 'saving'}
+        aria-label="Show keyboard" onClick={focusEditor}>Keyboard</button>
        <button type="button" className="quiet" disabled={edit.phase !== 'dirty'} onClick={()=>void saveEdit()}>Save</button>
        <button type="button" className="quiet" disabled={edit.phase === 'saving'} onClick={leaveFile}>Discard</button>
       </> : <button type="button" className="quiet"
@@ -261,18 +327,13 @@ export default function ReviewPanel({store,scope,visible}:{store:ReviewStore;sco
     {(edit?.phase === 'dirty' || edit?.phase === 'saving' || saved) && <p className="review-message" role="status">
      {edit?.phase === 'saving' ? 'Saving…' : edit?.phase === 'dirty' ? 'Unsaved changes' : 'Saved'}
     </p>}
-    {edit?.phase === 'conflict' && <div className="review-side-notice">
-     <span role="alert">The file changed on disk. Reload to discard your unsaved changes.</span>
-     <div className="review-layouts">
-      <button type="button" className="quiet" onClick={()=>void reload()}>Reload</button>
-      <button type="button" className="quiet" onClick={keepEditing}>Keep editing</button>
-     </div>
-    </div>}
+    {edit?.phase === 'conflict' && <ConflictNotice text={edit.text} copyButton={conflictCopy}
+     onReload={()=>void reload()} onKeepEditing={focusEditor}/>}
     {saveError && <p className="review-message" role="alert">{saveError}</p>}
     {fileError && <p className="review-message" role="status">{selection?.path} · {fileError.message}</p>}
     {state.reading && selection?.path !== document?.entry.path &&
      <p className="review-message" role="status">Opening {selection?.path}…</p>}
-    {edit ? <ReviewEditor path={edit.target.path} oldPath={null} before={null}
+    {edit ? <ReviewEditor ref={editor} path={edit.target.path} oldPath={null} before={null}
      after={{kind:'text',text:edit.original,bytes:0,mode:''}} layout="inline"
      bookmarkKey={JSON.stringify(['edit',edit.target.path])} bookmarks={bookmarks.current}
      editing={{initialText:edit.original,disabled:edit.phase==='saving',onChange:updateText}}/>

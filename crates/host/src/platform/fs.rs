@@ -14,7 +14,7 @@ pub use super::imp::{
 pub(crate) use super::imp::{pin_entry, read_pinned, read_pinned_link};
 
 #[cfg(target_os = "macos")]
-pub(crate) use super::imp::open_trust_candidate;
+pub(crate) use super::imp::{has_empty_acl, open_trust_candidate};
 
 pub(crate) fn name(value: &OsStr) -> io::Result<CString> {
     if !matches!(

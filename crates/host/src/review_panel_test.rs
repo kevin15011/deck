@@ -885,6 +885,50 @@ async fn review_save_rejects_escapes_links_special_files_and_invalid_content() {
 }
 
 #[tokio::test]
+async fn review_save_refuses_ineligible_targets_in_writable_directories() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = ReviewFixture::new();
+    f.init();
+    f.set_review_trust(true);
+    f.write("read-only", "original");
+    f.write("linked", "original");
+    let root = f.dir.path();
+    std::fs::set_permissions(
+        root.join("read-only"),
+        std::fs::Permissions::from_mode(0o444),
+    )
+    .unwrap();
+    std::fs::hard_link(root.join("linked"), root.join("alias")).unwrap();
+
+    let tree = f.get("tree?view=all").await;
+    for path in ["read-only", "linked"] {
+        let save = f
+            .save_review(path, "replacement", &review_digest("original"))
+            .await;
+        assert_eq!(
+            save.0,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{path}: {}",
+            save.1
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(path)).unwrap(),
+            "original"
+        );
+        let document = f
+            .get(&format!(
+                "file?view=all&generation={}&id={}",
+                parameter(&tree, "generation"),
+                parameter(row(&tree, path), "id")
+            ))
+            .await;
+        assert_eq!(document["kind"], "document");
+        assert!(document["edit"]["path"].is_null());
+    }
+}
+
+#[tokio::test]
 async fn review_save_requires_trust_detects_conflicts_and_publishes_atomically() {
     use std::{
         io::Read,
