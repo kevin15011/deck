@@ -51,7 +51,7 @@ export function livePreview(capture:Capture,show:(text:string)=>void){
 }
 
 export async function transcribeFinal(signal:AbortSignal,wav:Uint8Array,drainUntil:number){
- for(let delay=100;;delay*=2){
+ for(let delay=100;;delay=Math.min(delay*2,300)){
   signal.throwIfAborted();
   try{return await dictation.transcribe(signal,wav);}
   catch(error){

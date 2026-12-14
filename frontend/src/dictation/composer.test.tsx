@@ -10,6 +10,8 @@ beforeAll(async()=>{
    import React,{useState,useMemo} from 'react';
    import {createRoot} from 'react-dom/client';
    import {DictationControl} from './frontend/src/dictation/composer';
+   import {startCapture} from './frontend/src/dictation/capture';
+   Object.assign(window,{startCapture});
    function Fixture(){
     const [draft,setDraft]=useState('left right');
     const [key,navigate]=useState(0);
@@ -33,7 +35,7 @@ beforeAll(async()=>{
 afterAll(async()=>{await browser?.close();await server?.stop(true);});
 
 const spoken='¡Una vez más! ¡Una vez más! The end.';
-async function record(page:Page){
+async function openFixture(page:Page){
  page.setDefaultTimeout(2000);
  await page.addInitScript(()=>{
   Object.defineProperty(navigator.mediaDevices,'getUserMedia',{value:async()=>({getTracks:()=>[],getAudioTracks:()=>[]})});
@@ -59,6 +61,23 @@ async function record(page:Page){
   });
  });
  await page.goto(server.url.toString());
+}
+for(const action of ['cancel','stop'] as const)test('late snapshots after '+action+' have no audio',async()=>{
+ const page=await browser.newPage();
+ try{
+  await openFixture(page);
+  const late=await page.evaluate(async action=>{
+   const signal=new AbortController().signal;
+   const capture=await (window as any).startCapture(signal,()=>{});
+   (window as any).feed(new Float32Array(16000).fill(.1));
+   await capture[action]();
+   return capture.recent(signal);
+  },action);
+  expect(late).toBeUndefined();
+ }finally{await page.close();}
+});
+async function record(page:Page){
+ await openFixture(page);
  await page.locator('#prompt').evaluate(el=>(el as HTMLTextAreaElement).setSelectionRange(5,10));
  await page.getByLabel('Start dictation').click();
  await page.getByLabel('Stop dictation').waitFor();
@@ -171,14 +190,14 @@ test('Stop aborts pending preview and drains explicit host busy without replayin
  try{
   await page.route('**/transcriptions',route=>{
    sizes.push(route.request().postDataBuffer()!.length);
-   return sizes.length===1?route.fulfill({status:429,json:{ok:false,code:'dictation-busy'}}):route.fulfill({json:{ok:true,text:spoken}});
+   return sizes.length<5?route.fulfill({status:429,json:{ok:false,code:'dictation-busy'}}):route.fulfill({json:{ok:true,text:spoken}});
   });
   await holdPreview(page);
   await feed(page,12);
   await page.getByLabel('Stop dictation').click();
   await page.waitForFunction(()=>document.activeElement?.id==='prompt');
   expect(await page.evaluate(()=>{const w=window as any;w.release();return [w.previews,w.signal.aborted];})).toEqual([1,true]);
-  expect(sizes).toEqual([44+15*32000+256,44+15*32000+256]);
+  expect(sizes).toEqual(Array(5).fill(44+15*32000+256));
   expect(await page.locator('#prompt').inputValue()).toBe('left '+spoken+' right');
  }finally{await page.close();}
 });

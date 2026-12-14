@@ -12,7 +12,8 @@ export async function startCapture(signal:AbortSignal,onLimit:()=>void,onLevel?:
  let count=0,closed=false,node:AudioWorkletNode|undefined,flushed:(()=>void)|undefined;
 
  const close=()=>{if(closed)return;closed=true;stream.getTracks().forEach(t=>t.stop());node?.disconnect();void context.close();};
- const cancel=()=>{close();chunks.length=0;flushed?.();};
+ const clearAudio=()=>{chunks.length=0;count=0;};
+ const cancel=()=>{close();clearAudio();flushed?.();};
  signal.addEventListener('abort',cancel,{once:true});
  try{
   if(!Number.isFinite(rate)||rate<8000||rate>192000)throw Error('Unsupported microphone sample rate');
@@ -59,7 +60,7 @@ export async function startCapture(signal:AbortSignal,onLimit:()=>void,onLevel?:
    const pcm=new Float32Array(count);
    let offset=0;
    for(const chunk of chunks){pcm.set(chunk,offset);offset+=chunk.length;}
-   chunks.length=0;
+   clearAudio();
    return recordingWav(pcm,rate,signal);
   }};
  }catch(error){signal.removeEventListener('abort',cancel);cancel();throw error;}

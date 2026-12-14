@@ -8,7 +8,8 @@ module.exports = async function live({base, url}, file, selected) {
   assert(fs.statSync(file).size <= 1024 * 1024);
   const wav = fs.readFileSync(file);
   assert(wav.toString('ascii', 0, 4) === 'RIFF' && wav.toString('ascii', 8, 12) === 'WAVE');
-  const browser = await chromium.launch({args:['--autoplay-policy=no-user-gesture-required']});
+  const browser = await chromium.launch({executablePath:process.env.DECK2_CHROMIUM,
+    args:['--autoplay-policy=no-user-gesture-required']});
   try {
     const context = await browser.newContext({serviceWorkers:'block'});
     await context.addInitScript(sample => {

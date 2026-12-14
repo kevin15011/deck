@@ -137,7 +137,7 @@ export function DictationSettings(){
    if(controller.signal.aborted)return;
    setError(dictationMessage(e));
    // Never leave a previous verification on screen after a failed check.
-   if(label!=='cleanup'){
+   if(label!=='cleanup'&&label!=='remove'){
     setSummary(undefined);
     if(label!=='load'){
      try{
@@ -170,7 +170,7 @@ export function DictationSettings(){
   restoreCleanup.current=true;
   setPreview(undefined);
   setCleanupNote('');
-  void run('cleanup',async signal=>{
+  void run(token===undefined?'cleanup':'remove',async signal=>{
    const result=token===undefined?await dictation.preview(signal):await dictation.cleanup(signal,token);
    if(signal.aborted)return;
    if(token===undefined&&result.items.length)setPreview(result);
@@ -191,7 +191,7 @@ export function DictationSettings(){
    <div role="status" data-state={summary?.state}>
     {summary&&<><strong>{labels[summary.state]}</strong><p>{advice}</p></>}
     {summary?.active&&<p>Host busy. Refresh when processing finishes.</p>}
-    {pending&&<p>{pending==='test'?'Testing with synthetic audio…':pending==='cleanup'?'Checking legacy files…':'Checking host…'}</p>}
+    {pending&&<p>{pending==='test'?'Testing with synthetic audio…':pending==='cleanup'?'Checking legacy files…':pending==='remove'?'Removing legacy files…':'Checking host…'}</p>}
    </div>
    <div className="settings-actions">
     <button type="button" disabled={busy} onClick={()=>void check('refresh',dictation.refresh)}>Refresh</button>
