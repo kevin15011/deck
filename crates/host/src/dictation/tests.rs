@@ -21,6 +21,10 @@ use axum::{
 use std::os::unix::fs::PermissionsExt;
 use tower::ServiceExt;
 async fn fixture() -> (tempfile::TempDir, App, Arc<Service>) {
+    // Cargo's Linux TMPDIR can be a noexec /dev/shm. This fixture runs a CLI.
+    #[cfg(target_os = "linux")]
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    #[cfg(target_os = "macos")]
     let temp = tempfile::tempdir().unwrap();
     let app = App::new(
         crate::Store::open_memory("/fixture").unwrap(),

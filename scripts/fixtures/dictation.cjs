@@ -76,7 +76,7 @@ async function run(name, test) {
   const root = fs.realpathSync(fs.mkdtempSync('/tmp/d2-'));
   const project = path.join(root, 'project'), codex = path.join(root, 'codex');
   const handy = path.join(root, 'Handy fixture');
-  async function serve(check, {isolated=false, engine=handy} = {}) {
+  async function serve(check, {isolated=false, engine=handy, simulateWsl=false} = {}) {
     const state = path.join(root, isolated ? 's2' : 's');
     fs.mkdirSync(state, {recursive:true, mode:0o700});
     const file = path.join(state, 'launcher.json');
@@ -89,6 +89,7 @@ async function run(name, test) {
     for (const key of ['DISPLAY','WAYLAND_DISPLAY','XDG_RUNTIME_DIR','XAUTHORITY','GDK_BACKEND']) {
       if (process.env[key]) env[key] = process.env[key];
     }
+    if (simulateWsl) env.WSL_DISTRO_NAME = 'DeckTest';
     const host = spawn(binary, ['serve','--foreground','--project',project,'--state-dir',state,
       '--codex',codex,'--no-open',...(isolated?['--artifact-store',root+'/other']:[])],
       {env, cwd:root, stdio:'ignore'});

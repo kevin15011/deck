@@ -103,7 +103,14 @@ run('compat', async ({root, owned, handy, serve, result}) => {
     assert.equal(summary.state,'disabled');
     assert.equal(summary.selected,null);
     assert(!summary.legacyLanguage);
-  }, {isolated:true});
+    if (process.platform === 'linux') {
+      assert.equal(summary.platform,'wsl');
+      const checked = await call('/settings','PUT',enable);
+      assert.equal(checked.available,graphical);
+      assert.equal(checked.state,graphical?'unverified':'display');
+      result.checks.push('Simulated WSL marker with the Linux runner display environment');
+    }
+  }, {isolated:true, simulateWsl:process.platform === 'linux'});
   for (const [file, expected] of legacy) {
     const {ino,ctimeMs} = fs.statSync(file);
     assert.deepEqual({ino,ctime:ctimeMs,data:fs.readFileSync(file,'utf8')},expected);
