@@ -31,7 +31,7 @@ To install a specific release from [Deck releases](https://github.com/kevin15011
 curl -fsSL https://raw.githubusercontent.com/kevin15011/deck/main/scripts/install.sh | bash -s -- --version v2.0.0
 ```
 
-To build from source, install Bun 1.4.0 and have C and C++ compilers, a linker, CMake, Make, and curl available. The bootstrap script prepares the repository-local Rust 1.92.0 toolchain.
+To build from source, install Bun 1.4.0 and have C and C++ compilers, a linker, Make, and curl available. The bootstrap script prepares the repository-local Rust 1.92.0 toolchain.
 
 ```sh
 git clone https://github.com/kevin15011/deck.git
@@ -61,7 +61,20 @@ Deck serves the local workspace on authenticated loopback. Its default state dir
 
 ## Local dictation
 
-In **Settings → Dictation**, download and select the model on your Deck host. Both release binaries include Whisper, and the browser can show completed phrases as you speak. Stop to add the transcription to your draft. Deck leaves the draft open for editing.
+Dictation is optional and starts disabled. Your browser records the audio, even on a paired phone. With **Live preview** on, short audio windows go to the Deck host while you speak. This reloads the model for each preview. Turn it off in Handy settings in Deck to reduce host work or to keep audio in the browser until you stop. When you stop, the host transcribes the complete recording locally. Deck adds the final text to your draft for review and never sends the message automatically. Use a secure browser connection and allow microphone access on the recording device.
+
+1. Install [Handy](https://github.com/cjpais/Handy/releases) on the **Deck host** under the account running Deck. Deck does not install or update Handy, bundle a speech engine or download models.
+   - **Apple Silicon macOS** — Use the Homebrew cask or drag Handy.app from the DMG into Applications or `~/Applications`.
+   - **Linux x86-64** — Use a native package or an executable AppImage. If FUSE is unavailable, set `DECK_HANDY_CLI` to the extracted AppRun launcher.
+   - **WSL 2** — Install the Linux version inside Deck’s distribution and check that WSLg can open Handy there.
+2. Open Handy, download and select a model, then set language, translation and acceleration there. For Spanish, try Parakeet Ultra if the catalog lists Spanish support.
+3. In **Settings → Agents & tools → Handy**, enable Handy and choose **Refresh**. **Follow Handy** uses its current selection each time. You can also select a downloaded model just for Deck. Run **Test** to check processing with synthetic audio. Use a real recording to judge speech accuracy.
+
+If discovery fails, set `DECK_HANDY_CLI` in the Deck host service environment to one absolute executable path without arguments. On macOS, point inside the app bundle to the executable. An invalid override blocks automatic discovery. Correct or remove it and restart the service.
+
+On Linux and WSL, the service needs access to your graphical session even for file transcription. After a reboot, sign in, check that Handy opens and restart Deck in that session if needed. Without a display, only dictation is unavailable. After moving Handy, resolving missing libraries or changing models, use **Refresh** and **Test** again.
+
+Previous Deck model choices do not configure Handy. To reclaim space voluntarily, use **Preview cleanup** under **Legacy dictation files** and review the files and sizes before confirming permanent deletion. Disabling dictation leaves Handy and its models installed.
 
 ## Migrate from Deck 1
 

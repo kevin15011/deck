@@ -1,79 +1,397 @@
-// Packaged UI and authenticated host. Microphone is a synthetic WebAudio stream;
-// speech responses/model states are explicit HTTP edge fakes after the real-host check.
-const {chromium}=require('playwright'),fs=require('fs'),path=require('path'),os=require('os'),assert=require('assert/strict'),crypto=require('crypto'),{spawn}=require('child_process');
-const repo=path.resolve(__dirname,'..'),binary=path.resolve(process.argv[2]||'dist/deck'),out=path.resolve(process.env.DECK2_EVIDENCE_DIR||'target/p14/browser');fs.mkdirSync(out,{recursive:true});
-const root=fs.mkdtempSync(path.join(os.tmpdir(),'deck2-dictation-')),project=path.join(root,'project');fs.mkdirSync(project);
-fs.copyFileSync(path.join(repo,'crates/host/tests/fake_session_native.py'),path.join(root,'codex'));fs.chmodSync(path.join(root,'codex'),0o700);
-const host=spawn(binary,['serve','--foreground','--project',project,'--state-dir',path.join(root,'state'),'--artifact-store',path.join(root,'owned'),'--codex',path.join(root,'codex'),'--no-open'],{stdio:'ignore',env:{...process.env,CODEX_HOME:path.join(root,'native'),DECK_WHISPER_CLI:path.join(root,'missing-engine')}});
-const wait=ms=>new Promise(r=>setTimeout(r,ms));let browser,page;const result={binarySha256:crypto.createHash('sha256').update(fs.readFileSync(binary)).digest('hex'),checks:[],passed:false,root},started=performance.now();
-(async()=>{try{
- for(let i=0;i<200&&!fs.existsSync(path.join(root,'state/launcher.json'));i++)await wait(50);
- const launcher=JSON.parse(fs.readFileSync(path.join(root,'state/launcher.json'))),base='http://'+launcher.host,link=await(await fetch(base+'/launch',{method:'POST',body:launcher.admin})).json();
- browser=await chromium.launch({executablePath:process.env.DECK2_CHROMIUM||chromium.executablePath(),headless:true,args:['--no-sandbox','--autoplay-policy=no-user-gesture-required']});
- const context=await browser.newContext({viewport:{width:1440,height:1000}});
- await context.addInitScript(()=>{
-  const NativeWorklet=AudioWorkletNode;window.AudioWorkletNode=class extends NativeWorklet{constructor(...args){super(...args);window.__captureNode=this;}};
-  const mic=window.__mic={count:0,stops:0,defer:false,resolve:null,silent:false};
-  Object.defineProperty(navigator.mediaDevices,'getUserMedia',{value:async()=>{mic.count++;if(mic.defer)await new Promise(r=>mic.resolve=r);
-   const audio=new AudioContext({sampleRate:48000}),osc=audio.createOscillator(),gain=audio.createGain(),dest=audio.createMediaStreamDestination();osc.frequency.value=440;gain.gain.value=mic.silent?0:.1;osc.connect(gain);gain.connect(dest);osc.start();await audio.resume();const stream=dest.stream;
-   for(const track of stream.getTracks()){const stop=track.stop.bind(track);track.stop=()=>{if(track.readyState!=='ended'){mic.stops++;stop();void audio.close();}};}return stream;
-  }});
- });
- page=await context.newPage();page.setDefaultTimeout(10000);const errors=[];page.on('pageerror',e=>errors.push(e.message));
- await page.goto(link.url);await page.waitForFunction(()=>document.querySelector('.connection')?.textContent.includes('Connected'));
- const real=await(await page.request.get(base+'/api/dictation')).json();assert.equal(real.available,false);assert.equal(real.runtime.state,'missing');assert.equal(real.models[0].state,'absent');
- assert.equal((await page.request.post(base+'/api/dictation/transcriptions',{headers:{Origin:base,'Content-Type':'text/plain'},data:'x'})).status(),415);
- result.checks.push('Real authenticated packaged service reports missing isolated engine/model and rejects unsupported upload format; no download');
- const create=async title=>{await page.getByRole('button',{name:'+ New conversation',exact:true}).click();await page.getByLabel('Session name',{exact:true}).fill(title);await page.getByRole('button',{name:'Create session',exact:true}).click();await page.getByRole('dialog').waitFor({state:'hidden'});await page.waitForFunction(title=>document.querySelector('.app-header h1')?.textContent===title,title);};
- await create('Dictation one');const prompt=page.locator('#prompt');
- let modelSource='deck2',available=true,modelState='installed',selected=true,language='es',transcriptions=0,release,seen;let delayed=false,gate,observed;
- const summary=()=>({ok:true,available,runtime:{state:'ready',path:'/fixture/whisper-cli'},models:[{id:'large-v3-turbo-q5_0',label:'Large v3 Turbo · Q5_0',bytes:574041195,state:modelState,source:modelSource,received:200000000}],selected:selected?'large-v3-turbo-q5_0':null,language,active:false});
- await page.route('**/api/dictation{,/**}',async route=>{
-  const req=route.request(),p=new URL(req.url()).pathname;
-  if(p.endsWith('/transcriptions')){transcriptions++;const b=req.postDataBuffer();assert.equal(b.toString('ascii',0,4),'RIFF');assert.equal(b.readUInt32LE(24),16000);assert.equal(b.readUInt16LE(22),1);if(delayed){seen();await gate;}await route.fulfill({json:{ok:true,text:'spoken words',modelId:'large-v3-turbo-q5_0',audioMs:500,elapsedMs:20}}).catch(()=>{});return;}
-  if(p.endsWith('/settings')){const v=req.postDataJSON();if('language'in v)language=v.language;if('selected'in v)selected=!!v.selected;}
-  if(p.endsWith('/download'))modelState=req.method()==='DELETE'?'absent':'downloading';
-  if(p.includes('/models/')&&!p.endsWith('/download')){modelState='absent';selected=false;}
-  await route.fulfill({json:p==='/api/dictation'?summary():{ok:true}});
- });
- const record=async()=>{await page.getByRole('button',{name:'Start dictation',exact:true}).click();await page.getByRole('button',{name:'Stop dictation',exact:true}).waitFor();await wait(450);};
- await prompt.fill('left right');await prompt.evaluate(e=>{e.focus();e.setSelectionRange(5,5)});await record();const recorder=await page.locator('.dictation-status').boundingBox(),controls=await page.getByRole('button',{name:'Revoke session grants',exact:true}).boundingBox();assert.ok(recorder.y>=controls.y+controls.height,'Recorder must not cover session controls');await page.screenshot({path:path.join(out,'desktop-recording.png')});await page.getByRole('button',{name:'Stop dictation',exact:true}).click();await page.waitForFunction(()=>document.querySelector('#prompt').value==='left spoken words right');assert.equal(await prompt.evaluate(e=>e===document.activeElement),true);
- await record();await page.evaluate(()=>window.__captureNode.port.onmessage({data:{limit:true}}));await page.getByRole('button',{name:'Transcribe recording',exact:true}).click();await page.waitForFunction(()=>document.querySelector('#prompt').value==='left spoken words right spoken words');
- await prompt.fill('initial');await record();delayed=true;gate=new Promise(r=>release=r);observed=new Promise(r=>seen=r);await page.getByRole('button',{name:'Stop dictation',exact:true}).click();await observed;await prompt.fill('new edit');release();await page.waitForFunction(()=>document.querySelector('#prompt').value==='new edit spoken words');delayed=false;
- assert.equal((await(await page.request.get(base+'/api/workspace')).json()).receipts.length,0);
- result.checks.push('Actual AudioWorklet/resampler emits mono WAV; insertion, concurrent draft edits, focus and zero automatic submissions');
- await prompt.fill('preserved');await record();await page.keyboard.press('Escape');assert.equal(await prompt.inputValue(),'preserved');await page.waitForFunction(()=>document.activeElement?.getAttribute('aria-label')==='Start dictation');
- const before=transcriptions;await page.evaluate(()=>window.__mic.defer=true);await page.getByRole('button',{name:'Start dictation',exact:true}).click();await page.getByText('Opening microphone…',{exact:true}).waitFor();const stops=await page.evaluate(()=>window.__mic.stops);await page.getByRole('button',{name:'Cancel',exact:true}).click();await page.evaluate(()=>{window.__mic.defer=false;window.__mic.resolve()});await page.waitForFunction(stops=>window.__mic.stops>stops,stops);assert.equal(transcriptions,before);
- await record();await page.evaluate(()=>window.dispatchEvent(new Event('pagehide')));await page.getByText('Recording interrupted. Your draft is kept.',{exact:true}).waitFor();
- await record();await page.evaluate(()=>{Object.defineProperty(document,'hidden',{configurable:true,value:true});document.dispatchEvent(new Event('visibilitychange'));Object.defineProperty(document,'hidden',{configurable:true,value:false});});await page.getByText('Recording interrupted. Your draft is kept.',{exact:true}).waitFor();
- result.checks.push('Escape restores start focus; late permission and hidden/pagehide release tracks and retain draft without upload');
- await record();delayed=true;gate=new Promise(r=>release=r);observed=new Promise(r=>seen=r);await page.getByRole('button',{name:'Stop dictation',exact:true}).click();await observed;await create('Dictation two');await prompt.fill('second draft');release();await wait(200);assert.equal(await prompt.inputValue(),'second draft');delayed=false;
- await page.locator('.sidebar .session').filter({hasText:'Dictation one'}).click();assert.equal(await prompt.inputValue(),'preserved');
- await page.evaluate(()=>window.__mic.silent=true);await record();await page.getByRole('button',{name:'Stop dictation',exact:true}).click();await page.getByText('No speech detected. Try again.',{exact:true}).waitFor();await page.evaluate(()=>window.__mic.silent=false);
- result.checks.push('Session switch rejects late transcript; silence never uploads; per-session drafts survive');
- // Hidden-composer cancellation oracle: original mobile navigation invalidates dictation.
- await page.setViewportSize({width:390,height:844});await page.getByRole('tab',{name:'Conversation',exact:true}).click();
- await prompt.fill('navigation draft');await record();let stopped=await page.evaluate(()=>window.__mic.stops);
- await page.getByRole('tab',{name:'Activity',exact:true}).click();
- await page.waitForFunction(n=>window.__mic.stops>n,stopped);
- await page.getByRole('tab',{name:'Conversation',exact:true}).click();assert.equal(await prompt.inputValue(),'navigation draft');await page.getByRole('button',{name:'Start dictation',exact:true}).waitFor();
- await page.evaluate(()=>window.__mic.defer=true);await page.getByRole('button',{name:'Start dictation',exact:true}).click();await page.getByText('Opening microphone…',{exact:true}).waitFor();stopped=await page.evaluate(()=>window.__mic.stops);
- await page.getByRole('tab',{name:'Subagents',exact:true}).click();await page.evaluate(()=>{window.__mic.defer=false;window.__mic.resolve()});await page.waitForFunction(n=>window.__mic.stops>n,stopped);
- await page.getByRole('tab',{name:'Conversation',exact:true}).click();assert.equal(await prompt.inputValue(),'navigation draft');
- await record();delayed=true;gate=new Promise(r=>release=r);observed=new Promise(r=>seen=r);await page.getByRole('button',{name:'Stop dictation',exact:true}).click();await observed;
- await page.getByRole('tab',{name:'Git',exact:true}).click();release();await wait(100);await page.getByRole('tab',{name:'Conversation',exact:true}).click();assert.equal(await prompt.inputValue(),'navigation draft');delayed=false;
- await page.setViewportSize({width:1440,height:1000});await record();stopped=await page.evaluate(()=>window.__mic.stops);await page.getByRole('tab',{name:'Git',exact:true}).click();assert.equal(await page.evaluate(()=>window.__mic.stops),stopped);await page.getByRole('button',{name:'Stop dictation',exact:true}).waitFor();
- // The same desktop tab hides chat when crossing into mobile layout.
- await page.setViewportSize({width:390,height:844});await page.waitForFunction(n=>window.__mic.stops>n,stopped);await page.getByRole('tab',{name:'Conversation',exact:true}).click();assert.equal(await prompt.inputValue(),'navigation draft');
- await page.setViewportSize({width:1440,height:1000});
- await record();stopped=await page.evaluate(()=>window.__mic.stops);await page.getByRole('button',{name:'Toggle conversation panel',exact:true}).click();await page.waitForFunction(n=>window.__mic.stops>n,stopped);await page.getByRole('button',{name:'Toggle conversation panel',exact:true}).click();assert.equal(await prompt.inputValue(),'navigation draft');
- result.checks.push('Mobile recording/late permission/late transcript cancellation; desktop visible tabs preserve recording; breakpoint and desktop panel hiding cancels; drafts preserved');
- available=false;modelState='absent';selected=false;await page.getByRole('button',{name:'Start dictation',exact:true}).click();await page.getByRole('heading',{name:'Dictation',exact:true}).waitFor();await page.getByRole('button',{name:'Download',exact:true}).click();await page.getByRole('progressbar',{name:'Model download'}).waitFor();await page.getByRole('button',{name:'Cancel',exact:true}).click();
- modelState='installed';selected=true;await page.getByRole('button',{name:'Check again'}).click();await page.getByRole('combobox',{name:'Recognition language'}).selectOption('en');assert.equal(language,'en');await page.getByRole('button',{name:'Delete',exact:true}).click();await page.getByRole('dialog',{name:'Delete model?',exact:true}).waitFor();await page.keyboard.press('Escape');assert.equal(modelState,'installed');await page.getByRole('button',{name:'Delete',exact:true}).click();await page.getByRole('button',{name:'Delete model',exact:true}).click();assert.equal(modelState,'absent');
- modelSource='deck1';modelState='installed';selected=true;language='es';await page.getByRole('button',{name:'Check again'}).click();await page.getByText('Using the verified Deck1 model.',{exact:false}).waitFor();assert.equal(await page.getByRole('button',{name:'Download',exact:true}).count(),0);assert.equal(await page.getByRole('button',{name:'Delete',exact:true}).count(),0);assert.equal(await page.getByRole('combobox',{name:'Recognition language'}).inputValue(),'es');const savedLanguage=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/dictation/settings'&&r.request().method()==='PUT');await page.getByRole('combobox',{name:'Recognition language'}).selectOption('auto');await savedLanguage;assert.equal(language,'auto');result.checks.push('Existing Deck1 model needs no download; source removal is explicitly managed in Deck1 and later language choices save normally');
- await page.screenshot({path:path.join(out,'desktop-settings.png')});await page.emulateMedia({reducedMotion:'reduce'});await page.getByRole('button',{name:'Appearance',exact:true}).click();await page.getByRole('button',{name:'Dictation',exact:true}).click();await page.setViewportSize({width:390,height:844});await page.screenshot({path:path.join(out,'mobile-settings.png')});
- await page.getByRole('button',{name:'Back to settings',exact:true}).click();await page.getByRole('button',{name:'Back to session',exact:true}).click();available=true;modelState='installed';selected=true;
- for(let i=0;i<3;i++){await record();await page.getByRole('button',{name:'Cancel',exact:true}).click();}await page.screenshot({path:path.join(out,'mobile-reduced.png')});
- assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);assert.deepEqual(errors,[]);assert.equal((await(await page.request.get(base+'/api/workspace')).json()).receipts.length,0);
- result.checks.push('Original Settings progress/cancel/language/delete confirmation, mobile, reduced motion and rapid reversals; no native conversation dispatch');result.passed=true;
- }finally{result.duration_ms=performance.now()-started;if(page&&!result.passed){await page.screenshot({path:path.join(out,'failure.png')}).catch(()=>{});fs.writeFileSync(path.join(out,'failure.txt'),await page.locator('body').innerText().catch(()=>''));}await browser?.close();host.kill('SIGTERM');await Promise.race([new Promise(r=>host.once('exit',r)),wait(3000)]);if(host.exitCode===null)host.kill('SIGKILL');fs.rmSync(root,{recursive:true,force:true});result.cleanup='Owned disposable host/state removed';fs.writeFileSync(path.join(out,'result.json'),JSON.stringify(result,null,2));console.log(JSON.stringify(result));}})().catch(e=>{console.error(e);process.exitCode=1});
+// Packaged UI with WebAudio capture and an HTTP double after authenticated host checks.
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const {chromium} = require('playwright');
+const {run, fakeModelId} = require('./fixtures/dictation.cjs');
+
+run('browser', ({serve, result, out}) => serve(async ({url, base}) => {
+ const browser = await chromium.launch({executablePath:process.env.DECK2_CHROMIUM, headless:true,
+   args:['--no-sandbox','--autoplay-policy=no-user-gesture-required']});
+ const desktop = {width:1440,height:1000}, mobile = {width:390,height:844};
+ let release;
+ try {
+  const context = await browser.newContext({viewport:desktop,serviceWorkers:'block'});
+  await context.addInitScript(()=>{
+   const mic = window.__mic = {count:0,stops:0,defer:false,resolve:null,silent:false};
+   window.AudioWorkletNode = class extends AudioWorkletNode {
+    constructor(...args) {
+     super(...args);
+     window.__captureNode=this;
+     mic.frames=0;
+     this.port.addEventListener('message',({data})=>{
+      if(data instanceof Float32Array) mic.frames+=data.length;
+     });
+    }
+   };
+   Object.defineProperty(navigator.mediaDevices,'getUserMedia',{value:async()=>{
+    mic.count++;
+    if(mic.defer) await new Promise(resolve=>mic.resolve=resolve);
+    const audio = new AudioContext({sampleRate:48000});
+    const osc = audio.createOscillator(), gain = audio.createGain(), dest = audio.createMediaStreamDestination();
+    osc.frequency.value=440;
+    gain.gain.value=mic.silent?0:.1;
+    osc.connect(gain);
+    gain.connect(dest);
+    osc.start();
+    await audio.resume();
+    for(const track of dest.stream.getTracks()){
+     const stop=track.stop.bind(track);
+     track.stop=()=>{
+      if(track.readyState==='ended') return;
+      mic.stops++;
+      stop();
+      void audio.close();
+     };
+    }
+    return dest.stream;
+   }});
+  });
+  const page = await context.newPage();
+  page.setDefaultTimeout(10000);
+  let errors = 0, sends = 0, uploads = 0;
+  page.on('pageerror', () => errors++);
+  page.on('request', r => {if (r.url() === base+'/api/commands' && r.method() === 'POST') sends++;});
+  await page.goto(url);
+  await page.waitForFunction(() => document.querySelector('.sidebar .project-new')?.disabled === false);
+  const api = base+'/api/dictation';
+  const real = await page.request.get(api);
+  assert.equal(real.status(),200);
+  assert.equal((await real.json()).state,'disabled');
+  const invalid = await page.request.put(api+'/settings',{headers:{Origin:base},data:{enabled:true,selected:null}});
+  assert.equal(invalid.status(),200);
+  assert.equal((await invalid.json()).state,'invalid');
+  const bad = await page.request.post(api+'/transcriptions',{headers:{Origin:base,'Content-Type':'text/plain'},data:'x'});
+  assert.equal(bad.status(),415);
+  result.checks.push('Authenticated packaged host rejected absent override and unsupported upload');
+
+  const button = (name,within=page) => within.getByRole('button',{name,exact:true});
+  const prompt = page.locator('#prompt');
+  const draft = value => page.waitForFunction(v => document.querySelector('#prompt')?.value === v,value);
+  const sessionName = page.getByLabel('Session name',{exact:true});
+  const session = async title => {
+   await button('New session in project').press('Enter');
+   await sessionName.fill(title);
+   await button('Create session').click();
+   await sessionName.waitFor({state:'hidden'});
+   await page.getByRole('heading',{name:title,exact:true}).waitFor();
+  };
+  await session('Dictation one');
+  const spoken = 'Sí, go. Sí, go.';
+  const provisional = 'Unfinished preview';
+  let transcript = spoken, lastAudioMs = 0;
+  const summary = {enabled:false,available:false,state:'disabled',active:false,selected:null,
+    platform:'linux',arch:'x86_64',legacyLanguage:'es',models:[]};
+  const model = {id:fakeModelId,label:'Parakeet Ultra',downloaded:true,downloading:false,languages:['es']};
+  let gate, cleanup = 0;
+  await page.route(/\/api\/dictation(?:\/.*)?$/, async route => {
+   const req = route.request(), endpoint = req.url().slice(api.length);
+   let json = summary;
+   switch (endpoint) {
+    case '': break;
+    case '/settings': {
+     assert.equal(req.method(),'PUT');
+     const prefs = req.postDataJSON();
+     assert.deepEqual(Object.keys(prefs).sort(),['enabled','selected']);
+     const available = prefs.enabled && summary.models.length>0;
+     Object.assign(summary,prefs,{available,state:!prefs.enabled?'disabled':available?'unverified':'no-models'});
+     delete summary.lastRun;
+     break;
+    }
+    case '/refresh':
+     Object.assign(summary,{available:summary.enabled,state:summary.enabled?'unverified':'disabled',models:[model,
+       {...model,id:'pending',label:'Pending',downloaded:false,downloading:true}]});
+     break;
+    case '/test':
+     Object.assign(summary,{state:'verified',lastRun:{modelId:model.id,audioMs:1000,elapsedMs:20}});
+     break;
+    case '/legacy/preview':
+     json = {items:[{name:'Legacy fixture',bytes:42}],bytes:42,token:'preview'};
+     break;
+    case '/legacy/cleanup':
+     assert.deepEqual(req.postDataJSON(),{token:'preview'});
+     cleanup++;
+     json = {items:[],bytes:0,token:'empty'};
+     break;
+    case '/transcriptions': {
+     uploads++;
+     assert.equal(req.method(),'POST');
+     assert.equal(req.headers()['content-type'],'audio/wav');
+     assert(!Object.keys(req.headers()).some(k=>k.startsWith('x-deck-dictation')));
+     const wav = req.postDataBuffer();
+     assert.equal(wav.toString('ascii',0,4),'RIFF');
+     assert.equal(wav.toString('ascii',8,16),'WAVEfmt ');
+     assert.deepEqual([20,22,34].map(i=>wav.readUInt16LE(i)),[1,1,16]);
+     assert.equal(wav.readUInt32LE(24),16000);
+     assert.equal(wav.readUInt32LE(40),wav.length-44);
+     assert(wav.subarray(44).some(x=>x));
+     lastAudioMs = Math.floor((wav.length-44)/32);
+     json = {ok:true,text:transcript,modelId:model.id,audioMs:lastAudioMs,elapsedMs:20};
+     const pending = gate;
+     if (pending) await pending;
+     break;
+    }
+    default: throw Error('Unexpected dictation request');
+   }
+   await route.fulfill({json});
+  });
+
+  const start = button('Start dictation'), stop = button('Stop dictation');
+  const shot = name => page.screenshot({path:path.join(out,name+'.png')});
+  const settings = page.locator('.handy-settings');
+  const state = value => settings.locator('[data-state="'+value+'"]').waitFor();
+  await start.click();
+  await state('disabled');
+  const toggle = settings.getByRole('switch',{name:'Handy'});
+  await toggle.click();
+  await state('no-models');
+  assert(await button('Test',settings).isDisabled());
+  await button('Refresh',settings).click();
+  await state('unverified');
+  const select = settings.getByRole('combobox',{name:'Dictation model'});
+  assert(await select.locator('option[value=pending]').isDisabled());
+  const choose = async value => {
+   const response = page.waitForResponse(r=>r.url()===api+'/settings');
+   await select.selectOption(value);
+   await response;
+   assert.equal(summary.selected,value || null);
+  };
+  await choose(model.id);
+  await button('Test',settings).click();
+  await state('verified');
+  const live = settings.getByRole('checkbox',{name:'Live preview'});
+  assert(await live.isChecked());
+  await shot('desktop-settings');
+  await choose('');
+  await state('unverified');
+  assert.equal(await page.evaluate(()=>window.__mic.count),0);
+  const preview = button('Preview cleanup',settings);
+  await preview.click();
+  const dialog = page.getByRole('dialog',{name:/Delete legacy/});
+  await dialog.waitFor();
+  await page.keyboard.press('Escape');
+  await dialog.waitFor({state:'hidden'});
+  assert.equal(cleanup,0);
+  await preview.click();
+  await button('Delete files',dialog).click();
+  await settings.getByText(/No eligible legacy/).waitFor();
+  assert.equal(cleanup,1);
+  await button('Close settings').click();
+  await page.locator('.settings-modal').waitFor({state:'hidden'});
+  result.checks.push('Setup before microphone, Tools model eligibility, override, Test, default and cleanup confirmation');
+
+  const record = async () => {
+   await start.click();
+   await stop.waitFor();
+   await page.waitForFunction(()=>window.__mic.frames >= window.__captureNode.context.sampleRate * 0.4);
+  };
+  const stopAndHold = async () => {
+   gate = new Promise(resolve=>{release=resolve;});
+   const request = page.waitForRequest(api+'/transcriptions');
+   await stop.click();
+   await request;
+   await page.getByText('Transcribing on host…',{exact:true}).waitFor();
+  };
+  const pendingUpload = async () => {
+   await record();
+   await stopAndHold();
+  };
+  const finish = () => {release(); gate=undefined;};
+  await prompt.fill('left right');
+  await prompt.evaluate(e=>{e.focus();e.setSelectionRange(5,10);});
+  await record();
+  await page.locator('.dictation-meter').waitFor();
+  const recorder = await page.locator('.dictation-status').boundingBox();
+  const input = await prompt.boundingBox();
+  assert(recorder.y+recorder.height <= input.y,'Recorder overlaps text input');
+  await shot('desktop-recording');
+  await stop.click();
+  await draft('left '+spoken+' right');
+  assert(await prompt.evaluate((e,pos)=>e===document.activeElement && e.selectionStart===pos,5+spoken.length));
+  await record();
+  await page.evaluate(()=>window.__captureNode.port.onmessage({data:{limit:true}}));
+  await button('Transcribe recording').click();
+  await draft('left '+spoken+' '+spoken+' right');
+  await pendingUpload();
+  await prompt.fill('new edit');
+  finish();
+  await draft('new edit '+spoken);
+  assert.equal(uploads,3);
+  result.checks.push('One PCM16 WAV per stop, selection and repetitions preserved, caret, limit and intervening edits');
+
+  const stops = () => page.evaluate(()=>window.__mic.stops);
+  const stopped = n => page.waitForFunction(before=>window.__mic.stops>before,n);
+  const latePermission = async cancel => {
+   const n = await stops();
+   await page.evaluate(()=>window.__mic.defer=true);
+   await start.click();
+   await page.getByText('Opening microphone…',{exact:true}).waitFor();
+   await cancel();
+   await page.evaluate(()=>{window.__mic.defer=false;window.__mic.resolve();});
+   await stopped(n);
+  };
+  await prompt.fill('preserved');
+  await record();
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(()=>document.activeElement?.getAttribute('aria-label')==='Start dictation');
+  await latePermission(()=>button('Cancel').click());
+  for (const event of ['pagehide','visibilitychange']) {
+   await record();
+   const n = await stops();
+   await page.evaluate(type=>{
+    if(type==='pagehide') window.dispatchEvent(new Event(type));
+    else {
+     Object.defineProperty(document,'hidden',{configurable:true,value:true});
+     document.dispatchEvent(new Event(type));
+     delete document.hidden;
+    }
+   },event);
+   await stopped(n);
+   await page.getByText('Recording interrupted. Your draft is kept.',{exact:true}).waitFor();
+  }
+  await page.evaluate(()=>window.__mic.silent=true);
+  await record();
+  await stop.click();
+  await page.getByText('No speech detected. Try again.',{exact:true}).waitFor();
+  await page.evaluate(()=>window.__mic.silent=false);
+  assert.equal(uploads,3);
+  assert.equal(await prompt.inputValue(),'preserved');
+  result.checks.push('Escape focus, deferred permission, page interruption and silence without upload');
+
+  const previewText = page.getByTestId('dictation-preview');
+  const recordPreview = async expected => {
+   transcript = provisional;
+   await record();
+   await previewText.filter({hasText:provisional}).waitFor();
+   assert.equal(await prompt.inputValue(),expected);
+   assert.equal(sends,0);
+  };
+  await recordPreview('preserved');
+  const snapshotMs = lastAudioMs;
+  await page.waitForFunction(ms=>window.__mic.frames >= window.__captureNode.context.sampleRate*(ms/1000+0.5),snapshotMs);
+  const beforeFinal = uploads;
+  transcript = spoken;
+  await stopAndHold();
+  await previewText.waitFor({state:'hidden'});
+  assert.equal(await prompt.inputValue(),'preserved');
+  assert(lastAudioMs>snapshotMs,'Stop must include audio recorded after the preview');
+  finish();
+  await draft('preserved '+spoken);
+  assert.equal(uploads,beforeFinal+1);
+  await prompt.fill('preserved');
+  result.checks.push('Preview stays outside the draft and clears before a longer final WAV inserts once');
+
+  await session('Dictation two');
+  await draft('');
+  await button('Dictation one').click();
+  await draft('preserved');
+  await pendingUpload();
+  await button('Dictation two').click();
+  await page.getByRole('heading',{name:'Dictation two',exact:true}).waitFor();
+  await draft('');
+  await prompt.fill('second draft');
+  finish();
+  await button('Dictation one').click();
+  await draft('preserved');
+  await button('Dictation two').click();
+  await draft('second draft');
+  const nav = name=>page.getByRole('navigation',{name:'Workspace'}).getByRole('button',{name:new RegExp('^'+name)}).click();
+  await page.setViewportSize(mobile);
+  await nav('Chat');
+  await prompt.fill('navigation draft');
+  assert.equal(uploads,beforeFinal+2);
+  await recordPreview('navigation draft');
+  await prompt.fill('mobile edit');
+  const beforeCancel = uploads;
+  let n = await stops();
+  await nav('Files');
+  await stopped(n);
+  await nav('Chat');
+  await previewText.waitFor({state:'hidden'});
+  await draft('mobile edit');
+  assert.equal(uploads,beforeCancel);
+  transcript = spoken;
+  await prompt.fill('navigation draft');
+  await latePermission(()=>nav('Team'));
+  await nav('Chat');
+  await pendingUpload();
+  await nav('Files');
+  await prompt.waitFor({state:'hidden'});
+  finish();
+  await page.setViewportSize(desktop);
+  await prompt.waitFor();
+  await draft('navigation draft');
+  await record();
+  n = await stops();
+  await button('Open Review').click();
+  await stop.waitFor();
+  assert.equal(await stops(),n);
+  await page.setViewportSize(mobile);
+  await stopped(n);
+  await nav('Chat');
+  await draft('navigation draft');
+  result.checks.push('Session isolation, mobile hide, late permission and upload, visible desktop inspector and breakpoint cancellation');
+
+  await page.setViewportSize(desktop);
+  await button('Open Review').waitFor();
+  await record();
+  n = await stops();
+  await button('New session in project').press('Enter');
+  await sessionName.waitFor();
+  await stopped(n);
+  await page.keyboard.press('Escape');
+  await sessionName.waitFor({state:'hidden'});
+  await button('Open Review').click();
+  await page.locator('#session-inspector').waitFor({state:'hidden'});
+  await draft('navigation draft');
+  summary.enabled=false;
+  summary.available=false;
+  summary.state='disabled';
+  await start.click();
+  await state('disabled');
+  await page.emulateMedia({reducedMotion:'reduce'});
+  await button('Chat',page.locator('.settings-nav')).click();
+  await button('Agents & tools',page.locator('.settings-nav')).click();
+  await page.setViewportSize(mobile);
+  await button('Back to settings').waitFor();
+  await state('disabled');
+  await shot('mobile-settings');
+  await toggle.click();
+  await state('unverified');
+  await toggle.click();
+  await state('disabled');
+  assert.equal(summary.available,false);
+  await toggle.click();
+  await state('unverified');
+  await live.uncheck();
+  await button('Close settings').click();
+  await page.locator('.settings-modal').waitFor({state:'hidden'});
+  for(let i=0;i<3;i++){await record();await button('Cancel').click();}
+  await shot('mobile-reduced');
+  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
+  const beforeDisabled = uploads;
+  assert.equal(beforeDisabled,beforeCancel+1);
+  await record();
+  await page.waitForFunction(()=>window.__mic.frames >= window.__captureNode.context.sampleRate*4.5);
+  assert.equal(await previewText.isVisible(),false);
+  assert.equal(uploads,beforeDisabled);
+  await stop.click();
+  await draft('navigation draft '+spoken);
+  assert.equal(uploads,beforeDisabled+1);
+  result.checks.push('Mobile cancellation keeps edits and disabling Live preview defers audio until Stop');
+  const full = 'é'.repeat(128*1024);
+  await prompt.fill(full);
+  await prompt.evaluate(e=>e.setSelectionRange(e.value.length,e.value.length));
+  await record();
+  await stop.click();
+  await draft(full+' '+spoken);
+  assert.equal(await prompt.getAttribute('aria-invalid'),'true');
+  assert.equal(uploads,beforeDisabled+2);
+  assert.equal(errors,0);
+  assert.equal(sends,0);
+  assert.equal((await (await page.request.get(base+'/api/workspace')).json()).receipts.length,0);
+  result.checks.push('Desktop dialog cancellation, mobile tools, reduced motion, repeated cancellation and oversized UTF-8 draft kept without dispatch');
+ } finally {
+  release?.();
+  await browser.close();
+ }
+})).catch(error => {console.error(error);process.exitCode=1;});

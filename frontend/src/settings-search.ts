@@ -1,4 +1,4 @@
-export const settingsSections = ['Appearance', 'Chat', 'Dictation', 'Agents & tools', 'Notifications', 'Application'] as const;
+export const settingsSections = ['Appearance', 'Chat', 'Agents & tools', 'Notifications', 'Application'] as const;
 export type SettingsSection = (typeof settingsSections)[number];
 
 type Setting = {
@@ -27,13 +27,8 @@ const index = [
  ...settings('Chat', [
   ['conversation-width', 'Conversation width', 'Choose how much space your conversation and message box use.', 'layout full width compact composer'],
  ]),
- ...settings('Dictation', [
-  ['dictation-engine', 'Local engine', 'Record in this browser. Transcribe on the computer running Deck.', 'whisper whisper.cpp whisper-cli speech-to-text voice audio microphone'],
-  ['dictation-models', 'Models on this host', 'Downloads are explicit and shared by paired devices.', 'whisper turbo q5 download delete'],
-  ['dictation-model-large-v3-turbo-q5_0', 'Large v3 Turbo · Q5_0', 'Turbo Q5 is the supported multilingual model.', 'whisper speech model download use delete'],
-  ['dictation-language', 'Recognition language', 'Spanish, English, or detect automatically.', 'español transcription locale auto multilingual'],
- ]),
  ...settings('Agents & tools', [
+  ['handy', 'Handy', 'Record in this browser and transcribe on the Deck host.', 'dictation live preview speech-to-text voice audio microphone model language Spanish español Parakeet Canary legacy cleanup'],
   ['codebase-memory', 'Codebase Memory', 'Indexes trusted projects so agents can search functions and their relationships.', 'cbm code map graph symbols mcp capabilities install update'],
   ['rtk', 'RTK', 'Compresses command output agents read, so they use fewer tokens.', 'output compression shell install update'],
   ['context7', 'Context7', 'Gives agents current library documentation and code examples.', 'context 7 docs mcp install update'],

@@ -1441,5 +1441,3 @@ pub(crate) mod test_clock {
         }
     }
 }
-
-mod whisper_assets;

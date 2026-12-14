@@ -1,20 +1,45 @@
-// Opt-in actual whisper-cli/model check. Reads existing prerequisites, copies model
-// into an isolated namespace, transcribes synthetic silence, then removes only fixture state.
-const fs=require('fs'),path=require('path'),os=require('os'),assert=require('assert/strict'),crypto=require('crypto'),{spawn}=require('child_process');
-const binary=path.resolve(process.argv[2]||'dist/deck'),model=process.env.DECK2_TEST_DICTATION_MODEL,engine=process.env.DECK2_TEST_WHISPER_CLI;
-if(!model||!engine)throw Error('Set explicit existing DECK2_TEST_DICTATION_MODEL and DECK2_TEST_WHISPER_CLI; this check never downloads or installs');
-const out=path.resolve(process.env.DECK2_EVIDENCE_DIR||'target/p14/native-real');fs.mkdirSync(out,{recursive:true});const root=fs.mkdtempSync(path.join(os.tmpdir(),'deck2-real-dictation-'));let host,hostError='';
-const result={binarySha256:crypto.createHash('sha256').update(fs.readFileSync(binary)).digest('hex'),engine:fs.realpathSync(engine),actualNative:true,audio:'synthetic mono silence; no speech accuracy claim',passed:false},start=performance.now();const wait=ms=>new Promise(r=>setTimeout(r,ms));
-(async()=>{try{
- const project=path.join(root,'project'),models=path.join(root,'owned/dictation/models');fs.mkdirSync(project);fs.mkdirSync(models,{recursive:true,mode:0o700});for(const p of ['owned','owned/dictation','owned/dictation/models'])fs.chmodSync(path.join(root,p),0o700);
- fs.copyFileSync(model,path.join(models,'ggml-large-v3-turbo-q5_0.bin'));fs.chmodSync(path.join(models,'ggml-large-v3-turbo-q5_0.bin'),0o600);
- fs.writeFileSync(path.join(root,'owned/dictation/settings.json'),JSON.stringify({selected:'large-v3-turbo-q5_0',language:'es'}),{mode:0o600});
- fs.copyFileSync(path.join(__dirname,'../crates/host/tests/fake_session_native.py'),path.join(root,'codex'));fs.chmodSync(path.join(root,'codex'),0o700);
- host=spawn(binary,['serve','--foreground','--project',project,'--state-dir',path.join(root,'state'),'--artifact-store',path.join(root,'owned'),'--codex',path.join(root,'codex'),'--no-open'],{stdio:['ignore','ignore','pipe'],env:{...process.env,DECK_WHISPER_CLI:engine,CODEX_HOME:path.join(root,'native')}});host.stderr.on('data',b=>{hostError=(hostError+b.toString()).slice(-8192)});
- for(let i=0;i<200&&!fs.existsSync(path.join(root,'state/launcher.json'));i++)await wait(50);if(!fs.existsSync(path.join(root,'state/launcher.json')))throw Error('Isolated host startup failed: '+host.exitCode+' '+hostError);const launcher=JSON.parse(fs.readFileSync(path.join(root,'state/launcher.json'))),base='http://'+launcher.host;
- const link=await(await fetch(base+'/launch',{method:'POST',body:launcher.admin})).json();const auth=await fetch(base+'/auth',{method:'POST',headers:{Origin:base},body:new URL(link.url).hash.slice(1)});assert.equal(auth.status,204);const cookie=auth.headers.get('set-cookie').split(';')[0];
- const summary=await(await fetch(base+'/api/dictation',{headers:{Cookie:cookie}})).json();assert.equal(summary.available,true,JSON.stringify(summary));assert.equal(summary.models[0].state,'installed');
- const wav=Buffer.alloc(44+32000);wav.write('RIFF');wav.writeUInt32LE(wav.length-8,4);wav.write('WAVEfmt ',8);wav.writeUInt32LE(16,16);wav.writeUInt16LE(1,20);wav.writeUInt16LE(1,22);wav.writeUInt32LE(16000,24);wav.writeUInt32LE(32000,28);wav.writeUInt16LE(2,32);wav.writeUInt16LE(16,34);wav.write('data',36);wav.writeUInt32LE(32000,40);
- const r=await fetch(base+'/api/dictation/transcriptions',{method:'POST',headers:{Cookie:cookie,Origin:base,'Content-Type':'audio/wav'},body:wav,signal:AbortSignal.timeout(65000)});const value=await r.json();assert.equal(r.status,200,JSON.stringify(value));assert.equal(value.ok,true);assert.equal(value.audioMs,1000);assert.equal(typeof value.text,'string');assert.equal(fs.readdirSync(path.join(root,'owned/dictation/tmp')).length,0);
- result.modelBytes=summary.models[0].bytes;result.audioMs=value.audioMs;result.elapsedMs=value.elapsedMs;result.textLength=value.text.length;result.noSpeech=value.text==='';result.passed=true;
- }finally{if(host){host.kill('SIGINT');await Promise.race([new Promise(r=>host.once('exit',r)),wait(5000)]);if(host.exitCode===null)host.kill('SIGKILL');}fs.rmSync(root,{recursive:true,force:true});result.cleanup='Only owned disposable model/audio/host state removed';result.duration_ms=performance.now()-start;fs.writeFileSync(path.join(out,'result.json'),JSON.stringify(result,null,2));console.log(JSON.stringify(result));}})().catch(e=>{console.error(e);process.exitCode=1});
+// Opt in with a trusted Handy executable prepared for a disposable HOME.
+// The fixture must expose an offline model. Never point this at a personal profile.
+const fs = require('node:fs');
+const assert = require('node:assert/strict');
+const {run, executable, silence} = require('./fixtures/dictation.cjs');
+
+async function qualify() {
+  const engine = executable(process.env.DECK2_TEST_HANDY_CLI);
+  const selected = process.env.DECK2_TEST_HANDY_MODEL;
+  assert(selected, 'Missing explicit fixture model ID');
+  await run('native', async ({serve, owned, result}) => {
+    await serve(async ({authenticate}) => {
+      const call = await authenticate();
+      assert.equal((await call()).state, 'disabled');
+      const catalog = await call('/settings','PUT',{enabled:true,selected:null});
+      assert(catalog.source === 'override' && catalog.state === 'unverified' && catalog.available);
+      assert(catalog.models.some(m => m.id === selected && m.downloaded && !m.downloading));
+      const prefs = await call('/settings','PUT',{enabled:true, selected});
+      assert(prefs.selected === selected && prefs.available);
+      const clip = await call('/transcriptions','POST',silence());
+      assert(clip.ok === true && clip.modelId === selected && typeof clip.text === 'string');
+      assert(clip.audioMs === 1000 && Number.isSafeInteger(clip.elapsedMs) && clip.elapsedMs >= 0);
+      const summary = await call();
+      assert(summary.state === 'verified' && summary.lastRun.modelId === selected);
+      assert(summary.lastRun.audioMs === clip.audioMs && summary.lastRun.elapsedMs === clip.elapsedMs);
+      assert(fs.readdirSync(owned+'/tmp').length === 0);
+      Object.assign(result, {platform:summary.platform, arch:summary.arch, audioMs:clip.audioMs,
+        elapsedMs:clip.elapsedMs, empty:clip.text.length === 0, backendReported:!!clip.backend});
+      result.checks.push('Synthetic silence processed and scratch removed. No accuracy claim.');
+    }, {engine});
+    const sample = process.env.DECK2_TEST_HANDY_WAV;
+    if (sample) {
+      await serve(async connection => {
+        result.live = await require('./fixtures/handy-live.cjs')(connection, sample, selected);
+        assert(fs.readdirSync(owned+'/tmp').length === 0);
+        result.checks.push('Rolling preview before end of sample, final insertion on Stop, no submission');
+      }, {engine});
+    }
+  });
+}
+qualify().catch(error => {
+  console.error('Native check failed. Verify explicit DECK2_TEST_HANDY_CLI, DECK2_TEST_HANDY_MODEL, graphical access and isolated model availability.',
+    error.stack?.split('\n').find(line => line.includes('at ') && line.includes('dictation-native.cjs:'))?.match(/:\d+:\d+/)?.[0] || '');
+  process.exitCode = 1;
+});

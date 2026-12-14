@@ -31,6 +31,12 @@ jobs:
       - name: Allow unprivileged user namespaces for sandbox tests
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: cargo test --locked -p deck2
+      - name: Check dictation without a graphical session
+        run: env -u DISPLAY -u WAYLAND_DISPLAY node scripts/dictation-compat.cjs target/debug/deck
+      - name: Exercise dictation with a fake Handy executable and synthetic audio
+        run: |
+          xvfb-run -a node scripts/dictation-compat.cjs target/debug/deck
+          xvfb-run -a node scripts/dictation-browser.cjs target/debug/deck
 
   verify-macos:
     runs-on: macos-15
@@ -49,6 +55,9 @@ jobs:
         with:
           bun-version: '1.4.0'
       - run: bun install --frozen-lockfile --omit optional
+      - run: bun run typecheck
+      - run: bunx --no-install playwright install chromium
+      - run: bun test frontend/src
       - run: bun run build
       - uses: Swatinem/rust-cache@v2
         with:
@@ -77,3 +86,7 @@ jobs:
           quota::native_tests::agy_refresh_persists_five_hour_and_weekly_and_settles_process
           -- --exact --nocapture
       - run: cargo test --locked -p deck2
+      - name: Exercise dictation with a fake Handy executable and synthetic audio
+        run: |
+          node scripts/dictation-compat.cjs target/debug/deck
+          node scripts/dictation-browser.cjs target/debug/deck

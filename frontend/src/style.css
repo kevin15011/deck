@@ -1768,10 +1768,8 @@ select:focus-visible, .question-panel textarea:focus-visible {
 .settings-nav{position:relative;display:flex;flex-direction:column;align-items:stretch;gap:4px;align-self:start;}
 .settings-nav button{text-align:left;min-height:40px;padding:8px 12px;position:relative;z-index:1;}.settings-nav button[aria-current]{color:var(--ink);}
 .settings-path{display:block;font-size:11px;overflow-wrap:anywhere;margin-top:8px;}
-.dictation-progress{height:3px;overflow:hidden;background:var(--border);}.dictation-progress>span{display:block;height:100%;background:var(--accent);transform:scaleX(0);transform-origin:left;}
 .dictation-control{display:flex;align-items:center;gap:6px;font-size:11px;}.dictation-control>button{flex-shrink:0;}.dictation-control svg{width:18px;height:18px;}.dictation-control>span{font-variant-numeric:tabular-nums;}.app-body[hidden]{display:none;}
 @media(max-width:1000px){.settings-view{padding:16px;}.settings-header{gap:12px;}.settings-header>span{display:none;}.settings-layout{grid-template-columns:minmax(0,1fr);gap:16px;padding-top:16px;}.settings-nav[hidden]{display:none;}.settings-nav button{min-height:48px;}.dictation-control{flex-wrap:wrap;}}
-.dictation-preview { display: block; max-height: 6em; overflow: auto; overflow-wrap: anywhere; border-top: 1px solid var(--border); padding: .375rem 0; color: var(--muted); line-height: 1.5; }
 .dictation-meter{display:block;width:28px;height:4px;background:var(--border);overflow:hidden;}.dictation-meter>span{display:block;height:100%;background:var(--accent);transform:scaleX(0);transform-origin:left;}
 .composer-actions .dictation-status{position:absolute;left:0;right:0;bottom:calc(100% + 8px);display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 12px;border:1px solid var(--border);border-radius:6px;background:var(--surface);color:var(--ink);font-size:12px;line-height:1.5;}
 .composer-actions .dictation-status span{position:static;width:auto;height:auto;margin:0;padding:0;overflow:visible;clip-path:none;white-space:normal;}
@@ -1779,6 +1777,9 @@ select:focus-visible, .question-panel textarea:focus-visible {
 .composer-actions .dictation-status .dictation-meter{width:28px;height:4px;flex-shrink:0;overflow:hidden;}.composer-actions .dictation-status .dictation-meter>span{display:block;width:100%;height:100%;}
 
 /* Reserve space so the floating recorder never covers queue or turn controls. */
+.composer-actions .dictation-preview{position:absolute;left:0;right:0;bottom:calc(100% + 68px);padding:8px 12px;border:1px solid var(--border);border-radius:12px;background:var(--surface);color:var(--ink);font-size:13px;line-height:18px;overflow-wrap:anywhere;white-space:normal;}
+.composer-actions .dictation-preview>div{max-height:36px;overflow:auto;}
+.composer-wrap:has(.composer-actions .dictation-control .dictation-preview){padding-top:142px;}
 .composer-wrap:has(.dictation-recording){padding-top:62px;}
 .composer-actions .dictation-control>button[hidden]{display:none;}
 .composer-actions .dictation-status.dictation-recording{left:auto;right:0;width:max-content;max-width:100%;justify-content:flex-start;gap:10px;padding:4px 6px 4px 14px;border-radius:999px;box-shadow:0 4px 12px #0003;}
@@ -2006,10 +2007,6 @@ select:focus-visible, .question-panel textarea:focus-visible {
     border: 1px solid var(--border);
     border-radius: 7px;
 }
-.settings-panel .settings-model { margin-top: 12px; border-top: 1px solid var(--border); }
-.settings-panel .settings-model .settings-row { padding: 10px 0 0; }
-.settings-panel .settings-model .settings-row h4 { color: var(--ink); margin: 0; }
-.settings-panel .settings-model .dictation-progress { margin-top: 8px; }
 @media (max-width: 1000px) {
     .settings-panel { --settings-control-height: 36px; padding: 24px 16px; }
 }
@@ -2349,3 +2346,9 @@ select:focus-visible, .question-panel textarea:focus-visible {
     color: var(--muted);
     font-size: 11px;
 }
+
+.handy-settings details { margin-top: 8px; font-size: 12.5px; }
+.handy-settings summary { cursor: pointer; color: var(--ink); }
+.handy-settings details[open] summary { margin-bottom: 8px; }
+.handy-settings .settings-row > div { min-width: 0; max-width: 100%; }
+.handy-settings [data-state="verified"] strong { color: var(--accent); }

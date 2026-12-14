@@ -298,13 +298,12 @@ pub(super) fn routes() -> Router<App> {
             "/api/dictation/transcriptions",
             post(crate::dictation::transcribe).layer(DefaultBodyLimit::max(10 * 1024 * 1024)),
         )
+        .route("/api/dictation/refresh", post(crate::dictation::refresh))
+        .route("/api/dictation/test", post(crate::dictation::test))
+        .route("/api/dictation/legacy/preview", post(crate::dictation::legacy::preview))
         .route(
-            "/api/dictation/models/{id}/download",
-            post(crate::dictation::download).delete(crate::dictation::cancel_download),
-        )
-        .route(
-            "/api/dictation/models/{id}",
-            axum::routing::delete(crate::dictation::delete),
+            "/api/dictation/legacy/cleanup",
+            post(crate::dictation::legacy::cleanup).layer(DefaultBodyLimit::max(4096)),
         )
         .route("/api/quota", get(crate::quota::read))
         .route("/api/quota/{runner}/refresh", post(crate::quota::refresh))

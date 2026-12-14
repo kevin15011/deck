@@ -1138,7 +1138,7 @@ impl Import<'_> {
         if path == source {
             return Err("Dictation destination must be Deck 2-owned".into());
         }
-        crate::dictation::import_deck1(&source, &path).map_err(str::to_owned)
+        crate::dictation::legacy::import_deck1(&source, &path).map_err(str::to_owned)
     }
 
     fn notifications(&self, destination: &Path) -> Result<Value, String> {
@@ -1330,7 +1330,9 @@ pub(super) fn verify_selected(
                     .map(Path::to_path_buf)
                     .map(Ok)
                     .unwrap_or_else(crate::managed_tools::default_root)?;
-                if crate::dictation::verify_migrated(&root.join("dictation"))? != item.detail {
+                if crate::dictation::legacy::verify_migrated(&root.join("dictation"), &item.detail)?
+                    != item.detail
+                {
                     return Err(
                         "Imported dictation settings or model changed before verification".into(),
                     );

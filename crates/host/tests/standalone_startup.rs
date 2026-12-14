@@ -144,6 +144,13 @@ async fn serve_is_standalone_for_all_deck1_root_states() {
                 response.status().is_success(),
                 "{endpoint} failed with {legacy} Deck 1 state"
             );
+            if endpoint == "/api/dictation" {
+                let summary: serde_json::Value =
+                    serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+                assert_eq!(summary["enabled"], false);
+                assert_eq!(summary["available"], false);
+                assert_eq!(summary["state"], "disabled");
+            }
         }
         assert!(!deck2.join("original-history.db").exists());
         let stop = Command::new(env!("CARGO_BIN_EXE_deck"))

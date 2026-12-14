@@ -150,6 +150,9 @@ export function AppDialogs({
  selectedProject,
  sessionSaved,
 }: AppDialogsProps) {
+ React.useEffect(() => {
+  if (!settingsOpen) setDictationSettings(false);
+ }, [settingsOpen, setDictationSettings]);
  return (
   <>
    <Appearance
@@ -173,7 +176,6 @@ export function AppDialogs({
     }
     notifications={notifications}
     dictation={dictationSettings}
-    onDictation={setDictationSettings}
     open={settingsOpen}
     narrow={narrow}
     theme={theme}

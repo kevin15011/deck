@@ -500,6 +500,9 @@ fn import_and_patch(
     run.report.skipped_unreadable_sessions = skipped.clone();
     run.plan.import_id = Some(verified.id);
     for item in &verified.items {
+        if item.kind == "dictation" && item.detail["disposition"] == "skipped" {
+            continue;
+        }
         if item.destination.is_some() || !item.detail.is_null() {
             *run.report.imported.entry(item.kind.clone()).or_default() += 1;
         }

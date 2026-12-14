@@ -651,6 +651,7 @@ async fn run(cli: Cli, deferred: &mut Option<DeferredRestart>) -> Result<(), Str
                     }
                 });
             }
+            deck2::dictation::start(app.clone());
             deck2::web_push::start(app.clone(),p.clone());
             #[cfg(target_os = "linux")]
             deck2::native::start_zombie_reaper(app.clone());
