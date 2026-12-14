@@ -9,6 +9,12 @@ Deck SHALL capture the initiating browser's microphone in a secure context, prov
 - **THEN** Deck flushes the worklet, submits the recording once and preserves the provider's punctuation and repeated words
 - **AND** neither host audio capture, desktop input automation, clipboard nor foreground focus is required
 
+#### Scenario: Provisional feedback while recording
+- **WHEN** previews are enabled and audio continues arriving
+- **THEN** show provisional results from bounded recent audio, at most one request in flight with no backlog
+- **AND** replace provisional text without writing to any draft and drop it on stop, cancellation or navigation
+- **AND** slow or failed previews never prevent submitting the full recording on Stop
+
 #### Scenario: Draft changes during recognition
 - **WHEN** a result arrives for the active job
 - **THEN** insert once at the saved position without dropping selected text, or append after intervening edits

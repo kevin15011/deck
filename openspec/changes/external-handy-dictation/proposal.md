@@ -17,6 +17,10 @@ Work in the existing worktree on `investigate/architect-acp-rejection` from `552
 - Integrate discovery, external changes, configuration, recovery and real transcription evidence into Settings → Tools. Use installed models advertised by the [public CLI](https://github.com/cjpais/Handy/blob/v0.10.3/src-tauri/src/cli.rs). Leave installation, updates, model management and accelerator preferences with Handy and the operator.
 - Retire the bundled engine, downloader, model APIs and build machinery after qualifying the replacement. Preserve compatible preferences and Deck 1 import verification, including interrupted migrations. Require explicit opt-in and proof of ownership for legacy cleanup.
 
+## Live feedback amendment
+
+Provide provisional words while the client records when a supported Handy operation makes this feasible. Keep the browser as audio source. The public CLI and the signed release's help expose file results only. A 5 s synthetic browser trial reached the draft in 573–580 ms after Stop on Apple Silicon. This makes occasional short previews practical on this hardware. Model startup on slower hosts still requires a backoff.
+
 ## Evidence required for adoption
 
 Complete the source audit, design, behavioral specifications and implementation plan before changing runtime code. Establish the baseline using identical authorized audio where available. Separate measurements from historical results and missing evidence. Check real model loading, latency, accuracy, resource use and privacy independently of hermetic CI. Record platform, architecture, session conditions and whether each result comes from execution, simulation or source analysis.

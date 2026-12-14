@@ -4,7 +4,7 @@
 
 - [x] Audit the current engine, CLI, supported platforms, browser capture, migration, privacy, distribution and benchmark coverage.
 - [x] Record the operator's Linux and WSL decision and preserve the current branch and worktree.
-- [ ] Record a reproducible pre-cutover baseline from synthetic recordings and note unavailable measurements.
+- [x] Record a reproducible pre-cutover baseline from synthetic recordings and note unavailable measurements.
 - [x] Resolve trust and lifecycle decisions and publish the design and contract before implementation.
 
 ## 2. Prepare and verify the replacement
@@ -14,6 +14,8 @@
 - [ ] Connect Settings → Agents & tools and the composer to the host contract. Preserve navigation, mobile access, draft and session behavior.
 - [ ] Exercise the replacement with a local fixture executable and browser capture. Distinguish this evidence from real model inference.
 - [ ] Qualify real file-mode execution and compare repeated identical WAVs and resource usage. Record platform and hardware gaps.
+
+- [ ] Verify live rolling previews, bounded scheduling, cancellation, final handover and disabled behavior on browser fixtures and real Handy.
 
 ## 3. Cut over without changing the active installation
 
