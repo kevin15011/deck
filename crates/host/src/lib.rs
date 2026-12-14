@@ -2,6 +2,8 @@ pub mod platform;
 pub mod migration;
 pub mod updater;
 
+const MAX_USER_MESSAGE_BYTES: usize = 256 * 1024;
+
 /// Storage contract understood by the rollback binary. Compatible revisions
 /// leave this value intact and use a separate schema_revision metadata key.
 /// Scope additive changes to independent tables, indexes, or metadata keys.
@@ -1026,8 +1028,10 @@ impl Store {
         {
             return Err("Invalid command identity".into());
         }
-        if (c.prompt.trim().is_empty() && c.attachments.is_empty()) || c.prompt.len() > 16384 {
-            return Err("Enter a prompt of at most 16 KiB".into());
+        if (c.prompt.trim().is_empty() && c.attachments.is_empty())
+            || c.prompt.len() > MAX_USER_MESSAGE_BYTES
+        {
+            return Err("Enter a prompt of at most 256 KiB".into());
         }
         if let Some(r) = self.get(&c.id).map_err(storage_error)? {
             return if r.prompt == c.prompt

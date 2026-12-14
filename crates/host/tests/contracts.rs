@@ -694,7 +694,7 @@ fn rejected_existing_state_is_untouched() {
     assert_eq!(std::fs::read(&path).unwrap(), b"not a SQLite database");
 }
 
-// S1-Q04: encoded size must accommodate every valid 16 KiB prompt.
+// S1-Q04: encoded size must accommodate every valid 256 KiB prompt.
 #[tokio::test]
 async fn escaped_prompt_is_accepted_and_oversize_is_rejected_before_dispatch() {
     let project_fixture=tempfile::tempdir().unwrap();
@@ -708,7 +708,7 @@ async fn escaped_prompt_is_accepted_and_oversize_is_rejected_before_dispatch() {
         "deck2 open --state-dir /owned-fixture".into(),
     );
     let cookie = authenticate(&app).await;
-    let huge = serde_json::to_string(&command("oversize-1", &"\0".repeat(17000))).unwrap();
+    let huge = serde_json::to_string(&command("oversize-1", &"\0".repeat(264_192))).unwrap();
     assert_eq!(
         call(&app, "/api/commands", Some(huge), Some(&cookie))
             .await
@@ -716,14 +716,36 @@ async fn escaped_prompt_is_accepted_and_oversize_is_rejected_before_dispatch() {
         StatusCode::PAYLOAD_TOO_LARGE
     );
     assert!(app.store.lock().unwrap().all().unwrap().is_empty());
-    let valid = serde_json::to_string(&command("escaped-1", &"\0".repeat(16384))).unwrap();
+    let prompt = "🦀".repeat(65_536);
+    let over = serde_json::to_string(&command("too-long", &format!("{prompt}x"))).unwrap();
+    assert_eq!(
+        call(&app, "/api/commands", Some(over), Some(&cookie)).await.status(),
+        StatusCode::CONFLICT
+    );
+    assert!(app.store.lock().unwrap().all().unwrap().is_empty());
+    // A valid live message reaches the turn lookup, even when the turn is stale.
+    for (text, status) in [
+        (prompt.clone(), StatusCode::CONFLICT),
+        (format!("{prompt}x"), StatusCode::BAD_REQUEST),
+    ] {
+        let body = serde_json::json!({
+            "id":"12345678-1234-1234-1234-123456789abc", "session":"fixture",
+            "threadId":"thread", "expectedTurnId":"turn", "text":text
+        });
+        let response = call(&app, "/api/commands/missing/steering", Some(body.to_string()), Some(&cookie)).await;
+        assert_eq!(response.status(), status);
+    }
+    let escaped = "\0".repeat(262_144);
+    let valid = serde_json::to_string(&command("escaped-1", &escaped)).unwrap();
     assert_eq!(
         call(&app, "/api/commands", Some(valid), Some(&cookie))
             .await
             .status(),
         StatusCode::OK
     );
-    assert_eq!(settle(&app, "escaped-1").await.phase, Phase::Completed);
+    let receipt = settle(&app, "escaped-1").await;
+    assert_eq!(receipt.phase, Phase::Completed);
+    assert!(receipt.prompt == escaped);
 }
 
 // S1-Q02: no dispatch and no surviving probe group, including reaped descendants.

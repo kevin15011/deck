@@ -192,12 +192,14 @@ async fn authenticated_image_route_and_separate_body_limit() {
     let r = call(&app, "GET", &url, vec![], Some(&cookie), origin).await;
     assert_eq!(r.headers()["content-type"], "image/png");
     assert_eq!(r.headers()["cache-control"], "no-store");
+    // The same body exceeds the command envelope but fits the image route.
+    let image_only_size = 2 * 1024 * 1024;
     assert_eq!(
         call(
             &app,
             "POST",
             "/api/commands",
-            vec![0; 110000],
+            vec![0; image_only_size],
             Some(&cookie),
             origin
         )
@@ -220,7 +222,7 @@ async fn authenticated_image_route_and_separate_body_limit() {
         StatusCode::PAYLOAD_TOO_LARGE
     );
     assert_eq!(
-        call(&app, "POST", &url, vec![0; 110000], Some(&cookie), origin)
+        call(&app, "POST", &url, vec![0; image_only_size], Some(&cookie), origin)
             .await
             .status(),
         StatusCode::UNPROCESSABLE_ENTITY

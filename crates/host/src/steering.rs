@@ -233,7 +233,8 @@ fn admit(
     mut command: SteeringCommand,
     queued_source: Option<QueuedSteeringSource>,
 ) -> Response {
-    if (queued_source.is_none() && (command.text.trim().is_empty() || command.text.len() > 16384))
+    if (queued_source.is_none()
+        && (command.text.trim().is_empty() || command.text.len() > crate::MAX_USER_MESSAGE_BYTES))
         || command.id.len() != 36
         || !uuid::Uuid::parse_str(&command.id).is_ok_and(|id| id.to_string() == command.id)
     {

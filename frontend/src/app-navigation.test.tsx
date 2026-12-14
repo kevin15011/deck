@@ -233,3 +233,45 @@ test('original history owns the screen while loading and a notification can reop
   await page.close();
  }
 }, 40000);
+
+for (const width of [390, 1440]) {
+ test(`long pasted drafts survive reload and submit intact at the UTF-8 limit (${width}px)`, async () => {
+  const page = await browser.newPage({viewport: {width, height: 844}, hasTouch: width === 390,
+   permissions: ['clipboard-read', 'clipboard-write']});
+  page.setDefaultTimeout(5000);
+  try {
+   const requests: string[] = [];
+   await page.route(url => url.pathname === '/api/commands', route => {
+    requests.push(route.request().postDataJSON().prompt);
+    return route.fulfill({status: 503});
+   });
+   await page.goto(server.url.href, {waitUntil: 'commit'});
+   const prompt = page.locator('#prompt');
+   const send = page.locator('.composer button[type=submit]');
+   const exact = ' ' + 'é'.repeat(131069) + '🦀 ';
+   const over = exact + 'x';
+   await prompt.click();
+   await page.evaluate(value => navigator.clipboard.writeText(value), over);
+   await prompt.press('ControlOrMeta+v');
+   expect((await prompt.inputValue()) === over).toBe(true);
+   expect(await send.isDisabled()).toBe(true);
+   expect(await page.locator('#message-size').isVisible()).toBe(true);
+   expect(await page.locator('#message-size').evaluate(node =>
+    node.scrollWidth <= node.clientWidth && document.documentElement.scrollWidth <= innerWidth,
+   )).toBe(true);
+   expect(await prompt.getAttribute('aria-invalid')).toBe('true');
+   if (width > 390) await prompt.press('Enter');
+   await page.reload({waitUntil: 'commit'});
+   await page.waitForFunction(() => !!document.querySelector<HTMLTextAreaElement>('#prompt')?.value);
+   expect((await prompt.inputValue()) === over).toBe(true);
+   expect(requests).toHaveLength(0);
+   await prompt.fill(exact);
+   const submitted = page.waitForResponse(response => new URL(response.url()).pathname === '/api/commands');
+   await send.click();
+   await submitted;
+   expect(requests.length === 1 && requests[0] === exact).toBe(true);
+  } finally {
+   await page.close();
+  }
+ }, 20000);
+}

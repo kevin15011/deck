@@ -1,3 +1,4 @@
+import { messageByteLimit, messageBytes } from './message-size';
 import { useActivity, LiveActivity } from './activity';
 import { useOriginalHistory } from './history';
 import { ComposerAction } from './composer-action';
@@ -133,6 +134,8 @@ export function SessionComposer({
  send,
  queueControl,
 }: SessionComposerProps) {
+ const bytes = React.useMemo(() => messageBytes(draft), [draft]);
+ const oversized = bytes > messageByteLimit;
  const statusLine = narrow ? mobileStatus : undefined;
  const acceptsImages = !pending && (mode === 'session_v1' || mode === 'read_only' || mode.startsWith('ordinary_'));
  const [dictationPreview, setDictationPreview] = React.useState('');
@@ -304,9 +307,9 @@ export function SessionComposer({
        }
       }}
       id="prompt"
-      aria-describedby="composer-help"
+      aria-describedby="composer-help message-size"
+      aria-invalid={oversized}
       placeholder={mode === 'session_v1' ? 'Message your team…' : 'Describe what you want to understand…'}
-      maxLength={16384}
       value={draft}
       onChange={(e) => {
        const value = e.target.value;
@@ -340,6 +343,10 @@ export function SessionComposer({
        {dictationPreview}
       </output>
      )}
+     <div id="message-size" className="message-size">
+      {oversized && <strong role="alert">Message too long. Shorten it to send. </strong>}
+      {bytes.toLocaleString()} / {messageByteLimit.toLocaleString()} bytes
+     </div>
      <div className="composer-footer">
       {!statusLine && <ComposerQuota quota={quota} connected={connected} />}
       <div className="composer-actions">
@@ -372,7 +379,7 @@ export function SessionComposer({
        <ComposerAction
         stop={stopMode}
         stopping={stopMode && stopping}
-        disabled={composerDisabled}
+        disabled={composerDisabled || (!stopMode && !pending && oversized)}
         label={composerLabel}
         title={composerTitle}
         onStop={() => void stopLead()}

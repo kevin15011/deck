@@ -1,3 +1,4 @@
+import { messageByteLimit, messageBytes } from './message-size';
 import { useOriginalHistory } from './history';
 import { useLiveSteering } from './live-steering';
 import { admitCommand } from './command-admission';
@@ -368,6 +369,7 @@ export function useComposerActions({
      );
     submission = retained;
    } else {
+    if (messageBytes(draftRef.current) > messageByteLimit) return;
     if (!draftRef.current.trim() && !imageDrafts.length) return;
     if (incompleteImages)
      throw Error('Finish or remove incomplete image uploads before sending. Your text is retained.');

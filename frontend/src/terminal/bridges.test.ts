@@ -23,6 +23,8 @@ test('chat code reaches the terminal without a submit key or pasted control sequ
 });
 
 test('terminal output appends to a chat draft without replacing what was typed',()=>{
+ const selection='🦀'.repeat(65536);
+ expect(terminalDraft('draft',selection)==='draft\n\n'+selection).toBe(true);
  expect(terminalDraft('my draft','  output\n')).toBe('my draft\n\n  output\n');
  expect(terminalDraft('draft','old\nnew',10)).toBe('draft\n\nnew');
  expect(terminalDraft('draft','output',6)).toBeUndefined();

@@ -11,6 +11,9 @@ use serde_json::json;
 use std::{path::PathBuf, sync::atomic::Ordering};
 use tokio::sync::watch;
 
+// Each input byte can expand to a six-byte JSON escape. Allow room for command metadata.
+const MESSAGE_BODY_BYTES: usize = 6 * crate::MAX_USER_MESSAGE_BYTES + 8192;
+
 async fn changes(State(app): State<App>) -> Response {
     let s = app.store.lock().unwrap();
     match s.changes() {
@@ -496,14 +499,20 @@ pub(super) fn routes() -> Router<App> {
             "/api/sessions/{session}/images/{image}",
             get(read_image).delete(remove_image),
         )
-        .route("/api/commands", post(browser_submit))
+        .route(
+            "/api/commands",
+            post(browser_submit).layer(DefaultBodyLimit::max(MESSAGE_BODY_BYTES)),
+        )
         .route("/api/decisions/{id}/responses", post(resolve))
         .route(
             "/api/decisions/{id}/responses/reconcile",
             post(reconcile_permission),
         )
         .route("/api/commands/{id}/cancel", post(cancel))
-        .route("/api/commands/{id}/steering", post(crate::steering::submit))
+        .route(
+            "/api/commands/{id}/steering",
+            post(crate::steering::submit).layer(DefaultBodyLimit::max(MESSAGE_BODY_BYTES)),
+        )
         .route(
             "/api/commands/{id}/steering/queued",
             post(crate::steering::submit_queued),
