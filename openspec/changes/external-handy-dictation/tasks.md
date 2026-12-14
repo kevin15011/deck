@@ -1,0 +1,24 @@
+# Implementation and qualification
+
+## 1. Establish the boundary
+
+- [x] Audit the current engine, CLI, supported platforms, browser capture, migration, privacy, distribution and benchmark coverage.
+- [x] Record the operator's Linux and WSL decision and preserve the current branch and worktree.
+- [ ] Record a reproducible pre-cutover baseline from synthetic recordings and note unavailable measurements.
+- [x] Resolve trust and lifecycle decisions and publish the design and contract before implementation.
+
+## 2. Prepare and verify the replacement
+
+- [ ] Implement host discovery, model projection, explicit preferences, external drift detection, bounded CLI execution and private audio cleanup. Test the provider boundary in isolation.
+- [ ] Separate Deck 1 import, historical receipt verification and voluntary cleanup from runtime model ownership. Test restart and changed or unsafe inputs.
+- [ ] Connect Settings → Agents & tools and the composer to the host contract. Preserve navigation, mobile access, draft and session behavior.
+- [ ] Exercise the replacement with a local fixture executable and browser capture. Distinguish this evidence from real model inference.
+- [ ] Qualify real file-mode execution and compare repeated identical WAVs and resource usage. Record platform and hardware gaps.
+
+## 3. Cut over without changing the active installation
+
+- [ ] Switch protected routes, startup, shutdown and restart handling. Drop downloader and obsolete model operations. Preserve other tools and shared dependencies.
+- [ ] Retire build, runtime, CI and packaging dependencies with corresponding replacement coverage. Update installation and migration guidance.
+- [ ] Check the no-engine build, support matrix and release metadata without publishing, replacing the active installation or touching external software.
+- [ ] Run affected and full checks per project policy. Re-execute protected cases independently, review the exact candidate, address findings and check diff size.
+- [ ] Record measurements, unverified claims, recovery guidance and commits.
