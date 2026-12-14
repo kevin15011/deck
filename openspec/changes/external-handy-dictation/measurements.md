@@ -31,7 +31,7 @@ The second series used one fresh process per file, one inference per process, th
 | --- | ---: | ---: | ---: | ---: |
 | 2 s | 736 | 366 | 0% | 80.5 |
 | 5 s | 587 | 406 | 0% | 106 |
-| 10 s | 764 | 485 | 0% | 203.5 |
+| 10 s | 764 | 485 | 0% | 197 |
 | 20 s | 1,135 | 612 | 0% | 327.5 |
 | 30 s | 1,579 | 821 | 0% | 468 |
 | 60 s | 2,678 | 1,318 | 0.30% | 1,028.5 |
@@ -48,4 +48,22 @@ The data are in `handy103/cache-run-1797289981988070000` under the local evidenc
 
 ## Repeating the opt-in check
 
-Use a dedicated, trusted launcher that sets up a disposable Handy profile with an already downloaded local model. The test host explicitly replaces HOME and XDG roots with an empty temporary directory. A normal executable inheriting those defaults cannot see models in the operator's account. Configure profile isolation in the launcher and pass arguments unchanged. Never point the launcher at a personal profile. Set `DECK2_TEST_HANDY_CLI` to the absolute launcher path and `DECK2_TEST_HANDY_MODEL` to a local ID returned by that launcher's JSON catalog. Optionally set `DECK2_TEST_HANDY_WAV` to an authorized synthetic 10–20 second 16 kHz mono PCM16 WAV with early speech for the real browser check. Run `node scripts/dictation-native.cjs target/debug/deck`. Inspect timing and success in `target/dictation-native/result.json`. Ordinary CI needs neither model nor real provider.
+Use a dedicated, trusted launcher that sets up a disposable Handy profile with an already downloaded local model. The test host explicitly replaces HOME and XDG roots with an empty temporary directory. A normal executable inheriting those defaults cannot see models in the operator's account. Configure profile isolation in the launcher and pass arguments unchanged. Never point the launcher at a personal profile. Set `DECK2_TEST_HANDY_CLI` to the absolute launcher path and `DECK2_TEST_HANDY_MODEL` to a local ID returned by that launcher's JSON catalog. On macOS set `DECK2_TEST_HANDY_APP` to a signed test bundle for a separate disabled discovery check in a temporary user Applications directory (fixture added in `7c44441`). Optionally set `DECK2_TEST_HANDY_WAV` to an authorized synthetic 10–20 second 16 kHz mono PCM16 WAV with early speech for the real browser check. Run `node scripts/dictation-native.cjs target/debug/deck`. Inspect timing and success in `target/dictation-native/result.json`. Ordinary CI needs neither model nor real provider.
+
+## Browser with live preview enabled
+
+The assembled source tree `b6a33b43` (commit `40c5aa4b`, debug binary SHA-256 `75afd6bab6ceaeeaa0864fef68c34a76c7b9c06a2fa53284c783cb571b721a71`) used `es10.wav` in the isolated browser check above. Each trial restarted Deck after qualifying silence. Each made three provisional requests and one final full recording. The browser displayed provisional text before the sample ended, preserved both sides of the insertion and did not dispatch a message. No host WAV remained after success.
+
+| Trial | First preview from click | Stop to draft | Final host processing | Click to draft |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 3,960 ms | 736 ms | 455 ms | 11,263 ms |
+| 2 | 3,966 ms | 733 ms | 452 ms | 11,245 ms |
+| 3 | 3,953 ms | 1,109 ms | 837 ms | 11,626 ms |
+
+Median first preview was 3.96 s and median Stop to draft was 736 ms. One run exceeded one second. This is rolling recognition with a fresh process per result. It is neither token streaming nor a latency guarantee. The browser starts at three seconds of captured samples, uses at most eight recent seconds, waits at least two seconds after each result and suspends previews after five seconds without a result. The final pass uses the full WAV. The benchmark used loopback networking, Chromium and a synthetic media stream. Real phone uplink, battery, physical speech and contention across devices were not measured. JSON results are under `target/handy-checks/live-{1,2,3}/result.json`.
+
+## Distribution
+
+The existing local release binary reports `f50088d1`, a different revision from source baseline `55246b7f`. On final product commit `d778f03c`, `cargo build --locked -p deck2 --release --bin deck` took 84.43 s with cached dependencies. The Apple Silicon executable was 40,346,816 bytes compared with the existing 49,097,552 bytes, down 8,750,736 bytes (17.82%). The exact 8,004,536-byte Metal payload was present in the previous binary and absent from the new one. Other changes between the revisions may affect size. There was no matched old build timing, so no time saving is attributed to this change.
+
+The final optimized binary passed signed bundle discovery, silence and live checks in 16.88 s. The first preview arrived at 4,486 ms with three provisional requests. Stop to draft took 734 ms including 468 ms on the host. Click to draft took 11,303 ms. This single release trial is separate from the repeated debug trials above. Its record is `target/handy-checks/close-native/result.json`. The fixture application, archive, test weights, temporary Bun executable and test release binaries were discarded after inspection. Logs and synthetic test evidence remain locally. The installed binary and `dist/deck2` were never replaced.

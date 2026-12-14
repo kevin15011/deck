@@ -31,3 +31,11 @@ Deck's release targets are Apple Silicon and GNU/Linux x86_64. Native Windows in
 ## Measurements to preserve
 
 The local 49,097,552-byte macOS binary contains an exact 8,004,536-byte copy of the Metal executable and a 1,078-byte license. The installed 574,041,195-byte model matches the legacy SHA-256. These are inputs to a comparison. A final binary delta requires comparable builds. The [historical WSL experiment](../../../docs/sprints/dictation-latency.md) and the operator's separate 39.13 s, 93.86 s and 8.18 s three-clip totals used different protocols. Do not pool them or extrapolate to this Mac.
+
+## Catalog and installation follow-up
+
+The signed release returned 83 models. Its catalog advertised Spanish and English among 25 languages for Parakeet Ultra, Parakeet TDT 0.6B v3 and Canary 1B v2. Canary 180M Flash advertised both in a smaller four-language package. Some similarly named variants, including Parakeet TDT 0.6B v2 and Canary-Qwen 2.5B, advertised English only. This justifies exposing each model's reported languages and leaving selection to the operator. Only Ultra was benchmarked locally in Handy. An arbitrary user-supplied language cannot be validated against the current desktop preference through the public CLI.
+
+The model cards for [Handy's Parakeet Ultra GGUF](https://huggingface.co/handy-computer/parakeet-ultra-gguf), [Parakeet TDT v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) and [Canary 1B v2](https://huggingface.co/nvidia/canary-1b-v2) declare CC BY 4.0. Check the exact model and conversion before reuse or redistribution. Deck ships none of these artifacts.
+
+The [Homebrew cask](https://formulae.brew.sh/cask/handy) installs Handy.app in Applications on supported macOS systems. Open the app normally once to complete trust checks and obtain a local model. File transcription uses neither global shortcuts nor Accessibility-driven typing. The recording client controls its own browser microphone permission. Use the real service environment for custom paths and verify after updates. Deck never removes quarantine flags or imports a login shell to find Handy.

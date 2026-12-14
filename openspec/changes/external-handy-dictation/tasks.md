@@ -9,18 +9,21 @@
 
 ## 2. Prepare and verify the replacement
 
-- [ ] Implement host discovery, model projection, explicit preferences, external drift detection, bounded CLI execution and private audio cleanup. Test the provider boundary in isolation.
-- [ ] Separate Deck 1 import, historical receipt verification and voluntary cleanup from runtime model ownership. Test restart and changed or unsafe inputs.
-- [ ] Connect Settings → Agents & tools and the composer to the host contract. Preserve navigation, mobile access, draft and session behavior.
-- [ ] Exercise the replacement with a local fixture executable and browser capture. Distinguish this evidence from real model inference.
-- [ ] Qualify real file-mode execution and compare repeated identical WAVs and resource usage. Record platform and hardware gaps.
-
-- [ ] Verify live rolling previews, bounded scheduling, cancellation, final handover and disabled behavior on browser fixtures and real Handy.
+- [x] Implement host discovery, model projection, explicit preferences, external drift detection, bounded CLI execution and private audio cleanup. Test the provider boundary in isolation.
+- [x] Separate Deck 1 import, historical receipt verification and voluntary cleanup from runtime model ownership. Test restart and changed or unsafe inputs.
+- [x] Connect Settings → Agents & tools and the composer to the host contract. Preserve navigation, mobile access, draft and session behavior.
+- [x] Exercise the replacement with a local fixture executable and browser capture. Distinguish this evidence from real model inference.
+- [x] Qualify real file-mode execution and compare repeated identical WAVs and resource usage. Record platform and hardware gaps.
+- [x] Verify live rolling previews, bounded scheduling, cancellation, final handover and disabled behavior on browser fixtures and real Handy.
 
 ## 3. Cut over without changing the active installation
 
-- [ ] Switch protected routes, startup, shutdown and restart handling. Drop downloader and obsolete model operations. Preserve other tools and shared dependencies.
-- [ ] Retire build, runtime, CI and packaging dependencies with corresponding replacement coverage. Update installation and migration guidance.
-- [ ] Check the no-engine build, support matrix and release metadata without publishing, replacing the active installation or touching external software.
-- [ ] Run affected and full checks per project policy. Re-execute protected cases independently, review the exact candidate, address findings and check diff size.
-- [ ] Record measurements, unverified claims, recovery guidance and commits.
+- [x] Switch protected routes, startup, shutdown and restart handling. Drop downloader and obsolete model operations. Preserve other tools and shared dependencies.
+- [x] Retire build, runtime, CI and packaging dependencies with corresponding replacement coverage. Update installation and migration guidance.
+- [x] Check the no-engine build, support matrix and release metadata without publishing, replacing the active installation or touching external software.
+- [x] Run affected and full checks per project policy. Re-execute protected cases independently, review the exact candidate, address findings and check diff size.
+- [x] Record measurements, unverified claims, recovery guidance and commits.
+
+## 4. External qualification
+
+- [ ] Run the hosted Linux and macOS CI jobs. Record native Linux, WSLg, physical phone and reboot results before claiming field qualification. See [verification](verification.md).

@@ -1,0 +1,59 @@
+# External Handy verification
+
+## Final candidate
+
+Product commit `d778f03c73e19c9d6a8d4839c77f5300901e9f7a`, tree `3197667617878adba6ddd8660decc923f0eb91ef`, passed the local macOS gates below. The final release candidate reported target `aarch64-apple-darwin` and the expected Git revision. SHA-256 was `191eb37fd9278041484fc41cd631d07a11d1b87c483d3635424ffc09705c0361`. Against this binary, `dictation-compat.cjs` passed in 2.89 s, `dictation-browser.cjs` passed in 27.66 s and `dictation-native.cjs` passed in 16.88 s. The installed copy stayed untouched. Cargo caches ended at 6.1 GiB for debug and 919 MiB for release after pruning stale objects and discarding only the new release executables.
+
+OpenSpec links and the structure of four requirements and fifteen scenarios were checked locally. The OpenSpec CLI was unavailable. The spec stays active pending external platform qualification. The local skill registry and code graph could not establish current coverage. No user registry files were overwritten. Review and verification used the source and actual test outputs.
+
+## Adoption decision
+
+The [diagnosis](diagnosis.md) explains why the old detector and phrase stitching could lose words. The [design](design.md) separates external recognition from client recording. [Measured results](measurements.md) include the paired comparison and the live browser runs. Use the [setup guide](../../../README.md#local-dictation) for installation and recovery. No release, merge, user installation, service restart or removal of user models is part of this change.
+
+Use **Settings → Agents & tools → Handy** to enable the integration once on a host with a downloaded local model. Choose Follow Handy or a local override, then Test. A catalog entry alone cannot verify inference. Handy's CLI has no reliable public active-model field, language override, stable version command or reusable session. Deck reports the last successful model and backend, the bundle version where available and the discovery source. A bundle location alone cannot distinguish DMG from Homebrew. Neither desktop automation nor microphone permission on the host is required. An intentional file mode run may update Handy's own settings or logs. No Deck code writes Handy's profile.
+
+With Live preview enabled, audio goes to the host **before Stop**. The setting is per browser and applies to the next recording. Each result replaces a short provisional window. Speech near the window boundary can look incomplete. Only the complete pass affects the draft. Disabling previews saves launches, CPU and uplink bandwidth. Cancelling discards the preview, stops capture and aborts requests. It cannot undo processing that has already completed. The host serializes jobs. A concurrent client can receive busy and must retry. The final pass only retries an explicit busy rejection during cancellation of an outstanding preview.
+
+### Platform evidence
+
+| Deck release or environment | Implemented behavior | Evidence and remaining tests |
+| --- | --- | --- |
+| Apple Silicon macOS | System/user Applications, cask or DMG, trusted executable and explicit absolute override. Signed bundle checks, quarantine assessment, service-safe paths. | M1 Pro, macOS 26.2. Real signed external app, isolated launcher, Metal inference, ordinary and cancelled fixture processes and isolated daemon restart. Signed user bundle discovery via a symlink under a disposable HOME and direct override both reported 0.10.3. No physical microphone, in-place cask update, user launchd session or machine reboot tested. |
+| GNU/Linux x86_64 | Package, local AppImage, extracted launcher or PATH. Session variables are allowlisted. Validate X11 or Wayland socket and report errors from the actual CLI. | Linux CI defined for Ubuntu 24.04 with no display and Xvfb. Socket fixtures executed on macOS. No Linux runner was connected locally. Native GTK, WebKitGTK, FUSE, user systemd, CPU and Vulkan require real checks. |
+| WSL2 x86_64 | Detect Linux environment, use Linux Handy and actual WSLg session variables. Do not assume a display number or forward to Windows. | WSL status fixture in the browser and Linux CI marker. Operator's earlier CPU experiment is historical. WSLg, startup without a terminal, Windows and WSL restarts, service identity and GPU remain unverified. |
+| No usable Linux graphics | Report the display issue, keep unrelated work available and retry after sign-in. | Operator accepted this loss of dictation. Source analysis, simulated display failures and headless CI job. No virtual desktop or hidden service. |
+| Paired browser or phone | Capture on the initiating secure client. Preserve selection, intervening edits and session identity. | Chromium synthetic microphone and 390 px viewport, host auth, fake remote identity and revocation tests. No physical phone, external network or real WSL session. |
+
+The packaged targets are defined by [release.yml](../../../.github/workflows/release.yml). Native Windows and Intel Mac are outside that release matrix. The current host had no running Docker engine. CI workflows were edited locally and have not run remotely.
+
+### Privacy, recovery and migration
+
+The process uses direct arguments, separate process groups, a private scratch directory and file, validated mono PCM16 audio, at most 300 seconds and 10 MiB, and bounded stdout and stderr. Capture can reach the 16 million source-sample limit earlier. The executable identity is rechecked before launch. macOS auto-discovery requires the signed vendor. A non-quarantined, explicitly configured local launcher is trusted by the operator. Linux file checks do not authenticate the publisher. Use only trusted software. Deck limits its own buffers and subprocess lifetime, without imposing an OS memory quota on Handy.
+
+The disposable Handy profile contained one model, a settings file and a diagnostic log. None of 69 nonempty benchmark transcripts at least ten characters long matched that log, and no WAV or history database was present. This observation applies only to the tested release, profile and logging level. Offline inference succeeded with networking denied in a test sandbox. Other Handy versions and the independent desktop application can have different retention or network behavior.
+
+New Deck 1 imports retain source dictation data, copy compatible language evidence and skip unsupported optional preferences. Historical receipts still verify model hashes and settings in place. A previously verified cleanup resumes under its original scope. New cleanup requires review, a matching server-generated token and revalidation at deletion. Only the known private model and the identified Metal executable with its companion license qualify. Unknown Linux builds, independent software, hard links and changed files remain. Keep prior files for rollback until the new provider works. Confirmed deletion is permanent. Reverting the product code to the pre-cutover version requires the old assets or their separate restoration. Do not edit a migration journal to bypass verification.
+
+## Checks and independent review
+
+Commands follow [CI](../../../.github/workflows/ci.yml), [the local build](../../../scripts/build.sh) and [project policy](../../../AGENTS.md). The implementation commit is `40c5aa4b`, tree `b6a33b434d87ea262f8cd5217c939c3038f04598`. The two prior commits are `a3c03824` for Full SDD and `0ef196b7` for the live amendment and benchmark. Commit `41033b75` isolates Linux test executables from noexec shared memory and adds a WSL marker in the Linux compatibility fixture. These test-only paths still need Linux CI. Commit `7c444416` exercises direct macOS bundle discovery, `3ec5a478` handles late snapshots and bounded busy retries, and `d778f03c` preserves verification on cancelled probes and rejected selections. The working base is `55246b7f` on the requested branch.
+
+| Local check | Evidence |
+| --- | --- |
+| `cargo test --locked -p deck2` | 983 passed, 13 ignored, zero failed in 228.06 s on the final code including incremental compilation. Excludes two nested child reruns. Used four threads, Bash and a short canonical TMPDIR. |
+| Python script discovery from CI | 19 passed in 4.60 s using the OpenSSL 3 test environment |
+| Bun 1.4.0 typecheck, frontend tests and web build | 3.89 s, 239 passed in 18.32 s, 0.32 s after final preview changes |
+| `cargo test --locked -p deck2 --lib -- dictation:: migration::` | Independent rerun, 67 passed, one opted-out live Deck 1 check, 18.42 s including build |
+| `node scripts/dictation-compat.cjs target/debug/deck` | Authenticated host, fake executable and actual restart, 3.99 s. Reran after adding Linux fixture coverage, 4.87 s on macOS. |
+| `node scripts/dictation-browser.cjs target/debug/deck` | Eight scenario groups passed in 26.82 s, including live and disabled modes, mobile navigation and oversized drafts. The provider response was simulated. |
+| `node scripts/dictation-native.cjs target/debug/deck` | Three real silent clips and three live browser trials with no remaining WAV. See measurements. |
+
+The original phrase and stream tests depended on the retired segmentation and prompt protocol. Replacement coverage exercises audio boundaries, deliberate repetition, draft identity, rolling windows, isolated provisional text and a single final insertion. The host suite checks slow discovery, private scratch, invalid JSON, command injection rejection, timeout, busy admission, cancelled descendants and restart. Tests reproduced extra probes, stale status after replacement, disabled startup preferences, wrong display and usage errors, missing previews, preview writes to empty storage and missing shutdown exclusion before their fixes. Invalid output or an ambiguous network failure must never replay a final request.
+
+Independent review identified procfs path misuse on Linux, error caching, startup visibility, macOS trust checks and missing shutdown and revocation guarantees in reclamation. The implementation uses a named scratch child beneath the open parent, verifies the actual WAV path and reads preferences via the open descriptor. Auth and shutdown checks protect the blocking cleanup worker until it releases the service lease. The real native harness needs an explicit isolated launcher because its test HOME is empty. Setup and results are documented in the measurement report.
+
+The second review confirmed the first set of changes and identified a state regression. A cancelled probe or rejected selection could discard valid last-run evidence. The final host keeps the existing observation until a probe commits when its inputs are unchanged. Validation refreshes the persisted choice before trying to change it. The regression suite aborts Refresh, selection and preparation, and checks both unchanged and externally altered catalogs. A separate lead run of `cargo test --locked -p deck2 --lib -- dictation::tests::` passed all 33 cases in 12.29 s. Late audio access and busy recovery failures were also reproduced before fixing the client. The independent reviewer inspected source, and the Lead ran the verification commands.
+
+### Before rollout on additional hosts
+
+Use a disposable host and the official package for the target architecture. Confirm that the daemon inherits the user's local session socket variables after login and a real reboot. Check a cold Test and a second recording with networking unavailable. Verify actual backend and model ID in Settings. Remove the model in Handy, Refresh, switch models, and verify that an explicit missing selection never falls back. Repeat through the paired secure origin with a phone, including a cancelled recording and a session switch. On WSL also restart the distribution and Windows, then exercise the service without a terminal. A machine without graphics should still support typed chat and startup. These are remaining platform qualification steps.
