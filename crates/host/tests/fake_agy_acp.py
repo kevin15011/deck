@@ -371,12 +371,20 @@ for line in sys.stdin:
                 log("fetch-target", urllib.request.Request(fetch["Url"]).full_url)
             for name, path, expected in [
                 ("inside", "ordinary.txt", True),
-                ("outside", str(root / "outside-write.txt"), prompt == "yolo"),
-                ("linked", "outside-link/escaped.txt", prompt == "yolo"),
+                ("outside", str(root / "outside-write.txt"), True),
+                ("linked", "outside-link/escaped.txt", False),
             ]:
                 allow(name, {"name": "write_file", "kind": "edit",
                              "rawInput": {"Path": path, "Content": "fixture"},
                              "locations": [{"path": path}]}, expected)
+            if prompt == "yolo":
+                private = root / "project" / ".git"
+                private.mkdir(exist_ok=True)
+                (root / "project" / "git-alias").symlink_to(private)
+                for key, path in [("slash", "git-alias/"), ("dot", "git-alias/.")]:
+                    allow(key, {"name":"list_dir","kind":"read","rawInput":{"DirectoryPath":path}}, False)
+                allow("protected-git", {"name":"write_file","kind":"edit","rawInput":{"Path":".git/config"}}, False)
+                allow("private", {"name":"view_file","kind":"read","rawInput":{"Path":str(root / "runtime/state.db")}}, False)
             if prompt == "permission":
                 allow("shell", {"name": "run_command", "kind": "execute",
                                 "rawInput": {"CommandLine": "printf fixture",
@@ -462,13 +470,47 @@ for line in sys.stdin:
             result = mcp("tools/call", {"name": "deck_delegate", "arguments": args})
             assert not result.get("isError"), result
         if prompt == "member-no-report":
-            for task in ("Denied shell fixture.", "Whitespace report fixture."):
+            for task in ("Review src/first.ts and src/second.ts in Nested tree.", "Denied shell fixture.", "Whitespace report fixture."):
                 result = mcp("tools/call", {"name": "deck_delegate", "arguments": {"agent": "investigate", "task": task}})
                 assert not result.get("isError"), result
         if prompt in {"host-context-delegate", "host-context-delegate-yolo"}:
             result = mcp("tools/call", {"name": "deck_delegate", "arguments": {
                 "agent": "apply-fast", "task": "Host context fixture."}})
             assert not result.get("isError"), result
+        if prompt == "external-reuse":
+            tool = {"name": "view_file", "kind": "read", "rawInput": {"Path": str(root / "other/readme")}}
+            allow("reopened", tool, True)
+            allow("blocked-recursive", {"name": "grep_search", "kind": "search", "rawInput": {"SearchPath": str(root / "other"), "Query": "fixture", "Includes": [".env"]}}, False)
+            allow("blocked-state", {**tool, "rawInput": {"Path": str(root / "runtime/state.db")}}, False)
+            text("review complete")
+            send(id=request_id, result={"stopReason": "end_turn"})
+            continue
+        if prompt == "external-delegate":
+            result = mcp("tools/call", {"name": "deck_delegate", "arguments": {
+                "agent": "quality", "task": "External review fixture."}})
+            assert not result.get("isError"), result
+        if member and "External review fixture." in prompt:
+            folder = str(root / "other")
+            allow("missing", {"name": "view_file", "kind": "read", "rawInput": {"Path": "missing"}}, False)
+            allow("external-read", {"name": "read_file", "kind": "read",
+                  "rawInput": {"Path": folder + "/readme", "ByteOffset": 0},
+                  "args": {"Path": "../other/readme"}, "locations": [{"path": folder + "/readme"}]}, True)
+            allow("sibling", {"name": "view_file", "kind": "read", "rawInput": {"Path": "../other/readme"}}, True)
+            view = {"name": "view_file", "kind": "read", "rawInput": {"Path": "../other/readme"},
+                    "args": None, "locations": None, "content": None}
+            allow("nullable", view, True)
+            allow("bad-args", {**view, "args": []}, False)
+            allow("bad-content", {**view, "content": {}}, False)
+            allow("conflicting", {**view, "args": {"Path": "../other/different"}}, False)
+            allow("metadata", {"name": "view_file", "kind": "read", "rawInput": {"Path": "../other/.git"}}, False)
+            allow("folder", {"name": "list_dir", "kind": "read", "rawInput": {"DirectoryPath": folder}}, True)
+            allow("file", {"name": "view_file", "kind": "read", "rawInput": {"AbsolutePath": folder + "/readme"}}, True)
+            allow("recursive", {"name": "grep_search", "kind": "search", "rawInput": {"SearchPath": folder, "Query": "fixture"}}, False)
+            allow("search", {"name": "grep_search", "kind": "search", "rawInput": {"SearchPath": folder + "/readme", "Query": "fixture"}}, True)
+            allow("write", {"name": "write_file", "kind": "edit", "rawInput": {"Path": folder + "/readme"}}, False)
+            text("external reviewed")
+            send(id=request_id, result={"stopReason": "end_turn"})
+            continue
         if member and "Host context fixture." in prompt:
             names = {tool["name"] for tool in mcp("tools/list")["tools"]}
             assert "deck_delegate" not in names and "deck_task_integrate" not in names, names
@@ -477,6 +519,51 @@ for line in sys.stdin:
                 allow("host-context-shell", {"name": "run_command", "kind": "execute",
                       "rawInput": {"CommandLine": "git status", "Cwd": str(root / "project")}}, False)
             text("provider context" if host_context else "isolated")
+            send(id=request_id, result={"stopReason": "end_turn"})
+            continue
+        if member and "Return a bounded fixture member report." in prompt:
+            update("usage_update", used=21260, size=105000)
+            send(id=request_id, result={"stopReason": "end_turn"})
+            continue
+        if member and "Fresh graph offline_handler" in prompt:
+            text("completed")
+            send(id=request_id, result={"stopReason": "end_turn"})
+            continue
+        if member and "Review src/first.ts" in prompt:
+            cwd = root / "project"
+            relative = "Nested tree/src/first.ts"
+            path = str(cwd / relative)
+            tool = {"name": "read_file", "kind": "read", "rawInput": {"Path": path, "ByteOffset": 0}}
+
+            def read(key, call, expected, status):
+                update("tool_call", toolCallId="tool-" + key, name="read_file", status="in_progress")
+                allow(key, call, expected)
+                update("tool_call_update", toolCallId="tool-" + key, status=status, rawOutput="PRIVATE")
+
+            read("absolute", {**tool, "args": None, "locations": None, "content": None}, True, "completed")
+            read("equivalent", {**tool, "args": {"Path": relative}, "locations": [{"path": path}]}, True, "completed")
+            read("missing", {**tool, "rawInput": {"Path": "src/first.ts"}}, False, "failed")
+            read("provider", tool, True, "failed")
+            update("tool_call", toolCallId="PRIVATE_unmatched", name="read_file", status="failed")
+            update("tool_call_update", toolCallId="PRIVATE_unmatched", status="failed")
+            update("tool_call", toolCallId="PRIVATE_view", name="view_file", status="in_progress")
+            update("tool_call_update", toolCallId="PRIVATE_view", status="completed")
+            update("tool_call", toolCallId="PRIVATE_pending", name="view_file", status="pending")
+            allow("alias", {**tool, "locations": [{"path": str(cwd / "Nested tree/src/second.ts")}]}, False)
+            allow("link", {**tool, "rawInput": {"Path": "outside-link/project/" + relative}}, False)
+            allow("protected", {**tool, "rawInput": {"Path": ".git/config"}}, False)
+            allow("schema", {**tool, "rawInput": {"Path": path, "PRIVATE": "PRIVATE"}}, False)
+            allow("multi-path", {**tool, "rawInput": {"Path": path, "AbsolutePath": relative}}, False)
+            allow("malformed", {**tool, "locations": "PRIVATE"}, False)
+            allow("session", tool, False, session_id="PRIVATE")
+            request_permission("options", tool, options=[])
+            assert permission_outcome("options")["outcome"] == "cancelled"
+            for key, item in [("absolute", "PRIVATE"), ("duplicate", "tool-absolute")]:
+                request_permission(key, {**tool, "toolCallId": item})
+                assert permission_outcome(key)["outcome"] == "cancelled"
+            request_permission("bad-id", {**tool, "toolCallId": "PRIVATE invalid"})
+            assert permission_outcome("bad-id")["outcome"] == "cancelled"
+            assert json.dumps(str(cwd)) in prompt
             send(id=request_id, result={"stopReason": "end_turn"})
             continue
         if member and "Denied shell fixture." in prompt:
@@ -563,7 +650,7 @@ for line in sys.stdin:
             if not untrusted:
                 direct = {"name": "write_file", "kind": "edit", "rawInput": {"Path": "ordinary.txt"}}
                 allow(f"{role}-inside", direct, write)
-                allow(f"{role}-outside", {**direct, "rawInput": {"Path": str(root / "outside.txt")}}, False)
+                allow(f"{role}-outside", {**direct, "rawInput": {"Path": str(root / "outside.txt")}}, write)
                 allow(f"{role}-read", {"name": "view_file", "kind": "read", "rawInput": {"Path": "member-input.txt"}}, True)
                 allow(f"{role}-unsafe-read", {"name": "view_file", "kind": "read", "rawInput": {"Path": "outside-link/agy"}}, False)
                 allow(f"{role}-foreign", {"name": "mcp_deck_deck_git_inspect", "kind": "other"}, False)

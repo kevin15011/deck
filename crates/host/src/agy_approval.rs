@@ -100,10 +100,39 @@ pub(super) fn member_workspace_permission(
     project: &ProjectBinding,
     can_write: bool,
 ) -> bool {
+    if outside_workspace(tool, project) {
+        return false;
+    }
     let kind = tool["kind"].as_str().unwrap_or_default();
     if kind == "edit" {
         return can_write && workspace_write(tool, project);
     }
+    let root = Path::new(&project.root);
+    valid_read(tool, |path: &str, read_file| {
+        displayable_path(path, Some(root)).is_some()
+            && root.join(path).canonicalize().is_ok_and(|target| {
+                target.starts_with(root)
+                    && if read_file {
+                        target.is_file()
+                    } else {
+                        target.is_dir()
+                    }
+            })
+    })
+}
+
+const PATH_FIELDS: &[&str] = &[
+    "Path",
+    "path",
+    "AbsolutePath",
+    "DirectoryPath",
+    "SearchPath",
+    "TargetFile",
+    "file_path",
+];
+
+fn valid_read(tool: &Value, check: impl Fn(&str, bool) -> bool) -> bool {
+    let kind = tool["kind"].as_str().unwrap_or_default();
     let name = tool["name"].as_str();
     let read_file = kind == "read" && matches!(name, Some("view_file" | "read_file"));
     let list = kind == "read" && matches!(name, Some("list_directory" | "list_dir"));
@@ -127,30 +156,10 @@ pub(super) fn member_workspace_permission(
     }) {
         return false;
     }
-    let root = Path::new(&project.root);
-    let inside = |path: &str| {
-        displayable_path(path, Some(root)).is_some()
-            && root.join(path).canonicalize().is_ok_and(|target| {
-                target.starts_with(root)
-                    && if read_file {
-                        target.is_file()
-                    } else {
-                        target.is_dir()
-                    }
-            })
-    };
-    let paths = fields.iter().filter(|(key, _)| {
-        matches!(
-            key.as_str(),
-            "Path"
-                | "path"
-                | "AbsolutePath"
-                | "SearchPath"
-                | "DirectoryPath"
-                | "TargetFile"
-                | "file_path"
-        )
-    });
+    let inside = |path: &str| check(path, read_file);
+    let paths = fields
+        .iter()
+        .filter(|(key, _)| PATH_FIELDS.contains(&key.as_str()));
     (!read_file || paths.clone().next().is_some())
         && paths
             .into_iter()
@@ -177,6 +186,363 @@ pub(super) fn member_workspace_permission(
                     !value.contains(['/', '\\', ':', '{', '}']) && value != ".."
                 })
             })
+}
+
+// The native schema uses Path for read_file/write_file/edit_file and
+// TargetFile for replacement chunks. Only a single path may be affected.
+fn external_edit(name: &str, input: &Value) -> Option<bool> {
+    let fields = input.as_object()?;
+    let chunks = |v: &Value, from: &str, to: &str| {
+        v.as_array().is_some_and(|items| {
+            !items.is_empty()
+                && items.iter().all(|item| {
+                    item[from].as_str().is_some_and(|s| !s.is_empty())
+                        && item[to].is_string()
+                        && item.as_object().is_some_and(|fields| {
+                            fields.iter().all(|(k, v)| {
+                                k == from
+                                    || k == to
+                                    || k == "AllowMultiple" && v.is_boolean()
+                                    || matches!(k.as_str(), "StartLine" | "EndLine") && v.is_u64()
+                            })
+                        })
+                })
+        })
+    };
+    let create = matches!(name, "write_file" | "write_to_file");
+    let valid = match name {
+        // ACP may expose just Path on the permission frame. A supplied
+        // payload must still match the full native write schema.
+        "write_file" => {
+            input["Path"].is_string() && (fields.len() == 1 || input["Content"].is_string())
+        }
+        "write_to_file" => input["TargetFile"].is_string() && input["CodeContent"].is_string(),
+        "edit_file" => {
+            input["Path"].is_string()
+                && if let Some(edits) = input.get("Edits") {
+                    input.get("Target").is_none()
+                        && input.get("Replacement").is_none()
+                        && chunks(edits, "Target", "Replacement")
+                } else {
+                    input["Target"].as_str().is_some_and(|s| !s.is_empty())
+                        && input["Replacement"].is_string()
+                }
+        }
+        "multi_replace_file_content" => {
+            input["TargetFile"].is_string()
+                && chunks(
+                    &input["ReplacementChunks"],
+                    "TargetContent",
+                    "ReplacementContent",
+                )
+        }
+        "replace_file_content" | "replace" => {
+            input["TargetFile"].is_string()
+                && input["TargetContent"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
+                && input["ReplacementContent"].is_string()
+        }
+        _ => false,
+    };
+    (valid
+        && !(input["Append"] == true && input["Overwrite"] == true)
+        && fields.iter().all(|(k, v)| match k.as_str() {
+            "Path" | "Content" => name == "write_file" || name == "edit_file" && k == "Path",
+            "TargetFile" => !matches!(name, "write_file" | "edit_file"),
+            "CodeContent" => name == "write_to_file",
+            "Append" | "Overwrite" => create && v.is_boolean(),
+            "Edits" | "Target" | "Replacement" => name == "edit_file",
+            "ReplacementChunks" => name == "multi_replace_file_content",
+            "TargetContent" | "ReplacementContent" => {
+                matches!(name, "replace_file_content" | "replace")
+            }
+            "AllowMultiple" => !create && v.is_boolean(),
+            "Instruction" | "Description" => v.is_string(),
+            "StartLine" | "EndLine" => !create && v.is_u64(),
+            _ => false,
+        }))
+    .then_some(create)
+}
+
+pub(super) fn external_target(
+    tool: &Value,
+    project: &ProjectBinding,
+    can_write: bool,
+    bearer: &str,
+) -> Option<crate::external_path::Target> {
+    let raw = tool
+        .get("rawInput")
+        .or_else(|| tool.get("args"))?
+        .as_object()?;
+    let mut paths = PATH_FIELDS.iter().filter_map(|key| raw.get(*key));
+    let path = paths.next()?.as_str()?;
+    if paths.next().is_some() || path.contains(bearer) {
+        return None;
+    }
+    let target = classify_external(tool, project, can_write, path)?;
+    let same = |v: &Value| {
+        v.as_str()
+            .is_some_and(|p| !p.contains(bearer) && target.matches_path(project, p))
+    };
+    consistent_input(tool, path, same)?;
+    Some(target)
+}
+
+fn consistent_input(tool: &Value, path: &str, same: impl Fn(&Value) -> bool) -> Option<()> {
+    let raw = tool
+        .get("rawInput")
+        .or_else(|| tool.get("args"))?
+        .as_object()?;
+    if PATH_FIELDS
+        .iter()
+        .any(|key| tool.get(*key).is_some_and(|v| !same(v)))
+        || tool.get("locations").is_some_and(|v| {
+            v.as_array()
+                .is_none_or(|a| a.iter().any(|v| !same(&v["path"])))
+        })
+        || tool.get("content").is_some_and(|v| {
+            v.as_array().is_none_or(|a| {
+                a.iter()
+                    .any(|v| (v["type"] == "diff" || v.get("path").is_some()) && !same(&v["path"]))
+            })
+        })
+    {
+        return None;
+    }
+    let mut normalized = tool.clone();
+    if let Some(args) = normalized.get_mut("args") {
+        for (key, value) in args.as_object_mut()? {
+            if PATH_FIELDS.contains(&key.as_str()) {
+                if !same(value) || !raw.contains_key(key) {
+                    return None;
+                }
+                *value = json!(path);
+            } else if raw.get(key) != Some(value) {
+                return None;
+            }
+        }
+    }
+    if tool["kind"] != "edit" && !valid_read(&normalized, |p, _| same(&json!(p))) {
+        return None;
+    }
+    Some(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Denial {
+    RequestId,
+    ToolId,
+    Session,
+    Authority,
+    Schema,
+    Missing,
+    Unsafe,
+    Policy,
+    AllowOnce,
+    Review,
+}
+
+impl Denial {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::RequestId => "invalid, repeated or excess request ID",
+            Self::ToolId => "invalid, repeated or excess tool ID",
+            Self::Session => "session mismatch",
+            Self::Authority => "trust or live authority unavailable",
+            Self::Schema => "invalid schema or conflicting paths",
+            Self::Missing => "missing target",
+            Self::Unsafe => "protected or unsafe target",
+            Self::Policy => "role or tool policy",
+            Self::AllowOnce => "missing or ambiguous allow_once",
+            Self::Review => "shell review declined or unavailable",
+        }
+    }
+}
+
+// Accept different spellings only when every copy names the same file
+// from the authenticated cwd. Never infer a base directory from the task.
+pub(super) fn member_file_read(
+    tool: &Value,
+    project: &ProjectBinding,
+    bearer: &str,
+) -> Result<Option<crate::external_path::Target>, Denial> {
+    let raw = tool
+        .get("rawInput")
+        .or_else(|| tool.get("args"))
+        .ok_or(Denial::Schema)?;
+    let fields = review_fields("read", raw).ok_or(Denial::Schema)?;
+    let mut paths = PATH_FIELDS.iter().filter_map(|key| fields.get(*key));
+    let path = paths.next().and_then(Value::as_str).ok_or(Denial::Schema)?;
+    if tool["kind"] != "read"
+        || paths.next().is_some()
+        || path.is_empty()
+        || fields.contains_key("ByteOffset") && tool["name"] != "read_file"
+    {
+        return Err(Denial::Schema);
+    }
+    if path.contains(bearer) {
+        return Err(Denial::Unsafe);
+    }
+    // ACP can serialize absent optional fields as null. Normalize only
+    // member file reads, leaving the shared edit validator unchanged.
+    let mut tool = std::borrow::Cow::Borrowed(tool);
+    for key in ["args", "locations", "content"] {
+        if tool.get(key).is_some_and(Value::is_null) {
+            tool.to_mut()
+                .as_object_mut()
+                .ok_or(Denial::Schema)?
+                .remove(key);
+        }
+    }
+    let tool = tool.as_ref();
+    if outside_workspace(tool, project) {
+        return external_target(tool, project, false, bearer)
+            .map(Some)
+            .ok_or(Denial::Unsafe);
+    }
+    let root = Path::new(&project.root);
+    let target = root.join(path);
+    consistent_input(tool, path, |v| {
+        v.as_str().is_some_and(|p| {
+            !p.contains(bearer)
+                && displayable_path(p, Some(root)).is_some()
+                && root.join(p) == target
+        })
+    })
+    .ok_or(Denial::Schema)?;
+    // A missing file has no verifiable identity. A grant could follow a
+    // newly created link before the provider opens it.
+    match target.symlink_metadata() {
+        Ok(meta) if meta.is_file() && target.canonicalize().is_ok_and(|p| p.starts_with(root)) => {
+            Ok(None)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(Denial::Missing),
+        _ => Err(Denial::Unsafe),
+    }
+}
+
+fn classify_external(
+    tool: &Value,
+    project: &ProjectBinding,
+    can_write: bool,
+    path: &str,
+) -> Option<crate::external_path::Target> {
+    use crate::external_path::{Access, Kind, Target};
+    let raw = tool
+        .get("rawInput")
+        .or_else(|| tool.get("args"))?
+        .as_object()?;
+    if tool["kind"] == "edit" {
+        if !can_write || tool.get("rawInput").is_none() {
+            return None;
+        }
+        let create = external_edit(tool["name"].as_str()?, &tool["rawInput"])?;
+        return Target::write(project, path, create);
+    }
+    if raw.contains_key("ByteOffset") && tool["name"] != "read_file" {
+        return None;
+    }
+    // Native recursive tools cannot enforce Deck's exclusions (including
+    // links and protected children). Only a direct listing is a directory
+    // operation. A grep against one verified file cannot expand its scope.
+    let kind = match tool["name"].as_str()? {
+        "list_dir" | "list_directory"
+            if raw.contains_key("DirectoryPath") || raw.contains_key("Path") =>
+        {
+            Kind::Directory
+        }
+        "view_file" | "read_file"
+            if raw.contains_key("Path") || raw.contains_key("AbsolutePath") =>
+        {
+            Kind::File
+        }
+        "grep_search"
+            if raw.contains_key("SearchPath")
+                && !(raw.contains_key("Query") && raw.contains_key("query"))
+                && raw
+                    .get("Query")
+                    .or_else(|| raw.get("query"))
+                    .is_some_and(Value::is_string)
+                && !["Includes", "Excludes", "Pattern", "pattern"]
+                    .iter()
+                    .any(|k| raw.contains_key(*k)) =>
+        {
+            Kind::File
+        }
+        _ => return None,
+    };
+    Target::resolve(project, path, Access::Read, kind)
+}
+
+// A failed external classification must never become a generic review or a
+// local permission on the strength of a different copy of the path.
+fn outside_workspace(tool: &Value, project: &ProjectBinding) -> bool {
+    if !matches!(tool["kind"].as_str(), Some("read" | "search" | "edit"))
+        && !matches!(
+            tool["name"].as_str(),
+            Some(
+                "read_file"
+                    | "view_file"
+                    | "write_file"
+                    | "edit_file"
+                    | "write_to_file"
+                    | "list_dir"
+                    | "list_directory"
+                    | "grep_search"
+                    | "find_by_name"
+                    | "glob"
+                    | "search_files"
+                    | "replace"
+                    | "replace_file_content"
+                    | "multi_replace_file_content"
+            )
+        )
+    {
+        return false;
+    }
+    let root = Path::new(&project.root);
+    let protected = |path: &Path| {
+        path.strip_prefix(root).map_or(true, |relative| {
+            relative.iter().any(|part| {
+                matches!(
+                    part.to_string_lossy().to_ascii_lowercase().as_str(),
+                    ".git" | ".deck" | ".tools" | ".atl" | ".claude"
+                )
+            })
+        })
+    };
+    let outside = |value: &Value| {
+        value.as_str().is_none_or(|p| {
+            // lstat follows a final link with a trailing slash or "/.".
+            let path: PathBuf = root.join(p).components().collect();
+            protected(&path)
+                || path.components().any(|c| c == Component::ParentDir)
+                || path
+                    .ancestors()
+                    .take_while(|p| *p != root)
+                    .any(|p| match p.symlink_metadata() {
+                        Ok(m) => m.is_symlink(),
+                        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+                    })
+                || crate::external_path::canonical_with_missing(&path)
+                    .is_none_or(|resolved| protected(&resolved))
+        })
+    };
+    [tool, &tool["rawInput"], &tool["args"]]
+        .iter()
+        .any(|input| {
+            PATH_FIELDS
+                .iter()
+                .any(|key| input.get(*key).is_some_and(outside))
+        })
+        || ["content", "locations"].iter().any(|key| {
+            tool[*key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|v| v.get("path").is_some_and(outside))
+        })
 }
 
 fn shell_command(input: &Value) -> Option<&str> {
@@ -357,7 +723,7 @@ fn review_fields(kind: &str, input: &Value) -> Option<serde_json::Map<String, Va
                 "Query" | "query" | "Pattern" | "pattern" | "Includes" | "Excludes"
                 | "CaseInsensitive" | "MatchPerLine" | "IsRegex" | "FindingsLimit",
             )
-            | ("read", "StartLine" | "EndLine" | "Offset" | "Limit") => key,
+            | ("read", "StartLine" | "EndLine" | "Offset" | "ByteOffset" | "Limit") => key,
             _ => return None,
         };
         let safe_text = |text: &str| read_search || safe_review_text(text, field == "CommandLine");
@@ -373,7 +739,7 @@ fn review_fields(kind: &str, input: &Value) -> Option<serde_json::Map<String, Va
                     .all(|item| item.as_str().is_some_and(safe_text))
             }),
             "CaseInsensitive" | "MatchPerLine" | "IsRegex" | "SafeToAutoRun" => value.is_boolean(),
-            "StartLine" | "EndLine" | "Offset" | "Limit" | "FindingsLimit"
+            "StartLine" | "EndLine" | "Offset" | "ByteOffset" | "Limit" | "FindingsLimit"
             | "WaitMsBeforeAsync" => value.as_u64().is_some(),
             _ => value.as_str().is_some_and(safe_text),
         };
@@ -507,6 +873,16 @@ pub(super) fn record(
     // A foreign MCP identity cannot inherit native YOLO authority.
     if tool_identity == ToolIdentity::UnrecognizedMcp {
         return Ok(Permission::Deny);
+    }
+    if outside_workspace(tool, project) {
+        let allowed = bearer
+            .and_then(|token| external_target(tool, project, true, token))
+            .is_some_and(|target| target.allowed(&store, project));
+        return Ok(if allowed {
+            Permission::Allow
+        } else {
+            Permission::Deny
+        });
     }
     if crate::agy::lead_yolo(&receipt) || workspace_write(tool, project) {
         return Ok(Permission::Allow);
@@ -719,6 +1095,49 @@ pub(super) fn settle(receipt: &mut Receipt) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn external_path_workspace_aliases() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let project = ProjectBinding {
+            root: root.to_str().unwrap().into(),
+            id: "fixture".into(),
+            identity: None,
+        };
+        let list =
+            |path: &str| json!({"name":"list_dir","kind":"read","rawInput":{"DirectoryPath":path}});
+        std::fs::create_dir(root.join("src")).unwrap();
+        assert!(member_workspace_permission(&list("src/"), &project, false));
+        for name in [".git", ".deck", ".tools", ".atl", ".claude", "src"] {
+            std::os::unix::fs::symlink(root.join(name), root.join("link")).unwrap();
+            if name != "src" {
+                std::fs::create_dir(root.join(name)).unwrap();
+            }
+            for path in ["link/", "link/.", "link", "link/new"] {
+                let tool = list(path);
+                assert!(
+                    !member_workspace_permission(&tool, &project, false),
+                    "{path}"
+                );
+                assert!(outside_workspace(&tool, &project), "{path}");
+            }
+            std::fs::remove_file(root.join("link")).unwrap();
+        }
+    }
+
+    #[test]
+    fn external_path_workspace_fallback_names() {
+        let project = ProjectBinding {
+            root: "/project".into(),
+            id: "fixture".into(),
+            identity: None,
+        };
+        for name in ["replace", "find_by_name", "glob", "search_files"] {
+            let tool = json!({"name":name,"rawInput":{"Path":".git/config"}});
+            assert!(outside_workspace(&tool, &project), "{name}");
+        }
+    }
 
     #[test]
     fn agy_permission_outcome_cancels_ambiguous_option_ids() {

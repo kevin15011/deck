@@ -16,7 +16,17 @@ use serde_json::{Value, json};
 pub(crate) struct Runtime {
     after: u64,
     busy: bool,
+    pending_member: Option<(String, String)>,
+    member_wake: Option<tokio::sync::oneshot::Sender<()>>,
     error: Option<String>,
+}
+
+#[cfg(test)]
+impl Runtime {
+    pub(crate) fn expire_cooldown_for_test(&mut self) {
+        assert!(self.busy);
+        self.after = 0;
+    }
 }
 
 const CODEX: &str = "codex";
@@ -374,17 +384,139 @@ pub(crate) fn refresh_agy_after_turn(app: App) {
     tokio::spawn(run_refresh(app, AGY));
 }
 
+pub(crate) fn eligible_agy_member(
+    task: &deck2_shared::Task,
+    a: &deck2_shared::TaskAttempt,
+) -> bool {
+    use crate::member_integration::Integration;
+    use deck2_shared::Phase;
+
+    !a.cancel_requested
+        && a.dispatch_ms.is_some()
+        && a.acknowledgment_ms.is_some()
+        && a.settled_ms.is_some()
+        && a.provenance.runner == AGY
+        && Integration::for_attempt(task, a) == Ok(Integration::Agy)
+        && (a.phase == Phase::Completed
+            || a.phase == Phase::Failed
+                && a.context.observation.as_ref().is_some_and(|usage| {
+                    usage.basis == "agy-acp-usage"
+                        && usage.attempt == a.id
+                        && usage.native_turn_id == a.id
+                        && Some(&usage.native_thread_id) == a.native_session.as_ref()
+                        && usage.tokens.is_some_and(|n| n > 0)
+                }))
+}
+
+// One trailing refresh per host. Only IDs survive cooldown, never the member's
+// credentials, context reading, process reservation or even a strong App handle.
+pub(crate) fn refresh_agy_after_member(app: App, task: String, attempt: String) {
+    if app
+        .shutdown_requested
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return;
+    }
+    let mut runtime = app.agy_quota_runtime.lock().unwrap();
+    if runtime.pending_member.replace((task, attempt)).is_some() {
+        return;
+    }
+    let weak = std::sync::Arc::downgrade(&app.inner);
+    tokio::spawn(async move {
+        while let Some(app) = weak.upgrade().map(App::from_inner) {
+            match refresh_with_origin(app, AGY, true).await {
+                Err(RefreshError::Cooldown(delay)) => tokio::time::sleep(delay).await,
+                Err(RefreshError::Cleanup(wake)) => {
+                    if wake.await.is_err() {
+                        return;
+                    }
+                }
+                _ => return,
+            }
+        }
+    });
+}
+
+fn member_binary(
+    store: &Store,
+    task: &str,
+    attempt: &str,
+) -> Result<(std::path::PathBuf, String), String> {
+    let t = store.task(task)?;
+    let stale = "Antigravity member admission changed";
+    let a = t.attempts.last().filter(|a| a.id == attempt).ok_or(stale)?;
+    if !eligible_agy_member(&t, a) {
+        return Err(stale.into());
+    }
+    crate::session_tasks::validate_authority(store, &t, a)?;
+    let mut snapshot = a.configuration.clone().ok_or(stale)?;
+    let contract = store.session_by_id(&t.session)?.contract.ok_or(stale)?;
+    let assignment = contract.members.get(&t.owner).ok_or(stale)?;
+    if snapshot
+        .session_contract
+        .as_ref()
+        .is_none_or(|c| c.revision != contract.revision)
+        || snapshot.project != store.execution_project(&t.session)?
+    {
+        return Err(stale.into());
+    }
+    // Recompute the same profile/trust binding used at dispatch. The PTY
+    // always reads the current host account, including for sandboxed members.
+    let trusted = store.trusted_project(&snapshot.project.root)?;
+    let binary = crate::agy::executable()?;
+    let saved = snapshot.runner.as_ref().ok_or(stale)?;
+    if binary != std::path::Path::new(&saved.path) {
+        return Err(stale.into());
+    }
+    let hash = saved.executable.clone();
+    let current = crate::agy::member::bind(
+        &mut snapshot,
+        assignment,
+        &t.owner,
+        trusted,
+        Some((binary.clone(), hash.clone())),
+    )?;
+    if current != a.provenance {
+        return Err(stale.into());
+    }
+    Ok((binary, hash))
+}
+
 enum RefreshError {
     Unavailable(String),
     Failed(String),
+    Cooldown(std::time::Duration),
+    Cleanup(tokio::sync::oneshot::Receiver<()>),
+}
+
+impl From<String> for RefreshError {
+    fn from(reason: String) -> Self {
+        Self::Unavailable(reason)
+    }
 }
 
 async fn run_refresh(app: App, runner: &'static str) -> Result<(), RefreshError> {
+    refresh_with_origin(app, runner, false).await
+}
+
+async fn refresh_with_origin(
+    app: App,
+    runner: &'static str,
+    trailing_member: bool,
+) -> Result<(), RefreshError> {
     // Match native admission's active -> Store -> auth lock order. Selection and
     // its digest are bound while exclusive operations cannot enter this host.
-    let (binary, reservation, cancel) = (|| -> Result<_, String> {
+    let (binary, member_hash, reservation, cancel) = (|| -> Result<_, RefreshError> {
         let mut active = app.active.lock().unwrap();
         let store = app.store.lock().unwrap();
+        let mut runtime = app.quota_runtime(runner).lock().unwrap();
+        // The pending slot also owns the single worker. Consume it under the
+        // admission locks and retain it only for a transient quota conflict.
+        let member = if trailing_member {
+            runtime.pending_member.take()
+        } else {
+            None
+        };
         if app
             .shutdown_requested
             .load(std::sync::atomic::Ordering::Acquire)
@@ -394,16 +526,35 @@ async fn run_refresh(app: App, runner: &'static str) -> Result<(), RefreshError>
                 .keys()
                 .any(|id| id.starts_with("login:") || id == "maintenance-help")
         {
-            return Err("Settle sign-in and maintenance before refreshing quota".into());
+            return Err(RefreshError::Unavailable(
+                "Settle sign-in and maintenance before refreshing quota".into(),
+            ));
         }
-        if let Some(reason) = crate::runner_updates::selected_update_blocker(&app, &store, runner)? {
-            return Err(reason);
+        if let Some(reason) = crate::runner_updates::selected_update_blocker(&app, &store, runner)?
+        {
+            return Err(reason.into());
         }
-        let mut runtime = app.quota_runtime(runner).lock().unwrap();
-        if runtime.busy || crate::now() < runtime.after {
-            return Err("Wait a minute between refreshes for this runner.".into());
+        let delay = runtime.after.saturating_sub(crate::now());
+        if runtime.busy || delay > 0 {
+            if member.is_some() {
+                runtime.pending_member = member;
+                if delay > 0 {
+                    return Err(RefreshError::Cooldown(std::time::Duration::from_millis(
+                        delay,
+                    )));
+                }
+                let (tx, wake) = tokio::sync::oneshot::channel();
+                runtime.member_wake = Some(tx);
+                return Err(RefreshError::Cleanup(wake));
+            }
+            return Err(RefreshError::Unavailable(
+                "Wait a minute between refreshes for this runner.".into(),
+            ));
         }
-        let binary = if runner == CODEX {
+        let (binary, member_hash) = if let Some((task, attempt)) = member {
+            let (binary, hash) = member_binary(&store, &task, &attempt)?;
+            (Some(binary), Some(hash))
+        } else if runner == CODEX {
             let binding = store.configuration()?.runner;
             let binary = binding
                 .as_ref()
@@ -414,13 +565,13 @@ async fn run_refresh(app: App, runner: &'static str) -> Result<(), RefreshError>
                     .ok()
                     .is_none_or(|bytes| crate::tasks::digest(&bytes) != b.executable)
             {
-                return Err(
+                return Err(RefreshError::Unavailable(
                     "Selected Codex executable changed. Review Runners before refreshing.".into(),
-                );
+                ));
             }
-            Some(binary)
+            (Some(binary), None)
         } else {
-            None
+            (None, None)
         };
         // A separate shared file belongs to this query, so another host's
         // exclusive admission cannot enter until its child group is reaped.
@@ -431,6 +582,7 @@ async fn run_refresh(app: App, runner: &'static str) -> Result<(), RefreshError>
         runtime.busy = true;
         Ok((
             binary,
+            member_hash,
             std::sync::Arc::new(Reservation {
                 app: app.clone(),
                 scope: Some(scope),
@@ -440,8 +592,7 @@ async fn run_refresh(app: App, runner: &'static str) -> Result<(), RefreshError>
             }),
             cancel,
         ))
-    })()
-    .map_err(RefreshError::Unavailable)?;
+    })()?;
     let result = match runner {
         CODEX => native_refresh(&binary.expect("codex binary"), Some(reservation.clone()))
             .await
@@ -458,12 +609,25 @@ async fn run_refresh(app: App, runner: &'static str) -> Result<(), RefreshError>
             .and_then(|data| app.observe_claude_quota(&data)),
         AGY => {
             #[cfg(test)]
-            let override_binary = app.agy_binary.lock().unwrap().clone();
-            #[cfg(not(test))]
-            let override_binary: Option<std::path::PathBuf> = None;
+            let binary = app.agy_binary.lock().unwrap().clone().or(binary);
             let fetched = crate::native::PROBE_RESERVATION
                 .scope(reservation.clone(), async {
-                    if let Some(binary) = override_binary {
+                    if let Some(binary) = binary {
+                        // Keep potentially expensive file reads outside scheduler locks.
+                        if let Some(hash) = member_hash {
+                            let path = binary.clone();
+                            if !tokio::task::spawn_blocking(move || {
+                                crate::tasks::file_digest(&path).is_ok_and(|digest| digest == hash)
+                            })
+                            .await
+                            .unwrap_or(false)
+                            {
+                                return Err(
+                                    "Antigravity executable changed. Previous snapshot kept."
+                                        .into(),
+                                );
+                            }
+                        }
                         crate::agy_readiness::read_quota_from(&binary, cancel).await
                     } else {
                         crate::agy_readiness::read_quota(cancel).await
@@ -505,7 +669,14 @@ impl Drop for Reservation {
         // No admission can replace the fixed entry while busy remains true;
         // clear_active takes its own active lock, so hold no runtime guard here.
         self.app.clear_active(active_key(self.runner));
-        self.app.quota_runtime(self.runner).lock().unwrap().busy = false;
+        let wake = {
+            let mut runtime = self.app.quota_runtime(self.runner).lock().unwrap();
+            runtime.busy = false;
+            runtime.member_wake.take()
+        };
+        if let Some(wake) = wake {
+            let _ = wake.send(());
+        }
     }
 }
 async fn native_refresh(
@@ -896,6 +1067,53 @@ for line in sys.stdin:
             !std::path::Path::new(&cwd).exists(),
             "isolated query directory must settle"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn member_quota_rechecks_extended_deadline_and_busy_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::new(
+            Store::open_memory("/fixture").unwrap(),
+            "127.0.0.1:12346".into(),
+            dir.path().join("codex-unused"),
+            None,
+            "a".into(),
+            "r".into(),
+        );
+        let runtime = &app.agy_quota_runtime;
+        runtime.lock().unwrap().after = crate::now() + 60_000;
+        refresh_agy_after_member(app.clone(), "first".into(), "a".into());
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        runtime.lock().unwrap().after = crate::now() + 120_000;
+        refresh_agy_after_member(app.clone(), "latest".into(), "b".into());
+        let latest = Some(("latest".to_string(), "b".to_string()));
+        tokio::time::sleep(std::time::Duration::from_secs(61)).await;
+        assert_eq!(
+            runtime.lock().unwrap().pending_member,
+            latest,
+            "extended cooldown"
+        );
+        {
+            let mut state = runtime.lock().unwrap();
+            state.after = 0;
+            state.busy = true;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(121)).await;
+        assert_eq!(
+            runtime.lock().unwrap().pending_member,
+            latest,
+            "probe still busy"
+        );
+        drop(Reservation {
+            app: app.clone(),
+            scope: None,
+            runner: AGY,
+            before_clear: None,
+        });
+        // The nonexistent task is terminal once cleanup permits admission.
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert!(runtime.lock().unwrap().pending_member.is_none());
+        assert!(!runtime.lock().unwrap().busy);
     }
 
     #[tokio::test]

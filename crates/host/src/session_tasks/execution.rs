@@ -39,9 +39,10 @@ pub fn start(app: App, task: String, attempt: String) {
         {
             app.storage_failed();
         }
-        if settle_member_decisions(&app, &task, &attempt).is_err() {
+        let refresh = settle_member_decisions(&app, &task, &attempt).unwrap_or_else(|_| {
             app.storage_failed();
-        }
+            false
+        });
         let wake = {
             let mut store = app.store.lock().unwrap();
             if app
@@ -60,6 +61,9 @@ pub fn start(app: App, task: String, attempt: String) {
             });
         }
         app.clear_active(&format!("child:{attempt}"));
+        if refresh {
+            crate::quota::refresh_agy_after_member(app, task, attempt);
+        }
     });
 }
 fn record_worker_failure(attempt: &mut TaskAttempt, error: String) {
@@ -87,10 +91,10 @@ fn worker_exit_phase(attempt: &TaskAttempt) -> Phase {
     }
 }
 
-fn settle_member_decisions(app: &App, task: &str, attempt: &str) -> Result<(), String> {
+fn settle_member_decisions(app: &App, task: &str, attempt: &str) -> Result<bool, String> {
     use deck2_shared::DecisionState;
     let owns = |d: &deck2_shared::Decision| d.task.as_deref() == Some(task) && d.attempt == attempt;
-    let (root, settled) = {
+    let (root, settled, refresh) = {
         let store = app.store.lock().map_err(|_| "State lock failed")?;
         let t = store.task(task)?;
         let a = t
@@ -100,6 +104,8 @@ fn settle_member_decisions(app: &App, task: &str, attempt: &str) -> Result<(), S
             .ok_or("Attempt missing")?;
         let root = t.authority_root(a);
         let r = store.get(root)?.ok_or("Requesting Lead missing")?;
+        let refresh = t.attempts.last().is_some_and(|last| last.id == attempt)
+            && crate::quota::eligible_agy_member(&t, a);
         if !r.decisions.iter().any(|d| {
             owns(d)
                 && matches!(
@@ -107,9 +113,9 @@ fn settle_member_decisions(app: &App, task: &str, attempt: &str) -> Result<(), S
                     DecisionState::Pending | DecisionState::Responded | DecisionState::Delivered
                 )
         }) {
-            return Ok(());
+            return Ok(refresh);
         }
-        (root.to_string(), a.settled_ms.is_some())
+        (root.to_string(), a.settled_ms.is_some(), refresh)
     };
     let delivered_state = if settled {
         DecisionState::Settled
@@ -128,7 +134,7 @@ fn settle_member_decisions(app: &App, task: &str, attempt: &str) -> Result<(), S
             }
         }
     })?;
-    Ok(())
+    Ok(refresh)
 }
 
 pub(super) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), String> {

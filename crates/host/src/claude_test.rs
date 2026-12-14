@@ -124,7 +124,8 @@ impl Browser {
 fn app(dir: &Path) -> App {
     let project = dir.join("project");
     let codex = dir.join("codex");
-    let mut store = Store::open(&dir.join("state.db"), project.to_str().unwrap()).unwrap();
+    std::fs::create_dir_all(dir.join("runtime")).unwrap();
+    let mut store = Store::open(&dir.join("runtime/state.db"), project.to_str().unwrap()).unwrap();
     let unavailable = if codex.is_file() {
         store.register_codex(file_digest(&codex).unwrap()).unwrap();
         None
@@ -1864,7 +1865,7 @@ async fn claude_sdk_normal_entrypoint_streams_stops_and_resumes_once() {
         std::fs::read_to_string(dir.join("project/nested/direct.txt")).unwrap(),
         "after\n".repeat(11000)
     );
-    assert!(!dir.join("escape.txt").exists());
+    assert_eq!(std::fs::read_to_string(dir.join("escape.txt")).unwrap(), "escaped");
     host.store
         .lock()
         .unwrap()
@@ -2260,6 +2261,7 @@ async fn claude_sdk_member_assignments_and_outcomes() {
     );
 
     if stage == "normal" {
+        std::fs::write(dir.join("external.txt"), "fixture").unwrap();
         std::fs::write(dir.join("review-user-mcp"), "").unwrap();
         std::fs::write(dir.join("unexpected-mcp"), "").unwrap();
     }

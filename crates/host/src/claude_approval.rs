@@ -74,6 +74,9 @@ fn project_target(params: &Value, project: &ProjectBinding) -> Option<PathBuf> {
     {
         return None;
     }
+    if !path.starts_with(root) || path.components().any(|c| c == Component::ParentDir) {
+        return None;
+    }
     let path = path.canonicalize().ok()?;
     (path.starts_with(root)
         && path
@@ -140,7 +143,7 @@ pub(crate) fn permission_material(d: &Decision) -> Option<Value> {
     )
 }
 
-pub(super) fn workspace_read_permit(event: &Value, project: &ProjectBinding) -> Option<Value> {
+fn validated_read(event: &Value) -> Option<()> {
     // Auto-allowed Grep patterns are passed to the tool without rendering a
     // review. Keep display checks on the other fields and on prompted requests.
     let mut display_check = event.clone();
@@ -154,11 +157,81 @@ pub(super) fn workspace_read_permit(event: &Value, project: &ProjectBinding) -> 
     if !reviewable(&display_check) {
         return None;
     }
+    Some(())
+}
+
+pub(super) fn workspace_read_permit(event: &Value, project: &ProjectBinding) -> Option<Value> {
+    validated_read(event)?;
     let target = project_target(event, project)?;
     target_identity(event, &target)?;
     let mut input = event["input"].clone();
     input[target_field(event)] = json!(target.to_str()?);
     Some(json!({"input": input}))
+}
+
+pub(super) fn native_permit(
+    store: &Store,
+    event: &Value,
+    project: &ProjectBinding,
+    can_write: bool,
+) -> Option<Value> {
+    if event["type"] == "permission" {
+        if let Some(permit) = workspace_read_permit(event, project) {
+            return Some(permit);
+        }
+    } else if can_write && workspace_write_target(event, project) {
+        return Some(json!({}));
+    }
+    let target = external_target(event, project, can_write)?;
+    if !target.allowed(store, project) {
+        return None;
+    }
+    if event["type"] == "workspace_write" {
+        return Some(json!({}));
+    }
+    let mut input = event["input"].clone();
+    input[target_field(event)] = json!(target.path);
+    Some(json!({"input":input}))
+}
+
+fn external_target(
+    event: &Value,
+    project: &ProjectBinding,
+    can_write: bool,
+) -> Option<crate::external_path::Target> {
+    use crate::external_path::{Access, Kind, Target};
+    let tool = event["tool"].as_str()?;
+    if event["type"] == "workspace_write" {
+        if !can_write || !matches!(tool, "Edit" | "Write") || event.get("input").is_some() {
+            return None;
+        }
+        let path = event["file_path"].as_str()?;
+        return Target::write(project, path, tool == "Write");
+    }
+    if event["type"] != "permission" || event.get("file_path").is_some() {
+        return None;
+    }
+    validated_read(event)?;
+    let input = &event["input"];
+    let path = input[target_field(event)].as_str()?;
+    // Glob and recursive Grep cannot enforce exclusions below a directory.
+    if tool == "Glob" || input.get("glob").is_some() {
+        return None;
+    }
+    if input
+        .as_object()?
+        .iter()
+        .any(|(key, value)| match key.as_str() {
+            "offset" | "limit" | "head_limit" | "-A" | "-B" | "-C" | "context" => !value.is_u64(),
+            "allow_large" | "-i" | "-n" | "-o" | "multiline" => !value.is_boolean(),
+            _ => !value.is_string(),
+        })
+    {
+        return None;
+    }
+    let target = Target::resolve(project, path, Access::Read, Kind::File)?;
+    target_identity(event, Path::new(&target.path))?;
+    Some(target)
 }
 
 pub(crate) fn workspace_write_target(event: &Value, project: &ProjectBinding) -> bool {
@@ -309,17 +382,12 @@ pub(super) fn record(
     {
         return Ok(Permission::Denied);
     }
-    let admitted = receipt
-        .configuration
-        .as_ref()
-        .and_then(|c| c.session_contract.as_ref());
     let thread = receipt.thread.as_deref().ok_or("Claude thread missing")?;
     let turn = receipt
         .turn
         .as_deref()
         .ok_or("Claude approval turn missing")?;
-    if admitted.is_some_and(|contract| contract.approvals == "relay")
-        && let Some(permit) = workspace_read_permit(event, project)
+    if let Some(permit) = native_permit(store, event, project, false)
     {
         return Ok(Permission::Allowed(permit));
     }
@@ -476,7 +544,7 @@ pub(super) fn lead_yolo_current(
 
 pub(super) fn is_yolo_tool(event: &Value) -> bool {
     event["tool"].as_str().is_some_and(|tool| {
-        matches!(tool, "Read" | "Glob" | "Grep" | "Edit" | "Write" | "Bash")
+        tool == "Bash"
             || crate::permission_bounds::claude_mcp_tool(tool)
     })
 }
@@ -570,6 +638,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn external_path_only_allows_bounded_claude_reads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let project = ProjectBinding {
+            id: "fixture".into(),
+            root: root.join("project").to_str().unwrap().into(),
+            identity: None,
+        };
+        let file = root.join("fixture");
+        let tree = root.join("tree");
+        std::fs::create_dir(&tree).unwrap();
+        std::fs::write(&file, "ordinary").unwrap();
+        let classify = |name: &str, input: Value| {
+            external_target(
+                &json!({"type":"permission","tool":name,"input":input}),
+                &project,
+                false,
+            )
+        };
+        assert!(classify("Grep", json!({"path":file,"pattern":"needle"})).is_some());
+        assert!(classify("Read", json!({"file_path":file,"offset":1,"limit":10})).is_some());
+        assert!(classify("Read", json!({"file_path":file,"offset":"1"})).is_none());
+        for pattern in ["**/.env*", ".git/**", "../*", "**/*.rs"] {
+            assert!(classify("Glob", json!({"path":tree,"pattern":pattern})).is_none());
+            assert!(
+                classify(
+                    "Grep",
+                    json!({"path":file,"pattern":"needle","glob":pattern})
+                )
+                .is_none()
+            );
+        }
+        assert!(classify("Grep", json!({"path":tree,"pattern":"needle"})).is_none());
+    }
+
+    #[test]
     fn replacing_a_grep_target_changes_the_persisted_grant_identity() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("search");
@@ -595,7 +699,8 @@ mod tests {
         let permit = workspace_read_permit(
             &json!({"tool":"Grep", "input":{"path":root, "pattern":"https://"}}),
             &project,
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(permit["input"], json!({"path":root,"pattern":"https://"}));
     }
 }

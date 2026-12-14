@@ -149,6 +149,7 @@ impl Store {
             project: self.project.clone(),
             workspace_updates: self.workspace_updates.clone(),
             default_codex: self.default_codex.clone(),
+            artifact_store: self.artifact_store.clone(),
         })
     }
 }

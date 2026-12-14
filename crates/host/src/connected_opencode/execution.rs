@@ -372,6 +372,7 @@ async fn execute(
         let post=dispatch.send(&process.client);tokio::pin!(post);
         let mut controls=tokio::time::interval(Duration::from_millis(100));
         let mut revoked=BTreeSet::new();
+        let mut calls=BTreeMap::new();
         loop{tokio::select!{
             response=&mut post=>{
                 let response=response.map_err(|_|"OpenCode input acknowledgment lost; no resend")?;
@@ -382,6 +383,16 @@ async fn execute(
             event=process.events.recv()=>{
                 let event=event.ok_or("OpenCode event stream unavailable")??;
                 for event in turn.event(event)?{
+                    let part=&event["properties"]["part"];
+                    if event["type"]=="message.part.updated" && part["type"]=="tool"
+                        && let Some(key)=call_key(part) {
+                        calls.remove(&key);
+                        if part["state"]["status"]=="running" && calls.len()<256
+                            && let (Some(tool),Some(path))=(part["tool"].as_str(),part["state"]["input"]["filePath"].as_str())
+                            && tool.len()<=64 && path.len()<=1024 {
+                            calls.insert(key,(tool.to_owned(),path.to_owned()));
+                        }
+                    }
                     if let Some(step)=crate::activity::opencode_step(&event,&thread,&message){
                         app.record_activity(&owner.root,owner.task.as_deref().unwrap_or(""),&owner.attempt,&thread,&message,&step);
                     }
@@ -389,8 +400,25 @@ async fn execute(
                         if !owner.live(app)?{continue;}
                         let mut d=decision(app,&owner,&thread,&message,&event)?;
                         let denied=denied(&event,&process.permissions)?;
-                        if denied || (yolo&&event["type"]=="permission.asked") {
+                        let p=&event["properties"];
+                        let location=event["type"]=="permission.asked" && p["permission"]=="external_directory"
+                            && (p["metadata"].get("command").is_none() || p["metadata"].get("filepath").is_some());
+                        let denied=if location {
+                            let call=call_key(&p["tool"]).and_then(|key|calls.remove(&key));
+                            owner.validate(app)?;
+                            if *cancel.borrow() || !owner.live(app)? {continue;}
+                            let store=app.store.lock().unwrap();
+                            denied || !trusted || !store.trusted_project(&app.project)?
+                                || !call.is_some_and(|(tool,path)| {
+                                    location_allowed(&store,&owner.snapshot.project,&owner.member,p,&tool,&path,&process.permissions)
+                                })
+                        } else {denied};
+                        if denied || location || (yolo&&event["type"]=="permission.asked") {
                             d.resolution=Some(deck2_shared::Resolve{api:deck2_shared::API,command_id:uuid::Uuid::new_v4().to_string(),expected_revision:1,response:if denied{DecisionResponse::Deny}else{DecisionResponse::AllowOnce}});d.state=DecisionState::Responded;
+                            if location {
+                                send_reply(&process.client,&d,false).await?;
+                                continue;
+                            }
                         }else if owner.task.is_none()&&app.store.lock().unwrap().session_grant(&d)?{
                             d.resolution=Some(deck2_shared::Resolve{api:deck2_shared::API,command_id:uuid::Uuid::new_v4().to_string(),expected_revision:1,response:DecisionResponse::AllowOnce});d.state=DecisionState::Responded;
                         }
@@ -637,6 +665,55 @@ pub(super) fn glob(pattern: &str, text: &str) -> bool {
     }
     i == p.len()
 }
+fn call_key(value: &Value) -> Option<(String, String)> {
+    let id = value["messageID"].as_str()?;
+    let call = value["callID"].as_str()?;
+    (token(id, 256) && token(call, 256)).then(|| (id.into(), call.into()))
+}
+
+fn location_allowed(
+    store: &crate::Store,
+    project: &deck2_shared::ProjectBinding,
+    role: &str,
+    p: &Value,
+    tool: &str,
+    input: &str,
+    rules: &[Value],
+) -> bool {
+    use crate::external_path::Target;
+    let Some(path) = p["metadata"]["filepath"].as_str() else {
+        return false;
+    };
+    if p["metadata"].as_object().is_none_or(|m| m.len() != 2) {
+        return false;
+    }
+    let write = role == "lead" || crate::external_path::writable_member(role);
+    if !write && !matches!(role, "quality" | "investigate") {
+        return false;
+    }
+    let target = match tool {
+        "read" => Target::read(project, path),
+        "write" | "edit" if write => Target::write(project, path, tool == "write"),
+        _ => None,
+    };
+    let Some(target) = target else { return false };
+    let file = Path::new(&target.path);
+    let Some(parent) = file.parent() else {
+        return false;
+    };
+    let directory = if file.is_dir() {
+        file
+    } else {
+        parent
+    };
+    let tool_request = json!({"type":"permission.asked","properties":{"permission":if tool=="write" {"edit"} else {tool},"patterns":[input,target.path]}});
+    target.matches_path(project, input)
+        && target.allowed(store, project)
+        && p["metadata"]["parentDir"] == json!(directory)
+        && p["patterns"] == json!([directory.join("*")])
+        && !denied(&tool_request, rules).unwrap_or(true)
+}
+
 fn denied(event: &Value, rules: &[Value]) -> Result<bool, String> {
     if event["type"] != "permission.asked" {
         return Ok(false);
@@ -694,4 +771,53 @@ pub(crate) fn action_view(method:&str,parameters:&str)->Option<(&'static str,Val
         "question.asked"=>("question",json!({"questions":event["questions"]})),
         _=>return None,
     })
+}
+
+#[cfg(test)]
+mod location_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn external_path_opencode_role_and_rules() {
+        let (_dir, app, _bridge) = crate::session_mcp::tests::fixture().await;
+        let other = tempfile::tempdir().unwrap();
+        let dir = other.path().canonicalize().unwrap();
+        let file = dir.join("file");
+        std::fs::write(&file, "test").unwrap();
+        let path = file.to_str().unwrap();
+        let store = app.store.lock().unwrap();
+        let project = store.execution_project("coordination-session").unwrap();
+        let request =
+            json!({"metadata":{"filepath":path,"parentDir":dir},"patterns":[dir.join("*")]});
+        let check = |role, tool, rules: &[Value]| {
+            location_allowed(&store, &project, role, &request, tool, path, rules)
+        };
+        for role in ["quality", "investigate"] {
+            assert!(check(role, "read", &[]));
+            assert!(!check(role, "write", &[]));
+        }
+        for role in ["lead", "architect", "apply-fast", "apply-deep"] {
+            assert!(check(role, "edit", &[]));
+            assert!(!check(role, "bash", &[]));
+            assert!(!check(
+                role,
+                "write",
+                &[json!({"permission":"edit","pattern":"*","action":"deny"})]
+            ));
+        }
+        assert!(!check(
+            "quality",
+            "read",
+            &[json!({"permission":"read","pattern":"*","action":"deny"})]
+        ));
+        assert!(!location_allowed(
+            &store,
+            &project,
+            "lead",
+            &request,
+            "read",
+            "../different",
+            &[]
+        ));
+    }
 }

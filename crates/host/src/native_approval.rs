@@ -64,6 +64,13 @@ pub(crate) fn supports_persistent(d: &Decision) -> bool {
     }
 }
 
+pub(crate) fn retired_path(d: &Decision) -> bool {
+    d.native.as_ref().is_some_and(|n| {
+        n.transport == Some(NativeTransport::DeckMcp)
+            && n.identity.as_deref().is_some_and(|id| id.starts_with("external-path-v1:"))
+    })
+}
+
 /// Adapter-specific extraction stays outside the host matcher.
 pub(crate) fn permission_material(d:&Decision)->Option<Value> {
     let n=d.native.as_ref()?;
@@ -73,6 +80,10 @@ pub(crate) fn permission_material(d:&Decision)->Option<Value> {
         deck2_shared::NativeTransport::DeckMcp => {
             let mut p:Value=serde_json::from_str(&n.parameters).ok()?;
             if n.method!="deck/approve" || !p["_meta"]["tool_params"].is_object() || crate::codex_protocol::native_tool_name(&p)?=="AskUserQuestion" {return None;}
+            // Retired path approvals remain history, never general relay grants.
+            if retired_path(d) {
+                return None;
+            }
             let o=p.as_object_mut()?;
             for k in ["threadId","turnId","toolUseId","itemId"] {o.remove(k);}
             Some(serde_json::json!({"category":"relay","request":p}))

@@ -1918,6 +1918,46 @@ async fn quality_regression_user_mcp_public_name_reaches_review() {
 // Real authenticated relay requests may overlap. Delivered explicit consent
 // releases a matching pending request, while nested material IDs remain bound.
 #[tokio::test]
+async fn external_path_history_survives_reopen_without_relay_authority() {
+    let (dir, app, bridge) = fixture().await;
+    let input = json!({"path":"/tmp/fixture","kind":"file","access":"read"});
+    let args = json!({"tool_name":"view_file","input":input,"tool_use_id":"old"});
+    let call = tokio::spawn(call(bridge.config.clone(), "deck_approve", args));
+    let d = pending(&app).await;
+    app.store.lock().unwrap().resolve(&d.id, &deck2_shared::Resolve {
+        api: deck2_shared::API,
+        command_id: "fixture-grant".into(),
+        expected_revision: d.revision,
+        response: deck2_shared::DecisionResponse::AllowSession,
+    }).unwrap();
+    call.await.unwrap();
+
+    let copy = dir.path().join("history.db");
+    {
+        let mut store = app.store.lock().unwrap();
+        let mut r = store.get(&d.command).unwrap().unwrap();
+        let native = r.decisions[0].native.as_mut().unwrap();
+        let target = json!({"path":input["path"],"kind":"file","access":"read","device":1,"inode":2});
+        native.identity = Some(format!("external-path-v1:{target}"));
+        native.permission.as_mut().unwrap().material = json!({"category":"external_path","target":target});
+        store.save(&mut r).unwrap();
+        store.conn.execute("VACUUM INTO ?1", [copy.to_str().unwrap()]).unwrap();
+    }
+    let reopened = Store::open(&copy, &app.project).unwrap();
+    let r = reopened.get(&d.command).unwrap().unwrap();
+    assert_eq!(r.decisions.len(), 1);
+    let old = &r.decisions[0];
+    assert_eq!(old.id, d.id);
+    assert!(old.delivered_ms.is_some());
+    assert!(!reopened.permission_current(old).unwrap());
+    assert!(reopened.permission_scope(old).unwrap().is_none());
+    assert!(reopened.grant_source(&d).unwrap().is_none());
+    let mut unbound = old.clone();
+    unbound.native.as_mut().unwrap().permission = None;
+    assert!(!reopened.permission_current(&unbound).unwrap());
+}
+
+#[tokio::test]
 async fn general_relay_scope_reuses_delivered_consent_with_truthful_provenance() {
     let (_dir, app, bridge) = fixture().await;
     let args = json!({"tool_name":"fixture-effect","input":{"resource_id":"one","action":"read"},"tool_use_id":"first"});

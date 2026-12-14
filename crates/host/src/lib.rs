@@ -87,6 +87,7 @@ pub mod session_roles;
 mod session_skills;
 mod standalone_skills;
 mod execution_view;
+mod external_path;
 mod session_transition;
 mod session_source;
 pub mod session_structured;
@@ -164,6 +165,7 @@ pub struct Store {
     pub project: String,
     workspace_updates: workspace_events::Updates,
     default_codex: Option<std::path::PathBuf>,
+    artifact_store: std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
 }
 impl Store {
     pub fn open(path: &Path, project: &str) -> Result<Self, String> {
@@ -695,6 +697,7 @@ impl Store {
             conn,
             workspace_updates: Default::default(),
             default_codex: None,
+            artifact_store: Default::default(),
         };
         execution_issue::init(&store.conn)?;
         store.init_configuration()?;

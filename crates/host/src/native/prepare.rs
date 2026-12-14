@@ -20,8 +20,29 @@ impl Native {
     ) -> bool {
         let trust = self.lead_project_trust().or(self.member_project_trust());
         let (profile, _, _) = self.permission_policy(false);
+        // File requests use the checked endpoints for this admission. Never
+        // change the turn sandbox or command policy to accommodate a path.
+        let files = matches!(
+            decision.native.as_ref().map(|n| n.method.as_str()),
+            Some("item/fileChange/requestApproval" | "item/permissions/requestApproval")
+        );
         self.yolo
             && trust == Some(true)
+            && (!files
+                || decision
+                    .native
+                    .as_ref()
+                    .and_then(|n| n.permission.as_ref())
+                    .is_some_and(|scope| {
+                        scope.actor["project"]["root"].as_str().map(Path::new) == Some(project)
+                            && scope.actor["role"].as_str().is_some_and(|role| {
+                                if self.session_member {
+                                    crate::external_path::writable_member(role)
+                                } else {
+                                    role == "lead"
+                                }
+                            })
+                    }))
             && profile != ":read-only"
             && crate::codex_protocol::allow_admitted_yolo(
                 decision,

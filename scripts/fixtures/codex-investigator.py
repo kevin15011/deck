@@ -12,6 +12,9 @@ def reply(q,v):send({'id':q['id'],'result':v})
 def next_tool():
  global step
  sequence=[('graph_search',{'name_pattern':'handler'}),('read',{'path':'file'}),('read',{'path':'foreign'}),('graph_trace',{'function_name':'handler','direction':'inbound'})]
+ if (base/'external').exists():
+  path=pathlib.Path((base/'external').read_text())
+  sequence.extend([('read',{'path':str(path)}),('search',{'path':str(path.with_name("foreign")),'query':'PRIVATE'})])
  if step==len(sequence):
   send({'method':'item/agentMessage/delta','params':{'threadId':thread,'turnId':turn,'delta':'Evidence delivered with scoped fallback.'}})
   send({'method':'turn/completed','params':{'threadId':thread,'turn':{'id':turn,'status':'completed'}}});return

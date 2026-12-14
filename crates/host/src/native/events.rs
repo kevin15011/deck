@@ -102,6 +102,7 @@ impl NativeTurn<'_> {
         let mut proposals = FileProposals::default();
         let current = app.receipt(id)?;
         let mut provider_retry = current.context.provider_retry;
+        let mut failure_notice = None;
         let mut first_activity_ms = current.first_activity_ms;
         let mut output = TurnOutput {
             deferred: None,
@@ -218,6 +219,13 @@ impl NativeTurn<'_> {
             if !self.notification_for_turn(native, method, p)? {
                 continue;
             }
+            // Informational notifications may omit IDs. Only an exact match can
+            // supply evidence for this turn, and never settle it by itself.
+            if method == "error" && p["threadId"] == thread && p["turnId"] == turn_id
+                && p["willRetry"] == false
+            {
+                failure_notice = failure_cause(&p["error"]);
+            }
             output.batch_delta(native, thread, turn_id, &mut value, false).await;
             app.observe_quota(&value)?;
             if !control.cancelling
@@ -281,7 +289,7 @@ impl NativeTurn<'_> {
             }
             if method == "turn/completed" {
                 return self
-                    .settle(native, p, &output, control.cancelling, retain)
+                    .settle(native, p, &output, control.cancelling, retain, failure_notice)
                     .await;
             }
         }
@@ -1073,6 +1081,7 @@ impl NativeTurn<'_> {
         output: &TurnOutput,
         cancelling: bool,
         retain: bool,
+        failure_notice: Option<String>,
     ) -> Result<bool, String> {
         let Self { app, id, .. } = *self;
         let phase = match p["turn"]["status"].as_str() {
@@ -1136,11 +1145,57 @@ impl NativeTurn<'_> {
                 Phase::Failed if p["turn"]["status"] == "interrupted" =>
                     "Native interrupted the turn without a cancellation request. Partial output retained.",
                 Phase::Uncertain => "Native turn settled without a file result. Outcome is uncertain; inspect before recovery.",
-                _ => "Native turn failed. Check native authentication/network using its CLI; partial output retained.",
+                _ => {
+                    let context = if r.continuation.is_some() {
+                        "The Lead stopped while processing a member result."
+                    } else {
+                        "The Codex turn failed."
+                    };
+                    let cause = failure_cause(&p["turn"]["error"]).or(failure_notice);
+                    let guidance = if self.modes.connected && !r.cancel_requested {
+                        "You can continue in this session after reviewing partial output and any effects."
+                    } else {
+                        "Review partial output and any effects before continuing."
+                    };
+                    r.detail = format!("{context} {}. {guidance}", cause.as_deref().unwrap_or("Cause unknown"));
+                    return;
+                }
             }.into();
         })?;
         Ok(detached)
     }
+}
+
+// Project only known Codex tags and numeric statuses. Provider text and
+// additionalDetails may contain credentials or request URLs.
+fn failure_cause(error: &Value) -> Option<String> {
+    let info = &error["codexErrorInfo"];
+    if let Some(tag) = info.as_str() {
+        return Some(match tag {
+            "contextWindowExceeded" => "Codex context window exceeded",
+            "usageLimitExceeded" => "Codex usage limit reached",
+            "cyberPolicy" => "Codex stopped the turn because it flagged a possible cybersecurity risk",
+            "unauthorized" => "Codex reported an unauthorized request",
+            "badRequest" => "Codex reported an invalid request",
+            "internalServerError" => "Codex reported an internal server error",
+            _ => return None,
+        }.into());
+    }
+    let tags = info.as_object()?;
+    if tags.len() != 1 { return None; }
+    let (tag, fields) = tags.iter().next()?;
+    let cause = match tag.as_str() {
+        "httpConnectionFailed" => "Codex HTTP connection failed",
+        "responseStreamConnectionFailed" => "Codex could not open the response stream",
+        "responseStreamDisconnected" => "Codex response stream disconnected",
+        "responseTooManyFailedAttempts" => "Codex exhausted its response attempts",
+        _ => return None,
+    };
+    let status = fields.as_object()?.get("httpStatusCode").and_then(Value::as_u64);
+    Some(match status.filter(|s| (100..=599).contains(s)) {
+        Some(code) => format!("{cause} (HTTP {code})"),
+        None => cause.into(),
+    })
 }
 
 fn pop_accepted(native: &mut Native) -> Option<Result<Value, String>> {
@@ -1357,6 +1412,27 @@ mod tests {
     use super::*;
     use deck2_shared::{API, Mode, Receipt, Resolve, Submit};
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn codex_failure_only_projects_valid_structured_statuses() {
+        let cause = |status| failure_cause(&json!({
+            "codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":status}},
+            "message":"HTTP 401"
+        })).unwrap();
+        let without_status = cause(Value::Null);
+        assert!(!without_status.contains("401"));
+        for status in [json!(99), json!(600), json!(-1), json!(429.5), json!("429")] {
+            assert_eq!(cause(status), without_status);
+        }
+        for status in [100, 599] {
+            assert!(cause(json!(status)).contains(&status.to_string()));
+        }
+        assert!(failure_cause(&json!({"codexErrorInfo":"contextWindowExceeded"})).is_some());
+        let policy = failure_cause(&json!({"codexErrorInfo":"cyberPolicy","message":"sensitive fixture"})).unwrap();
+        assert!(!policy.contains("sensitive fixture"));
+        assert_ne!(Some(policy), failure_cause(&json!({"codexErrorInfo":"unauthorized"})));
+        assert!(failure_cause(&json!({"codexErrorInfo":"secret"})).is_none());
+    }
 
     fn fixture(connected: bool, native_script: &str) -> (tempfile::TempDir, App, Receipt) {
         let dir = tempfile::tempdir().unwrap();

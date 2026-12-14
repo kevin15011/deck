@@ -130,10 +130,6 @@ impl Store {
         let actor = json!({"project":snapshot.project,"session":d.session,"generation":c.generation,"revocation":c.grants_revoked_at,"role":role,"assignment_revision":c.revision,"assignment":assignment,"lead_task":c.lead_task});
         // Stable admission evidence, not PID, native thread, task text or MCP URL/secret.
         let issuer = json!({"transport":n.transport,"native":snapshot.native,"runner":snapshot.runner,"codex_executable":snapshot.codex_executable,"definitions":snapshot.definitions,"exclusions":snapshot.exclusions,"configuration_revision":snapshot.revision,"selection":snapshot.selection,"graph":snapshot.cbm,"helper":snapshot.helper});
-        let option_id = format!(
-            "exact-v1-{}",
-            crate::tasks::digest(json!([1, actor, issuer, material]).to_string().as_bytes())
-        );
         let mut scope = PermissionScope {
             options: Vec::new(),
             selected_option: None,
@@ -141,8 +137,28 @@ impl Store {
             actor,
             issuer,
             material,
-            option_id,
+            option_id: String::new(),
         };
+        let Some(external) = crate::permission_bounds::external_files(d, &scope) else {
+            return Ok(None);
+        };
+        if !external.is_empty() {
+            let project = &snapshot.project;
+            if !self.trusted_project(&project.root)?
+                || !external.iter().all(|t| t.allowed(self, project))
+            {
+                return Ok(None);
+            }
+            scope.material["external"] = json!(external);
+        }
+        scope.option_id = format!(
+            "exact-v1-{}",
+            crate::tasks::digest(
+                json!([1, scope.actor, scope.issuer, scope.material])
+                    .to_string()
+                    .as_bytes()
+            )
+        );
         if crate::permission_bounds::fresh_command_required(&scope) {
             return Ok(None);
         }
@@ -158,6 +174,9 @@ impl Store {
     }
     /// Current authority is checked again under the Store lock at dispatch intent.
     pub(crate) fn permission_current(&self, d: &Decision) -> Result<bool, String> {
+        if crate::native_approval::retired_path(d) {
+            return Ok(false);
+        }
         if d.native.as_ref().and_then(|n| n.resolution_provenance.as_ref())
             == Some(&PermissionProvenance::AdmittedYolo)
         {
@@ -1236,6 +1255,138 @@ mod tests {
             .unwrap()
             .into()
     }
+    #[tokio::test]
+    async fn external_path_codex_only_offers_exact_files() {
+        let (_dir, app, _bridge) = crate::session_mcp::tests::fixture().await;
+        let mut s = app.store.lock().unwrap();
+        s.set_trust(&app.project, true).unwrap();
+        let r = s.get("coordination-root").unwrap().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let path = other.path().canonicalize().unwrap().join("change.rs");
+        std::fs::write(&path, "before").unwrap();
+        let d = file_request(&s, &r, None, 880, &path, "update", None);
+        let scope = d.native.as_ref().unwrap().permission.as_ref().unwrap();
+        assert!(scope.options.iter().any(|o| o.kind == "file_set"));
+        assert!(
+            !scope
+                .options
+                .iter()
+                .any(|o| matches!(o.kind.as_str(), "folder" | "project_any"))
+        );
+        consent_selected(&mut s, &d, &option(&d, "file_set"));
+        assert!(
+            s.session_grant(&file_request(&s, &r, None, 881, &path, "update", None))
+                .unwrap()
+        );
+        assert!(
+            !s.session_grant(&file_request(
+                &s,
+                &r,
+                None,
+                882,
+                &other.path().join(".gitconfig"),
+                "add",
+                None
+            ))
+            .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn external_path_codex_invalid_batch_has_no_reusable_scope() {
+        let (_dir, app, _bridge) = crate::session_mcp::tests::fixture().await;
+        let mut s = app.store.lock().unwrap();
+        s.set_trust(&app.project, true).unwrap();
+        let r = s.get("coordination-root").unwrap().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let base = other.path().canonicalize().unwrap();
+        let path = base.join("file");
+        let blocked = base.join(".gitconfig");
+        std::fs::write(&path, "before").unwrap();
+        let second = base.join("second");
+        std::fs::write(&second, "other").unwrap();
+        let profile = |paths: Value| {
+            request(
+                &s,
+                &r,
+                None,
+                890,
+                "item/permissions/requestApproval",
+                json!({"itemId":"files","permissions":{"fileSystem":{"read":paths}}}),
+            )
+        };
+        let valid = profile(json!([path, second]));
+        let scope = valid.native.unwrap().permission.unwrap();
+        assert_eq!(scope.material["external"].as_array().unwrap().len(), 2);
+        assert!(scope.options.iter().any(|o| o.kind == "capability_subset"));
+        let patch = file_request(&s, &r, None, 891, &path, "update", Some(&blocked));
+        for d in [
+            profile(json!([path, blocked])),
+            profile(json!([blocked, path])),
+            patch,
+        ] {
+            assert!(d.native.as_ref().unwrap().permission.is_none());
+            assert!(!s.session_grant(&d).unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn external_path_codex_bounded_native_replies() {
+        let (dir, app, _bridge) = crate::session_mcp::tests::fixture().await;
+        let mut s = app.store.lock().unwrap();
+        s.set_trust(&app.project, true).unwrap();
+        let r = s.get("coordination-root").unwrap().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let path = other.path().canonicalize().unwrap().join("target.txt");
+        std::fs::write(&path, "before").unwrap();
+        let params = json!({"itemId":"files","environmentId":"local","cwd":dir.path(),"permissions":{"fileSystem":{"entries":[{"access":"read","path":{"type":"path","path":path}}]}}});
+        let mut d = request(
+            &s,
+            &r,
+            None,
+            887,
+            "item/permissions/requestApproval",
+            params.clone(),
+        );
+        assert!(crate::codex_protocol::allow_admitted_yolo(
+            &mut d,
+            &params,
+            dir.path(),
+            false
+        ));
+        assert_eq!(
+            crate::codex_protocol::native_reply(&d).unwrap(),
+            json!({"permissions":params["permissions"],"scope":"turn"})
+        );
+        assert!(s.permission_current(&d).unwrap());
+        for invalid in [
+            json!({"fileSystem":{"read":[other.path()]}}),
+            json!({"fileSystem":{"read":[path]},"network":{"enabled":true}}),
+            json!({"fileSystem":{"read":[other.path().join(".gitconfig")]}}),
+            json!({"fileSystem":{"entries":[{"access":"write","path":{"type":"glob","pattern":"*"}}]}}),
+        ] {
+            let mut changed = params.clone();
+            changed["permissions"] = invalid;
+            let mut rejected = request(
+                &s,
+                &r,
+                None,
+                888,
+                "item/permissions/requestApproval",
+                changed.clone(),
+            );
+            assert!(!crate::codex_protocol::allow_admitted_yolo(
+                &mut rejected,
+                &changed,
+                dir.path(),
+                true
+            ));
+        }
+        std::fs::rename(&path, path.with_extension("old")).unwrap();
+        std::fs::write(&path, "replacement").unwrap();
+        assert!(!s.permission_current(&d).unwrap());
+    }
+
     fn file_request(
         s: &Store,
         r: &Receipt,

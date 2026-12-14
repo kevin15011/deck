@@ -1,4 +1,5 @@
 //! Bounded host policies for reusable permissions.
+use crate::external_path::{Access, Kind, Target};
 use deck2_shared::{Decision, PermissionScope, PermissionScopeOption};
 use serde_json::{Value, json};
 use std::path::{Component, Path, PathBuf};
@@ -66,26 +67,7 @@ fn canonical(path: &str, cwd: &Path) -> Option<PathBuf> {
     } else {
         cwd.join(p)
     };
-    let mut existing = p.as_path();
-    let mut missing = Vec::new();
-    loop {
-        match std::fs::symlink_metadata(existing) {
-            Ok(_) => break,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                missing.push(existing.file_name()?.to_owned());
-                existing = existing.parent()?;
-            }
-            Err(_) => return None,
-        }
-    }
-    let mut resolved = std::fs::canonicalize(existing).ok()?;
-    if !missing.is_empty() && !resolved.is_dir() {
-        return None;
-    }
-    for leaf in missing.into_iter().rev() {
-        resolved.push(leaf);
-    }
-    Some(resolved)
+    crate::external_path::canonical_with_missing(&p)
 }
 fn safe_path(path: &str, cwd: &Path, project: &Path) -> Option<String> {
     let p = canonical(path, cwd)?;
@@ -102,6 +84,71 @@ fn safe_path(path: &str, cwd: &Path, project: &Path) -> Option<String> {
     }
     p.to_str().map(str::to_owned)
 }
+// Only explicit files can cross the project boundary. A directory in a
+// capability profile would also grant its uninspected descendants.
+fn endpoint(
+    s: &PermissionScope,
+    path: &str,
+    cwd: &Path,
+    root: &Path,
+    access: Access,
+    create: bool,
+    external: &mut Vec<Target>,
+) -> Option<String> {
+    if let Some(local) = safe_path(path, cwd, root) {
+        if !cwd.join(path).starts_with(root) {
+            return None;
+        }
+        return Some(local);
+    }
+    let project: deck2_shared::ProjectBinding =
+        serde_json::from_value(s.actor["project"].clone()).ok()?;
+    if cwd != root
+        || root != Path::new(&project.root)
+        || !s.material["request"]["cwd"].is_null() && s.material["request"]["cwd"] != project.root
+    {
+        return None;
+    }
+    let target = match access {
+        Access::Write => Target::write(&project, path, create)?,
+        Access::Read => Target::resolve(&project, path, Access::Read, Kind::File)?,
+    };
+    let path = target.path.clone();
+    external.push(target);
+    Some(path)
+}
+
+// A failed batch cannot fall back to a reusable exact grant, even if
+// validation stopped before visiting its first external endpoint.
+pub(crate) fn external_files(d: &Decision, s: &PermissionScope) -> Option<Vec<Target>> {
+    let mut external = Vec::new();
+    let request = &s.material["request"];
+    match s.material["category"].as_str() {
+        Some("files") if file_bounds(d, s, &mut external).is_none() => {
+            if !external.is_empty()
+                || request["changes"].as_array().is_some_and(|changes| {
+                    changes.len() > 1 || changes.iter().any(|c| !c["kind"]["move_path"].is_null())
+                })
+            {
+                return None;
+            }
+        }
+        Some("permissions") if profile_bounds(s, &mut external).is_none() => {
+            let fs = &request["permissions"]["fileSystem"];
+            let count = ["read", "write", "entries"]
+                .iter()
+                .filter_map(|key| fs[*key].as_array())
+                .map(Vec::len)
+                .sum::<usize>();
+            if !external.is_empty() || count > 1 {
+                return None;
+            }
+        }
+        _ => {}
+    }
+    Some(external)
+}
+
 fn project(s: &PermissionScope) -> Option<PathBuf> {
     std::fs::canonicalize(s.actor["project"]["root"].as_str()?).ok()
 }
@@ -150,14 +197,28 @@ struct Files {
     operations: Vec<String>,
     context: Value,
 }
+fn pins_match(s: &PermissionScope, external: &[Target]) -> bool {
+    if external.is_empty() {
+        s.material["external"].is_null()
+    } else {
+        s.material["external"] == json!(external)
+    }
+}
+
 fn files(d: &Decision, s: &PermissionScope) -> Option<Files> {
+    let mut external = Vec::new();
+    let f = file_bounds(d, s, &mut external)?;
+    pins_match(s, &external).then_some(f)
+}
+fn file_bounds(d: &Decision, s: &PermissionScope, external: &mut Vec<Target>) -> Option<Files> {
     let p = &s.material["request"];
     let changes = p["changes"]
         .as_array()
         .filter(|a| !a.is_empty() && a.len() <= 32)?;
     if d.native.as_ref()?.file_proposal.as_deref()
         != Some(&crate::tasks::digest(p["changes"].to_string().as_bytes()))
-        || !only(p, &["changes", "cwd", "grantRoot", "paths"])
+        || !only(p, &["changes", "cwd", "grantRoot", "paths", "startedAtMs"])
+        || !p["startedAtMs"].is_null() && !p["startedAtMs"].is_u64()
         || !p["grantRoot"].is_null()
         || !p["paths"].is_null()
     {
@@ -174,11 +235,27 @@ fn files(d: &Decision, s: &PermissionScope) -> Option<Files> {
         {
             return None;
         }
-        endpoints.push(safe_path(c["path"].as_str()?, &cwd, &root)?);
+        endpoints.push(endpoint(
+            s,
+            c["path"].as_str()?,
+            &cwd,
+            &root,
+            Access::Write,
+            c["kind"]["type"] == "add",
+            external,
+        )?);
         let kind = c["kind"]["type"].as_str()?;
         let op = match (kind, c["kind"].get("move_path").filter(|v| !v.is_null())) {
             ("update", Some(dest)) => {
-                endpoints.push(safe_path(dest.as_str()?, &cwd, &root)?);
+                endpoints.push(endpoint(
+                    s,
+                    dest.as_str()?,
+                    &cwd,
+                    &root,
+                    Access::Write,
+                    true,
+                    external,
+                )?);
                 "move"
             }
             ("update", None) => "update",
@@ -195,7 +272,7 @@ fn files(d: &Decision, s: &PermissionScope) -> Option<Files> {
     Some(Files {
         endpoints,
         operations,
-        context: without(p, &["changes"]),
+        context: without(p, &["changes", "startedAtMs"]),
     })
 }
 // A deliberately small whole-command decoder: no quotes, escapes, shell syntax,
@@ -300,8 +377,14 @@ fn command_bounds(s: &PermissionScope) -> Option<Value> {
     )
 }
 fn profile(s: &PermissionScope) -> Option<Value> {
+    let mut external = Vec::new();
+    let p = profile_bounds(s, &mut external)?;
+    pins_match(s, &external).then_some(p)
+}
+fn profile_bounds(s: &PermissionScope, external: &mut Vec<Target>) -> Option<Value> {
     let p = &s.material["request"];
     if !only(p, &["permissions", "cwd", "environmentId", "startedAtMs"])
+        || !p["startedAtMs"].is_null() && !p["startedAtMs"].is_u64()
         || !only(&p["permissions"], &["network", "fileSystem"])
     {
         return None;
@@ -336,7 +419,19 @@ fn profile(s: &PermissionScope) -> Option<Value> {
                     return None;
                 }
                 for p in paths {
-                    list.push(safe_path(p.as_str()?, &cwd, &root)?);
+                    list.push(endpoint(
+                        s,
+                        p.as_str()?,
+                        &cwd,
+                        &root,
+                        if key == "read" {
+                            Access::Read
+                        } else {
+                            Access::Write
+                        },
+                        false,
+                        external,
+                    )?);
                 }
             } else if !fs[key].is_null() {
                 return None;
@@ -353,7 +448,19 @@ fn profile(s: &PermissionScope) -> Option<Value> {
                 {
                     return None;
                 }
-                let path = safe_path(e["path"]["path"].as_str()?, &cwd, &root)?;
+                let path = endpoint(
+                    s,
+                    e["path"]["path"].as_str()?,
+                    &cwd,
+                    &root,
+                    if e["access"] == "read" {
+                        Access::Read
+                    } else {
+                        Access::Write
+                    },
+                    false,
+                    external,
+                )?;
                 match e["access"].as_str()? {
                     "read" => read.push(path),
                     "write" => write.push(path),
@@ -368,7 +475,10 @@ fn profile(s: &PermissionScope) -> Option<Value> {
     read.dedup();
     write.sort();
     write.dedup();
-    if read.len() + write.len() > 32 {
+    if read.len() + write.len() > 32
+        || !external.is_empty()
+            && (network || !p["environmentId"].is_null() && p["environmentId"] != "local")
+    {
         return None;
     }
     Some(
@@ -504,6 +614,9 @@ fn project_any(d: &Decision, s: &PermissionScope) -> Option<(Value, &'static str
     let p = &s.material["request"];
     let root = project(s)?;
     let category = s.material["category"].as_str()?;
+    if !s.material["external"].is_null() {
+        return None;
+    }
     let (context, description) = match category {
         "files" => (files(d, s)?.context, "Any Codex patch in this project, including creates, changes, moves and deletes."),
         "command" => {
@@ -586,9 +699,10 @@ pub(crate) fn options(d: &Decision, s: &PermissionScope) -> Vec<PermissionScopeO
                     .iter()
                     .filter_map(|p| Path::new(p).parent())
                     .collect();
-                if let Some(parent) = parents
-                    .first()
-                    .filter(|p| parents.iter().all(|other| other == *p))
+                if s.material["external"].is_null()
+                    && let Some(parent) = parents
+                        .first()
+                        .filter(|p| parents.iter().all(|other| other == *p))
                 {
                     out.push(option(s,"folder","This folder and operations",format!("Operations: {} under {} recursively, including both move endpoints. Other operations need consent.",f.operations.join(", "),parent.display()),json!({"folder":parent,"operations":f.operations,"context":f.context})));
                 }
@@ -687,6 +801,9 @@ pub(crate) fn contains(
         return false;
     };
     if !options(source, reconstructed).contains(offered) {
+        return false;
+    }
+    if recorded.material["external"] != scope.material["external"] {
         return false;
     }
     let b = &offered.bounds;

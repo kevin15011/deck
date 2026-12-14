@@ -181,8 +181,34 @@ async fn ordinary_catalog_execution_and_restart_with_codex_absent() {
             .filter(|v| v.get("mcp").is_some())
             .all(|v| v["mcp"]["result"]["isError"] != true)
     );
+    let sibling = tempfile::tempdir().unwrap();
+    std::fs::write(sibling.path().join("readme"), "fixture").unwrap();
+    std::fs::write(
+        dir.join("external-file"),
+        sibling
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("readme")
+            .to_str()
+            .unwrap(),
+    )
+    .unwrap();
+    app.store.lock().unwrap().set_trust(project, true).unwrap();
     // The request must not reach native always without explicit user scope.
     for (id, prompt, response, expected) in [
+        (
+            "opencode-location",
+            "NATIVE_PERMISSION LOCATION_ONLY",
+            None,
+            "once",
+        ),
+        (
+            "opencode-location-private",
+            "NATIVE_PERMISSION LOCATION_PRIVATE",
+            None,
+            "reject",
+        ),
         (
             "opencode-deny-command",
             "NATIVE_PERMISSION NATIVE_DENY",
@@ -519,7 +545,7 @@ async fn ordinary_catalog_execution_and_restart_with_codex_absent() {
     assert_unknown_outcome_and_released_slot(&app.store.lock().unwrap(), "opencode-lost-ack-command");
     drop(app);
     let store = Store::open(&path, project).unwrap();
-    assert_eq!(store.all().unwrap().len(), 8);
+    assert_eq!(store.all().unwrap().len(), 10);
     assert_unknown_outcome_and_released_slot(&store, "opencode-lost-ack-command");
     assert_eq!(
         store
