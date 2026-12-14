@@ -867,6 +867,69 @@ async fn disabling_during_slow_preparation_prevents_inference() {
 }
 
 #[tokio::test]
+async fn cancelled_probes_preserve_verified_observation() {
+    let (temp, app, s) = fixture().await;
+    let c = cookie(&app).await;
+    let verified = post(&app, &c, "test").await.1;
+    assert_eq!(verified["state"], "verified");
+    std::fs::write(temp.path().join("slow"), []).unwrap();
+    for action in ["refresh", "settings", "transcriptions"] {
+        if action == "transcriptions" {
+            age_catalog(&s, 200);
+        }
+        let probes = temp.path().join("probes");
+        std::fs::remove_file(&probes).unwrap();
+        let a = app.clone();
+        let cookie = c.clone();
+        let job = tokio::spawn(async move {
+            match action {
+                "settings" => save(&a, &cookie, json!({"enabled":true,"selected":"local"})).await,
+                "transcriptions" => {
+                    call(
+                        &a,
+                        &cookie,
+                        "POST",
+                        "/api/dictation/transcriptions",
+                        "audio/wav",
+                        wav(16000),
+                    )
+                    .await
+                }
+                _ => post(&a, &cookie, action).await,
+            }
+        });
+        exists(&probes).await;
+        job.abort();
+        assert!(job.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while s.lease().is_err() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let snapshot = s.snapshot(false).unwrap();
+        assert_eq!(snapshot["state"], "verified", "{action}");
+        assert_eq!(snapshot["lastRun"], verified["lastRun"]);
+        assert_eq!(s.read_settings().unwrap().selected, None);
+    }
+}
+
+#[tokio::test]
+async fn rejected_selection_preserves_verification_only_for_same_catalog() {
+    let (temp, app, s) = fixture().await;
+    let c = cookie(&app).await;
+    let verified = post(&app, &c, "test").await.1;
+    assert_eq!(verified["state"], "verified");
+    let invalid = json!({"enabled":true,"selected":"other"});
+    assert_eq!(save(&app, &c, invalid.clone()).await.0, 400);
+    assert_eq!(s.snapshot(false).unwrap()["lastRun"], verified["lastRun"]);
+    std::fs::write(temp.path().join("catalog"), "[]").unwrap();
+    assert_eq!(save(&app, &c, invalid).await.0, 400);
+    assert!(s.snapshot(false).unwrap().get("lastRun").is_none());
+}
+
+#[tokio::test]
 async fn replacement_cannot_report_previous_verification_while_probing() {
     let (temp, app, s) = fixture().await;
     let c = cookie(&app).await;

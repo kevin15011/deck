@@ -521,7 +521,7 @@ impl Service {
             error,
             ..Default::default()
         };
-        let previous = {
+        {
             let mut prev = self.info.lock().unwrap();
             let same = prev.tool == next.tool
                 && prev.prefs == next.prefs
@@ -530,20 +530,18 @@ impl Service {
             if same && prev.reusable(&probe) {
                 return Ok(None);
             }
-            // Expose the probe without publishing an uncommitted selection.
-            let pending = Observation {
-                prefs: if probe == Probe::Validate {
-                    self.read_settings()?
-                } else {
-                    next.prefs.clone()
-                },
-                tool: next.tool.clone(),
-                graphical,
-                error: if same { error.or(prev.error) } else { error },
-                ..Default::default()
-            };
-            std::mem::replace(&mut *prev, pending)
-        };
+            // The lease keeps the prior observation stable until a probe commits.
+            // Publish changed inputs immediately so busy readers cannot see stale verification.
+            if !same {
+                *prev = Observation {
+                    prefs: next.prefs.clone(),
+                    tool: next.tool.clone(),
+                    graphical,
+                    error,
+                    ..Default::default()
+                };
+            }
+        }
         #[cfg(target_os = "macos")]
         if let Some(tool) = tool {
             match tool.bundle_version(app, cancel).await {
@@ -554,7 +552,7 @@ impl Service {
                 Err(code) => next.error = Some(code),
             }
         }
-        if next.prefs.enabled {
+        if next.prefs.enabled || probe == Probe::Validate {
             if let Some(tool) = tool.filter(|_| next.error.is_none()) {
                 match runtime::run(
                     app,
@@ -567,11 +565,9 @@ impl Service {
                 .and_then(|out| protocol::catalog(&out))
                 {
                     Ok(models) => {
-                        if previous.tool == next.tool
-                            && previous.prefs == next.prefs
-                            && previous.models == models
-                        {
-                            next.last = previous.last;
+                        let previous = self.info.lock().unwrap();
+                        if previous.models == models {
+                            next.last = previous.last.clone();
                         }
                         next.models = models;
                         next.catalog_ok = true;
@@ -744,7 +740,7 @@ pub(crate) async fn settings(
         let s = service(&app).await?;
         let _lease = s.lease()?;
         let current = s.read_settings()?;
-        let mut validated = None;
+        let mut validated = false;
         if let Some(id) = prefs
             .selected
             .as_deref()
@@ -753,33 +749,29 @@ pub(crate) async fn settings(
             if !protocol::valid_id(id) || !prefs.enabled {
                 return Err("dictation-model-invalid");
             }
-            let mut observation = s
-                .observe(&app, prefs.clone(), Probe::Validate, &mut cancel)
-                .await?
-                .ok_or("dictation-unavailable")?;
-            if !observation.installed(id) {
-                let code = observation.error.unwrap_or("dictation-model-invalid");
-                observation.prefs = current;
-                observation.last = None;
-                *s.info.lock().unwrap() = observation;
-                return Err(code);
+            // Refresh the persisted selection first. A rejected choice can still
+            // reveal a changed catalog or a provider failure.
+            s.reconcile(&app, current.clone(), Probe::Validate, &mut cancel)
+                .await?;
+            let info = s.info.lock().unwrap();
+            if !info.installed(id) {
+                return Err(info.error.unwrap_or("dictation-model-invalid"));
             }
-            validated = Some(observation);
+            validated = true;
         }
         admitted(&app)?;
         if *cancel.borrow() {
             return Err("dictation-cancelled");
         }
-        if let Some(next) = &validated {
-            next.tool.as_ref().ok_or("dictation-changed")?.check()?;
-            if s.read_settings()? != current {
-                return Err("dictation-changed");
-            }
+        if validated && s.read_settings()? != current {
+            return Err("dictation-changed");
         }
         crate::web_identity::admit()?;
         s.persist(&prefs)?;
-        if let Some(next) = validated {
-            *s.info.lock().unwrap() = next;
+        if validated {
+            let mut info = s.info.lock().unwrap();
+            info.prefs = prefs;
+            info.last = None;
         } else {
             let probe = if prefs.enabled && !current.enabled {
                 Probe::Recheck
