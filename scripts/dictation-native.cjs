@@ -2,13 +2,33 @@
 // The fixture must expose an offline model. Never point this at a personal profile.
 const fs = require('node:fs');
 const assert = require('node:assert/strict');
-const {run, executable, silence} = require('./fixtures/dictation.cjs');
+const {run, executable, silence, wait} = require('./fixtures/dictation.cjs');
 
 async function qualify() {
   const engine = executable(process.env.DECK2_TEST_HANDY_CLI);
   const selected = process.env.DECK2_TEST_HANDY_MODEL;
   assert(selected, 'Missing explicit fixture model ID');
-  await run('native', async ({serve, owned, result}) => {
+  await run('native', async ({root, serve, owned, result}) => {
+    if (process.platform === 'darwin' && process.env.DECK2_TEST_HANDY_APP) {
+      // Discovery only. Never enable the unwrapped application in this process.
+      const bundle = fs.realpathSync(process.env.DECK2_TEST_HANDY_APP);
+      assert(bundle.endsWith('.app'));
+      fs.mkdirSync(root+'/Applications', {mode:0o700});
+      fs.symlinkSync(bundle, root+'/Applications/Handy.app');
+      await serve(async ({authenticate}) => {
+        const call = await authenticate();
+        const signal = AbortSignal.timeout(15000);
+        let info;
+        do {
+          info = await call('', 'GET', undefined, 200, {}, signal);
+          if (info.active) await wait(100, undefined, {signal});
+        } while (info.active);
+        assert.equal(info.state,'disabled');
+        assert.equal(info.source,'bundle');
+        assert(info.path.startsWith(bundle+'/Contents/MacOS/') && info.version);
+        result.checks.push('Signed user Applications discovery and version without a CLI override');
+      }, {engine:null, isolated:true});
+    }
     await serve(async ({authenticate}) => {
       const call = await authenticate();
       assert.equal((await call()).state, 'disabled');

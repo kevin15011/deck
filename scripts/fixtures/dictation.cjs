@@ -84,8 +84,9 @@ async function run(name, test) {
     const env = {
       HOME:root, TMPDIR:root, CODEX_HOME:root+'/native', XDG_STATE_HOME:root+'/state',
       XDG_DATA_HOME:root+'/data', XDG_CONFIG_HOME:root+'/config', XDG_CACHE_HOME:root+'/cache',
-      PATH:'/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin', DECK_HANDY_CLI:engine, LANG:'en_US.UTF-8'
+      PATH:'/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin', LANG:'en_US.UTF-8'
     };
+    if (engine) env.DECK_HANDY_CLI = engine;
     for (const key of ['DISPLAY','WAYLAND_DISPLAY','XDG_RUNTIME_DIR','XAUTHORITY','GDK_BACKEND']) {
       if (process.env[key]) env[key] = process.env[key];
     }
