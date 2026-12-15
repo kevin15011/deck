@@ -27,3 +27,10 @@
 ## 4. External qualification
 
 - [ ] Run the hosted Linux and macOS CI jobs. Record native Linux, WSLg, physical phone and reboot results before claiming field qualification. See [verification](verification.md).
+
+## 5. Local setup amendment
+
+- [x] Check the released CLI, catalog and official cask for supported installation and download actions.
+- [x] Gate setup, installation and launch behind direct local management with fixed inputs and bounded execution.
+- [x] Add explicit confirmation, model guidance, return refresh and manual recovery to the existing settings card.
+- [ ] Check denial, stale state, success, failures and model handoff with isolated fixtures and independent review. Keep the operator's external installation untouched.

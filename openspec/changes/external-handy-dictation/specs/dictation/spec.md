@@ -48,7 +48,7 @@ Settings → Tools SHALL distinguish discovery, configuration, local model avail
 - **AND** disabling Deck integration leaves standalone Handy and its models intact
 
 ### Requirement: Private bounded execution
-Deck SHALL validate its executable and audio, isolate jobs, limit output, time and concurrency, and keep recordings and transcripts out of diagnostics. It SHALL never install software, request privilege escalation or send audio to an external service.
+Deck SHALL validate its executable and audio, isolate jobs, limit output, time and concurrency, and keep recordings and transcripts out of diagnostics. It SHALL never install software automatically, request privilege escalation or send audio to an external service.
 
 #### Scenario: Invalid or untrusted input
 - **WHEN** a client attempts to supply a command, arbitrary host path, malformed audio, oversized body or unknown model
@@ -83,3 +83,21 @@ Deck SHALL ship independently of any recognition engine or model. It SHALL prese
 #### Scenario: Clean build
 - **WHEN** building or starting a supported Deck target without Handy, Whisper, a model or a graphical display
 - **THEN** Deck builds and starts without downloading, bundling, extracting or updating recognition assets
+
+### Requirement: Explicit local setup
+Deck SHALL offer a narrowly scoped local action for installing Handy in a user directory with a trusted existing Homebrew capable of refusing elevation. Only Handy SHALL download and manage models.
+
+#### Scenario: Confirm installation on an eligible host
+- **WHEN** a local manager confirms Install Handy
+- **THEN** recheck eligibility and run only the official Handy cask with elevation, updates and cleanup disabled
+- **AND** rediscover the result without enabling dictation, selecting a model or claiming verification
+
+#### Scenario: Unsafe, remote or stale request
+- **WHEN** a request lacks local management authority or confirmation, supplies extra arguments, conflicts with another operation, or an installation or override already exists
+- **THEN** reject the installation without launching a package manager
+- **AND** keep manual instructions available when the automatic action cannot be used
+
+#### Scenario: Obtain a local model
+- **WHEN** the local operator chooses Open Handy
+- **THEN** launch only the trusted discovered application where supported and explain how to obtain Parakeet Ultra in Handy
+- **AND** refresh on return to the panel, respecting disabled integration and existing choices

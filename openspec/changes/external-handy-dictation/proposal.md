@@ -14,7 +14,7 @@ Work in the existing worktree on `investigate/architect-acp-rejection` from `552
 
 - Keep browser recording, level feedback, cancellation and draft insertion on the initiating client. Keep typed text, selection, session isolation and the 256 KiB send limit. Never submit a transcription automatically.
 - Retain authenticated host validation, private temporary audio, bounded subprocess execution, cancellation on disconnect, crash recovery and shutdown coordination. Only the host runs Handy. A failed check must leave every other Deck operation available.
-- Integrate discovery, external changes, configuration, recovery and real transcription evidence into Settings → Tools. Use installed models advertised by the [public CLI](https://github.com/cjpais/Handy/blob/v0.10.3/src-tauri/src/cli.rs). Leave installation, updates, model management and accelerator preferences with Handy and the operator.
+- Integrate discovery, external changes, configuration, recovery and real transcription evidence into Settings → Tools. Use installed models advertised by the [public CLI](https://github.com/cjpais/Handy/blob/v0.10.3/src-tauri/src/cli.rs). Allow a local operator to confirm a user-scoped Handy installation with existing Homebrew. Leave updates, model management and accelerator preferences with Handy and the operator.
 - Retire the bundled engine, downloader, model APIs and build machinery after qualifying the replacement. Preserve compatible preferences and Deck 1 import verification, including interrupted migrations. Require explicit opt-in and proof of ownership for legacy cleanup.
 
 ## Live feedback amendment
