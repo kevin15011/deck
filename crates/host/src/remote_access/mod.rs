@@ -1454,7 +1454,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn verified_serve_terminal_access_cannot_enable_it_and_is_revoked() {
+    async fn verified_serve_terminal_access_cannot_manage_it_and_is_revoked() {
         use futures_util::StreamExt;
         use tokio_tungstenite::{client_async, tungstenite::{Message, client::IntoClientRequest}};
 
@@ -1469,14 +1469,13 @@ mod tests {
         let device = payload(response).await["device"]["id"].as_str().unwrap().to_owned();
         let config = "/api/terminals/config";
         let terminals = "/api/terminals";
-        let enable = Some(json!({"enabled": true}));
-        let response = f.call(phone(Method::PUT, config, &cookie, enable.clone())).await;
+        let disable = Some(json!({"enabled": false}));
+        let response = f.call(phone(Method::PUT, config, &cookie, disable)).await;
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
         let response = f.call(phone(Method::GET, config, &cookie, None)).await;
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
         let response = f.call(phone(Method::GET, terminals, &cookie, None)).await;
-        assert_eq!(payload(response).await["code"], "terminals-disabled");
-        assert_eq!(f.manage(Method::PUT, config, enable).await.status(), StatusCode::OK);
+        assert_eq!(payload(response).await["terminals"], json!([]));
 
         let response = f.call(phone(Method::POST, terminals, &cookie,
             Some(json!({"cwd": f.state.path()})))).await;

@@ -37,6 +37,31 @@ struct Config {
 }
 
 impl Config {
+    fn load(dir: &Path) -> io::Result<Self> {
+        const LIMIT: usize = 4096;
+        let path = dir.join(CONFIG_FILE);
+        // A dangling link is a broken preference, not an unset one.
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && dir.is_dir() => {
+                return Ok(Self { enabled: true });
+            }
+            Err(e) => return Err(e),
+            Ok(_) => {}
+        }
+        if !path.metadata()?.is_file() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut bytes = Vec::new();
+        File::open(path)?
+            .take(LIMIT as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        // Serde also accepts positional arrays for structs. Require the saved object format.
+        if bytes.len() > LIMIT || !bytes.trim_ascii_start().starts_with(b"{") {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        serde_json::from_slice(&bytes).map_err(io::Error::other)
+    }
+
     fn save(self, dir: &Path) -> io::Result<()> {
         let file = tempfile::NamedTempFile::new_in(dir)?;
         serde_json::to_writer(file.as_file(), &self)?;
@@ -134,13 +159,7 @@ impl Manager {
     }
 
     pub(crate) fn load(&self, dir: Option<&Path>) {
-        let loaded = dir.map_or(Ok(Config::default()), |dir| {
-            match File::open(dir.join(CONFIG_FILE)) {
-                Ok(file) => serde_json::from_reader(file.take(4096)).map_err(io::Error::other),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Config::default()),
-                Err(e) => Err(e),
-            }
-        });
+        let loaded = dir.map_or(Ok(Config::default()), Config::load);
         let actions = dir.map_or(Ok(Vec::new()), actions::Action::load);
         let mut state = self.0.state.lock().unwrap();
         state.actions_error = actions.is_err();
