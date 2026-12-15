@@ -296,6 +296,18 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
     native.write(json!({"id":value["id"],"error":{"code":-32601,"message":"Member native approval relay not yet qualified"}})).await?;return Err("Member requested an unqualified approval boundary".into());}
    app.observe_quota(&value)?;
    if !crate::codex_protocol::identity::notification(method,p,&thread,&turn,false)? { continue; }
+   if let Some(next) = crate::codex_protocol::provider_retry_event(&value, &thread, &turn)
+       && (active.context.provider_retry != next || next.is_none() && active.first_activity_ms.is_none())
+   {
+       update(app, task, attempt, |a| {
+           if a.phase == Phase::Running && !a.cancel_requested {
+               if next.is_none() {
+                   a.first_activity_ms.get_or_insert_with(crate::now);
+               }
+               a.context.provider_retry = next;
+           }
+       })?;
+   }
    if crate::observations::handles(&value) {
     update(app,task,attempt,|a| {if !a.cancel_requested {crate::observations::observe(&mut a.context,&value,&thread,&turn,attempt,a.observed_model.as_deref());crate::codex_protocol::observe_input(a,&value);}})?;
     continue;
@@ -305,7 +317,10 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
     app.record_activity(&authority,task,attempt,&thread,&turn,&value);
    }
    record_file_event(&mut proposals,method,p,&thread,&turn)?;
-   if value["method"]=="item/agentMessage/delta"{report.push_str(p["delta"].as_str().ok_or("Missing member delta")?);if report.len()>1024*1024{return Err("Member report exceeds bound".into());}update(app,task,attempt,|a|a.text=report.clone())?;}
+   if value["method"]=="item/agentMessage/delta"{report.push_str(p["delta"].as_str().ok_or("Missing member delta")?);if report.len()>1024*1024{return Err("Member report exceeds bound".into());}update(app,task,attempt,|a|{
+       if !report.is_empty() { a.first_output_ms.get_or_insert_with(crate::now); }
+       a.text.clone_from(&report);
+   })?;}
    if value["method"]=="turn/completed"{if p["turn"]["id"]!=turn{return Err("Foreign member completion".into());}let phase=match p["turn"]["status"].as_str(){Some("completed")=>Phase::Completed,Some("interrupted")=>Phase::Cancelled,Some("failed")=>Phase::Failed,_=>return Err("Unknown member terminal status".into())};return Ok((phase,report));}
   }
     };

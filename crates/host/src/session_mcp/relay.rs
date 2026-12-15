@@ -31,6 +31,7 @@ pub(super) async fn approve(s: &Scope, app: &App, args: &Value) -> Result<Value,
 pub(super) enum ClaudeRelay<'a> {
     General,
     Bash(&'a deck2_shared::ProjectBinding),
+    BashOnce(&'a deck2_shared::ProjectBinding),
     Mcp(Option<&'a deck2_shared::ProjectBinding>),
 }
 
@@ -42,13 +43,14 @@ pub(super) async fn relay_approval(
 ) -> Result<Value, String> {
     let bash_project = validate_relay_request(args, &adapter)?;
     let trusted_project = match adapter {
-        ClaudeRelay::Bash(project) => Some(project),
+        ClaudeRelay::Bash(project) | ClaudeRelay::BashOnce(project) => Some(project),
         ClaudeRelay::Mcp(project) if s.member_task.is_none() => project,
         _ => None,
     };
     let authority = RelayAuthority {
         scope: s,
         trusted_project,
+        once: matches!(adapter, ClaudeRelay::BashOnce(_)),
         claude_lead: !matches!(adapter, ClaudeRelay::General) && s.member_task.is_none(),
     };
     let id = match admit_relay_decision(&authority, app, args, bash_project)? {
@@ -73,6 +75,7 @@ struct RelayAuthority<'a> {
     scope: &'a Scope,
     trusted_project: Option<&'a deck2_shared::ProjectBinding>,
     claude_lead: bool,
+    once: bool,
 }
 
 impl RelayAuthority<'_> {
@@ -112,7 +115,7 @@ fn validate_relay_request<'a>(
     adapter: &ClaudeRelay<'a>,
 ) -> Result<Option<&'a deck2_shared::ProjectBinding>, String> {
     let bash_project = match adapter {
-        ClaudeRelay::Bash(project) => Some(*project),
+        ClaudeRelay::Bash(project) | ClaudeRelay::BashOnce(project) => Some(*project),
         _ => None,
     };
     validate_relay_input(args)?;
@@ -226,6 +229,7 @@ fn admit_relay_decision(
     let item = args["tool_use_id"].as_str().unwrap_or_default();
     if let Some(project) = bash_project
         && bash_reusable(&caller, project, item, &args["input"])?
+        && !authority.once
     {
         return Ok(AdmittedRelay::Immediate(json!({"behavior":"allow"})));
     }
@@ -243,6 +247,9 @@ fn admit_relay_decision(
         turn,
         bash_project.map(|_| item),
     )?;
+    if authority.once {
+        d.native.as_mut().unwrap().identity = None;
+    }
     bind_relay_permission(&mut store, &mut d)?;
     let id = d.id.clone();
     root.decisions.push(d);

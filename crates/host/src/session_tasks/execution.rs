@@ -19,6 +19,9 @@ pub(crate) fn update(
     if !a.phase.active() {
         a.context.compacting = None;
     }
+    if a.phase != Phase::Running {
+        a.context.provider_retry = None;
+    }
     store.save_normal_task(&task)
 }
 pub fn start(app: App, task: String, attempt: String) {

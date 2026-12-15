@@ -162,6 +162,9 @@ pub struct Receipt {
     #[serde(default)]
     pub acknowledgment_ms: Option<u64>,
     pub first_output_ms: Option<u64>,
+    /// First matched Codex output, including reasoning and tool activity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_activity_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub message_times: Vec<MessageTime>,
     pub revision: u64,
@@ -491,6 +494,9 @@ pub struct TaskAttempt {
     pub dispatch_ms: Option<u64>,
     pub acknowledgment_ms: Option<u64>,
     pub first_output_ms: Option<u64>,
+    /// First matched Codex output, including reasoning and tool activity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_activity_ms: Option<u64>,
     pub settled_ms: Option<u64>,
     pub cancel_requested: bool,
     pub report: Option<TaskReport>,
@@ -752,7 +758,17 @@ pub struct ContextState {
     pub compacted: bool,
     #[serde(default)]
     pub compacting: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_retry: Option<ProviderRetry>,
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProviderRetry {
+    pub runner: NativeRunner,
+    pub http_status: Option<u16>,
+    pub retry_at_ms: Option<u64>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ContextReading {
     pub basis: String,

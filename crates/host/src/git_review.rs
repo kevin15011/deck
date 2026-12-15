@@ -117,6 +117,8 @@ struct Document {
 fn error(message: &str) -> String {
     message.into()
 }
+pub(crate) const TOOLCHAIN_ERROR_PREFIX: &str = "Deck cannot use Apple's Git toolchain: ";
+
 fn check(deadline: Instant) -> Result<(), String> {
     if Instant::now() > deadline {
         Err(error("Git review time limit reached; refresh to retry"))
@@ -520,6 +522,31 @@ mod macos_git {
         developer: PathBuf,
     }
 
+    fn trusted_mode(path: &FsPath, uid: u32, gid: u32, mode: u32, file: bool) -> bool {
+        const ADMIN_GID: u32 = 80;
+        // macOS ships /Applications as root:admin 0775. Only that directory gets this exception.
+        let forbidden_write = if !file && gid == ADMIN_GID && path == FsPath::new("/Applications") {
+            0o002
+        } else {
+            0o022
+        };
+        uid == 0 && mode & forbidden_write == 0 && (!file || mode & 0o111 != 0)
+    }
+
+    #[test]
+    fn toolchain_trust_checks_owner_group_and_mode() {
+        let apps = FsPath::new("/Applications");
+        let other = FsPath::new("/Applications/Xcode.app/Contents/Developer/usr/bin");
+        assert!(trusted_mode(apps, 0, 80, 0o775, false));
+        assert!(!trusted_mode(other, 0, 80, 0o775, false));
+        assert!(!trusted_mode(apps, 0, 20, 0o775, false));
+        assert!(!trusted_mode(apps, 0, 80, 0o777, false));
+        assert!(!trusted_mode(apps, 0, 80, 0o775, true));
+        assert!(!trusted_mode(apps, 501, 80, 0o755, false));
+        assert!(!trusted_mode(other, 0, 0, 0o644, true));
+        assert!(trusted_mode(other, 0, 0, 0o755, true));
+    }
+
     fn trusted(path: &FsPath, file: bool) -> Result<(), String> {
         let pinned = crate::platform::fs::open_trust_candidate(path).map_err(|cause| {
             error(&format!(
@@ -528,14 +555,12 @@ mod macos_git {
             ))
         })?;
         let metadata = pinned.metadata().map_err(|_| error("Git toolchain unavailable"))?;
-        if metadata.uid() != 0
-            || metadata.mode() & 0o022 != 0
-            || if file {
-                !metadata.is_file() || metadata.mode() & 0o111 == 0
-            } else {
-                !metadata.is_dir()
-            }
-        {
+        let expected_type = if file {
+            metadata.is_file()
+        } else {
+            metadata.is_dir()
+        };
+        if !expected_type || !trusted_mode(path, metadata.uid(), metadata.gid(), metadata.mode(), file) {
             return Err(error(&format!(
                 "Git toolchain path {} is unsafe (owner {}, mode {:04o})",
                 path.display(),
@@ -544,6 +569,72 @@ mod macos_git {
             )));
         }
         Ok(())
+    }
+
+    fn validate(
+        git: Git,
+        trust: impl Fn(&FsPath, bool) -> Result<(), String>,
+    ) -> Result<Git, String> {
+        if !git.executable.starts_with(&git.developer) || git.executable == git.developer {
+            return Err(error(
+                "Git must be located in Apple's selected developer directory",
+            ));
+        }
+        trust(&git.executable, true)?;
+        for parent in git.executable.ancestors().skip(1) {
+            trust(parent, false)?;
+        }
+        Ok(git)
+    }
+
+    fn select(
+        preferred: Result<Git, String>,
+        trust: impl Fn(&FsPath, bool) -> Result<(), String>,
+    ) -> Result<Git, String> {
+        preferred
+            .and_then(|git| validate(git, &trust))
+            .or_else(|reason| {
+                let developer = PathBuf::from("/Library/Developer/CommandLineTools");
+                let executable = developer.join("usr/bin/git");
+                validate(Git { developer, executable }, &trust)
+                    .map_err(|_| format!("{TOOLCHAIN_ERROR_PREFIX}{reason}"))
+            })
+    }
+
+    #[test]
+    fn toolchain_fallback_requires_trust_and_keeps_its_developer_directory() {
+        let preferred = || {
+            Ok(Git {
+                developer: "/Applications/Xcode.app/Contents/Developer".into(),
+                executable: "/Applications/Xcode.app/Contents/Developer/usr/bin/git".into(),
+            })
+        };
+        let selected = select(preferred(), |_, _| Ok(())).unwrap();
+        assert_eq!(selected.developer, preferred().unwrap().developer);
+
+        let trust = |path: &FsPath, _| {
+            if path == FsPath::new("/Applications") {
+                Err(error("untrusted Xcode"))
+            } else {
+                Ok(())
+            }
+        };
+        let fallback = select(preferred(), trust).unwrap();
+        assert_eq!(
+            fallback.developer,
+            FsPath::new("/Library/Developer/CommandLineTools")
+        );
+        assert_eq!(fallback.executable, fallback.developer.join("usr/bin/git"));
+        assert!(
+            select(preferred(), |path, file| {
+                if path == FsPath::new("/Library/Developer") {
+                    Err(error("untrusted fallback"))
+                } else {
+                    trust(path, file)
+                }
+            })
+            .is_err()
+        );
     }
 
     fn selected() -> Result<&'static Git, String> {
@@ -570,23 +661,24 @@ mod macos_git {
                 if !FsPath::new(path).is_absolute() || path.chars().any(char::is_control) {
                     return Err(error("Git toolchain returned an invalid path"));
                 }
-                fs::canonicalize(path).map_err(|_| error("Cannot resolve Apple's Git toolchain"))
+                let canonical = fs::canonicalize(path)
+                    .map_err(|_| error("Cannot resolve Apple's Git toolchain"))?;
+                if canonical.to_string_lossy().chars().any(char::is_control) {
+                    return Err(error("Git toolchain returned an invalid path"));
+                }
+                Ok(canonical)
             };
-            let developer = locate("/usr/bin/xcode-select", &["-p"])?;
-            let executable = locate("/usr/bin/xcrun", &["--find", "git"])?;
-            if executable == FsPath::new("/usr/bin/git") || !executable.starts_with(&developer) {
-                return Err(error(
-                    "Git must be located in Apple's selected developer directory",
-                ));
-            }
-            trusted(&executable, true)?;
-            for parent in executable.ancestors().skip(1) {
-                trusted(parent, false)?;
-            }
-            Ok(Git {
-                executable,
-                developer,
-            })
+            let preferred = (|| {
+                let developer = locate("/usr/bin/xcode-select", &["-p"])?;
+                let executable = locate("/usr/bin/xcrun", &["--find", "git"])?;
+                if executable == FsPath::new("/usr/bin/git") {
+                    return Err(error(
+                        "Git must be located in Apple's selected developer directory",
+                    ));
+                }
+                Ok(Git { executable, developer })
+            })();
+            select(preferred, trusted)
         })
         .as_ref()
         .map_err(Clone::clone)

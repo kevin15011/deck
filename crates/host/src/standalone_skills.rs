@@ -679,6 +679,7 @@ async fn get_operation(ApiPath(id): ApiPath<String>) -> Response {
 }
 
 /// Pin a private copy of the verified Deck-owned subset for a read-only mount.
+#[cfg(target_os = "linux")]
 pub(crate) fn snapshot_for_agy(shared_profile: &Path, target: &Path) -> Result<bool, String> {
     let root = LegacyRoot::new(shared_profile.join("skills"));
     if fs::symlink_metadata(&root.path).is_err() {
@@ -688,6 +689,7 @@ pub(crate) fn snapshot_for_agy(shared_profile: &Path, target: &Path) -> Result<b
     snapshot_for_agy_in(&layout, &root, target)
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn snapshot_for_agy_in(layout: &Layout, root: &LegacyRoot, target: &Path) -> Result<bool, String> {
     if fs::symlink_metadata(&layout.state).is_err() {
         return Ok(false);

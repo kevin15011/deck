@@ -1,3 +1,4 @@
+import {ProviderRetry} from './provider-retry';
 import React,{type RefObject} from 'react';
 import {active,phase,type Receipt} from './api';
 import type {Step} from './activity-model';
@@ -89,6 +90,10 @@ export function renderConversationRow(row:TimelineRow,{
        :active(r)?'Awaiting native output…':'No native answer was recorded.'}
       reply={visibleReplies.find(p=>p.commandId===r.id)} visible={replyVisible} root={transcript} onDisplayed={onDisplayed}/>
    </div>
+   {r.phase==='running'&&!r.cancel_requested&&<ProviderRetry key={r.attempt} context={r.context}
+    acknowledgedMs={r.acknowledgment_ms} firstActivityMs={r.first_activity_ms}
+    awaitingCodexOutput={r.presentation?.recorded_runner==='codex'&&r.first_output_ms==null&&
+     !r.decisions.some(d=>!d.task&&isPendingPermission(d))}/>}
    <SkillsLoaded key={r.attempt} skills={r.skillsLoaded}/>
    {r.decisions.filter(d=>!isPendingPermission(d)).map(d=><Review conversation onResize={()=>{followTranscript();}}
      storageScope={storageScope.current} key={d.id} d={d} onError={setError} connected={connected}/>)}

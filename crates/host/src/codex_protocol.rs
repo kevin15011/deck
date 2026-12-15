@@ -77,6 +77,46 @@ pub(crate) fn record_decision(
     result
 }
 
+pub(crate) fn provider_retry_event(
+    value: &Value,
+    thread: &str,
+    turn: &str,
+) -> Option<Option<deck2_shared::ProviderRetry>> {
+    let p = &value["params"];
+    if p["threadId"] != thread || p["turnId"] != turn {
+        return None;
+    }
+    let method = value["method"].as_str()?;
+    if method == "error" && p["willRetry"] == true {
+        let http_status = [
+            "httpConnectionFailed",
+            "responseStreamConnectionFailed",
+            "responseStreamDisconnected",
+            "responseTooManyFailedAttempts",
+        ]
+        .into_iter()
+        .find_map(|kind| p["error"]["codexErrorInfo"][kind]["httpStatusCode"].as_u64())
+        .and_then(|status| u16::try_from(status).ok())
+        .filter(|status| (100..=599).contains(status));
+        return Some(Some(deck2_shared::ProviderRetry {
+            runner: deck2_shared::NativeRunner::Codex,
+            http_status,
+            retry_at_ms: None,
+        }));
+    }
+    let resumed = match method {
+        "item/started" | "item/completed" => p["item"]["type"]
+            .as_str()
+            .is_some_and(|kind| kind != "userMessage"),
+        "item/agentMessage/delta" | "item/plan/delta"
+        | "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+            p["delta"].as_str().is_some_and(|delta| !delta.is_empty())
+        }
+        _ => false,
+    };
+    resumed.then_some(None)
+}
+
 pub fn native_method(method: &str) -> bool {
     matches!(
         method,

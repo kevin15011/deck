@@ -417,10 +417,10 @@ pub(super) enum RouteDiscoveryError {
 impl ObservedRoute {
     pub(super) async fn discover(
         system: &dyn RemoteSystem,
+        platform: &PlatformAndClients,
         desired: &Desired,
     ) -> Result<Self, RouteDiscoveryError> {
-        let platform = system.discover().await;
-        let (client, node) = select_client(system, &platform)
+        let (client, node) = select_client(system, platform)
             .await
             .map_err(RouteDiscoveryError::Observation)?;
         let public_port = desired

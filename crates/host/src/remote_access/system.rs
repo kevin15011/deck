@@ -391,21 +391,46 @@ async fn windows_tailscale(where_exe: &Path) -> Outcome<Option<PathBuf>> {
 
 pub(super) const MACOS_APP_CLI: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
 
+// The known macOS wrapper runs the CLI without exec. Supervise the CLI itself
+// so SIGINT reaches the foreground Serve owner when Deck shuts down.
 #[cfg(any(target_os = "macos", test))]
-fn discover_macos(paths: &OsStr, is_file: impl FnMut(&Path) -> bool) -> PlatformAndClients {
-    let local = resolve_in(
-        paths,
-        "tailscale",
-        &[
-            "/opt/homebrew/bin/tailscale",
-            "/usr/local/bin/tailscale",
-            MACOS_APP_CLI,
-        ],
-        is_file,
-    )
-    .map(|path| Client {
+fn macos_app_wrapper(path: &Path, app: &Path) -> io::Result<bool> {
+    use std::io::Read;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    const SCRIPT: &[u8] =
+        b"#!/bin/sh\n/Applications/Tailscale.app/Contents/MacOS/tailscale \"$@\"\n";
+    let executable = |m: &std::fs::Metadata| m.is_file() && m.permissions().mode() & 0o111 != 0;
+    let metadata = path.symlink_metadata()?;
+    if !executable(&metadata) || metadata.len() != SCRIPT.len() as u64 {
+        return Ok(false);
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !executable(&file.metadata()?) {
+        return Ok(false);
+    }
+    let mut bytes = [0; SCRIPT.len()];
+    file.read_exact(&mut bytes)?;
+    Ok(bytes == SCRIPT
+        && file.metadata()?.len() == SCRIPT.len() as u64
+        && executable(&app.symlink_metadata()?))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn discover_macos(paths: &OsStr, candidates: [&str; 3]) -> PlatformAndClients {
+    let [_, wrapper, app] = candidates;
+    let local = resolve_in(paths, "tailscale", &candidates, Path::is_file).map(|path| Client {
         os: ClientOs::Macos,
-        path,
+        path: if path == Path::new(wrapper)
+            && macos_app_wrapper(&path, Path::new(app)).unwrap_or(false)
+        {
+            PathBuf::from(app)
+        } else {
+            path
+        },
     });
     PlatformAndClients {
         local,
@@ -416,7 +441,14 @@ fn discover_macos(paths: &OsStr, is_file: impl FnMut(&Path) -> bool) -> Platform
 
 #[cfg(target_os = "macos")]
 async fn discover() -> PlatformAndClients {
-    discover_macos(&std::env::var_os("PATH").unwrap_or_default(), Path::is_file)
+    discover_macos(
+        &std::env::var_os("PATH").unwrap_or_default(),
+        [
+            "/opt/homebrew/bin/tailscale",
+            "/usr/local/bin/tailscale",
+            MACOS_APP_CLI,
+        ],
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -867,18 +899,27 @@ mod tests {
 
     #[test]
     fn macos_discovery_prefers_path_then_homebrew_then_the_app() {
-        let candidates = [
-            "/custom/bin/tailscale",
-            "/opt/homebrew/bin/tailscale",
-            "/usr/local/bin/tailscale",
-            MACOS_APP_CLI,
-        ];
+        let temp = tempfile::tempdir().unwrap();
+        let paths = [
+            "custom/tailscale",
+            "brew/tailscale",
+            "local/tailscale",
+            "app/Tailscale",
+        ]
+        .map(|name| temp.path().join(name));
+        for path in &paths {
+            std::fs::create_dir(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"binary").unwrap();
+        }
+        let candidates = paths.each_ref().map(|p| p.to_str().unwrap());
         for first in 0..=candidates.len() {
-            let platform = discover_macos(OsStr::new("/custom/bin"), |path| {
-                candidates[first..]
-                    .iter()
-                    .any(|candidate| path == Path::new(candidate))
-            });
+            if first > 0 {
+                std::fs::remove_file(&paths[first - 1]).unwrap();
+            }
+            let platform = discover_macos(
+                paths[0].parent().unwrap().as_os_str(),
+                [candidates[1], candidates[2], candidates[3]],
+            );
             assert_eq!(platform.service_manager, ServiceManager::Launchd);
             assert_eq!(
                 platform.local,
@@ -889,6 +930,88 @@ mod tests {
             );
         }
         assert_eq!(ClientOs::Macos.backend(), "macos");
+    }
+
+    #[tokio::test]
+    async fn macos_wrapper_discovery_supervises_the_app_across_restarts() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let wrapper = dir.join("tailscale");
+        let app = dir.join("bundled-cli");
+        let discover = || {
+            discover_macos(
+                dir.as_os_str(),
+                ["/missing", wrapper.to_str().unwrap(), app.to_str().unwrap()],
+            )
+            .local
+            .unwrap()
+        };
+        let executable = |path: &Path| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap()
+        };
+        let script = "#!/bin/sh\n/Applications/Tailscale.app/Contents/MacOS/tailscale \"$@\"\n";
+        std::fs::write(&wrapper, script).unwrap();
+        executable(&wrapper);
+        assert_eq!(discover().path, wrapper);
+        std::fs::write(
+            &app,
+            r#"#!/bin/sh
+cd "${0%/*}" || exit 1
+mkdir active || exit 2
+trap 'rmdir active; echo stopped >> stops; exit 0' INT
+echo 'Press Ctrl+C to exit.'
+for i in 1 2 3 4 5; do sleep 0.2; done
+"#,
+        )
+        .unwrap();
+        assert_eq!(discover().path, wrapper);
+        executable(&app);
+        for other in [
+            format!("{script}# extra"),
+            script.replace("$@", "$*"),
+            "x".repeat(65536),
+        ] {
+            std::fs::write(&wrapper, other).unwrap();
+            assert_eq!(discover().path, wrapper);
+        }
+        std::fs::write(&wrapper, script).unwrap();
+        let custom = dir.join("custom");
+        std::fs::create_dir(&custom).unwrap();
+        let other = custom.join("tailscale");
+        std::fs::rename(&wrapper, &other).unwrap();
+        std::os::unix::fs::symlink(&other, &wrapper).unwrap();
+        assert_eq!(discover().path, wrapper);
+        std::fs::remove_file(&wrapper).unwrap();
+        std::fs::copy(&other, &wrapper).unwrap();
+        let selected = discover_macos(
+            custom.as_os_str(),
+            ["/missing", wrapper.to_str().unwrap(), app.to_str().unwrap()],
+        );
+        assert_eq!(selected.local.unwrap().path, other);
+        let system = System::new();
+        for count in 1..=2 {
+            let client = discover();
+            assert_eq!(client.path, app);
+            let mut lease = system.start_foreground(&client, 8443, 12345).await.unwrap();
+            timeout(
+                DEADLINE,
+                lease.state.wait_for(|state| *state != LeaseState::Starting),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(lease.running());
+            system.stop_owned(&mut lease).await.unwrap();
+            assert_eq!(lease.state(), LeaseState::Exited(Ok(())));
+            assert!(!dir.join("active").exists());
+            assert_eq!(
+                std::fs::read_to_string(dir.join("stops"))
+                    .unwrap()
+                    .lines()
+                    .count(),
+                count
+            );
+        }
     }
 
     #[tokio::test]

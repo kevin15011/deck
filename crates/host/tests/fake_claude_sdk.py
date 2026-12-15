@@ -992,6 +992,19 @@ for line in sys.stdin:
         if content in ("Readiness fixture", "Readiness after restart", "finish echo-withheld next-turn-consumed", "finish echo-withheld", "Never yielded follow-up"):
             finish("Fixture completed")
             break
+        if content == "Provider retry fixture":
+            emit({"type": "system", "subtype": "api_retry", "session_id": thread,
+                  "attempt": 1, "max_retries": 5, "error_status": 429, "retry_delay_ms": 120000,
+                  "error": "rate_limit"})
+            wait_for("provider-retry-resume")
+            emit({"type": "stream_event", "session_id": thread, "parent_tool_use_id": "toolu_provider_retry",
+                  "event": {"type": "message_start", "message": {"id": "msg_resumed"}}})
+            wait_for("provider-retry-answer")
+            emit({"type": "stream_event", "session_id": thread, "parent_tool_use_id": None,
+                  "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Resumed"}}})
+            wait_for("provider-retry-finish")
+            finish("Resumed")
+            break
         if content == "Lead activity fixture":
             def stream_lead(event):
                 emit({"type": "stream_event", "session_id": thread, "parent_tool_use_id": None, "event": event})

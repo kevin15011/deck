@@ -109,7 +109,9 @@ export default function ReviewPanel({store,scope,visible}:{store:ReviewStore;sco
  const stats = useCallback((ids:string[]) => {
   if (visible && tree && !state.reading) void store.loadStats(ids,tree);
  },[visible,store,tree,state.reading]);
- const report = error && (unavailable[error.code ?? ''] ?? error.message);
+ const report = error?.code === 'git_toolchain'
+  ? error.message || "Deck cannot use Apple's Git toolchain."
+  : error && (unavailable[error.code ?? ''] ?? error.message);
  const splitAvailable = width >= splitWidth;
 
  return <div className="review-panel">

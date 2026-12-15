@@ -17,6 +17,8 @@ type RemoteStatus = {
  command?: string;
  manualCommand?: string;
  alternatePort?: number;
+ publicPort: number | null;
+ defaultPortAvailable?: boolean;
  actionUrl?: string;
 };
 type Pairing = {url: string; code: string; expiresAt: number; qrSvgDataUrl: string};
@@ -244,6 +246,7 @@ export function ConnectPhoneSettings(){
      <button type="button" className="quiet" disabled={pending} onClick={() => void recheck()}>Re-check</button>
      {status?.manualCommand && <button type="button" className="quiet" disabled={pending} onClick={() => void update(true, {mode:'manual'})}>Use manual mode</button>}
      {status?.alternatePort && <button type="button" disabled={pending} onClick={() => void update(true, {publicPort: status.alternatePort})}>Use port {status.alternatePort}</button>}
+     {status?.desiredEnabled && status.publicPort != null && status.publicPort !== 443 && status.defaultPortAvailable && <button type="button" disabled={pending} onClick={() => void update(true, {publicPort: 443})}>Use default port 443</button>}
      {status?.observedOrigin && status.desiredEnabled && <button type="button" disabled={pending} onClick={() => void update(true, {confirmIdentity: true})}>Confirm {status.observedOrigin}</button>}
      {canEnable && <button type="button" disabled={pending} onClick={() => void update(true)}>Enable</button>}
      {status?.desiredEnabled && <button type="button" className="quiet" disabled={pending} onClick={() => void update(false)}>Disable</button>}

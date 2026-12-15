@@ -373,6 +373,13 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
                         crate::observations::observe_claude(&mut a.context, &event, &thread, attempt, attempt, a.observed_model.as_deref());
                     })?;
                 }
+                Some("provider_retry" | "provider_resumed") if initialized => {
+                    update(app, task, attempt, |a| {
+                        if a.phase == Phase::Running && !a.cancel_requested {
+                            a.context.provider_retry = super::provider_retry(&event);
+                        }
+                    })?;
+                }
                 Some("text_start") if initialized => {}
                 Some("delta") if initialized => {
                     let delta = event["text"].as_str().ok_or("Missing Claude member text delta")?;
@@ -560,6 +567,7 @@ pub(crate) fn settle(
         .ok_or("Member attempt missing")?;
     let authorized = validate_authority(&store, &t, &t.attempts[index]);
     let a = &mut t.attempts[index];
+    a.context.provider_retry = None;
     a.settled_ms = Some(now());
     match (a.cancel_requested, authorized.and(result)) {
         (true, _) => {

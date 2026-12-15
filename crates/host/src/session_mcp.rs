@@ -111,7 +111,18 @@ impl Bridge {
         project: &deck2_shared::ProjectBinding,
         args: &Value,
     ) -> Result<(), String> {
-        let reply = relay_approval(&self.scope, app, args, ClaudeRelay::Bash(project)).await
+        self.approve_bash(app, args, ClaudeRelay::Bash(project)).await
+    }
+    pub(crate) async fn approve_bash_once(
+        &self,
+        app: &App,
+        project: &deck2_shared::ProjectBinding,
+        args: &Value,
+    ) -> Result<(), String> {
+        self.approve_bash(app, args, ClaudeRelay::BashOnce(project)).await
+    }
+    async fn approve_bash(&self, app: &App, args: &Value, relay: ClaudeRelay<'_>) -> Result<(), String> {
+        let reply = relay_approval(&self.scope, app, args, relay).await
             .map_err(|_| "Deck could not record or deliver the Bash permission for this project and attempt")?;
         if reply["behavior"] == "allow" {
             return Ok(());
@@ -312,6 +323,12 @@ fn member_is_active(scope: &Scope, store: &crate::Store, task: &str) -> bool {
     store.task(task).is_ok_and(|task| {
         task.session == scope.session
             && task.attempts.iter().any(|attempt| {
+                #[cfg(target_os = "macos")]
+                if scope.agy && !store.execution_project(&task.session).is_ok_and(|project| {
+                    crate::agy::member::binding_current(store, &project, attempt)
+                }) {
+                    return false;
+                }
                 attempt.id == scope.attempt
                     && attempt.phase.active()
                     && !attempt.cancel_requested

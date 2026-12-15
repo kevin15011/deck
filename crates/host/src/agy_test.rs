@@ -114,6 +114,9 @@ fn subprocess(dir: &Path, action: &str) -> Command {
         .kill_on_drop(true);
     #[cfg(target_os = "macos")]
     {
+        if action.starts_with("host-context-") {
+            command.env("DECK2_AGY_PRIVATE_FIXTURE", "sentinel");
+        }
         let python = crate::test_python::runtime();
         command
             .env("DECK2_AGY_FIXTURE_PYTHON", &python.executable)
@@ -133,7 +136,7 @@ async fn run_case(dir: &Path, action: &str) {
         String::from_utf8_lossy(&result.stdout),
         String::from_utf8_lossy(&result.stderr),
         std::fs::read_to_string(dir.join("fixture-errors")).unwrap_or_default(),
-        member_errors(dir),
+        member_errors(dir) + &std::fs::read_to_string(dir.join("member-errors")).unwrap_or_default(),
     );
 }
 
@@ -257,6 +260,24 @@ fn wire(dir: &Path, kind: &str) -> Vec<Value> {
         .collect()
 }
 
+#[test]
+fn agy_resume_requires_specific_session_loss() {
+    let reject = |code, message: &str| {
+        response(&json!({"id":1,"error":{"code":code,"message":message}}), 1)
+    };
+    assert!(matches!(reject(-32603, "session not found"), Err(Error::Rejected)));
+    assert!(matches!(reject(-32602, "session not found in cache"), Err(Error::Rejected)));
+    assert!(matches!(reject(-32000, "session not found"), Err(Error::Authentication)));
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn agy_member_ambiguous_resume_stops_before_dispatch() {
+    let dir = fixture();
+    std::fs::write(dir.path().join("ambiguous-resume"), "").unwrap();
+    run_case(dir.path(), "phase2").await;
+}
+
 // Exercises the same browser, scheduler, executable admission, stdio transport and
 // restart path used by an installed host, with external calls confined to fixtures.
 #[tokio::test]
@@ -324,7 +345,7 @@ async fn agy_acp_normal_entrypoint_and_restart() {
     host.store
         .lock()
         .unwrap()
-        .select_project_folder_with_trust(&host.project, action != "untrusted")
+        .select_project_folder_with_trust(&host.project, !matches!(action.as_str(), "untrusted" | "host-context-untrusted"))
         .unwrap();
     let browser = Browser::open(&host).await;
     let ready = browser
@@ -383,6 +404,11 @@ async fn agy_acp_normal_entrypoint_and_restart() {
         )
         .await;
     assert_eq!(saved["contract"]["members"]["lead"], thinking);
+    #[cfg(target_os = "macos")]
+    if action.starts_with("host-context-") {
+        exercise_host_context(&dir, &host, &browser, &assignments, &thinking, &action).await;
+        return;
+    }
     if action == "phase2" {
         exercise_phase2(&dir, &host, &browser, &assignments, &thinking).await;
         return;
@@ -865,6 +891,59 @@ async fn agy_member_rejects_empty_reports() {
     run_case(dir.path(), "member-no-report").await;
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn agy_member_uses_host_context_on_untrusted_project() {
+    run_case(fixture().path(), "host-context-untrusted").await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn agy_member_host_context_requires_fresh_shell_approval_in_yolo() {
+    run_case(fixture().path(), "host-context-trusted").await;
+}
+
+#[cfg(target_os = "macos")]
+async fn exercise_host_context(
+    dir: &Path,
+    host: &App,
+    browser: &Browser,
+    assignments: &str,
+    thinking: &Value,
+    action: &str,
+) {
+    let profile = dir.join(".gemini/antigravity-cli");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(profile.join("antigravity-oauth-token"), "fixture account").unwrap();
+    let trusted = action == "host-context-trusted";
+    assert_eq!(host.store.lock().unwrap().trusted_project(&host.project).unwrap(), trusted);
+    browser.request("POST", assignments, json!({
+        "api":API,"memberId":"apply-fast","expectedRevision":2,"assignment":thinking
+    })).await;
+    if trusted {
+        host.store.lock().unwrap().set_approvals(SESSION, "yolo").unwrap();
+    }
+    let prompt = if trusted { "host-context-delegate-yolo" } else { "host-context-delegate" };
+    browser.send("context-first", prompt, false).await;
+    if trusted {
+        let decision = wait(|| {
+            host.receipt("context-first").ok()?.decisions.into_iter()
+                .find(|d| d.state == DecisionState::Pending)
+        }).await;
+        assert!(decision.native.as_ref().unwrap().permission.is_none());
+        browser.request("POST", &format!("/api/decisions/{}/responses", decision.id), json!({
+            "api":API,"command_id":"deny-context-command","expected_revision":decision.revision,"response":{"type":"deny"}
+        })).await;
+    }
+    let result = wait(|| {
+        host.store.lock().unwrap().tasks().unwrap().into_iter()
+            .find(|task| task.root == "context-first")
+            .map(|task| task.attempts[0].clone())
+            .filter(|attempt| !attempt.phase.active())
+    }).await;
+    assert_eq!(result.report.map(|r| r.text).as_deref(), Some("provider context"), "{}", result.detail);
+}
+
 #[tokio::test]
 async fn agy_permission_replay() {
     // Protects one-time permission admission. Fails if either ACP identity
@@ -1338,6 +1417,8 @@ async fn exercise_phase2(
             .then_some(())
     })
     .await;
+    #[cfg(target_os = "macos")]
+    std::fs::write(dir.join("forget-member-session"), "").unwrap();
     browser
         .send("agy-member-followup", "phase2-continue", false)
         .await;
@@ -1348,21 +1429,55 @@ async fn exercise_phase2(
             .into_iter()
             .find(|t| t.root == "agy-team" && t.owner == "investigate")?;
         let correction = task.attempts.get(1)?;
+        if dir.join("ambiguous-resume").exists() {
+            return matches!(correction.phase, Phase::Completed | Phase::Failed).then_some(task);
+        }
         assert_ne!(correction.phase, Phase::Failed, "{}", correction.detail);
         (correction.phase == Phase::Completed).then_some(task)
     })
     .await;
     let (prior, next) = (&current.attempts[0], &current.attempts[1]);
-    assert_eq!(prior.native_session, next.native_session);
     assert_ne!(prior.native_pid, next.native_pid);
     let selection: Value = serde_json::from_str(next.structured.as_deref().unwrap()).unwrap();
-    assert_eq!(selection["selection"]["continuity"], "native");
+    #[cfg(target_os = "macos")]
+    {
+        let wire = std::fs::read_to_string(dir.join("member-wire")).unwrap();
+        let events = wire
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .skip_while(|event| event[0] != "resume-rejected")
+            .collect::<Vec<_>>();
+        assert_eq!(events[0][1], json!(prior.native_session));
+        let count = |kind: &str| events.iter().filter(|event| event[0] == kind).count();
+        if dir.join("ambiguous-resume").exists() {
+            assert_eq!(count("session/new"), 0);
+            assert_eq!(count("prompt"), 0);
+            assert_eq!(next.phase, Phase::Failed);
+            assert_eq!(selection["selection"]["continuity"], "native");
+            return;
+        }
+        assert_eq!(count("session/new"), 1);
+        assert_eq!(count("prompt"), 1);
+        assert_ne!(prior.native_session, next.native_session);
+        assert_eq!(selection["selection"]["continuity"], "reseeded");
+        assert_eq!(selection["selection"]["reason"], "native-session-rejected");
+    }
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(prior.native_session, next.native_session);
+        assert_eq!(selection["selection"]["continuity"], "native");
+    }
 
-    host.store
-        .lock()
-        .unwrap()
-        .set_trust(&host.project, false)
-        .unwrap();
+    {
+        let mut store = host.store.lock().unwrap();
+        #[cfg(target_os = "macos")]
+        let project = store.execution_project(SESSION).unwrap();
+        #[cfg(target_os = "macos")]
+        assert!(member::binding_current(&store, &project, next));
+        store.set_trust(&host.project, false).unwrap();
+        #[cfg(target_os = "macos")]
+        assert!(!member::binding_current(&store, &project, next));
+    }
     browser
         .request(
             "POST",

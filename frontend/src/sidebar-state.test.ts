@@ -26,6 +26,13 @@ test('only observed pending work creates processing state',()=>{
  expect(processingState([{...r,decisions:[{state:'pending',questions:[{}]} as Decision]}],true,false).phase).toBe('question');
 });
 
+test('a reported provider retry puts Lead progress in the waiting state',()=>{
+ const retry={...r,context:{provider_retry:{runner:'codex',http_status:429,retry_at_ms:null}}};
+ expect(processingState([retry],true,false).phase).toBe('waiting');
+ expect(processingState([{...retry,context:{}}],true,false).phase).toBe('working');
+ expect(processingState([{...retry,phase:'completed'}],true,false).phase).toBe('idle');
+});
+
 test('queued input waits behind the active outcome while approvals still take precedence',()=>{
  const outcome={...r,phase:'running' as const,continuation:{task:'task',attempt:'member-attempt',source_seq:1,origin:'previous-root'}};
  const queued={...r,id:'queued',phase:'queued' as const};

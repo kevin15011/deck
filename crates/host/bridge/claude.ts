@@ -230,6 +230,7 @@ async function runNative(
   let lastInitModel: string | undefined;
   let currentInitialId = '';
   let limited = false;
+  let providerRetry = false;
   function closeSteering() {
     inputClosed = true;
     if (member || !sent || steerEvidence) return;
@@ -633,6 +634,7 @@ async function runNative(
             inputClosed = false;
             steerEvidence = false;
             limited = false;
+            providerRetry = false;
             currentInitialId = initialId;
             steers.clear();
             open.clear();
@@ -749,6 +751,7 @@ async function runNative(
         }
         if (sessionInitialized && !turnInitEmitted && (
             event.type === 'stream_event' || event.type === 'assistant' || event.type === 'result' ||
+            (event.type === 'system' && event.subtype === 'api_retry') ||
             (mainThread && event.type === 'user' && 'isReplay' in event && event.isReplay &&
               typeof event.uuid === 'string' && event.uuid === currentInitialId))) {
           ensureReusedInit();
@@ -757,6 +760,16 @@ async function runNative(
           for (const id of consumed) if (typeof id === 'string') settleSteer(id);
         }
         if (mainThread && typeof primary === 'string') settleSteer(primary);
+        if (event.type === 'system' && event.subtype === 'api_retry') {
+          providerRetry = true;
+          emit({type: 'provider_retry', session_id: thread, http_status: event.error_status,
+            retry_at_ms: sdkReceivedMs + event.retry_delay_ms});
+        } else if (providerRetry &&
+            ((event.type === 'stream_event' && event.event.type === 'message_start') ||
+              (event.type === 'assistant' && !event.error))) {
+          providerRetry = false;
+          emit({type: 'provider_resumed', session_id: thread});
+        }
         observeActivity(event);
         if (mainThread && event.type === 'user' && 'isReplay' in event && event.isReplay && typeof event.uuid === 'string') {
           settleSteer(event.uuid);

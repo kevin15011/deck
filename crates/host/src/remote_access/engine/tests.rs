@@ -51,6 +51,65 @@ fn macos_daemon_guidance_matches_the_tailscale_installation() {
 }
 
 #[tokio::test]
+async fn reports_default_port_availability_and_switches_back_to_443() {
+    let fixture = Fixture::new(Model {
+        config: Ok(mapping(443, TARGET)),
+        ..Model::default()
+    });
+    let path = Some(fixture.path.as_path());
+    let (revision, _) = fixture.remote.desired(path).unwrap();
+    fixture
+        .remote
+        .update(path, revision, true, Some(Mode::Managed), Some(8443))
+        .unwrap();
+    let status = fixture.tick().await;
+    assert_eq!(status["phase"], "ready");
+    assert_eq!(status["defaultPortAvailable"], false);
+    assert_eq!(
+        fixture.system.model.lock().unwrap().owned,
+        Some(mapping(8443, TARGET))
+    );
+
+    for occupied in [
+        json!({"Foreground": {"external": mapping(443, TARGET)}}),
+        json!({"AllowFunnel": {"box.tailnet.ts.net:443": true}}),
+        json!({"TCP": {"443": {"TCPForward": "127.0.0.1:9999"}}}),
+    ] {
+        fixture.system.model.lock().unwrap().config = Ok(occupied);
+        assert_eq!(fixture.tick().await["defaultPortAvailable"], false);
+    }
+
+    fixture.system.model.lock().unwrap().config = Ok(json!({}));
+    let status = fixture.tick().await;
+    assert_eq!(status["defaultPortAvailable"], true);
+    fixture
+        .remote
+        .update(
+            path,
+            status["revision"].as_u64().unwrap(),
+            true,
+            None,
+            Some(443),
+        )
+        .unwrap();
+    let status = fixture.tick().await;
+    assert_eq!(status["phase"], "ready");
+    assert_eq!(status["publicPort"], 443);
+    assert_eq!(status["origin"], "https://box.tailnet.ts.net");
+    assert_eq!(status["defaultPortAvailable"], false);
+    let (_, desired) = fixture.remote.desired(path).unwrap();
+    assert_eq!(desired.public_port, Some(443));
+    assert_eq!(
+        desired.origin.as_deref(),
+        Some("https://box.tailnet.ts.net")
+    );
+    let model = fixture.system.model.lock().unwrap();
+    assert_eq!(model.stops, 1);
+    assert_eq!(model.starts, 2);
+    assert_eq!(model.owned, Some(mapping(443, TARGET)));
+}
+
+#[tokio::test]
 async fn missing_macos_client_points_to_the_mac_download() {
     let system = Fake::with(Model::default());
     let platform = PlatformAndClients {
@@ -112,6 +171,7 @@ struct PreviewLease {
 }
 
 struct Model {
+    macos: bool,
     local: Option<Outcome<Value>>,
     windows: Option<Outcome<Value>>,
     wsl: bool,
@@ -132,6 +192,7 @@ struct Model {
 impl Default for Model {
     fn default() -> Self {
         Self {
+            macos: false,
             local: Some(Ok(node("Running"))),
             windows: None,
             wsl: false,
@@ -188,12 +249,18 @@ impl RemoteSystem for Fake {
             let model = self.model.lock().unwrap();
             PlatformAndClients {
                 wsl: model.wsl,
-                service_manager: ServiceManager::Systemd,
+                service_manager: if model.macos {
+                    ServiceManager::Launchd
+                } else {
+                    ServiceManager::Systemd
+                },
                 windows_uninspectable: model.interop,
                 local_uninspectable: false,
                 windows: model.windows.as_ref().map(|_| client(ClientOs::Windows)),
                 local: model.local.as_ref().map(|_| {
-                    client(if model.wsl {
+                    client(if model.macos {
+                        ClientOs::Macos
+                    } else if model.wsl {
                         ClientOs::Wsl
                     } else {
                         ClientOs::Linux
@@ -387,8 +454,11 @@ impl RemoteSystem for Fake {
     }
     fn sleep(&self, delay: Duration) -> Effect<'_, ()> {
         Box::pin(async move {
-            let cold_start = matches!(self.model.lock().unwrap().launch, Launch::ColdWindows);
-            if cold_start {
+            let use_timer = {
+                let model = self.model.lock().unwrap();
+                model.macos || matches!(model.launch, Launch::ColdWindows)
+            };
+            if use_timer {
                 tokio::time::sleep(delay).await;
             } else {
                 tokio::task::yield_now().await;
@@ -1397,4 +1467,168 @@ async fn probe_route_is_narrow_no_store_and_captures_real_peer() {
         router.oneshot(request(&uri)).await.unwrap().status(),
         StatusCode::NOT_FOUND
     );
+}
+
+impl Fixture {
+    fn mac_worker(local: Option<Outcome<Value>>) -> (Self, watch::Receiver<()>) {
+        let fixture = Self::new(Model {
+            macos: true,
+            local,
+            ..Model::default()
+        });
+        fixture.set(true, Mode::Managed);
+        let checks = fixture.engine.checked.subscribe();
+        fixture.engine.start();
+        fixture.engine.start();
+        (fixture, checks)
+    }
+
+    fn assert_processes(&self, starts: u32, stops: u32) {
+        let model = self.system.model.lock().unwrap();
+        assert_eq!((model.starts, model.stops), (starts, stops));
+    }
+}
+
+async fn next_check(checks: &mut watch::Receiver<()>) {
+    tokio::time::timeout(Duration::from_secs(31), checks.changed())
+        .await
+        .expect("worker parked")
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn mac_worker_recovers_after_prolonged_discovery_failures() {
+    let mut dns = node("Running");
+    dns["Self"]["DNSName"] = json!("");
+    let mut https = node("Running");
+    https["CertDomains"] = json!([]);
+    for local in [
+        Some(Ok(node("Starting"))),
+        Some(Err(Fault::Daemon)),
+        None,
+        Some(Ok(node("Stopped"))),
+        Some(Ok(node("NeedsLogin"))),
+        Some(Ok(node("NeedsMachineAuth"))),
+        Some(Ok(dns)),
+        Some(Ok(https)),
+    ] {
+        let (fixture, mut checks) = Fixture::mac_worker(local);
+        next_check(&mut checks).await;
+        for delay in [1, 2, 4, 8, 16, 30, 30] {
+            let before = tokio::time::Instant::now();
+            next_check(&mut checks).await;
+            assert_eq!(before.elapsed(), Duration::from_secs(delay));
+        }
+        fixture.assert_processes(0, 0);
+        fixture
+            .system
+            .change(|model| model.local = Some(Ok(node("Running"))));
+        next_check(&mut checks).await;
+        assert!(fixture.paired_allowed());
+        next_check(&mut checks).await;
+        fixture.assert_processes(1, 0);
+        fixture.engine.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn mac_worker_rechecks_network_and_replaces_only_lost_listeners() {
+    let (fixture, mut checks) = Fixture::mac_worker(Some(Ok(node("Running"))));
+    next_check(&mut checks).await;
+    assert!(fixture.paired_allowed());
+    fixture
+        .system
+        .change(|model| model.failure = ProbeFailure::Https);
+    for _ in 0..7 {
+        next_check(&mut checks).await;
+        assert!(!fixture.paired_allowed());
+    }
+    fixture
+        .system
+        .change(|model| model.failure = ProbeFailure::None);
+    next_check(&mut checks).await;
+    assert!(fixture.paired_allowed());
+    fixture.assert_processes(1, 0);
+    fixture.system.change(|model| model.owned = None);
+    next_check(&mut checks).await;
+    assert!(!fixture.paired_allowed());
+    fixture.assert_processes(1, 1);
+    next_check(&mut checks).await;
+    assert!(fixture.paired_allowed());
+    fixture.assert_processes(2, 1);
+    fixture.system.change(|model| {
+        model.local = Some(Err(Fault::Daemon));
+        model
+            .lease_state
+            .as_ref()
+            .unwrap()
+            .send_replace(LeaseState::Exited(Ok(())));
+    });
+    for _ in 0..7 {
+        next_check(&mut checks).await;
+        assert!(!fixture.paired_allowed());
+    }
+    fixture
+        .system
+        .change(|model| model.local = Some(Ok(node("Running"))));
+    next_check(&mut checks).await;
+    assert!(fixture.paired_allowed());
+    fixture.assert_processes(3, 2);
+    fixture.engine.shutdown().await.unwrap();
+}
+
+async fn assert_parked(checks: &mut watch::Receiver<()>) {
+    assert!(
+        tokio::time::timeout(Duration::from_secs(65), checks.changed())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn mac_worker_respects_foreign_routes_and_identity_confirmation() {
+    let (fixture, mut checks) = Fixture::mac_worker(Some(Err(Fault::Daemon)));
+    next_check(&mut checks).await;
+    for config in [
+        json!({"Foreground": {"external": mapping(443, TARGET), "other": mapping(8443, TARGET)}}),
+        mapping(443, "http://127.0.0.1:9999"),
+        json!({"AllowFunnel": {"box.tailnet.ts.net:443": true}}),
+    ] {
+        fixture.system.change(|model| {
+            model.local = Some(Ok(node("Running")));
+            model.config = Ok(config.clone());
+        });
+        next_check(&mut checks).await;
+        assert!(!fixture.paired_allowed());
+        fixture.assert_processes(0, 0);
+        assert_eq!(fixture.foreign(), config);
+    }
+    fixture.system.change(|model| model.config = Ok(json!({})));
+    next_check(&mut checks).await;
+    assert!(fixture.paired_allowed());
+    let mut replacement = node("Running");
+    replacement["Self"]["ID"] = json!("node-two");
+    fixture
+        .system
+        .change(|model| model.local = Some(Ok(replacement)));
+    next_check(&mut checks).await;
+    assert!(!fixture.paired_allowed());
+    assert_parked(&mut checks).await;
+    fixture.assert_processes(1, 1);
+    fixture.engine.shutdown().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn mac_worker_stays_disabled_after_reconnect() {
+    let (fixture, mut checks) = Fixture::mac_worker(Some(Ok(node("Stopped"))));
+    next_check(&mut checks).await;
+    fixture.set(false, Mode::Managed);
+    fixture.engine.refresh();
+    next_check(&mut checks).await;
+    fixture
+        .system
+        .change(|model| model.local = Some(Ok(node("Running"))));
+    assert_parked(&mut checks).await;
+    fixture.assert_processes(0, 0);
+    fixture.engine.shutdown().await.unwrap();
 }

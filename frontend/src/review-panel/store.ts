@@ -1,4 +1,5 @@
 import {useEffect, useSyncExternalStore} from 'react';
+import {HttpError} from '../api';
 import {accessLost, problemCode, reviewApi, views, type Entry, type ReviewApi, type ReviewDocument, type Stat, type Tree, type View} from './api';
 
 const cacheBytes = 16 * 1024 * 1024;
@@ -56,13 +57,18 @@ type Snapshot = {
  view:View; counts:Partial<Record<View,number>>; tree?:Tree; selection?:Entry; document?:ReviewDocument;
  loading:boolean; reading:boolean; error?:Failure; fileError?:Failure; stats:ReadonlyMap<string,Stat>;
 };
-const failure = (error:unknown):Failure => ({
- message:error instanceof Error ? error.message : String(error), code:problemCode(error),
-});
+const failure = (error:unknown):Failure => {
+ const code = problemCode(error);
+ const problem = error instanceof HttpError ? error.problem : undefined;
+ if (code === 'git_toolchain' && problem && typeof problem === 'object' &&
+  'message' in problem && typeof problem.message === 'string') return {code,message:problem.message};
+ return {code,message:error instanceof Error ? error.message : String(error)};
+};
 const stale = (error:unknown) => problemCode(error) === 'review_stale' || problemCode(error) === 'review_entry';
 const unavailable = (error:unknown) => {
  const code = problemCode(error);
- return code?.startsWith('no_') || code === 'ambiguous_merge_base' || code === 'unsupported_repository';
+ return code?.startsWith('no_') || code === 'ambiguous_merge_base' || code === 'unsupported_repository' ||
+  code === 'git_toolchain';
 };
 
 export class ReviewStore {

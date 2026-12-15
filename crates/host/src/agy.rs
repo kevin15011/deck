@@ -30,8 +30,8 @@ use crate::{
 pub(crate) mod member;
 #[path = "agy_context_mode.rs"]
 pub(crate) mod context_mode;
-#[cfg_attr(target_os = "linux", path = "agy_sandbox.rs")]
-#[cfg_attr(target_os = "macos", path = "agy_sandbox_macos.rs")]
+#[cfg(target_os = "linux")]
+#[path = "agy_sandbox.rs"]
 mod sandbox;
 
 pub(crate) const RUNNER: &str = "agy";
@@ -287,7 +287,7 @@ impl From<Error> for String {
             Error::Authentication => {
                 "Sign in with agy acp --login on the Deck host, then try again."
             }
-            Error::Rejected => "Antigravity rejected the ACP request.",
+            Error::SessionNotFound | Error::Rejected => "Antigravity rejected the ACP request.",
             Error::Timeout => "Antigravity did not respond before the deadline.",
         }
         .into()
@@ -472,6 +472,11 @@ fn lazy_mcp_name(tool: &Value) -> Option<String> {
     .then(|| format!("mcp_{server}_{name}"))
 }
 
+enum ResumeFallback<'a> {
+    Lead(&'a mut bool),
+    Member(&'a mut bool),
+}
+
 async fn open_session(
     client: &mut Client,
     cwd: &Path,
@@ -480,9 +485,7 @@ async fn open_session(
     instructions: &str,
     assignment: &MemberAssignment,
     thread: &mut Option<String>,
-    // When set, a resume that Antigravity rejects (for example, a session it
-    // no longer knows) opens a new session instead and records that here.
-    mut replaced: Option<&mut bool>,
+    fallback: Option<ResumeFallback<'_>>,
 ) -> Result<bool, Error> {
     let capabilities = client.initialize().await?;
     let params = json!({"cwd":cwd,"mcpServers":mcp.servers});
@@ -494,15 +497,14 @@ async fn open_session(
     let session = if let Some(saved) = resume {
         let mut resume_params = params.clone();
         resume_params["sessionId"] = json!(saved);
-        match client.call("session/resume", resume_params).await {
-            Err(Error::Rejected) if replaced.is_some() => {
-                if let Some(flag) = replaced.as_deref_mut() {
-                    *flag = true;
-                }
+        match (client.call("session/resume", resume_params).await, fallback) {
+            (Err(Error::Rejected | Error::SessionNotFound), Some(ResumeFallback::Lead(flag)))
+            | (Err(Error::SessionNotFound), Some(ResumeFallback::Member(flag))) => {
+                *flag = true;
                 resume = None;
                 client.call("session/new", new_session(params)).await?
             }
-            result => result?,
+            (result, _) => result?,
         }
     } else {
         client.call("session/new", new_session(params)).await?
@@ -710,7 +712,7 @@ pub(crate) async fn lead(
             &instructions,
             &contract.members["lead"],
             &mut thread,
-            Some(&mut replaced),
+            Some(ResumeFallback::Lead(&mut replaced)),
         );
         let supports_images = tokio::select! {
             biased;
