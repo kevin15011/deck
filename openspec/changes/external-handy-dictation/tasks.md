@@ -33,4 +33,5 @@
 - [x] Check the released CLI, catalog and official cask for supported installation and download actions.
 - [x] Gate setup, installation and launch behind direct local management with fixed inputs and bounded execution.
 - [x] Add explicit confirmation, model guidance, return refresh and manual recovery to the existing settings card.
-- [ ] Check denial, stale state, success, failures and model handoff with isolated fixtures and independent review. Keep the operator's external installation untouched.
+- [x] Check denial, stale state, success, failures and model handoff with isolated fixtures and independent review. Keep the operator's external installation untouched.
+- [x] Address review findings on observation retention, passive discovery, installer lifecycle and revocation. Recheck the corrected build before local activation.

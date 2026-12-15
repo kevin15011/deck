@@ -101,3 +101,9 @@ Deck SHALL offer a narrowly scoped local action for installing Handy in a user d
 - **WHEN** the local operator chooses Open Handy
 - **THEN** launch only the trusted discovered application where supported and explain how to obtain Parakeet Ultra in Handy
 - **AND** refresh on return to the panel, respecting disabled integration and existing choices
+
+#### Scenario: Concurrent use and recovery
+- **WHEN** an operator checks available actions or opens an unchanged Handy installation
+- **THEN** passive checks do not block an audio job and opening preserves current verification until inputs change
+- **AND** closing Settings after confirmation neither aborts nor repeats the install request
+- **AND** on revocation, disconnect, timeout or shutdown, let the installer unwind within a bounded deadline
