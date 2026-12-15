@@ -175,6 +175,8 @@ pub(crate) struct Update {
     result_qualified: bool,
     #[serde(default)]
     process_settled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    updater_error: Option<String>,
     #[serde(default)]
     recovery_deadline_ms: Option<u64>,
     installed: Option<String>,
@@ -1274,6 +1276,7 @@ pub(crate) async fn submit(app: &App, req: Request) -> Result<serde_json::Value,
             recovery_deadline_ms: None,
             result_qualified: false,
             process_settled: false,
+            updater_error: None,
         };
         store.save_update(&op)?;
         op
@@ -1283,7 +1286,20 @@ pub(crate) async fn submit(app: &App, req: Request) -> Result<serde_json::Value,
     Ok(view)
 }
 
-async fn qualify(app: &App, op: &mut Update) -> Result<(), String> {
+// A missing exit result means recovery. Never infer updater success from
+// readiness, even when the launcher has not changed.
+async fn qualify(app: &App, op: &mut Update, exit: Option<Result<(), String>>) -> Result<(), String> {
+    op.pid = None;
+    op.process_settled = true;
+    op.requires_qualification = true;
+    op.phase = "qualifying".into();
+    op.detail = "Checking runner readiness before allowing dispatch".into();
+    let interrupted = exit.is_none();
+    if let Some(result) = exit {
+        op.updater_error = result.err();
+    }
+    app.store.lock().unwrap().save_update(op)?;
+
     let actual = identify(app, &op.target).await?;
     if op.identity.path != actual.path {
         return Err("The selected runner path changed during maintenance".into());
@@ -1329,18 +1345,28 @@ async fn qualify(app: &App, op: &mut Update) -> Result<(), String> {
                 &store, &op.identity.path, &op.identity.resolved, &op.identity.digest, &actual.digest,
             )?;
         }
-        op.phase = "applied".into();
-        op.detail = "Runner update and Deck readiness check completed".into();
-        op.requires_qualification = false;
-        op.result_qualified = true;
-        store.save_update(op)?;
+        let mut qualified = op.clone();
+        if let Some(error) = &op.updater_error {
+            qualified.phase = "failed".into();
+            qualified.detail.clone_from(error);
+        } else if interrupted {
+            qualified.phase = "interrupted".into();
+            qualified.detail =
+                "Updater outcome was interrupted. Deck verified the installed runner is ready.".into();
+        } else {
+            qualified.phase = "applied".into();
+            qualified.detail = "Runner update and Deck readiness check completed".into();
+        }
+        qualified.requires_qualification = false;
+        qualified.result_qualified = true;
+        store.save_update(&qualified)?;
         store.conn.execute_batch("RELEASE qualify_runner_update")
-            .map_err(|_| "Cannot commit runner qualification".into())
+            .map_err(|_| "Cannot commit runner qualification".to_owned())?;
+        *op = qualified;
+        Ok(())
     })();
     if result.is_err() {
         let _ = store.conn.execute_batch("ROLLBACK TO qualify_runner_update; RELEASE qualify_runner_update");
-        op.requires_qualification = true;
-        op.result_qualified = false;
     }
     result
 }
@@ -1442,21 +1468,7 @@ async fn update(app: &App, op: &mut Update) -> Result<(), String> {
         op.phase = "recovering".into();
         return result;
     }
-    op.pid = None;
-    op.process_settled = true;
-    if result.is_err() && identify(app, &op.target).await.as_ref() == Ok(&op.identity) {
-        // A launcher can retain its bytes while npm replaces its companion
-        // executable. Check actual runtime readiness before releasing Codex.
-        if op.target != "codex" {
-            op.requires_qualification = false;
-            return result;
-        }
-    }
-    op.phase = "qualifying".into();
-    op.detail = "Checking the updated runner before allowing dispatch".into();
-    app.store.lock().unwrap().save_update(op)?;
-    qualify(app, op).await?;
-    result
+    qualify(app, op, Some(result)).await
 }
 
 // Write the process group ID before exec. The inherited descriptor keeps
@@ -1537,16 +1549,7 @@ async fn recover(app: &App, op: &mut Update) -> Result<(), String> {
             }
         }
     }
-    op.pid = None;
-    op.process_settled = true;
-    op.phase = "qualifying".into();
-    op.detail = "Checking runner readiness after the interrupted update".into();
-    app.store.lock().unwrap().save_update(op)?;
-    qualify(app, op).await?;
-    op.phase = "interrupted".into();
-    op.detail =
-        "Updater outcome was interrupted. Deck verified the installed runner is ready.".into();
-    app.store.lock().unwrap().save_update(op)
+    qualify(app, op, None).await
 }
 
 async fn work(app: App, mut op: Update, recovering: bool) {
@@ -1560,7 +1563,10 @@ async fn work(app: App, mut op: Update, recovering: bool) {
     }
     if let Err(error) = result {
         op.phase = "failed".into();
-        op.detail = error;
+        op.detail = match &op.updater_error {
+            Some(failure) => format!("{failure}. Readiness check failed: {error}"),
+            None => error,
+        };
         if app.store.lock().unwrap().save_update(&op).is_err() {
             app.storage_failed();
             return;
