@@ -928,67 +928,182 @@ async fn review_save_refuses_ineligible_targets_in_writable_directories() {
     }
 }
 
-// The route runs on a blocking worker. Scope the scheduled renames to one
-// fixture so parallel saves in other tests never consume them.
-static REVIEW_WRITERS: std::sync::Mutex<std::collections::VecDeque<std::path::PathBuf>> =
-    std::sync::Mutex::new(std::collections::VecDeque::new());
+// The route runs on a blocking worker. Only consume faults for this fixture.
+type ReviewFault = (&'static str, &'static str);
+type ReviewSchedule = (std::path::PathBuf, std::collections::VecDeque<ReviewFault>);
+static REVIEW_WRITERS: std::sync::Mutex<std::collections::BTreeMap<(u64, u64), ReviewSchedule>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 impl crate::review_panel::Runtime {
-    pub(crate) fn before_review_exchange(root: &str) {
-        let root = std::path::Path::new(root);
+    pub(crate) fn review_fault(
+        dir: &std::fs::File,
+        phase: &str,
+        temp: &std::ffi::CStr,
+    ) -> std::io::Result<()> {
+        use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
         let mut writers = REVIEW_WRITERS.lock().unwrap();
-        if writers.front().and_then(|path| path.parent()) == Some(root) {
-            std::fs::rename(writers.pop_front().unwrap(), root.join("draft")).unwrap();
+        let meta = dir.metadata()?;
+        let Some((root, queue)) = writers.get_mut(&(meta.dev(), meta.ino())) else {
+            return Ok(());
+        };
+        let Some(&(when, action)) = queue.front() else {
+            return Ok(());
+        };
+        if phase != when {
+            return Ok(());
+        }
+        queue.pop_front();
+        let target = root.join("draft");
+        match action {
+            "fail" => Err(std::io::ErrorKind::PermissionDenied.into()),
+            "unreadable" => {
+                std::fs::rename(root.join("binary"), target)?;
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+            "sibling" => std::fs::rename(
+                root.join("later"),
+                root.join(std::ffi::OsStr::from_bytes(temp.to_bytes())),
+            ),
+            source => std::fs::rename(root.join(source), target),
         }
     }
 }
 
 #[tokio::test]
 async fn review_save_preserves_replacement_after_final_check() {
+    let race = ("exchange", "external");
+    check_publication(&[race], "other writer", None).await;
+    check_publication(
+        &[race, ("exchange", "later")],
+        "other writer",
+        Some("later writer"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn review_save_rechecks_before_rollback() {
+    check_publication(
+        &[("exchange", "external"), ("verified", "later")],
+        "later writer",
+        Some("other writer"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn review_save_reports_failed_rollback() {
+    check_publication(
+        &[("exchange", "external"), ("exchange", "fail")],
+        "mine",
+        Some("other writer"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn review_save_reports_recovery_even_for_unreadable_target() {
+    check_publication(
+        &[("exchange", "external"), ("exchange", "unreadable")],
+        "binary\0",
+        Some("other writer"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn review_save_cleans_only_obsolete_base_after_replacement() {
+    check_publication(&[("published", "later")], "later writer", None).await;
+    check_publication(&[("verified", "sibling")], "mine", Some("later writer")).await;
+}
+
+#[tokio::test]
+async fn review_save_succeeds_despite_cleanup_failure() {
+    check_publication(&[("cleanup", "fail")], "mine", Some("base")).await;
+}
+
+async fn check_publication(events: &[ReviewFault], target: &str, sibling: Option<&str>) {
     use std::os::unix::fs::MetadataExt;
-    for race_rollback in [false, true] {
-        let f = ReviewFixture::new();
-        f.set_review_trust(true);
-        let root = f.dir.path().canonicalize().unwrap();
-        f.write("draft", "base");
-        f.write("external", "other writer");
-        let external = std::fs::metadata(root.join("external")).unwrap();
-        let mut writers = std::collections::VecDeque::from([root.join("external")]);
-        if race_rollback {
-            f.write("later", "later writer");
-            writers.push_back(root.join("later"));
-        }
-        *REVIEW_WRITERS.lock().unwrap() = writers;
+    let f = ReviewFixture::new();
+    f.set_review_trust(true);
+    let root = f.dir.path().join("nested");
+    std::fs::create_dir(&root).unwrap();
+    f.write("nested/draft", "base");
+    f.write("nested/external", "other writer");
+    f.write("nested/later", "later writer");
+    f.write("nested/binary", "binary\0");
+    let external = std::fs::metadata(root.join("external")).unwrap();
+    let later = std::fs::metadata(root.join("later")).unwrap();
+    let meta = root.metadata().unwrap();
+    let key = (meta.dev(), meta.ino());
+    REVIEW_WRITERS
+        .lock()
+        .unwrap()
+        .insert(key, (root.clone(), events.iter().copied().collect()));
 
-        let (status, body) = f.save_review("draft", "mine", &review_digest("base")).await;
-        let draft = root.join("draft");
-        assert!(!root.join("external").exists());
-        assert_eq!(std::fs::read_to_string(&draft).unwrap(), "other writer");
-        assert_eq!(std::fs::metadata(draft).unwrap().ino(), external.ino());
-        assert_eq!(status, StatusCode::CONFLICT);
-        assert_eq!(body["code"], "review_conflict");
-        assert_eq!(body["currentDigest"], review_digest("other writer"));
-
-        let retained: Vec<_> = std::fs::read_dir(&root)
+    let (status, body) = f
+        .save_review("nested/draft", "mine", &review_digest("base"))
+        .await;
+    assert!(
+        REVIEW_WRITERS
+            .lock()
             .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| {
-                path.file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .starts_with(".deck-review-")
-            })
-            .collect();
-        if race_rollback {
-            assert!(!root.join("later").exists());
-            assert_eq!(retained.len(), 1);
-            assert_eq!(
-                std::fs::read_to_string(&retained[0]).unwrap(),
-                "later writer"
-            );
-        } else {
-            assert!(retained.is_empty());
+            .remove(&key)
+            .unwrap()
+            .1
+            .is_empty()
+    );
+    let draft = root.join("draft");
+    assert_eq!(
+        std::fs::read_to_string(&draft).unwrap(),
+        target,
+        "{events:?}"
+    );
+    let retained: Vec<_> = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".deck-review-")
+        })
+        .collect();
+    assert_eq!(retained.len(), usize::from(sibling.is_some()), "{events:?}");
+    if let Some(text) = sibling {
+        assert_eq!(std::fs::read_to_string(&retained[0]).unwrap(), text);
+    }
+    for (source, text, meta) in [
+        ("external", "other writer", external),
+        ("later", "later writer", later),
+    ] {
+        if target == text || sibling == Some(text) {
+            assert!(!root.join(source).exists());
+            let path = if target == text { &draft } else { &retained[0] };
+            assert_eq!(std::fs::metadata(path).unwrap().ino(), meta.ino());
         }
+    }
+    if sibling == Some("base") {
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["digest"], review_digest("mine"));
+        return;
+    }
+    assert_eq!(status, StatusCode::CONFLICT);
+    if target.contains('\0') {
+        assert!(body["currentDigest"].is_null());
+    } else {
+        assert_eq!(body["currentDigest"], review_digest(target));
+    }
+    if sibling.is_some() {
+        assert_eq!(body["code"], "review_recovery");
+        let relative = retained[0]
+            .strip_prefix(f.dir.path())
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(body["message"].as_str().unwrap().contains(relative));
+    } else {
+        assert_eq!(body["code"], "review_conflict");
     }
 }
 
