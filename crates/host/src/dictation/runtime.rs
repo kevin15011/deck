@@ -98,7 +98,15 @@ pub(super) async fn supervise(
     discovery::environment(&mut cmd);
     crate::platform::child::own(cmd.as_std_mut(), libc::SIGKILL)
         .map_err(|_| "dictation-engine-unavailable")?;
-    supervised_command(app, cmd, catalog, cancel, timeout, || tool.check()).await
+    supervised_command(
+        app,
+        cmd,
+        Operation::Capture { catalog },
+        cancel,
+        timeout,
+        || tool.check(),
+    )
+    .await
 }
 
 // Setup helpers must not acquire a controlling terminal for interactive prompts.
@@ -116,15 +124,20 @@ pub(super) async fn setup_command(
         SessionOrder::BeforeDeathSignal,
     )
     .map_err(|_| "dictation-engine-unavailable")?;
-    supervised_command(app, cmd, false, cancel, timeout, check)
+    supervised_command(app, cmd, Operation::Setup, cancel, timeout, check)
         .await
         .map(|_| ())
+}
+
+enum Operation {
+    Capture { catalog: bool },
+    Setup,
 }
 
 async fn supervised_command(
     app: &App,
     mut cmd: Command,
-    catalog: bool,
+    operation: Operation,
     cancel: &mut watch::Receiver<bool>,
     timeout: Duration,
     check: impl FnOnce() -> Result<()>,
@@ -133,9 +146,13 @@ async fn supervised_command(
     if *cancel.borrow() {
         return Err("dictation-cancelled");
     }
+    let output = match operation {
+        Operation::Capture { .. } => Stdio::piped,
+        Operation::Setup => Stdio::null,
+    };
     cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(output())
+        .stderr(output())
         .kill_on_drop(true);
     check()?;
     admitted(app)?;
@@ -150,9 +167,15 @@ async fn supervised_command(
             _ => "dictation-engine-unavailable",
         })?;
     let pid = child.id().ok_or("dictation-engine-unavailable")?;
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
     let execute = async {
+        let Operation::Capture { catalog } = operation else {
+            return match child.wait().await {
+                Ok(status) if status.success() => Ok(Vec::new()),
+                _ => Err("dictation-engine-failed"),
+            };
+        };
+        let stdout = child.stdout.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
         let (out, err, status) = tokio::try_join!(
             bounded(stdout, 1024 * 1024),
             bounded(stderr, 128 * 1024),
@@ -169,9 +192,26 @@ async fn supervised_command(
         code=stopping(app)=>Err(code),
         r=tokio::time::timeout(timeout,execute)=>r.unwrap_or(Err("dictation-timeout")),
     };
+    let mut settled = false;
+    // Give setup helpers and their descendants time to unwind before escalation.
+    if matches!(operation, Operation::Setup)
+        && result.is_err()
+        && unsafe { libc::kill(-(pid as i32), libc::SIGTERM) } == 0
+    {
+        settled = tokio::time::timeout(Duration::from_secs(2), async {
+            let _ = child.wait().await;
+            while !crate::platform::child::group_absent(pid as i32).unwrap_or(false) {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .is_ok();
+    }
     // Release neither the caller's lease nor transient audio until every descendant settles.
-    unsafe {
-        libc::kill(-(pid as i32), libc::SIGKILL);
+    if !settled {
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
     }
     #[cfg(test)]
     if let Some(service) = app.dictation.get() {

@@ -8,7 +8,7 @@ use std::fs;
 use tokio::process::Command;
 mod brew;
 
-const SETUP: &str = "/api/dictation/setup";
+pub(crate) const SETUP: &str = "/api/dictation/setup";
 const INSTALL: &str = "/api/dictation/install";
 const OPEN: &str = "/api/dictation/open";
 const INVALID: &str = "dictation-setup-invalid";
@@ -74,21 +74,13 @@ async fn handle(State(app): State<App>, request: Request) -> Response {
     }
     owned(app, move |app, mut cancel| async move {
         let service = service(&app).await?;
-        let _lease = match service.lease() {
-            Err("dictation-busy") if inspect => {
-                return Ok(json!({"canInstall":false,"canOpen":false}));
-            }
-            lease => lease?,
-        };
+        if inspect {
+            let found = discovery::find(service.engine_override.as_deref());
+            return Ok(capabilities(&service, account_home().as_deref(), &found));
+        }
+        let _lease = service.lease()?;
         let found = discovery::find(service.engine_override.as_deref());
         let home = account_home();
-        if inspect {
-            let can_install = brew::eligible(&service, home.as_deref(), &found).is_some();
-            let can_open = application(&app, home.as_deref(), found, &mut cancel)
-                .await
-                .is_ok();
-            return Ok(json!({"canInstall":can_install,"canOpen":can_open}));
-        }
         let result = if install {
             let plan = brew::eligible(&service, home.as_deref(), &found).ok_or(NO_INSTALL)?;
             plan.run(
@@ -101,25 +93,12 @@ async fn handle(State(app): State<App>, request: Request) -> Response {
             )
             .await
         } else {
-            let tool = application(&app, home.as_deref(), found, &mut cancel).await?;
-            launch(&app, &tool, &mut cancel).await
+            match application(&app, home.as_deref(), found, &mut cancel).await {
+                Ok(tool) => launch(&app, &tool, &mut cancel).await,
+                Err(code) => Err(code),
+            }
         };
-        // Reconcile filesystem changes even after a partial installation. Never
-        // invoke the CLI, persist preferences or carry verification across setup.
-        let after = discovery::find(service.engine_override.as_deref());
-        let installed = after
-            .as_ref()
-            .is_ok_and(|tool| user_app(tool, home.as_deref()));
-        let prefs = service.read_settings();
-        let mut info = service.info.lock().unwrap();
-        *info = Observation {
-            prefs: prefs.unwrap_or_else(|_| info.prefs.clone()),
-            graphical: discovery::graphical(),
-            error: after.as_ref().err().copied(),
-            tool: after.ok(),
-            ..Default::default()
-        };
-        drop(info);
+        let installed = rediscover(&service, home.as_deref());
         result?;
         if install && !installed {
             return Err(INSTALL_FAILED);
@@ -127,6 +106,50 @@ async fn handle(State(app): State<App>, request: Request) -> Response {
         Ok(json!({"ok":true}))
     })
     .await
+}
+
+fn capabilities(
+    service: &Service,
+    home: Option<&FsPath>,
+    found: &Result<discovery::Tool>,
+) -> Value {
+    let can_install = brew::eligible(service, home, found).is_some();
+    let can_open = found.as_ref().is_ok_and(|tool| {
+        if !launchable(tool, home) {
+            return false;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let info = service.info.lock().unwrap();
+            info.signature_checked && info.tool.as_ref() == Some(tool)
+        }
+        #[cfg(target_os = "linux")]
+        true
+    });
+    json!({"canInstall":can_install,"canOpen":can_open})
+}
+
+// Reconcile even a failed or cancelled action without invoking Handy.
+fn rediscover(service: &Service, home: Option<&FsPath>) -> bool {
+    let after = discovery::find(service.engine_override.as_deref());
+    let installed = after.as_ref().is_ok_and(|tool| user_app(tool, home));
+    let prefs = service.read_settings();
+    let graphical = service.graphical();
+    let mut info = service.info.lock().unwrap();
+    if after.as_ref().ok() != info.tool.as_ref()
+        || prefs.as_ref().ok() != Some(&info.prefs)
+        || graphical != info.graphical
+        || (after.is_err() && after.as_ref().err().copied() != info.error)
+    {
+        *info = Observation {
+            prefs: prefs.unwrap_or_else(|_| info.prefs.clone()),
+            graphical,
+            error: after.as_ref().err().copied(),
+            tool: after.ok(),
+            ..Default::default()
+        };
+    }
+    installed
 }
 
 // HOME alone must not redirect a package manager to a different account.
@@ -180,43 +203,47 @@ fn user_app(tool: &discovery::Tool, home: Option<&FsPath>) -> bool {
     return tool.path == expected;
 }
 
+fn launchable(tool: &discovery::Tool, home: Option<&FsPath>) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        (user_app(tool, home) || app_path(tool) == Some(FsPath::new("/Applications/Handy.app")))
+            && fs::metadata("/dev/console").is_ok_and(|m| m.uid() == unsafe { libc::geteuid() })
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::Read;
+        let mut header = [0; 11];
+        user_app(tool, home)
+            && discovery::graphical()
+            && fs::File::open(&tool.path)
+                .and_then(|mut f| f.read_exact(&mut header))
+                .is_ok()
+            && &header[..4] == b"\x7fELF"
+            && &header[8..] == b"AI\x02"
+    }
+}
+
 async fn application(
     app: &App,
     home: Option<&FsPath>,
     found: Result<discovery::Tool>,
     cancel: &mut watch::Receiver<bool>,
 ) -> Result<discovery::Tool> {
-    let tool = found.map_err(|_| NO_OPEN)?;
-    #[cfg(target_os = "macos")]
-    {
-        if !(user_app(&tool, home)
-            || app_path(&tool) == Some(FsPath::new("/Applications/Handy.app")))
-            || !fs::metadata("/dev/console").is_ok_and(|m| m.uid() == unsafe { libc::geteuid() })
-        {
-            return Err(NO_OPEN);
-        }
-        tool.bundle_version(app, cancel)
-            .await
-            .map_err(|_| NO_OPEN)?;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        use std::io::Read;
-        let mut header = [0; 11];
-        if !user_app(&tool, home)
-            || !discovery::graphical()
-            || fs::File::open(&tool.path)
-                .and_then(|mut f| f.read_exact(&mut header))
-                .is_err()
-            || &header[..4] != b"\x7fELF"
-            || &header[8..] != b"AI\x02"
-        {
-            return Err(NO_OPEN);
-        }
-    }
     admitted(app)?;
     if *cancel.borrow() {
+        return Err("dictation-cancelled");
+    }
+    let tool = found.map_err(|_| NO_OPEN)?;
+    if !launchable(&tool, home) {
         return Err(NO_OPEN);
+    }
+    #[cfg(target_os = "macos")]
+    tool.bundle_version(app, cancel)
+        .await
+        .map_err(|code| action_error(code, NO_OPEN))?;
+    admitted(app)?;
+    if *cancel.borrow() {
+        return Err("dictation-cancelled");
     }
     tool.check().map_err(|_| NO_OPEN)?;
     Ok(tool)
@@ -224,9 +251,12 @@ async fn application(
 
 fn action_error(code: &'static str, failed: &'static str) -> &'static str {
     match code {
-        "dictation-timeout" | NO_INSTALL | NO_OPEN | "daemon-stopping" | "dictation-cancelled" => {
-            code
-        }
+        "dictation-timeout"
+        | "device-required"
+        | NO_INSTALL
+        | NO_OPEN
+        | "daemon-stopping"
+        | "dictation-cancelled" => code,
         _ => failed,
     }
 }
@@ -268,7 +298,10 @@ async fn launch(
         .stderr(Stdio::null())
         .process_group(0);
     admitted(app)?;
-    if *cancel.borrow() || !discovery::graphical() {
+    if *cancel.borrow() {
+        return Err("dictation-cancelled");
+    }
+    if !discovery::graphical() {
         return Err(NO_OPEN);
     }
     tool.check().map_err(|_| NO_OPEN)?;
@@ -296,6 +329,18 @@ async fn open_targets_only_the_bundle_and_rejects_unsigned_apps() {
     fs::create_dir_all(executable.parent().unwrap()).unwrap();
     fs::copy(service.engine_override.as_ref().unwrap(), &executable).unwrap();
     let tool = discovery::find(Some(&executable)).unwrap();
+    // A passive check can reuse a prior signature result even while the
+    // lease is held. The action must still independently reject this fixture.
+    let _lease = service.lease().unwrap();
+    let inspect =
+        || capabilities(&service, Some(temp.path()), &Ok(tool.clone()))["canOpen"].clone();
+    assert_eq!(inspect(), false);
+    {
+        let mut info = service.info.lock().unwrap();
+        info.tool = Some(tool.clone());
+        info.signature_checked = true;
+    }
+    assert_eq!(inspect(), launchable(&tool, Some(temp.path())));
     let cmd = open_command(&tool).unwrap();
     assert_eq!(cmd.as_std().get_program(), "/usr/bin/open");
     assert!(cmd.as_std().get_args().eq([bundle.as_os_str()]));
@@ -304,5 +349,12 @@ async fn open_targets_only_the_bundle_and_rejects_unsigned_apps() {
         application(&app, Some(temp.path()), Ok(tool), &mut cancel).await,
         Err(NO_OPEN)
     ));
+    let (_tx, mut cancel) = watch::channel(true);
+    let tool = discovery::find(Some(&executable)).unwrap();
+    assert!(matches!(
+        application(&app, Some(temp.path()), Ok(tool), &mut cancel).await,
+        Err("dictation-cancelled")
+    ));
+
     assert!(!temp.path().join("entered").exists());
 }

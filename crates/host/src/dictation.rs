@@ -118,6 +118,8 @@ struct Observation {
     prefs: Preferences,
     tool: Option<discovery::Tool>,
     version: Option<String>,
+    #[cfg(target_os = "macos")]
+    signature_checked: bool,
     models: Vec<Model>,
     checked: Option<Instant>,
     refreshed: bool,
@@ -461,6 +463,13 @@ impl Observation {
 }
 
 impl Service {
+    fn graphical(&self) -> bool {
+        #[cfg(not(test))]
+        return discovery::graphical();
+        #[cfg(test)]
+        return self.graphical;
+    }
+
     fn snapshot(&self, active: bool) -> Result<Value> {
         let mut value = self.info.lock().unwrap().summary(active);
         if let Some(language) = legacy::language_in(&self.root) {
@@ -508,10 +517,7 @@ impl Service {
     ) -> Result<Option<Observation>> {
         admitted(app)?;
         let found = discovery::find(self.engine_override.as_deref());
-        #[cfg(not(test))]
-        let graphical = discovery::graphical();
-        #[cfg(test)]
-        let graphical = self.graphical;
+        let graphical = self.graphical();
         let tool = found.as_ref().ok();
         let error = found
             .as_ref()
@@ -550,7 +556,10 @@ impl Service {
         #[cfg(target_os = "macos")]
         if let Some(tool) = tool {
             match tool.bundle_version(app, cancel).await {
-                Ok(version) => next.version = version,
+                Ok(version) => {
+                    next.signature_checked = true;
+                    next.version = version;
+                }
                 Err(code @ ("dictation-cancelled" | "daemon-stopping" | "device-required")) => {
                     return Err(code);
                 }

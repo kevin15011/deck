@@ -1133,7 +1133,18 @@ async fn setup_management_and_confirmation_precede_any_effect() {
     };
     let local = "127.0.0.1:1235";
     let yes = r#"{"confirm":true}"#;
+    let diagnostics = || {
+        app.store
+            .lock()
+            .unwrap()
+            .conn
+            .query_row("SELECT count(*) FROM diagnostics", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+    };
     for action in ["setup", "install", "open"] {
+        let before = diagnostics();
         for (peer, proxy) in [("192.0.2.1:80", false), (local, true)] {
             let (status, v) = request(action, peer, proxy, yes).await;
             assert_eq!(
@@ -1141,11 +1152,19 @@ async fn setup_management_and_confirmation_precede_any_effect() {
                 (403, &json!("remote-control-required"))
             );
         }
+        assert_eq!(
+            diagnostics() - before,
+            if action == "setup" { 0 } else { 2 }
+        );
     }
+    let verified = post(&app, &cookie, "test").await.1;
+    assert_eq!(verified["state"], "verified");
+    let busy = service.lease().unwrap();
     assert_eq!(
         request("setup", local, false, "").await,
         (200, json!({"canInstall":false,"canOpen":false}))
     );
+    drop(busy);
     for alias in [
         "%69nstall",
         "open/",
@@ -1184,4 +1203,49 @@ async fn setup_management_and_confirmation_precede_any_effect() {
             200
         );
     }
+    let snapshot = service.snapshot(false).unwrap();
+    assert_eq!(snapshot["state"], "verified");
+    assert_eq!(snapshot["models"], verified["models"]);
+    assert_eq!(snapshot["lastRun"], verified["lastRun"]);
+    assert_eq!(std::fs::read(_temp.path().join("probes")).unwrap(), b"1");
+    std::fs::remove_file(service.engine_override.as_ref().unwrap()).unwrap();
+    assert_eq!(request("open", local, false, yes).await.0, 409);
+    assert!(service.snapshot(false).unwrap().get("lastRun").is_none());
+}
+
+#[tokio::test]
+async fn setup_remembered_device_revoked_during_confirmation() {
+    use crate::web_identity;
+    use axum::extract::ConnectInfo;
+    let (temp, app, _) = fixture().await;
+    let state = temp.path().join("state");
+    let devices = Directory::open_root(&state).unwrap();
+    let token = web_identity::token();
+    let data = json!([{"id":format!("local-{}",uuid::Uuid::new_v4()),"name":"Browser",
+        "createdAt":"2026-01-01T00:00:00Z","expiresAt":web_identity::expiry().unwrap(),
+        "hash":web_identity::local_digest(&token,&app.host)}]);
+    devices
+        .write("local-devices.json", data.to_string().as_bytes())
+        .unwrap();
+    app.browser_identity(web_identity::Identity::default().with_local_state(state.clone()));
+    let body = futures_util::stream::once(async move {
+        std::fs::write(state.join("local-devices.json"), "[]").unwrap();
+        Ok::<_, std::io::Error>(r#"{"confirm":true}"#)
+    });
+    let request = HttpRequest::post("/api/dictation/install")
+        .header("host", &app.host)
+        .header("origin", format!("http://{}", app.host))
+        .header("cookie", format!("deck_device_1234={token}"))
+        .header("content-type", "application/json")
+        .extension(ConnectInfo(
+            "127.0.0.1:2345".parse::<std::net::SocketAddr>().unwrap(),
+        ))
+        .body(Body::from_stream(body))
+        .unwrap();
+    let res = crate::server::router(app).oneshot(request).await.unwrap();
+    let bytes = to_bytes(res.into_body(), 8192).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap()["code"],
+        "device-required"
+    );
 }

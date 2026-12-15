@@ -260,7 +260,16 @@ fn admit_remote_control(app: &App, ctx: &BoundaryContext<'_>) -> AdmissionOutcom
         };
         return AdmissionOutcome::Denied("remote-control-required", message);
     }
-    deny_cross_site(ctx).unwrap_or(AdmissionOutcome::Admitted(None))
+    if let Some(denied) = deny_cross_site(ctx) {
+        return denied;
+    }
+    if crate::dictation::setup::control_path(ctx.path) && !app.browser_session(ctx.headers) {
+        return match ctx.identity.access(ctx.headers, ctx.peer) {
+            Ok(device) => AdmissionOutcome::Admitted(Some(device)),
+            Err(_) => AdmissionOutcome::Denied("device-required", "Device access ended"),
+        };
+    }
+    AdmissionOutcome::Admitted(None)
 }
 
 fn admit_local_launcher(app: &App, ctx: &BoundaryContext<'_>) -> AdmissionOutcome {
@@ -337,6 +346,12 @@ fn admission_rejection(
     ctx: &BoundaryContext<'_>,
     outcome: AdmissionOutcome,
 ) -> Response {
+    let passive_denial = ctx.method == Method::GET
+        && ctx.path == crate::dictation::setup::SETUP
+        && matches!(
+            outcome,
+            AdmissionOutcome::Denied("remote-control-required", _)
+        );
     let response = match outcome {
         AdmissionOutcome::Admitted(_) => {
             unreachable!("admitted requests have no rejection response")
@@ -351,7 +366,7 @@ fn admission_rejection(
         )),
         AdmissionOutcome::RemoteError(code) => remote_http::error(code),
     };
-    if !ctx.response.storage_request {
+    if !ctx.response.storage_request && !passive_denial {
         record_problem(app, &response);
     }
     response

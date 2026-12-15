@@ -72,6 +72,39 @@ pub(super) fn eligible(
     Plan::check(FsPath::new(PREFIX), home?)
 }
 
+fn component(path: &FsPath, prefix: &FsPath) -> Option<fs::Metadata> {
+    let m = trusted(path, prefix)?;
+    (m.is_file() && m.nlink() == 1 && m.mode() & 0o6000 == 0).then_some(m)
+}
+
+fn supports(library: &FsPath, prefix: &FsPath, file: &str, markers: &[&[&str]]) -> bool {
+    let path = library.join(file);
+    if !component(&path, prefix).is_some_and(|m| m.len() <= 512 * 1024) {
+        return false;
+    }
+    fs::read_to_string(path).is_ok_and(|source| {
+        markers.iter().all(|terms| {
+            source.lines().any(|line| {
+                let code = line.split('#').next().unwrap_or_default();
+                terms.iter().all(|term| code.contains(term))
+            })
+        })
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn restrict_install(cmd: &mut Command) {
+    // Only the child and its descendants lose privilege elevation on exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
 impl Plan {
     fn check(prefix: &FsPath, home: &FsPath) -> Option<Self> {
         let apps = home.join("Applications");
@@ -96,6 +129,10 @@ impl Plan {
         };
         let executable = prefix.join("bin/brew");
         if repo != prefix {
+            let owner = fs::symlink_metadata(&executable).ok()?.uid();
+            if owner != 0 && owner != unsafe { libc::geteuid() } {
+                return None;
+            }
             let link = fs::read_link(&executable).ok()?;
             if link != FsPath::new("../Homebrew/bin/brew") && link != repo.join("bin/brew") {
                 return None;
@@ -105,36 +142,59 @@ impl Plan {
         if !directory(real.parent()?, prefix) {
             return None;
         }
-        let m = trusted(&real, prefix)?;
-        if !m.is_file() || m.nlink() != 1 || m.mode() & 0o6000 != 0 || m.mode() & 0o111 == 0 {
+        let m = component(&real, prefix)?;
+        if m.mode() & 0o111 == 0 {
             return None;
         }
         // A version string alone is insufficient for older or patched installations.
         let library = repo.join("Library/Homebrew");
+        let taps = repo.join("Library/Taps");
+        let official = taps.join("homebrew");
         if !directory(&library.join("cmd"), prefix)
-            || !trusted(&library.join("brew.sh"), prefix)?.is_file()
+            || (!absent(&taps) && !directory(&taps, prefix))
+            || (!absent(&official) && !directory(&official, prefix))
+            || !absent(official.join("homebrew-cask"))
+            || !absent(official.join("linuxbrew-cask"))
         {
             return None;
         }
-        for (file, guard) in [
-            ("env_config.rb", "HOMEBREW_NO_SUDO:"),
-            (
-                "system_command.rb",
-                "return false if Homebrew::EnvConfig.no_sudo?",
-            ),
-            (
-                "cmd/install.rb",
-                "!Homebrew::EnvConfig.no_install_upgrade? && installed_casks.any?",
-            ),
-        ] {
-            let path = library.join(file);
-            let m = trusted(&path, prefix)?;
-            if !m.is_file()
-                || m.len() > 512 * 1024
-                || !fs::read_to_string(path).ok()?.contains(guard)
-            {
-                return None;
-            }
+        component(&library.join("brew.sh"), prefix)?;
+        component(&library.join("brew.rb"), prefix)?;
+        if !supports(
+            &library,
+            prefix,
+            "env_config.rb",
+            &[&["HOMEBREW_NO_SUDO:"], &["HOMEBREW_NO_INSTALL_UPGRADE:"]],
+        ) || !supports(
+            &library,
+            prefix,
+            "system_command.rb",
+            &[&["return false", "Homebrew::EnvConfig.no_sudo?"]],
+        ) || !supports(
+            &library,
+            prefix,
+            "cmd/install.rb",
+            &[&[
+                "!Homebrew::EnvConfig.no_install_upgrade?",
+                "installed_casks",
+            ]],
+        ) {
+            return None;
+        }
+        // Older Linux casks symlink into a versioned Caskroom. Discovery
+        // and launch require the real file in the user's Applications directory.
+        if cfg!(target_os = "linux")
+            && (!directory(&library.join("cli"), prefix)
+                || !directory(&library.join("cask/artifact"), prefix)
+                || !supports(&library, prefix, "cli/parser.rb", &[&["--appimagedir="]])
+                || !supports(
+                    &library,
+                    prefix,
+                    "cask/artifact/appimage.rb",
+                    &[&["AppImage < Moved"], &["config.appimagedir"]],
+                ))
+        {
+            return None;
         }
         Some(Self {
             home: home.to_owned(),
@@ -145,6 +205,8 @@ impl Plan {
 
     fn command(&self) -> Command {
         let mut cmd = Command::new(&self.executable);
+        #[cfg(target_os = "linux")]
+        restrict_install(&mut cmd);
         let flag = if cfg!(target_os = "macos") {
             "--appdir"
         } else {
@@ -209,15 +271,26 @@ mod tests {
         let repo = prefix.join("Homebrew");
         let library = repo.join("Library/Homebrew");
         fs::create_dir_all(library.join("cmd")).unwrap();
+        fs::create_dir_all(library.join("cli")).unwrap();
+        fs::create_dir_all(library.join("cask/artifact")).unwrap();
         fs::create_dir_all(repo.join("bin")).unwrap();
         fs::create_dir_all(prefix.join("bin")).unwrap();
         symlink("../Homebrew/bin/brew", prefix.join("bin/brew")).unwrap();
         for (file, guard) in [
             ("brew.sh", ""),
-            ("env_config.rb", "HOMEBREW_NO_SUDO:"),
+            ("brew.rb", ""),
+            ("cli/parser.rb", "--appimagedir="),
+            (
+                "cask/artifact/appimage.rb",
+                "class AppImage < Moved\nconfig.appimagedir",
+            ),
+            (
+                "env_config.rb",
+                "HOMEBREW_NO_SUDO:\nHOMEBREW_NO_INSTALL_UPGRADE:",
+            ),
             (
                 "system_command.rb",
-                "return false if Homebrew::EnvConfig.no_sudo?",
+                "return false if Homebrew::EnvConfig.no_sudo?\nHOMEBREW_NO_SUDO",
             ),
             (
                 "cmd/install.rb",
@@ -239,6 +312,16 @@ for key in ['NONINTERACTIVE','HOMEBREW_NO_ASK','HOMEBREW_NO_SUDO','HOMEBREW_NO_A
  assert os.environ[key]=='1'
 flag='--appdir' if sys.platform=='darwin' else '--appimagedir'
 assert sys.argv[1:]==['install','--cask','--require-sha',flag+'='+str(home/'Applications'),'homebrew/cask/handy']
+import signal
+def terminate(*args):
+ time.sleep(.1)
+ (home/'terminated').touch()
+ if (home/'ignore').exists(): return
+ sys.exit(1)
+signal.signal(signal.SIGTERM,terminate)
+if (home/'verbose').exists():
+ print('x'*2000000)
+ print('y'*300000,file=sys.stderr)
 (home/'executed').touch()
 if (home/'fail').exists():
  print('private material',file=sys.stderr)
@@ -262,6 +345,7 @@ if (home/'hold').exists(): time.sleep(30)
             home.join("Applications").join(NAME),
             prefix.join("Caskroom/handy"),
             home.join(".homebrew/brew.env"),
+            prefix.join("Homebrew/Library/Taps/homebrew/homebrew-cask"),
         ] {
             fs::create_dir_all(conflict.parent().unwrap()).unwrap();
             symlink("missing", &conflict).unwrap();
@@ -269,8 +353,16 @@ if (home/'hold').exists(): time.sleep(30)
             fs::remove_file(conflict).unwrap();
         }
         assert!(!home.join("executed").exists());
+        fs::write(home.join("verbose"), "").unwrap();
         plan.run(&app, check, &mut cancel).await.unwrap();
         assert!(home.join("executed").exists());
+        let library = prefix.join("Homebrew/Library/Homebrew");
+        for file in ["brew.rb", "brew.sh"] {
+            let path = library.join(file);
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+            assert!(check().is_none());
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
         let executable = prefix.join("Homebrew/bin/brew");
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o777)).unwrap();
         assert!(check().is_none());
@@ -283,7 +375,7 @@ if (home/'hold').exists(): time.sleep(30)
         );
         fs::write(
             prefix.join("Homebrew/Library/Homebrew/system_command.rb"),
-            "",
+            "warn if Homebrew::EnvConfig.no_sudo? # return false\nHOMEBREW_NO_SUDO",
         )
         .unwrap();
         assert!(check().is_none());
@@ -291,11 +383,14 @@ if (home/'hold').exists(): time.sleep(30)
 
     #[tokio::test]
     async fn installation_drains_on_disconnect_and_shutdown() {
-        for shutdown in [false, true] {
+        for (shutdown, ignore) in [(false, false), (true, false), (false, true)] {
             let (temp, app, service) = crate::dictation::tests::fixture().await;
             let home = temp.path();
             let prefix = fixture(home);
             fs::write(home.join("hold"), "").unwrap();
+            if ignore {
+                fs::write(home.join("ignore"), "").unwrap();
+            }
             let check = || Plan::check(&prefix, home);
             let plan = check().unwrap();
             let (tx, mut cancel) = watch::channel(false);
@@ -327,6 +422,7 @@ if (home/'hold').exists(): time.sleep(30)
                     "dictation-cancelled"
                 })
             );
+            assert!(home.join("terminated").exists());
             assert!(service.lease().is_ok());
         }
     }
