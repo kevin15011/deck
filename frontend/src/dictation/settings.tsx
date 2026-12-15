@@ -11,7 +11,7 @@ const labels:Record<DictationState,string>={
 };
 
 const pendingLabels:Record<string,string>={
- install:'Installing Handy with Homebrew…',open:'Opening Handy…',test:'Testing with synthetic audio…',
+ install:'Installing Handy with Homebrew… You can close Settings. Keep this page open and refresh Handy when you return.',open:'Opening Handy…',test:'Testing with synthetic audio…',
  cleanup:'Checking legacy files…',remove:'Removing legacy files…',
 };
 

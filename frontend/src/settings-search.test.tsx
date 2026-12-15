@@ -323,6 +323,44 @@ test('Handy refreshes once on early return and rediscovers after a rejected laun
  }finally{gate.resolve();await page.close();}
 });
 
+test('confirmed Handy installation survives leaving Settings and is not replayed on return',async()=>{
+ const page=await browser.newPage({reducedMotion:'reduce'});
+ page.setDefaultTimeout(1800);
+ const gate=Promise.withResolvers<void>();
+ let installs=0,installed=false,reads=0;
+ await page.route('**/api/dictation{,/**}',async route=>{
+  const path=new URL(route.request().url()).pathname;
+  if(path.endsWith('/install')){
+   installs++;
+   await gate.promise;
+   installed=true;
+   return route.fulfill({json:{ok:true}});
+  }
+  if(path.endsWith('/setup'))return route.fulfill({json:{canInstall:!installed,canOpen:installed}});
+  reads++;
+  return route.fulfill({json:{enabled:false,active:installs>0&&!installed,state:'disabled',models:[],selected:null}});
+ });
+ try{
+  await page.goto(new URL('#handy',server.url).toString());
+  const card=page.locator('[data-setting-id="handy"]');
+  await card.getByRole('button',{name:'Install Handy'}).click();
+  const started=page.waitForRequest('**/api/dictation/install');
+  await card.getByRole('dialog').getByRole('button',{name:'Install Handy'}).click();
+  const request=await started;
+  const nav=page.getByRole('navigation',{name:'Settings sections'});
+  await nav.getByRole('button',{name:'Appearance'}).click();
+  await card.waitFor({state:'detached'});
+  await nav.getByRole('button',{name:'Agents & tools'}).click();
+  await card.getByRole('switch').waitFor();
+  gate.resolve();
+  expect((await request.response())?.ok()).toBe(true);
+  await card.getByRole('button',{name:'Refresh'}).click();
+  await card.getByRole('button',{name:'Open Handy'}).waitFor();
+  expect(installs).toBe(1);
+  expect(reads).toBe(3);
+ }finally{gate.resolve();await page.close();}
+});
+
 test('Handy install timeout rechecks eligibility without replaying installation',async()=>{
  const page=await browser.newPage({reducedMotion:'reduce'});
  page.setDefaultTimeout(1800);

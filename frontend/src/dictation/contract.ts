@@ -16,7 +16,7 @@ export type LegacyPreview = {bytes:number; items:{name:string;bytes:number}[]; t
 
 export class HostBusy extends Error {}
 
-async function request<T>(path:string,signal:AbortSignal,method='POST',body?:Preferences|{confirm:true}|{token:string}|Uint8Array):Promise<T>{
+async function request<T>(path:string,signal:AbortSignal|null,method='POST',body?:Preferences|{confirm:true}|{token:string}|Uint8Array):Promise<T>{
  const wav=body instanceof Uint8Array;
  const setupAction=path==='/install'||path==='/open';
  const response=await fetch('/api/dictation'+path,{
@@ -40,7 +40,8 @@ async function request<T>(path:string,signal:AbortSignal,method='POST',body?:Pre
 
 export const dictation={
  setup:(signal:AbortSignal)=>request<SetupOptions>('/setup',signal,'GET'),
- confirm:(signal:AbortSignal,action:'install'|'open')=>request<{ok:true}>('/'+action,signal,'POST',{confirm:true}),
+ // A confirmed install outlives the Settings card. Open remains cancellable.
+ confirm:(signal:AbortSignal,action:'install'|'open')=>request<{ok:true}>('/'+action,action==='install'?null:signal,'POST',{confirm:true}),
  summary:(signal:AbortSignal)=>request<DictationSummary>('',signal,'GET'),
  refresh:(signal:AbortSignal)=>request<DictationSummary>('/refresh',signal),
  test:(signal:AbortSignal)=>request<DictationSummary>('/test',signal),
