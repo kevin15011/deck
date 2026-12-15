@@ -247,12 +247,20 @@ async fn successful_updater_exit_with_failed_qualification_keeps_dispatch_held()
     .await
     .unwrap();
     work(app.clone(), op, true).await;
-    let store = app.store.lock().unwrap();
-    let result = store.updates().unwrap().remove(0);
-    assert_eq!(result.phase, "failed");
-    assert!(result.installed.is_some());
-    assert!(!result.result_qualified);
-    assert!(store.runner_update_blocker(&app.binary).unwrap().is_some());
+    {
+        let store = app.store.lock().unwrap();
+        let result = store.updates().unwrap().remove(0);
+        assert_eq!(result.phase, "failed");
+        assert!(result.installed.is_some());
+        assert!(!result.result_qualified);
+        assert!(store.runner_update_blocker(&app.binary).unwrap().is_some());
+    }
+    std::fs::write(&app.binary, include_bytes!("../../../scripts/fixtures/s7-codex.py")).unwrap();
+    start_checks(&app, true);
+    start_checks(&app, true);
+    let saved = wait_for_qualification(&app).await;
+    assert_eq!(saved.phase, "interrupted");
+    assert!(!saved.holds());
 }
 
 #[tokio::test]
@@ -699,7 +707,7 @@ async fn failed_native_updates_require_readiness_even_with_unchanged_launchers()
     for target in ["claude", "agy"] {
         let path = home.join(".local/bin").join(target);
         let script = r#"case "$1" in
-            update) exit 17 ;;
+            update) echo update >> "$0.calls"; exit 17 ;;
             --version) echo 1.0 ;;
             *) exit 1 ;;
         esac"#;
@@ -723,6 +731,7 @@ async fn failed_native_updates_require_readiness_even_with_unchanged_launchers()
         assert_eq!(saved.phase, "failed");
         assert!(store.runner_update_blocker(&path).unwrap().is_some(), "{target}");
         assert_eq!(saved.installed.as_deref(), Some("1.0"));
+        assert_eq!(std::fs::read_to_string(path.with_extension("calls")).unwrap(), "update\n");
         assert!(!saved.result_qualified);
     }
 }
@@ -756,4 +765,76 @@ async fn rejected_qualification_rolls_back_pin_and_preserves_hold_after_restart(
     let saved = store.updates().unwrap().remove(0);
     assert!(!saved.result_qualified);
     assert_eq!(saved.updater_error.as_deref(), Some("update failed"));
+}
+
+async fn wait_for_qualification(app: &App) -> Update {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let saved = app.store.lock().unwrap().updates().unwrap().remove(0);
+            if saved.result_qualified {
+                break saved;
+            }
+            assert!(saved.holds());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.expect("the verified runner must release its hold")
+}
+
+#[tokio::test]
+async fn startup_retries_only_readiness_for_a_settled_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = fixture(dir.path());
+    let mut op = operation(&app, "failed");
+    op.process_settled = true;
+    op.requires_qualification = true;
+    op.updater_error = Some("update exited 17".into());
+    app.store.lock().unwrap().save_update(&op).unwrap();
+    let runner = dir.path().join("runtime");
+    std::fs::write(&runner, include_bytes!("../../../scripts/fixtures/s7-codex.py")).unwrap();
+    executable(&app.binary, &format!(r#"
+        if [ "$1" = update ]; then echo replay >> '{0}/updates'; exit 1; fi
+        if [ ! -f '{0}/probed' ]; then echo first > '{0}/probed'; exit 1; fi
+        exec /usr/bin/python3 '{0}/runtime' "$@"
+    "#, dir.path().display()));
+    drop(app);
+    let app = App::new(
+        Store::open(&dir.path().join("state.db"), dir.path().to_str().unwrap()).unwrap(),
+        "fixture".into(), dir.path().join("codex"), None, "admin".into(), "recovery".into(),
+    );
+    recover_updates(&app).unwrap();
+    let saved = wait_for_qualification(&app).await;
+    assert_eq!(saved.phase, "failed");
+    assert_eq!(saved.detail, "update exited 17");
+    assert!(!saved.holds());
+    assert!(dir.path().join("probed").exists());
+    assert!(!dir.path().join("updates").exists());
+}
+
+#[tokio::test]
+async fn qualification_commit_failure_stops_worker_before_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = fixture(dir.path());
+    let mut op = operation(&app, "qualifying");
+    op.process_settled = true;
+    op.requires_qualification = true;
+    {
+        let store = app.store.lock().unwrap();
+        store.save_update(&op).unwrap();
+        store.conn.execute_batch(
+            "PRAGMA foreign_keys=ON;
+             CREATE TEMP TABLE parent(id INTEGER PRIMARY KEY);
+             CREATE TEMP TABLE child(id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);
+             CREATE TEMP TRIGGER fail_commit AFTER UPDATE ON runner_updates
+             WHEN json_extract(NEW.body, '$.result_qualified')
+             BEGIN INSERT INTO child VALUES(1); END;"
+        ).unwrap();
+    }
+    std::fs::write(&app.binary, include_bytes!("../../../scripts/fixtures/s7-codex.py")).unwrap();
+    work(app.clone(), op.clone(), true).await;
+    let store = app.store.lock().unwrap();
+    assert!(store.conn.is_autocommit());
+    assert_eq!(store.configuration().unwrap().runner.unwrap().executable, op.identity.digest);
+    assert!(store.runner_update_blocker(&app.binary).unwrap().is_some());
+    assert!(!app.persistence_available());
+    assert_eq!(store.updates().unwrap().remove(0).phase, "qualifying");
 }
