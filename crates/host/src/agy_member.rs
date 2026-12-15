@@ -605,7 +605,7 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
     let mut thread = None;
     let result = async {
         let mut replaced = false;
-        let fallback = cfg!(target_os = "macos").then_some(&mut replaced);
+        let fallback = cfg!(target_os = "macos").then_some(ResumeFallback::Member(&mut replaced));
         update(app, &task.id, &attempt.id, |a| a.native_pid = Some(pid))?;
         app.history.lock().map_err(|_| "Original ownership unavailable")?.track_process(pid)?;
         tokio::select! {

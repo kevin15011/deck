@@ -260,6 +260,24 @@ fn wire(dir: &Path, kind: &str) -> Vec<Value> {
         .collect()
 }
 
+#[test]
+fn agy_resume_requires_specific_session_loss() {
+    let reject = |code, message: &str| {
+        response(&json!({"id":1,"error":{"code":code,"message":message}}), 1)
+    };
+    assert!(matches!(reject(-32603, "session not found"), Err(Error::Rejected)));
+    assert!(matches!(reject(-32602, "session not found in cache"), Err(Error::Rejected)));
+    assert!(matches!(reject(-32000, "session not found"), Err(Error::Authentication)));
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn agy_member_ambiguous_resume_stops_before_dispatch() {
+    let dir = fixture();
+    std::fs::write(dir.path().join("ambiguous-resume"), "").unwrap();
+    run_case(dir.path(), "phase2").await;
+}
+
 // Exercises the same browser, scheduler, executable admission, stdio transport and
 // restart path used by an installed host, with external calls confined to fixtures.
 #[tokio::test]
@@ -1413,6 +1431,9 @@ async fn exercise_phase2(
             .into_iter()
             .find(|t| t.root == "agy-team" && t.owner == "investigate")?;
         let correction = task.attempts.get(1)?;
+        if dir.join("ambiguous-resume").exists() {
+            return matches!(correction.phase, Phase::Completed | Phase::Failed).then_some(task);
+        }
         assert_ne!(correction.phase, Phase::Failed, "{}", correction.detail);
         (correction.phase == Phase::Completed).then_some(task)
     })
@@ -1422,10 +1443,26 @@ async fn exercise_phase2(
     let selection: Value = serde_json::from_str(next.structured.as_deref().unwrap()).unwrap();
     #[cfg(target_os = "macos")]
     {
+        let wire = std::fs::read_to_string(dir.join("member-wire")).unwrap();
+        let events = wire
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .skip_while(|event| event[0] != "resume-rejected")
+            .collect::<Vec<_>>();
+        assert_eq!(events[0][1], json!(prior.native_session));
+        let count = |kind: &str| events.iter().filter(|event| event[0] == kind).count();
+        if dir.join("ambiguous-resume").exists() {
+            assert_eq!(count("session/new"), 0);
+            assert_eq!(count("prompt"), 0);
+            assert_eq!(next.phase, Phase::Failed);
+            assert_eq!(selection["selection"]["continuity"], "native");
+            return;
+        }
+        assert_eq!(count("session/new"), 1);
+        assert_eq!(count("prompt"), 1);
         assert_ne!(prior.native_session, next.native_session);
         assert_eq!(selection["selection"]["continuity"], "reseeded");
         assert_eq!(selection["selection"]["reason"], "native-session-rejected");
-        assert!(std::fs::read_to_string(dir.join("member-wire")).unwrap().contains("resume-rejected"));
     }
     #[cfg(target_os = "linux")]
     {
