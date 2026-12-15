@@ -928,6 +928,70 @@ async fn review_save_refuses_ineligible_targets_in_writable_directories() {
     }
 }
 
+// The route runs on a blocking worker. Scope the scheduled renames to one
+// fixture so parallel saves in other tests never consume them.
+static REVIEW_WRITERS: std::sync::Mutex<std::collections::VecDeque<std::path::PathBuf>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+impl crate::review_panel::Runtime {
+    pub(crate) fn before_review_exchange(root: &str) {
+        let root = std::path::Path::new(root);
+        let mut writers = REVIEW_WRITERS.lock().unwrap();
+        if writers.front().and_then(|path| path.parent()) == Some(root) {
+            std::fs::rename(writers.pop_front().unwrap(), root.join("draft")).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn review_save_preserves_replacement_after_final_check() {
+    use std::os::unix::fs::MetadataExt;
+    for race_rollback in [false, true] {
+        let f = ReviewFixture::new();
+        f.set_review_trust(true);
+        let root = f.dir.path().canonicalize().unwrap();
+        f.write("draft", "base");
+        f.write("external", "other writer");
+        let external = std::fs::metadata(root.join("external")).unwrap();
+        let mut writers = std::collections::VecDeque::from([root.join("external")]);
+        if race_rollback {
+            f.write("later", "later writer");
+            writers.push_back(root.join("later"));
+        }
+        *REVIEW_WRITERS.lock().unwrap() = writers;
+
+        let (status, body) = f.save_review("draft", "mine", &review_digest("base")).await;
+        let draft = root.join("draft");
+        assert!(!root.join("external").exists());
+        assert_eq!(std::fs::read_to_string(&draft).unwrap(), "other writer");
+        assert_eq!(std::fs::metadata(draft).unwrap().ino(), external.ino());
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["code"], "review_conflict");
+        assert_eq!(body["currentDigest"], review_digest("other writer"));
+
+        let retained: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".deck-review-")
+            })
+            .collect();
+        if race_rollback {
+            assert!(!root.join("later").exists());
+            assert_eq!(retained.len(), 1);
+            assert_eq!(
+                std::fs::read_to_string(&retained[0]).unwrap(),
+                "later writer"
+            );
+        } else {
+            assert!(retained.is_empty());
+        }
+    }
+}
+
 #[tokio::test]
 async fn review_save_requires_trust_detects_conflicts_and_publishes_atomically() {
     use std::{
