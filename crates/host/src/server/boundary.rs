@@ -164,7 +164,9 @@ pub(crate) async fn boundary(State(app): State<App>, req: Request, next: Next) -
 
     let ctx = BoundaryContext::from_request(&app, &req);
     let mut changes = ctx.identity.remote.subscribe();
-    let admission = if ctx.response.managed {
+    let admission = if crate::dictation::setup::control_path(ctx.path) {
+        admit_remote_control(&app, &ctx)
+    } else if ctx.response.managed {
         admit_managed(&ctx)
     } else if ctx.remote_control {
         admit_remote_control(&app, &ctx)
@@ -249,7 +251,9 @@ fn admit_managed(ctx: &BoundaryContext<'_>) -> AdmissionOutcome {
 
 fn admit_remote_control(app: &App, ctx: &BoundaryContext<'_>) -> AdmissionOutcome {
     if !remote_http::can_manage(app, &ctx.identity, ctx.headers, ctx.method, ctx.peer) {
-        let message = if ctx.response.migration_control {
+        let message = if crate::dictation::setup::control_path(ctx.path) {
+            "Open Deck on this computer to set up Handy"
+        } else if ctx.response.migration_control {
             "Open Deck on this computer to manage migration"
         } else {
             "Open Deck on this computer to manage remote access"

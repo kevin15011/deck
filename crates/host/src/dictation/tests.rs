@@ -20,7 +20,7 @@ use axum::{
 };
 use std::os::unix::fs::PermissionsExt;
 use tower::ServiceExt;
-async fn fixture() -> (tempfile::TempDir, App, Arc<Service>) {
+pub(super) async fn fixture() -> (tempfile::TempDir, App, Arc<Service>) {
     // Cargo's Linux TMPDIR can be a noexec /dev/shm. This fixture runs a CLI.
     #[cfg(target_os = "linux")]
     let temp = tempfile::tempdir_in("/tmp").unwrap();
@@ -1100,4 +1100,88 @@ async fn helper_cancellation_settles_running_child() {
         cancel_running
     );
     assert_eq!(result, Err("dictation-cancelled"));
+}
+
+#[tokio::test]
+async fn setup_management_and_confirmation_precede_any_effect() {
+    use axum::extract::ConnectInfo;
+    let (_temp, app, service) = fixture().await;
+    let cookie = cookie(&app).await;
+    let router = crate::server::router(app.clone());
+    let request = |action: &str, peer: &str, proxy: bool, body: &'static str| {
+        let mut req = HttpRequest::builder()
+            .method(if action == "setup" { "GET" } else { "POST" })
+            .uri(format!("/api/dictation/{action}"))
+            .header("host", &app.host)
+            .header("origin", format!("http://{}", app.host))
+            .header("cookie", &cookie)
+            .header("content-type", "application/json")
+            .extension(ConnectInfo(peer.parse::<std::net::SocketAddr>().unwrap()));
+        if proxy {
+            req = req.header("x-forwarded-for", "127.0.0.1");
+        }
+        let r = router.clone().oneshot(req.body(Body::from(body)).unwrap());
+        async move {
+            let response = r.await.unwrap();
+            let status = response.status().as_u16();
+            let data = to_bytes(response.into_body(), 8192).await.unwrap();
+            (
+                status,
+                serde_json::from_slice::<Value>(&data).unwrap_or_default(),
+            )
+        }
+    };
+    let local = "127.0.0.1:1235";
+    let yes = r#"{"confirm":true}"#;
+    for action in ["setup", "install", "open"] {
+        for (peer, proxy) in [("192.0.2.1:80", false), (local, true)] {
+            let (status, v) = request(action, peer, proxy, yes).await;
+            assert_eq!(
+                (status, &v["code"]),
+                (403, &json!("remote-control-required"))
+            );
+        }
+    }
+    assert_eq!(
+        request("setup", local, false, "").await,
+        (200, json!({"canInstall":false,"canOpen":false}))
+    );
+    for alias in [
+        "%69nstall",
+        "open/",
+        "setup/../open",
+        "open%2f",
+        "install?confirm=true",
+    ] {
+        assert_ne!(request(alias, "192.0.2.1:80", false, yes).await.0, 200);
+    }
+    for action in ["install", "open"] {
+        for bad in [
+            "",
+            "{}",
+            "[true]",
+            r#"{"confirm":false}"#,
+            r#"{"confirm":true,"path":"x"}"#,
+            r#"{"confirm":true,"confirm":true}"#,
+        ] {
+            let (status, v) = request(action, local, false, bad).await;
+            assert_eq!(
+                (status, &v["code"]),
+                (400, &json!("dictation-setup-invalid"))
+            );
+        }
+        let lease = service.lease().unwrap();
+        assert_eq!(request(action, local, false, yes).await.0, 429);
+        drop(lease);
+        assert_eq!(
+            request(action, local, false, yes).await.1["code"],
+            format!("dictation-{action}-unavailable")
+        );
+        assert_ne!(
+            request(&format!("{action}?path=x"), local, false, yes)
+                .await
+                .0,
+            200
+        );
+    }
 }

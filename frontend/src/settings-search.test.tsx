@@ -238,3 +238,117 @@ test('Handy refresh recovers from missing graphics and a failed test clears veri
   expect(await check.isEnabled()).toBe(true);
  }finally{await page.close();}
 });
+
+test('local Handy install requires confirmation and rediscovers while disabled',async()=>{
+ const page=await browser.newPage({viewport:{width:360,height:800},reducedMotion:'reduce'});
+ page.setDefaultTimeout(1800);
+ const posts:unknown[]=[];
+ let installed=false,reads=0;
+ const gate=Promise.withResolvers<void>();
+ await page.route('**/api/dictation{,/**}',async route=>{
+  const request=route.request(),path=new URL(request.url()).pathname;
+  if(request.method()!=='GET')posts.push([request.method(),path,request.postDataJSON()]);
+  if(path.endsWith('/setup'))return route.fulfill({json:{canInstall:!installed,canOpen:installed}});
+  if(path.endsWith('/install')){
+   await gate.promise;
+   installed=true;
+   return route.fulfill({json:{ok:true}});
+  }
+  if(path.endsWith('/open'))return route.fulfill({json:{ok:true}});
+  reads++;
+  return route.fulfill({json:{enabled:false,active:false,platform:'macos',arch:'arm64',state:'disabled',models:[],selected:null}});
+ });
+ try{
+  await page.goto(new URL('#handy',server.url).toString());
+  const card=page.locator('[data-setting-id="handy"]');
+  const install=card.getByRole('button',{name:'Install Handy',exact:true});
+  await install.click();
+  const dialog=card.getByRole('dialog');
+  await dialog.waitFor();
+  await page.keyboard.press('Escape');
+  await install.and(page.locator(':focus')).waitFor();
+  expect(posts).toEqual([]);
+  await install.press('Enter');
+  await dialog.getByRole('button',{name:'Install Handy'}).click();
+  await dialog.waitFor({state:'hidden'});
+  expect(await install.isDisabled()).toBe(true);
+  gate.resolve();
+  const open=card.getByRole('button',{name:'Open Handy',exact:true});
+  await open.click();
+  await page.evaluate(()=>window.dispatchEvent(new Event('focus')));
+  await open.and(page.locator(':enabled')).waitFor();
+  expect(reads).toBe(3);
+  expect(posts).toEqual([['POST','/api/dictation/install',{confirm:true}],['POST','/api/dictation/open',{confirm:true}]]);
+  expect(await card.getByRole('switch').getAttribute('aria-checked')).toBe('false');
+  expect(await card.evaluate(node=>node.scrollWidth<=node.clientWidth)).toBe(true);
+ }finally{gate.resolve();await page.close();}
+});
+
+test('Handy refreshes once on early return and rediscovers after a rejected launch',async()=>{
+ const page=await browser.newPage({reducedMotion:'reduce'});
+ page.setDefaultTimeout(1800);
+ let opens=0,refreshes=0,denied=false;
+ const gate=Promise.withResolvers<void>();
+ await page.route('**/api/dictation{,/**}',async route=>{
+  const path=new URL(route.request().url()).pathname;
+  if(path.endsWith('/setup'))return denied?route.fulfill({status:403,json:{code:'remote-control-required'}}):
+   route.fulfill({json:{canInstall:false,canOpen:true}});
+  if(path.endsWith('/open')){
+   if(++opens===1){await gate.promise;return route.fulfill({json:{ok:true}});}
+   denied=true;
+   return route.fulfill({status:504,json:{ok:false,code:'dictation-timeout'}});
+  }
+  if(path.endsWith('/refresh'))refreshes++;
+  return route.fulfill({json:{enabled:true,active:false,platform:'linux',arch:'x86_64',state:'unverified',
+   models:refreshes?[{id:'saved',label:'Saved',languages:[],downloaded:true,downloading:false}]:[],selected:'saved'}});
+ });
+ try{
+  await page.goto(new URL('#handy',server.url).toString());
+  const card=page.locator('[data-setting-id="handy"]');
+  const open=card.getByRole('button',{name:'Open Handy',exact:true});
+  await open.click();
+  await page.evaluate(()=>window.dispatchEvent(new Event('focus')));
+  gate.resolve();
+  await card.locator('option[value="saved"]:enabled').waitFor({state:'attached'});
+  expect(await card.getByRole('combobox').inputValue()).toBe('saved');
+  await page.evaluate(()=>window.dispatchEvent(new Event('focus')));
+  await open.click();
+  await card.getByRole('alert').waitFor();
+  await open.waitFor({state:'hidden'});
+  expect(refreshes).toBe(1);
+  expect(opens).toBe(2);
+  expect(await card.getByRole('button',{name:'Install Handy'}).count()).toBe(0);
+  await card.locator('summary').first().click();
+  await card.getByRole('button',{name:'Copy AppImage command'}).waitFor();
+ }finally{gate.resolve();await page.close();}
+});
+
+test('Handy install timeout rechecks eligibility without replaying installation',async()=>{
+ const page=await browser.newPage({reducedMotion:'reduce'});
+ page.setDefaultTimeout(1800);
+ let installs=0;
+ await page.route('**/api/dictation{,/**}',route=>{
+  const path=new URL(route.request().url()).pathname;
+  if(path.endsWith('/setup'))return route.fulfill({json:{canInstall:installs?'false':true,canOpen:false}});
+  if(path.endsWith('/install')){
+   installs++;
+   return route.fulfill({status:504,json:{ok:false,code:'dictation-timeout'}});
+  }
+  return route.fulfill({json:{enabled:false,active:false,platform:'macos',arch:'arm64',state:'disabled',models:[],selected:null}});
+ });
+ try{
+  await page.goto(new URL('#handy',server.url).toString());
+  const card=page.locator('[data-setting-id="handy"]');
+  const install=card.getByRole('button',{name:'Install Handy',exact:true});
+  await install.click();
+  await card.getByRole('dialog').getByRole('button',{name:'Install Handy'}).click();
+  await card.getByRole('alert').waitFor();
+  await install.waitFor({state:'hidden'});
+  await card.getByRole('button',{name:'Refresh'}).click();
+  await card.getByRole('button',{name:'Refresh'}).and(page.locator(':enabled')).waitFor();
+  expect(installs).toBe(1);
+  expect(await install.count()).toBe(0);
+  await card.locator('summary').first().click();
+  await card.getByRole('link').waitFor();
+ }finally{await page.close();}
+});

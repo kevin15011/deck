@@ -1,13 +1,18 @@
 import React,{useEffect,useRef,useState} from 'react';
 import {livePreviewEnabled,saveLivePreview} from './live-preview';
 import {copyText} from '../clipboard';
-import {dictation,dictationMessage,guidance,type DictationState,type DictationSummary,type LegacyPreview} from './contract';
+import {dictation,dictationMessage,guidance,type DictationState,type DictationSummary,type LegacyPreview,type SetupOptions} from './contract';
 
 const labels:Record<DictationState,string>={
  disabled:'Disabled',missing:'Handy not found',invalid:'Unsafe location',incompatible:'Incompatible version',
  dependencies:'Missing dependencies',display:'Graphical session unavailable',discovered:'Detected',
  'no-models':'No downloaded models','model-missing':'Selected model unavailable',
  unverified:'Unverified',verified:'Verified',changed:'Installation changed',error:'Check failed',
+};
+
+const pendingLabels:Record<string,string>={
+ install:'Installing Handy with Homebrew…',open:'Opening Handy…',test:'Testing with synthetic audio…',
+ cleanup:'Checking legacy files…',remove:'Removing legacy files…',
 };
 
 const installCommands={
@@ -96,27 +101,36 @@ function Models({summary:s,pending,select}:{summary:DictationSummary;pending:boo
  </div>;
 }
 
-function CleanupDialog({preview,cancel,confirm}:{preview:LegacyPreview;cancel:()=>void;confirm:()=>void}){
+function ConfirmDialog({preview,cancel,confirm}:{preview?:LegacyPreview;cancel:()=>void;confirm:()=>void}){
  const dialog=useRef<HTMLDialogElement>(null);
  useEffect(()=>{dialog.current?.showModal();},[]);
  function dismiss(){
   dialog.current?.close();
   cancel();
  }
- return <dialog ref={dialog} className="workspace-dialog" aria-labelledby="cleanup-title"
+ return <dialog ref={dialog} className="workspace-dialog" aria-labelledby="handy-confirm-title" aria-describedby="handy-confirm-description"
   onCancel={event=>{event.preventDefault();event.stopPropagation();dismiss();}}>
-  <h2 id="cleanup-title">Delete legacy dictation files?</h2>
-  <p>These files belong to Deck on the host. Deletion is permanent. Handy and its models stay installed.</p>
-  <ul>{preview.items.map(item=><li key={item.name}>{item.name} · {item.bytes.toLocaleString()} bytes</li>)}</ul>
-  <p>Total · {preview.bytes.toLocaleString()} bytes</p>
+  <h2 id="handy-confirm-title">{preview?'Delete legacy dictation files?':'Install Handy?'}</h2>
+  <div id="handy-confirm-description">
+  {preview?<>
+   <p>These files belong to Deck on the host. Deletion is permanent. Handy and its models stay installed.</p>
+   <ul>{preview.items.map(item=><li key={item.name}>{item.name} · {item.bytes.toLocaleString()} bytes</li>)}</ul>
+   <p>Total · {preview.bytes.toLocaleString()} bytes</p>
+  </>:<p>Homebrew will download Handy from the internet and install it in ~/Applications on the Deck host. This won’t enable dictation or download models.</p>}
+  </div>
   <div className="dialog-actions">
    <button type="button" onClick={dismiss}>Cancel</button>
-   <button type="button" className="settings-danger" onClick={confirm}>Delete files</button>
+   <button type="button" className={preview?'settings-danger':'settings-primary'} onClick={confirm}>{preview?'Delete files':'Install Handy'}</button>
   </div>
  </dialog>;
 }
 
 export function DictationSettings(){
+ const [setup,setSetup]=useState<SetupOptions>();
+ const [confirmInstall,setConfirmInstall]=useState(false);
+ const installButton=useRef<HTMLButtonElement>(null);
+ const awaitingReturn=useRef(false);
+ const [returned,setReturned]=useState(false);
  const [live,setLive]=useState(livePreviewEnabled);
  const restoreCleanup=useRef(false);
  const [summary,setSummary]=useState<DictationSummary>();
@@ -126,6 +140,10 @@ export function DictationSettings(){
  const previewButton=useRef<HTMLButtonElement>(null);
  const [cleanupNote,setCleanupNote]=useState('');
  const current=useRef<AbortController|null>(null);
+ async function discover(signal:AbortSignal){
+  const options=await dictation.setup(signal).catch(()=>undefined);
+  if(!signal.aborted)setSetup(options);
+ }
  async function run(label:string,action:(signal:AbortSignal)=>Promise<void>){
   if(current.current)return;
   const controller=new AbortController();
@@ -138,11 +156,12 @@ export function DictationSettings(){
    setError(dictationMessage(e));
    // Never leave a previous verification on screen after a failed check.
    if(label!=='cleanup'&&label!=='remove'){
+    setSetup(undefined);
     setSummary(undefined);
     if(label!=='load'){
      try{
       const result=await dictation.summary(controller.signal);
-      if(!controller.signal.aborted)setSummary(result);
+      if(!controller.signal.aborted){setSummary(result);await discover(controller.signal);}
      }catch{/* Keep the original error and retry action. */}
     }
    }
@@ -153,9 +172,51 @@ export function DictationSettings(){
  function check(label:string,action:(signal:AbortSignal)=>Promise<DictationSummary>){
   return run(label,async signal=>{
    const result=await action(signal);
-   if(!signal.aborted)setSummary(result);
+   if(signal.aborted)return;
+   setSummary(result);
+   if(label==='load'||label==='refresh'||label==='save')await discover(signal);
   });
  }
+ function performSetup(action:'install'|'open'){
+  setConfirmInstall(false);
+  void run(action,async signal=>{
+   awaitingReturn.current=action==='open'&&!!summary?.enabled;
+   try{await dictation.confirm(signal,action);}
+   catch(e){
+    if(signal.aborted)return;
+    awaitingReturn.current=false;
+    setReturned(false);
+    const code=e instanceof Error?e.message:'';
+    setError(code==='dictation-timeout'||code==='dictation-response'||e instanceof TypeError
+     ?'Could not confirm the setup result. Check Handy on the host before trying again.'
+     :code==='dictation-busy'?'Handy is busy. Refresh when the host operation finishes.':dictationMessage(e));
+   }
+   if(signal.aborted)return;
+   const result=await dictation.summary(signal);
+   if(signal.aborted)return;
+   setSummary(result);
+   await discover(signal);
+  });
+ }
+ useEffect(()=>{
+  function onReturn(){
+   if(!awaitingReturn.current||document.hidden)return;
+   awaitingReturn.current=false;
+   setReturned(true);
+  }
+  window.addEventListener('focus',onReturn);
+  document.addEventListener('visibilitychange',onReturn);
+  return()=>{
+   window.removeEventListener('focus',onReturn);
+   document.removeEventListener('visibilitychange',onReturn);
+  };
+ },[]);
+ // A fast return can arrive before the launch response or while another check is pending.
+ useEffect(()=>{
+  if(!returned||pending||preview||confirmInstall)return;
+  setReturned(false);
+  if(summary?.enabled&&!summary.active)void check('refresh',dictation.refresh);
+ },[returned,pending,summary,preview,confirmInstall]);
  useEffect(()=>{
   void check('load',dictation.summary);
   return()=>{current.current?.abort();current.current=null;};
@@ -191,13 +252,18 @@ export function DictationSettings(){
    <div role="status" data-state={summary?.state}>
     {summary&&<><strong>{labels[summary.state]}</strong><p>{advice}</p></>}
     {summary?.active&&<p>Host busy. Refresh when processing finishes.</p>}
-    {pending&&<p>{pending==='test'?'Testing with synthetic audio…':pending==='cleanup'?'Checking legacy files…':pending==='remove'?'Removing legacy files…':'Checking host…'}</p>}
+    {pending&&<p>{pendingLabels[pending]??'Checking host…'}</p>}
    </div>
    <div className="settings-actions">
+    {summary&&setup?.canInstall&&<button ref={installButton} type="button" className="settings-primary"
+     disabled={busy||summary.active} aria-haspopup="dialog" onClick={()=>setConfirmInstall(true)}>Install Handy</button>}
+    {summary&&setup?.canOpen&&<button type="button" className="settings-primary" aria-describedby="handy-download"
+     disabled={busy||summary.active} onClick={()=>performSetup('open')}>Open Handy</button>}
     <button type="button" disabled={busy} onClick={()=>void check('refresh',dictation.refresh)}>Refresh</button>
     <button type="button" disabled={busy||!summary?.enabled||!summary.available||summary.active}
      aria-describedby="handy-test" onClick={()=>void check('test',dictation.test)}>Test</button>
    </div>
+   {summary&&<p id="handy-download">To get Parakeet Ultra, open Handy on the host and download it in Settings → Models. Deck can’t download models for you. {summary.enabled?'Return here when it finishes or use Refresh.':'Enable dictation here when it finishes, then refresh.'}</p>}
    <p id="handy-test">Test uses synthetic audio without opening your microphone.</p>
    {error&&error!==advice&&<p role="alert">{error}</p>}
    {summary&&<HostDetails summary={summary}/>}
@@ -215,7 +281,11 @@ export function DictationSettings(){
     {cleanupNote&&<p role="status">{cleanupNote}</p>}</div>
    <button ref={previewButton} type="button" disabled={busy} onClick={()=>cleanup()}>Preview cleanup</button>
   </div>
-  {preview&&<CleanupDialog preview={preview} cancel={()=>{
+  {confirmInstall&&<ConfirmDialog cancel={()=>{
+   setConfirmInstall(false);
+   installButton.current?.focus({preventScroll:true});
+  }} confirm={()=>performSetup('install')}/>}
+  {preview&&<ConfirmDialog preview={preview} cancel={()=>{
    setPreview(undefined);
    previewButton.current?.focus({preventScroll:true});
   }} confirm={()=>cleanup(preview.token)}/>}

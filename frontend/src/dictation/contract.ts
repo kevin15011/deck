@@ -11,14 +11,16 @@ export type DictationSummary = Preferences & {
  checkedAt?:number; code?:string; legacyLanguage?:string; lastRun?:Run;
 };
 export type DictationResult = Run & {ok:true; text:string};
+export type SetupOptions = {canInstall:boolean;canOpen:boolean};
 export type LegacyPreview = {bytes:number; items:{name:string;bytes:number}[]; token:string};
 
 export class HostBusy extends Error {}
 
-async function request<T>(path:string,signal:AbortSignal,method='POST',body?:Preferences|{token:string}|Uint8Array):Promise<T>{
+async function request<T>(path:string,signal:AbortSignal,method='POST',body?:Preferences|{confirm:true}|{token:string}|Uint8Array):Promise<T>{
  const wav=body instanceof Uint8Array;
+ const setupAction=path==='/install'||path==='/open';
  const response=await fetch('/api/dictation'+path,{
-  method,signal,
+  method,signal,redirect:setupAction?'error':'follow',
   headers:body?{'Content-Type':wav?'audio/wav':'application/json'}:undefined,
   body:wav?body as BodyInit:JSON.stringify(body),
  });
@@ -26,6 +28,8 @@ async function request<T>(path:string,signal:AbortSignal,method='POST',body?:Pre
  if(!data)throw Error(response.status===413?'dictation-audio-too-large':'dictation-response');
  if(response.status===429&&data.ok===false&&data.code==='dictation-busy')throw new HostBusy(data.code);
  if(!response.ok||data?.ok===false)throw Error(data?.code??'dictation-failed');
+ if(path==='/setup'&&(typeof data.canInstall!=='boolean'||typeof data.canOpen!=='boolean'))throw Error('dictation-setup-invalid');
+ if(setupAction&&data.ok!==true)throw Error('dictation-response');
  if(path==='/transcriptions'&&(data.ok!==true||typeof data.text!=='string'))throw Error('dictation-invalid-output');
  if(['','/settings','/refresh','/test'].includes(path)&&
    (!Array.isArray(data?.models)||!Object.hasOwn(guidance,data.state)||typeof data.enabled!=='boolean')){
@@ -35,6 +39,8 @@ async function request<T>(path:string,signal:AbortSignal,method='POST',body?:Pre
 }
 
 export const dictation={
+ setup:(signal:AbortSignal)=>request<SetupOptions>('/setup',signal,'GET'),
+ confirm:(signal:AbortSignal,action:'install'|'open')=>request<{ok:true}>('/'+action,signal,'POST',{confirm:true}),
  summary:(signal:AbortSignal)=>request<DictationSummary>('',signal,'GET'),
  refresh:(signal:AbortSignal)=>request<DictationSummary>('/refresh',signal),
  test:(signal:AbortSignal)=>request<DictationSummary>('/test',signal),
@@ -60,6 +66,12 @@ export const guidance:Record<DictationState,string>={
  error:'Check that Handy can load the model on the host, then refresh and retry.',
 };
 const messages:Record<string,string>={
+ 'dictation-setup-invalid':'Refresh to check the available Handy setup actions.',
+ 'dictation-install-unavailable':'Automatic installation is unavailable. Follow Host setup to install Handy manually.',
+ 'dictation-install-failed':'Homebrew could not finish installing Handy. Check ~/Applications and follow Host setup.',
+ 'dictation-open-unavailable':'Open Handy manually on the Deck host.',
+ 'dictation-open-failed':'Deck could not open Handy. Try opening it on the host and check its permissions.',
+ 'remote-control-required':'Use local Deck settings on the host or follow Host setup manually.',
  'dictation-response':'Unexpected response from the Deck host. Check the connection and proxy, then retry.',
  'dictation-upgrade-required':'Reload this browser to use the current dictation service.',
  'dictation-audio-format':'Unsupported recording format. Reload Deck and record again.',

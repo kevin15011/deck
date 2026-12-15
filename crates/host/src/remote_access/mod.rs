@@ -1320,6 +1320,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dictation_setup_denies_paired_remote_and_spoofed_launcher() {
+        let f = Fixture::new().await;
+        f.enable().await;
+        let pairing = f.pair().await;
+        let redemption = f.call(phone(Method::POST, "/pair", "", Some(json!({
+            "token": pair_token(&pairing), "name": "Phone",
+        })))).await;
+        assert_eq!(redemption.status(), StatusCode::OK);
+        let paired = response_cookie(&redemption);
+        for cookie in [&paired, &f.launcher] {
+            for (method, path) in [
+                (Method::GET, "/api/dictation/setup"),
+                (Method::POST, "/api/dictation/install"),
+                (Method::POST, "/api/dictation/open"),
+            ] {
+                let request = phone(method, path, cookie, Some(json!({"confirm":true})));
+                let response = f.call(request).await;
+                assert_eq!(response.status(), StatusCode::FORBIDDEN);
+                assert_eq!(payload(response).await["code"], "remote-control-required");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn migration_routes_use_direct_pc_management_authority() {
         let f = Fixture::new().await;
         f.enable().await;

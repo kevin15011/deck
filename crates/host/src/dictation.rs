@@ -19,6 +19,7 @@ pub(crate) mod legacy;
 mod protocol;
 use protocol::{Model, Preferences};
 mod runtime;
+pub(crate) mod setup;
 #[cfg(test)]
 mod tests;
 const MAX_BYTES: usize = 10 * 1024 * 1024;
@@ -348,14 +349,18 @@ fn response(r: Result<Value>) -> Response {
                 "dictation-busy" => 429,
                 "dictation-engine-unavailable" => 503,
                 "dictation-timeout" => 504,
-                "dictation-engine-failed"
+                "dictation-install-failed"
+                | "dictation-open-failed"
+                | "dictation-engine-failed"
                 | "dictation-engine-invalid-output"
                 | "dictation-engine-output-limit" => 502,
                 "daemon-stopping" => 503,
                 "dictation-audio-format" => 415,
                 "dictation-audio-too-large" | "dictation-audio-too-long" => 413,
                 "dictation-audio-too-short" => 422,
-                "dictation-settings-invalid" | "dictation-model-invalid" => 400,
+                "dictation-setup-invalid"
+                | "dictation-settings-invalid"
+                | "dictation-model-invalid" => 400,
                 "dictation-cancelled" => 408,
                 _ => 409,
             };

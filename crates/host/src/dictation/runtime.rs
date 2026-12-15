@@ -95,18 +95,53 @@ pub(super) async fn supervise(
     cancel: &mut watch::Receiver<bool>,
     timeout: Duration,
 ) -> Result<Vec<u8>> {
+    discovery::environment(&mut cmd);
+    crate::platform::child::own(cmd.as_std_mut(), libc::SIGKILL)
+        .map_err(|_| "dictation-engine-unavailable")?;
+    supervised_command(app, cmd, catalog, cancel, timeout, || tool.check()).await
+}
+
+// Setup helpers must not acquire a controlling terminal for interactive prompts.
+pub(super) async fn setup_command(
+    app: &App,
+    mut cmd: Command,
+    cancel: &mut watch::Receiver<bool>,
+    timeout: Duration,
+    check: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    use crate::platform::child::{SessionOrder, own_session};
+    own_session(
+        cmd.as_std_mut(),
+        libc::SIGKILL,
+        SessionOrder::BeforeDeathSignal,
+    )
+    .map_err(|_| "dictation-engine-unavailable")?;
+    supervised_command(app, cmd, false, cancel, timeout, check)
+        .await
+        .map(|_| ())
+}
+
+async fn supervised_command(
+    app: &App,
+    mut cmd: Command,
+    catalog: bool,
+    cancel: &mut watch::Receiver<bool>,
+    timeout: Duration,
+    check: impl FnOnce() -> Result<()>,
+) -> Result<Vec<u8>> {
     admitted(app)?;
     if *cancel.borrow() {
         return Err("dictation-cancelled");
     }
-    discovery::environment(&mut cmd);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    crate::platform::child::own(cmd.as_std_mut(), libc::SIGKILL)
-        .map_err(|_| "dictation-engine-unavailable")?;
-    tool.check()?;
+    check()?;
+    admitted(app)?;
+    if *cancel.borrow() {
+        return Err("dictation-cancelled");
+    }
     let mut child =
         crate::platform::child::spawn_async(&mut cmd).map_err(|e| match e.raw_os_error() {
             Some(libc::ENOEXEC) => "dictation-incompatible",

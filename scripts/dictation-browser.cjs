@@ -57,6 +57,10 @@ run('browser', ({serve, result, out}) => serve(async ({url, base}) => {
   const real = await page.request.get(api);
   assert.equal(real.status(),200);
   assert.equal((await real.json()).state,'disabled');
+  const setup = await page.request.get(api+'/setup',{headers:{Origin:base}});
+  assert.equal(setup.status(),200,'Local manager can query setup capabilities');
+  assert.deepEqual(await setup.json(),{canInstall:false,canOpen:false},
+    'Invalid host override must block both actions');
   const invalid = await page.request.put(api+'/settings',{headers:{Origin:base},data:{enabled:true,selected:null}});
   assert.equal(invalid.status(),200);
   assert.equal((await invalid.json()).state,'invalid');
@@ -82,12 +86,29 @@ run('browser', ({serve, result, out}) => serve(async ({url, base}) => {
   const summary = {enabled:false,available:false,state:'disabled',active:false,selected:null,
     platform:'linux',arch:'x86_64',legacyLanguage:'es',models:[]};
   const model = {id:fakeModelId,label:'Parakeet Ultra',downloaded:true,downloading:false,languages:['es']};
-  let gate, cleanup = 0;
+  let gate, cleanup = 0, installs = 0, opens = 0;
   await page.route(/\/api\/dictation(?:\/.*)?$/, async route => {
    const req = route.request(), endpoint = req.url().slice(api.length);
    let json = summary;
    switch (endpoint) {
     case '': break;
+    case '/setup':
+     assert.equal(req.method(),'GET');
+     json = {canInstall:!installs,canOpen:!!installs};
+     break;
+    case '/install':
+    case '/open':
+     assert.equal(req.method(),'POST');
+     assert.deepEqual(req.postDataJSON(),{confirm:true});
+     if (endpoint==='/install') {
+      assert.equal(++installs,1);
+      summary.path='/home/fixture/Applications/Handy.AppImage';
+     } else {
+      assert.equal(installs,1);
+      assert.equal(++opens,1);
+     }
+     json = {ok:true};
+     break;
     case '/settings': {
      assert.equal(req.method(),'PUT');
      const prefs = req.postDataJSON();
@@ -98,6 +119,7 @@ run('browser', ({serve, result, out}) => serve(async ({url, base}) => {
      break;
     }
     case '/refresh':
+     if (!summary.enabled || !opens) break;
      Object.assign(summary,{available:summary.enabled,state:summary.enabled?'unverified':'disabled',models:[model,
        {...model,id:'pending',label:'Pending',downloaded:false,downloading:true}]});
      break;
@@ -142,9 +164,29 @@ run('browser', ({serve, result, out}) => serve(async ({url, base}) => {
   await start.click();
   await state('disabled');
   const toggle = settings.getByRole('switch',{name:'Handy'});
+  const install = button('Install Handy',settings);
+  await install.click();
+  const confirmation = settings.getByRole('dialog');
+  await button('Cancel',confirmation).click();
+  assert.equal(installs,0);
+  await install.click();
+  await button('Install Handy',confirmation).click();
+  await button('Open Handy',settings).waitFor();
+  assert.equal(installs,1);
+  assert.equal(await toggle.isChecked(),false);
+  assert.equal(opens,0);
   await toggle.click();
   await state('no-models');
   assert(await button('Test',settings).isDisabled());
+  const launched = page.waitForResponse(r=>r.url()===api+'/open');
+  await button('Open Handy',settings).click();
+  await launched;
+  assert.equal(opens,1);
+  await toggle.and(page.locator(':enabled')).waitFor();
+  await page.evaluate(()=>window.dispatchEvent(new Event('focus')));
+  await state('unverified');
+  assert.equal(summary.selected,null);
+  result.checks.push('Simulated install required confirmation, preserved disabled state and refreshed models on return from Handy');
   await button('Refresh',settings).click();
   await state('unverified');
   const select = settings.getByRole('combobox',{name:'Dictation model'});
