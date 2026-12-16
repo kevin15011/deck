@@ -20,6 +20,7 @@ pub(crate) fn bind(
     assignment: &MemberAssignment,
     role: &str,
     trusted: bool,
+    pin: Option<(PathBuf, String)>,
 ) -> Result<NativeProvenance, String> {
     let instructions = instructions(role)?;
     let storage = storage_binding(&snapshot.project, trusted)?;
@@ -28,6 +29,7 @@ pub(crate) fn bind(
         MEMBER_QUALIFICATION,
         storage,
         digest(instructions.as_bytes()),
+        pin,
     )?;
     let provenance = provenance(&native);
     snapshot.runner = Some(native.executable.clone());
@@ -511,7 +513,7 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
         .as_ref()
         .ok_or("Antigravity member binding missing")?;
     let mut checked = snapshot.clone();
-    if bind(&mut checked, assignment, &task.owner, trusted)? != attempt.provenance
+    if bind(&mut checked, assignment, &task.owner, trusted, None)? != attempt.provenance
         || checked.native.as_ref() != Some(binding)
         || snapshot.project != project
     {

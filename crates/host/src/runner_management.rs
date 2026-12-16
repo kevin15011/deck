@@ -615,6 +615,9 @@ fn follows_launcher(binding: &RunnerBinding, launcher: &Path, target: &Path) -> 
 pub async fn follow_codex_launcher(app: &App, launcher: &Path, previous: &mut Option<crate::native::ExecutableIdentity>) -> Result<(), String> {
     let identity = crate::native::executable_identity(launcher)?;
     if previous.as_ref() == Some(&identity) { return Ok(()); }
+    if app.store.lock().unwrap().runner_update_blocks_launcher(launcher)? {
+        return Ok(());
+    }
     crate::native::version(launcher).await?;
     let target = launcher.canonicalize().map_err(|_| "Cannot resolve Codex launcher")?;
     let source = target.clone();
@@ -627,22 +630,41 @@ pub async fn follow_codex_launcher(app: &App, launcher: &Path, previous: &mut Op
     }).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
     if identity != crate::native::executable_identity(launcher)? { return Err("Codex changed during discovery".into()); }
     let store = app.store.lock().unwrap();
+    if store.runner_update_blocks_launcher(launcher)? || store.runner_update_blocks_launcher(&target)? {
+        return Ok(());
+    }
+    publish_launcher(&store, launcher, &target, None, &hash)?;
+    *previous = Some(identity);
+    Ok(())
+}
+
+fn publish_launcher(store: &Store, launcher: &Path, target: &Path, old: Option<(&Path, &str)>, hash: &str) -> Result<(), String> {
     let mut roots = std::collections::BTreeSet::from([store.project.clone()]);
     roots.extend(store.projects()?.into_iter().map(|p| p.root));
     for root in roots {
         let mut c = store.configuration_for(&root)?;
-        let Some(binding) = c.runner.as_mut() else { continue; };
-        if !follows_launcher(binding, launcher, &target) { continue; }
-        let path = launcher.to_str().ok_or("Codex path must be UTF-8")?;
-        if binding.path == path && binding.executable == hash { continue; }
-        binding.path = path.into();
-        binding.executable = hash.clone();
-        c.codex_executable = Some(hash.clone());
+        if let Some(binding) = c.runner.as_mut() {
+            if !follows_launcher(binding, launcher, target) && old.is_none_or(|(old, _)| Path::new(&binding.path) != old || binding.ownership != "external_unknown") { continue; }
+            let path = launcher.to_str().ok_or("Codex path must be UTF-8")?;
+            if binding.path == path && binding.executable == hash { continue; }
+            binding.path = path.into();
+            binding.executable = hash.into();
+        } else if !old.is_some_and(|(old, before)| {
+            c.codex_executable.as_deref() == Some(before) && before != hash
+                && store.default_codex.as_deref().is_some_and(|path| path == launcher || path == old)
+        }) {
+            continue;
+        }
+        c.codex_executable = Some(hash.into());
         c.revision = store.next_configuration_revision()?;
         store.save_configuration(&c)?;
     }
-    *previous = Some(identity);
     Ok(())
+}
+
+pub(crate) fn publish_qualified_update(store: &Store, launcher: &Path, old: &Path, before: &str, hash: &str) -> Result<(), String> {
+    let resolved = launcher.canonicalize().map_err(|_| "Cannot resolve updated launcher")?;
+    publish_launcher(store, launcher, &resolved, Some((old, before)), hash)
 }
 
 impl App {
@@ -969,9 +991,10 @@ mod tests {
 
 #[derive(Default)]
 pub struct Runtime {
+    pub(crate) update_checks: std::collections::HashSet<String>,
     daemon_restart: std::sync::Arc<tokio::sync::Mutex<()>>,
     observation: Option<Value>,
-    observation_invalidated: bool,
+    pub(crate) observation_invalidated: bool,
     refresh_error: Option<String>,
     refresh_owner: Option<(String, Option<RunnerBinding>)>,
     material: BTreeMap<String, Value>,
@@ -1016,6 +1039,9 @@ async fn restart_codex_daemon(crate::server::ProjectState(app): crate::server::P
         Ok(path) => path,
         Err(error) => return response(Err(error)),
     };
+    if let Err(error) = ready_for_management(&app, &binary) {
+        return response(Err(error));
+    }
     // Keep ownership if the browser navigates away during the native operation.
     let restart = tokio::spawn(async move {
         let _guard = guard;
@@ -1037,6 +1063,13 @@ async fn restart_codex_daemon(crate::server::ProjectState(app): crate::server::P
     response(restart.await.unwrap_or_else(|_| Err("Codex server restart outcome unavailable.".into())))
 }
 
+fn ready_for_management(app: &App, binary: &Path) -> Result<(), String> {
+    match app.store.lock().unwrap().runner_update_blocker(binary)? {
+        Some(reason) => Err(reason),
+        None => Ok(()),
+    }
+}
+
 async fn refresh(crate::server::ProjectState(app): crate::server::ProjectState<App>) -> Response {
     if let Some(r) = crate::web_identity::effect_denied() { return r; }
 
@@ -1044,6 +1077,9 @@ async fn refresh(crate::server::ProjectState(app): crate::server::ProjectState<A
         Ok(p) => p,
         Err(e) => return response(Err(e)),
     };
+    if let Err(error) = ready_for_management(&app, &binary) {
+        return response(Err(error));
+    }
     let selected = app
         .store
         .lock()
@@ -1301,6 +1337,9 @@ async fn maintenance(crate::server::ProjectState(app): crate::server::ProjectSta
     if r.target == "codex" {
         return response(maintenance_handoff(&app, r.expected_revision).await);
     }
+    if !["pi", "rtk", "codebase-memory-mcp"].contains(&r.target.as_str()) {
+        return response(Err("Use the update action for a supported installation".into()));
+    }
     response(maintenance_tool(&app, &r, false).await)
 }
 // Uses the existing active-work exclusion for probes; no updater runs in the host.
@@ -1406,9 +1445,33 @@ async fn apply(
         Err(e) => response(Err(e)),
     }
 }
+async fn update_status(crate::server::ProjectState(app): crate::server::ProjectState<App>) -> Response {
+    response(crate::runner_updates::view(&app))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateCheck { force: bool }
+
+async fn update_check(crate::server::ProjectState(app): crate::server::ProjectState<App>, Json(req): Json<UpdateCheck>) -> Response {
+    if let Some(r) = crate::web_identity::effect_denied() { return r; }
+    crate::runner_updates::start_checks(&app, req.force);
+    response(crate::runner_updates::view(&app))
+}
+
+async fn update_runner(crate::server::ProjectState(app): crate::server::ProjectState<App>, Json(req): Json<crate::runner_updates::Request>) -> Response {
+    if let Some(r) = crate::web_identity::effect_denied() { return r; }
+    response(crate::runner_updates::submit(&app, req).await)
+}
+
 async fn operation(crate::server::ProjectState(app): crate::server::ProjectState<App>, RoutePath(id): RoutePath<String>) -> Response {
     response((|| {
-        let op = app.store.lock().unwrap().runner_operation(&id)?;
+        let store = app.store.lock().unwrap();
+        if let Some(update) = store.runner_update_view(&app.project, &id)? {
+            return Ok(json!({"update":update}));
+        }
+        let op = store.runner_operation(&id)?;
+        drop(store);
         let material = app
             .runner_runtime
             .lock()
@@ -1522,6 +1585,9 @@ async fn login(crate::server::ProjectState(app): crate::server::ProjectState<App
             return Err("Runner selection changed; refresh before signing in".into());
         }
         let b = c.runner.ok_or("Select an installed Codex first")?;
+        if let Some(reason) = s.runner_update_blocker(Path::new(&b.path))? {
+            return Err(reason);
+        }
         validate_binding(&b)?;
         if s.runner_operations()?.len() >= 256 {
             return Err("Runner operation history is full".into());
@@ -1692,6 +1758,8 @@ pub fn routes() -> Router<App> {
         .route("/api/runners/agy/readiness", get(crate::agy_readiness::readiness))
         .route("/api/runners/codex/daemon/restart", post(restart_codex_daemon))
         .route("/api/runners/maintenance", post(maintenance))
+        .route("/api/runners/maintenance/updates", get(update_status).post(update_runner))
+        .route("/api/runners/maintenance/check", post(update_check))
         .route(
             "/api/runners/maintenance/inspect",
             post(maintenance_inspect),

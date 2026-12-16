@@ -1282,16 +1282,18 @@ async fn exercise_phase2(
         .await;
     assert_eq!(installed["version"], "agy 1.5.16");
     assert_eq!(installed["ready"], true);
-    let update = browser
-        .request("POST", "/api/runners/maintenance", maintenance)
+    let (status, handoff) = browser
+        .response("POST", "/api/runners/maintenance", maintenance)
         .await;
-    assert!(
-        update["command"]
-            .as_str()
-            .unwrap()
-            .ends_with("/agy' update")
-    );
-    assert_eq!(update["updated"], false);
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(handoff.get("command").is_none());
+    let updates = browser
+        .request("GET", "/api/runners/maintenance/updates", Value::Null)
+        .await;
+    let agy = updates.as_array().unwrap().iter()
+        .find(|row| row["target"] == "agy").unwrap();
+    assert!(agy["id"].is_string());
+    assert!(agy["operation"].is_null());
 
     browser
         .request(

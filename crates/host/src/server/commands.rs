@@ -200,7 +200,8 @@ pub(super) async fn submit(
             Err(e) => return problem(StatusCode::SERVICE_UNAVAILABLE, "storage", e),
         };
         let blocked = store.member_blocks_root(&command.mode, &command.session);
-        command.queue = !matches!(capacity, Ok(true)) || waiting || !matches!(blocked, Ok(false));
+        let maintenance = crate::runner_updates::session_blocker(&app, &store, &command.session);
+        command.queue = !matches!(capacity, Ok(true)) || waiting || !matches!(blocked, Ok(false)) || !matches!(maintenance, Ok(None));
     }
     if !existing && !command.queue && !matches!(capacity, Ok(true)) {
         return (StatusCode::CONFLICT, Json(json!({"api":API,"code":"command_not_accepted","id":command.id,"session":command.session,"message":"Project process ownership is still active; queue the next input"}))).into_response();

@@ -4,7 +4,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::io::Read;
 
-const DISPLAY: usize = 1024 * 1024;
+pub(super) const DISPLAY: usize = 1024 * 1024;
 const LONGEST_LINE: usize = 64 * 1024;
 const MAX_LINES: usize = 100_000;
 const STATS_BYTES: usize = 8 * DISPLAY;
@@ -57,10 +57,7 @@ impl Side {
         }
         match String::from_utf8(bytes) {
             Ok(text) => {
-                let lines = text.split_inclusive('\n');
-                if lines.clone().count() > MAX_LINES
-                    || lines.into_iter().any(|line| line.len() > LONGEST_LINE)
-                {
+                if exceeds_display(&text) {
                     Self::TooLarge { bytes: len, mode }
                 } else {
                     Self::Text {
@@ -89,6 +86,18 @@ impl Side {
     }
 }
 
+pub(super) fn exceeds_display(text: &str) -> bool {
+    text.len() > DISPLAY
+        || text.split_inclusive('\n').count() > MAX_LINES
+        || text
+            .split_inclusive('\n')
+            .any(|line| line.len() > LONGEST_LINE)
+}
+
+pub(super) fn digest(text: &str) -> String {
+    format!("{:x}", Sha256::digest(text.as_bytes()))
+}
+
 struct Pair {
     before: Option<Side>,
     after: Side,
@@ -101,6 +110,7 @@ pub(super) fn file(
     row: &Row,
     current: Option<&WorkEntry>,
     known: Option<&str>,
+    trusted: bool,
 ) -> Result<Value> {
     let pair = read_pair(
         observation,
@@ -109,14 +119,32 @@ pub(super) fn file(
         catalog.view != View::All,
         &mut (2 * DISPLAY),
     )?;
+    let edit = if catalog.view == View::All {
+        match &pair.after {
+            Side::Text { .. } if !trusted => json!({"reason":"untrusted"}),
+            Side::Text { text, .. } => match std::str::from_utf8(&row.path) {
+                Ok(path) if super::save::valid_path(path) => {
+                    if super::save::editable(observation.root(), path) {
+                        json!({"path":path, "baseDigest":digest(text)})
+                    } else {
+                        Value::Null
+                    }
+                }
+                _ => json!({"reason":"unsupportedPath"}),
+            },
+            _ => Value::Null,
+        }
+    } else {
+        Value::Null
+    };
     if known == Some(&pair.version) {
         return Ok(json!({
-            "kind": "unchanged", "id": row.entry.id(), "generation": catalog.generation, "version": pair.version
+            "kind": "unchanged", "id": row.entry.id(), "generation": catalog.generation, "version": pair.version, "edit": edit
         }));
     }
     Ok(json!({
         "kind": "document", "id": row.entry.id(), "generation": catalog.generation, "version": pair.version,
-        "entry": row.entry, "before": pair.before, "after": pair.after
+        "entry": row.entry, "before": pair.before, "after": pair.after, "edit": edit
     }))
 }
 

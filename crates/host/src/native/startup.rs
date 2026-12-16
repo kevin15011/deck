@@ -389,15 +389,25 @@ pub(super) fn select_native_context(
         if receipt.fresh {
             None
         } else if let Some(context) = session.native {
+            let binding = receipt.configuration.as_ref().and_then(|s| s.runner.as_ref());
+            let transition = match context.provenance.as_ref() {
+                Some(old) if old.executable != fingerprint.executable => {
+                    let launcher = binding.map_or(app.binary.as_path(), |binding| Path::new(&binding.path));
+                    s.qualified_runner_transition("codex", launcher, &old.executable, &fingerprint.executable)?
+                }
+                _ => false,
+            };
             if context.runner != Some(deck2_shared::NativeRunner::Codex)
                 || context.mode != receipt.mode
                 || context.provenance.as_ref().is_none_or(|p| {
                     if connected {
-                        p.executable != fingerprint.executable
+                        (p.executable != fingerprint.executable && !transition)
                             || p.storage != fingerprint.storage
                             || p.integration != fingerprint.integration
                     } else {
-                        p != fingerprint
+                        let mut expected = fingerprint.clone();
+                        if transition { expected.executable.clone_from(&p.executable); }
+                        p != &expected
                     }
                 })
             {

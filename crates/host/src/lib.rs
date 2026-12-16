@@ -52,6 +52,7 @@ pub mod ordinary;
 mod quota;
 pub mod rtk;
 pub mod runner_management;
+pub mod runner_updates;
 mod runner_compaction;
 mod agy;
 mod agy_acp;
@@ -162,6 +163,7 @@ pub struct Store {
     pub session: String,
     pub project: String,
     workspace_updates: workspace_events::Updates,
+    default_codex: Option<std::path::PathBuf>,
 }
 impl Store {
     pub fn open(path: &Path, project: &str) -> Result<Self, String> {
@@ -692,6 +694,7 @@ impl Store {
             project: conn.query_row("SELECT value FROM meta WHERE key='project'", [], |r| r.get(0)).map_err(|_| "Recorded project missing")?,
             conn,
             workspace_updates: Default::default(),
+            default_codex: None,
         };
         execution_issue::init(&store.conn)?;
         store.init_configuration()?;
@@ -1062,8 +1065,20 @@ impl Store {
             );
         }
         self.check_admission_capacity(c, session, queued, fresh, &project.root)?;
-        let mut snapshot = self.select_admission_snapshot(c, session, &project.root)?;
+        let mut snapshot = self.select_admission_snapshot(c, session, &project.root, queued)?;
         let continued_model = self.continue_admission_snapshot(c, session, fresh, &mut snapshot)?;
+        let update_blocker = self.update_blocker_for_snapshot(
+            Some(&snapshot), crate::runner_updates::lead_runner(Some(&snapshot)),
+        ).map_err(storage_error)?;
+        if !queued && let Some(reason) = &update_blocker {
+            return Err(reason.clone().into());
+        }
+        let original_pin = if queued {
+            None
+        } else {
+            let target = crate::runner_updates::lead_runner(Some(&snapshot)).to_owned();
+            self.refresh_runner_pin(&mut snapshot, &target).map_err(storage_error)?
+        };
         let requested_model = if c.mode == deck2_shared::Mode::SessionV1 {
             snapshot
                 .session_contract
@@ -1094,7 +1109,8 @@ impl Store {
             attachments,
             requested_model,
         );
-        self.save(&mut r).map_err(storage_error)?;
+        if let Some(reason) = update_blocker { r.detail = reason; }
+        self.save_with_runner_pin(&mut r, original_pin).map_err(storage_error)?;
         if !queued {
             self.record_root_overlaps(&r).map_err(storage_error)?;
         }
@@ -1156,6 +1172,7 @@ impl Store {
         c: &Submit,
         session: &str,
         project_root: &str,
+        queued: bool,
     ) -> Result<deck2_shared::AdmissionSnapshot, AdmissionError> {
         let mut snapshot = if c.mode.ordinary() {
             let selected = self
@@ -1194,9 +1211,15 @@ impl Store {
                 {
                     crate::claude_fixture::bind(&mut snapshot)
                 }
-                crate::agy::RUNNER => crate::agy::bind(&mut snapshot)?,
+                crate::agy::RUNNER => {
+                    let pin = if queued { self.waiting_runner_pin(crate::agy::RUNNER)? } else { None };
+                    if pin.is_some() { crate::agy::bind_for_queue(&mut snapshot, pin)?; }
+                    else { crate::agy::bind(&mut snapshot)?; }
+                }
                 crate::claude::RUNNER => {
-                    crate::claude::bind(&mut snapshot)?;
+                    let pin = if queued { self.waiting_runner_pin(crate::claude::RUNNER)? } else { None };
+                    if pin.is_some() { crate::claude::bind_for_queue(&mut snapshot, pin)?; }
+                    else { crate::claude::bind(&mut snapshot)?; }
                 }
                 _ => return Err("Selected Lead runner is unavailable".into()),
             }

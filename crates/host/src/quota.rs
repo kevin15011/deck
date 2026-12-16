@@ -396,6 +396,9 @@ async fn run_refresh(app: App, runner: &'static str) -> Result<(), RefreshError>
         {
             return Err("Settle sign-in and maintenance before refreshing quota".into());
         }
+        if let Some(reason) = crate::runner_updates::selected_update_blocker(&app, &store, runner)? {
+            return Err(reason);
+        }
         let mut runtime = app.quota_runtime(runner).lock().unwrap();
         if runtime.busy || crate::now() < runtime.after {
             return Err("Wait a minute between refreshes for this runner.".into());

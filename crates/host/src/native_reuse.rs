@@ -309,6 +309,25 @@ impl App {
         settle(self, victims, state).await
     }
 
+    pub(crate) async fn retire_codex_installation(
+        &self,
+        affected: impl Fn(&Path) -> bool,
+    ) -> Result<(), String> {
+        let state = self.native_reuse.retirement.clone().lock_owned().await;
+        if let Some(error) = state.as_ref() {
+            return Err(error.clone());
+        }
+        // The persisted update reservation guards new claims and its active
+        // work check has drained this installation. Keep other idle leases.
+        let idle: Vec<_> = self.native_reuse.idle.lock().unwrap()
+            .extract_if(.., |entry| affected(&entry.native.binary))
+            .collect();
+        if idle.is_empty() {
+            return Ok(());
+        }
+        settle(self, idle, state).await
+    }
+
     pub async fn retire_native(&self) -> Result<(), String> {
         #[cfg(test)]
         self.native_reuse.retire_entered.notify_one();

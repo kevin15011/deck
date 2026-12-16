@@ -1,4 +1,4 @@
-import React, {useLayoutEffect,useRef} from 'react';
+import React, {useImperativeHandle,useLayoutEffect,useRef} from 'react';
 import {Compartment, EditorSelection, EditorState, type SelectionRange} from '@codemirror/state';
 import {drawSelection, EditorView, keymap, lineNumbers, type KeyBinding} from '@codemirror/view';
 import {HighlightStyle, syntaxHighlighting} from '@codemirror/language';
@@ -8,6 +8,7 @@ import type {Side} from './api';
 import {loadLanguage} from './languages';
 
 export type Layout = 'inline'|'split';
+export type ReviewEditorHandle = {focus:()=>void};
 type Bookmark = {
  range:SelectionRange; before?:SelectionRange; anchor:number; offset:number; left:number; expanded:Set<number>;
 };
@@ -53,7 +54,7 @@ const navigation = keymap.of([
  }},
 ]);
 
-const sideLabels = {
+export const sideLabels = {
  absent:'File absent', binary:'Binary file', encoding:'Unsupported text encoding',
  tooLarge:'File exceeds the display limit', symlink:'Symbolic link', gitlink:'Git submodule',
  special:'Special file', unavailable:'Content unavailable',
@@ -66,26 +67,48 @@ function SideNotice({side,label}:{side:Side|null;label:string}) {
  return <span>{label} · {sideLabels[side.kind]}{'bytes' in side && side.bytes !== null && ` · ${side.bytes.toLocaleString()} bytes`}</span>;
 }
 
+function editorMode(label:string, readOnly:boolean) {
+ return [
+  EditorState.readOnly.of(readOnly), EditorView.editable.of(!readOnly),
+  EditorView.contentAttributes.of({tabindex:'0','aria-label':label,'aria-readonly':String(readOnly)}),
+ ];
+}
+
 type Props = {
  path:string; oldPath:string|null; before:Side|null; after:Side; layout:Layout;
  bookmarkKey:string; bookmarks:Map<string,Bookmark>;
+ editing?:{initialText:string; disabled:boolean; onChange:(text:string)=>void};
+ ref?:React.Ref<ReviewEditorHandle>;
 };
 
-export default function ReviewEditor({path,oldPath,before,after,layout,bookmarkKey,bookmarks}:Props) {
+export default function ReviewEditor({path,oldPath,before,after,layout,bookmarkKey,bookmarks,editing,ref}:Props) {
  const mount = useRef<HTMLDivElement>(null);
- const oldText = content(before), newText = content(after);
+ const editorRef = useRef<{view:EditorView; mode:Compartment}>(null);
+ const editChange = useRef(editing?.onChange);
+ useImperativeHandle(ref,()=>({
+  focus() {
+   const view = editorRef.current?.view;
+   if (!view?.contentDOM.isContentEditable) return;
+   // Dismissing the software keyboard can leave the editor focused.
+   if (view.contentDOM.matches(':focus')) view.contentDOM.blur();
+   view.focus();
+  },
+ }),[]);
+ useLayoutEffect(()=>{editChange.current = editing?.onChange;},[editing?.onChange]);
+ const editable = editing !== undefined;
+ const oldText = content(before), newText = editing?.initialText ?? content(after);
  const diff = viewable(before) && viewable(after) && (before?.kind === 'text' || after.kind === 'text');
  const split = diff && layout === 'split';
  const showBefore = !diff && after.kind !== 'text' && before?.kind === 'text';
  const hasText = diff || after.kind === 'text' || showBefore;
- const label = diff ? 'Inline diff' : showBefore ? 'Before' : 'File content';
+ const label = editable ? 'Edit file content' : diff ? 'Inline diff' : showBefore ? 'Before' : 'File content';
 
  useLayoutEffect(() => {
   const parent = mount.current;
   if (!parent || !hasText) return;
   const nonce = document.querySelector<HTMLScriptElement>('script[type="module"][src="/app.js"]')?.nonce ?? '';
   const previous = bookmarks.get(bookmarkKey);
-  const language = new Compartment(), originalLanguage = new Compartment();
+  const language = new Compartment(), originalLanguage = new Compartment(), mode = new Compartment();
   const expanded = new Set(previous?.expanded);
   const rememberContext = EditorView.updateListener.of(({transactions}) => {
    for (const transaction of transactions) {
@@ -93,9 +116,14 @@ export default function ReviewEditor({path,oldPath,before,after,layout,bookmarkK
    }
   });
   const extensions = (name:string, grammar:Compartment) => [
-   EditorState.readOnly.of(true), EditorView.editable.of(false), EditorView.cspNonce.of(nonce),
-   EditorView.contentAttributes.of({tabindex:'0','aria-label':name,'aria-readonly':'true'}),
-   grammar.of([]), syntax, lineNumbers(), drawSelection(), navigation,
+   EditorView.cspNonce.of(nonce), grammar.of([]), syntax, lineNumbers(), drawSelection(), navigation,
+   ...(editable ? [
+    mode.of(editorMode(name,false)),
+    EditorState.lineSeparator.of(newText.includes('\r\n') && !/[^\r]\n|^\n/.test(newText) ? '\r\n' : '\n'),
+    EditorView.updateListener.of(update => {
+     if (update.docChanged) editChange.current?.(update.state.sliceDoc());
+    }),
+   ] : editorMode(name,true)),
   ];
   const selection = (text:string, range?:SelectionRange) => {
    // CodeMirror normalizes CRLF to one position.
@@ -126,6 +154,19 @@ export default function ReviewEditor({path,oldPath,before,after,layout,bookmarkK
    editor = new EditorView({parent,state});
    scroller = editor.scrollDOM;
    destroy = () => editor.destroy();
+  }
+
+  let editResize:ResizeObserver|undefined;
+  if (editable) {
+   editorRef.current = {view:editor,mode};
+   if (!matchMedia('(any-pointer: coarse)').matches) editor.focus();
+   let height = scroller.clientHeight;
+   editResize = new ResizeObserver(() => {
+    const next = scroller.clientHeight;
+    if (next < height && editor.hasFocus) editor.dispatch({scrollIntoView:true});
+    height = next;
+   });
+   editResize.observe(scroller);
   }
 
   if (diff && expanded.size) {
@@ -178,6 +219,8 @@ export default function ReviewEditor({path,oldPath,before,after,layout,bookmarkK
 
   return () => {
    alive = false;
+   editorRef.current = null;
+   editResize?.disconnect();
    contextObserver.disconnect();
    parent.removeEventListener('keydown',activateContext);
    if (parent.getClientRects().length) {
@@ -194,13 +237,21 @@ export default function ReviewEditor({path,oldPath,before,after,layout,bookmarkK
    }
    destroy();
   };
- },[path,oldPath,oldText,newText,diff,split,hasText,showBefore,label,bookmarkKey,bookmarks]);
+ },[path,oldPath,oldText,newText,diff,split,hasText,showBefore,label,bookmarkKey,bookmarks,editable]);
+
+ useLayoutEffect(() => {
+  const controller = editorRef.current;
+  if (controller) controller.view.dispatch({
+   effects:controller.mode.reconfigure(editorMode(label,editing?.disabled ?? false)),
+  });
+ },[editing?.disabled,label]);
 
  return <>
   {(before && before.kind !== 'text' || after.kind !== 'text') && <div className="review-side-notice" role="status">
    <SideNotice side={before} label="Before"/><SideNotice side={after} label={before ? 'After' : 'Current'}/>
   </div>}
   {split && <div className="review-side-labels" aria-hidden="true"><span>Before</span><span>After</span></div>}
-  {hasText && <div ref={mount} className="review-code" aria-label={split ? 'Side-by-side diff' : label}/>}
+  {hasText && <div ref={mount} className={editable ? 'review-code review-code-editing' : 'review-code'}
+   aria-label={split ? 'Side-by-side diff' : editable ? undefined : label}/>}
  </>;
 }

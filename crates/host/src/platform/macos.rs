@@ -348,7 +348,11 @@ pub(crate) fn read_pinned_link(dir: &File, name: &CStr, file: &File) -> io::Resu
     Ok(bytes)
 }
 
-fn has_no_acl_grants(file: &File) -> io::Result<bool> {
+pub(crate) fn has_empty_acl(file: &File) -> io::Result<bool> {
+    acceptable_acl(file, false)
+}
+
+fn acceptable_acl(file: &File, allow_deny: bool) -> io::Result<bool> {
     const ACL_TYPE_EXTENDED: libc::c_int = 0x00000100;
     const ACL_FIRST_ENTRY: libc::c_int = 0;
     const ACL_NEXT_ENTRY: libc::c_int = -1;
@@ -388,7 +392,7 @@ fn has_no_acl_grants(file: &File) -> io::Result<bool> {
             break Err(io::Error::last_os_error());
         }
         // A deny entry only restricts access. Reject allow and unknown tags.
-        if tag != ACL_EXTENDED_DENY {
+        if !allow_deny || tag != ACL_EXTENDED_DENY {
             break Ok(false);
         }
         id = ACL_NEXT_ENTRY;
@@ -407,7 +411,7 @@ pub(crate) fn open_trust_candidate(path: &Path) -> io::Result<File> {
     let opened = file.metadata()?;
     if (expected.dev(), expected.ino(), expected.file_type())
         != (opened.dev(), opened.ino(), opened.file_type())
-        || !has_no_acl_grants(&file)?
+        || !acceptable_acl(&file, true)?
     {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
@@ -844,7 +848,7 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        assert!(has_no_acl_grants(&pinned).unwrap());
+        assert!(acceptable_acl(&pinned, true).unwrap());
         assert!(
             Command::new("/bin/chmod")
                 .args(["+a#", "1", "everyone allow add_file"])
@@ -853,7 +857,7 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        assert!(!has_no_acl_grants(&pinned).unwrap());
+        assert!(!acceptable_acl(&pinned, true).unwrap());
         assert_eq!(
             open_trust_candidate(&path).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied

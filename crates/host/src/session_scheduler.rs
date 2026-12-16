@@ -218,7 +218,7 @@ impl Store {
         let (budget, local) = limits(&base, &defaults)?;
         self.claim_configured_member(cursor, live, budget.delegated, local)
     }
-    fn claim_configured_member(
+    pub(crate) fn claim_configured_member(
         &mut self,
         cursor: &str,
         live: &HashSet<String>,
@@ -276,7 +276,8 @@ impl Store {
                 continue;
             }
             for (i, a) in t.attempts.iter().enumerate() {
-                if a.phase == Phase::Accepted && !a.cancel_requested && (!serial(t,a) || used == 0) {
+                if crate::runner_updates::undispatched_member(a) && !a.cancel_requested && (!serial(t,a) || used == 0)
+                    && self.update_blocker_for_snapshot(a.configuration.as_ref(), crate::runner_updates::member_runner(&t, a))?.is_none() {
                     sessions
                         .entry(t.session.clone())
                         .or_default()
@@ -296,7 +297,7 @@ impl Store {
                     if t.owner == crate::session_contract::RETIRED_SETUP {
                         return Err("Setup specialist retired; delegate concrete readiness repairs to apply-fast or unclear causes to investigate".into());
                     }
-                    crate::member_integration::profile(&t,&t.attempts[i])?;
+                    crate::member_integration::profile(&t, &t.attempts[i])?;
                     crate::session_tasks::validate_authority(self, &t, &t.attempts[i])?;
                     if let Some(state) = &t.structured {
                         let state: Value =
@@ -320,6 +321,11 @@ impl Store {
                     self.enqueue_task_outcome(&t.id, &t.attempts[i].id)?;
                     continue;
                 }
+                let original_pin = self.refresh_undispatched_member(&mut t, i)?;
+                if original_pin.is_some() {
+                    crate::member_integration::profile(&t, &t.attempts[i])?;
+                    self.validate_snapshot(t.attempts[i].configuration.as_ref().ok_or("Attempt admission unavailable")?)?;
+                }
                 let approvals = self
                     .session_by_id(&session)?
                     .contract
@@ -336,8 +342,9 @@ impl Store {
                 self.conn
                     .execute_batch("SAVEPOINT member_claim")
                     .map_err(|_| "Cannot begin member claim")?;
-                let result = self
-                    .save_task(&t)
+                let result = original_pin.as_ref().map_or(Ok(()), |pin| {
+                    self.retain_runner_pin(&t.attempts[i].id, pin)
+                }).and_then(|_| self.save_task(&t))
                     .and_then(|_| self.record_member_overlap(&t, i, &tasks));
                 if let Err(error) = result {
                     let _ = self

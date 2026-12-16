@@ -1,6 +1,7 @@
 import type { PasteRequest } from './terminal/bridges';
 import { useOriginalHistory } from './history';
 import { useSessionLinks } from './use-session-links';
+import { canLeaveReview } from './review-panel/edit-navigation';
 import { useConversationReview } from './use-conversation-review';
 import { useImages, type Preview } from './images';
 import React, { useLayoutEffect, useMemo, useRef, useState } from 'react';
@@ -128,6 +129,11 @@ export function createSessionNavigation({
  function choose(next: Workspace, id: string, preserveHistory = false) {
   const target = next.sessions.find((s) => s.id === id);
   if (!target || sending.current) return false;
+  const changingSession = selectedRef.current !== id && next.sessions.some((s) => s.id === selectedRef.current);
+  if (changingSession && !canLeaveReview()) {
+   cancelSessionSwitch();
+   return false;
+  }
 
   const owner = sessionStorageScope(next, target);
   // Read the saved input before changing route ownership. A bad saved receipt
@@ -203,7 +209,8 @@ export function createSessionNavigation({
     return;
    }
    try {
-    if (!next || !choose(next, id)) throw Error('This conversation is no longer available.');
+    if (!next?.sessions.some((session) => session.id === id)) throw Error('This conversation is no longer available.');
+    choose(next, id);
    } catch (e) {
     sessionSwitch.current = undefined;
     setOpeningSession({ ...opening, error: e instanceof Error ? e.message : String(e) });
@@ -422,7 +429,8 @@ export function createSessionActions({
   if (!w || !selected) return;
   if (
    action === 'remove' &&
-   !confirm('Remove this settled conversation from local Deck history? Project files and native history are kept.')
+   (!confirm('Remove this settled conversation from local Deck history? Project files and native history are kept.') ||
+    !canLeaveReview())
   )
    return;
   try {

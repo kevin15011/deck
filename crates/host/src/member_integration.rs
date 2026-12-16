@@ -48,6 +48,7 @@ impl Integration {
         a: &MemberAssignment,
         member: &str,
         trusted: bool,
+        pin: Option<(std::path::PathBuf, String)>,
     ) -> Result<NativeProvenance, String> {
         let (runner, integration, executable, storage) = match self {
             Self::Codex => {
@@ -67,8 +68,8 @@ impl Integration {
                     "Native-owned session storage".into(),
                 )
             }
-            Self::Claude => return crate::claude::member::bind(s, a, member, trusted),
-            Self::Agy => return crate::agy::member::bind(s, a, member, trusted),
+            Self::Claude => return crate::claude::member::bind(s, a, member, trusted, pin),
+            Self::Agy => return crate::agy::member::bind(s, a, member, trusted, pin),
             Self::OpenCode => {
                 crate::connected_opencode::source::bind(s, a, member, trusted)?;
                 let n = s

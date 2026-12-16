@@ -14,6 +14,10 @@ function selectProcessingReceipt(rows:Receipt[]){
  return {receipt,queuedMessage};
 }
 
+export function runnerMaintenanceWait(detail: string) {
+ return /^Waiting for (codex|claude|agy) (update|qualification)(:|$)/.test(detail);
+}
+
 export function processingState(rows:Receipt[],connected:boolean,sending:boolean,unconfirmed=false){
  if(!connected)return {phase:'connection',label:'Reconnecting to Lead…'};
  const {receipt,queuedMessage}=selectProcessingReceipt(rows);
@@ -30,6 +34,7 @@ export function processingState(rows:Receipt[],connected:boolean,sending:boolean
  if(receipt.context&&typeof receipt.context==='object'&&'compacting' in receipt.context&&receipt.context.compacting)return {phase:'compacting',label:'Compacting context…'};
  if(receipt.phase==='queued'){
   if(receipt.claude_startup_retry)return {phase:'waiting',label:'Claude startup retry queued'};
+  if(runnerMaintenanceWait(receipt.detail))return {phase:'waiting',label:receipt.detail};
   if(receipt.detail.startsWith('Waiting for subagent '))return {phase:'waiting',label:'Waiting for a subagent to settle'};
   return {phase:'waiting',label:receipt.continuation?'Subagent result queued for Lead':'Message queued'};
  }

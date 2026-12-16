@@ -542,7 +542,11 @@ async fn run(cli: Cli, deferred: &mut Option<DeferredRestart>) -> Result<(), Str
             } else {
                 codex
             };
-            let availability = native::version(&codex).await.err();
+            let availability = if store.runner_update_blocks_launcher(&codex)? {
+                None
+            } else {
+                native::version(&codex).await.err()
+            };
             let admin = server::secret();
             let l = Launch {
                 host: host.clone(),
@@ -685,6 +689,7 @@ async fn run(cli: Cli, deferred: &mut Option<DeferredRestart>) -> Result<(), Str
             if let Some(mut ready) = startup_signal {
                 ready.write_all(&[1]).map_err(|_| "Startup client disconnected")?;
             }
+            deck2::runner_updates::recover_updates(&app)?;
             app.pump_queue();
             app.start_context_mode_lifecycle();
             use std::future::{Future, IntoFuture};

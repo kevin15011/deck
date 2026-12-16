@@ -19,10 +19,13 @@ export type Side =
  | {kind:'absent'}
  | {kind:'text'; text:string; bytes:number; mode:string}
  | {kind:typeof opaqueSides[number]; bytes:number|null; mode:string|null};
+export type EditTarget = {path:string; baseDigest:string};
+export type EditAccess = EditTarget | {reason:'untrusted'|'unsupportedPath'} | null;
+export type SaveReply = {kind:'saved'|'conflict'; digest:string};
 export type ReviewDocument = {
- kind:'document'; id:string; generation:string; version:string; entry:Entry; before:Side|null; after:Side;
+ kind:'document'; id:string; generation:string; version:string; entry:Entry; before:Side|null; after:Side; edit?:EditAccess;
 };
-type FileReply = ReviewDocument | {kind:'unchanged'; id:string; generation:string; version:string};
+type FileReply = ReviewDocument | {kind:'unchanged'; id:string; generation:string; version:string; edit?:EditAccess};
 export type Stat = {kind:'lines'; added:number; deleted:number} |
  {kind:'unavailable'; reason:'binary'|'encoding'|'tooLarge'|'special'|'conflict'|'budget'};
 type Stats = {generation:string; items:{id:string; stat:Stat}[]};
@@ -31,6 +34,7 @@ export interface ReviewApi {
  tree(view:View, options:TreeQuery, signal?:AbortSignal):Promise<Tree>;
  file(view:View, generation:string, id:string, known?:string, signal?:AbortSignal):Promise<FileReply>;
  stats(view:View, generation:string, ids:string[], signal?:AbortSignal):Promise<Stats>;
+ save?(target:EditTarget, content:string):Promise<SaveReply>;
 }
 
 const record = (v:unknown): v is Record<string,unknown> =>
@@ -55,6 +59,12 @@ function isSide(v:unknown): v is Side {
   v.bytes <= 1048576 && identity(v.mode);
  return oneOf(v.kind,opaqueSides) && (v.bytes === null || count(v.bytes)) && nullableString(v.mode);
 }
+const digest = (v:unknown): v is string => string(v) && /^[0-9a-f]{64}$/.test(v);
+function isEditAccess(value:unknown, view?:View):value is EditAccess|undefined {
+ return value === undefined || value === null || ((view === undefined || view === 'all') && record(value) &&
+  (oneOf(value.reason,['untrusted','unsupportedPath']) ||
+   (validPath(value.path) && digest(value.baseDigest))));
+}
 function invalid(): never { throw Error('Invalid Review response. Refresh to retry.'); }
 
 export function parseTree(v:unknown, view:View, generation?:string, limit=1000):Tree {
@@ -74,7 +84,7 @@ export function parseTree(v:unknown, view:View, generation?:string, limit=1000):
 }
 
 export function parseFile(v:unknown, generation:string, id:string, known?:string, view?:View):FileReply {
- if (!record(v) || v.id !== id || v.generation !== generation || !identity(v.version)) invalid();
+ if (!record(v) || v.id !== id || v.generation !== generation || !identity(v.version) || !isEditAccess(v.edit,view)) invalid();
  if (v.kind === 'unchanged' && v.version === known) return v as FileReply;
  if (v.kind !== 'document' || !isEntry(v.entry) || v.entry.id !== id || v.entry.kind === 'directory' ||
   !(v.before === null || isSide(v.before)) || !isSide(v.after) ||
@@ -135,6 +145,19 @@ export function reviewApi(session:string):ReviewApi {
    const query = new URLSearchParams({view,generation,id});
    if (known) query.set('knownVersion',known);
    return parseFile(await get('file',query,signal),generation,id,known,view);
+  },
+  async save(target,content) {
+   try {
+    const result = await request('POST',endpoint+'save',{...target,content});
+    if (!record(result) || !digest(result.digest)) invalid();
+    return {kind:'saved',digest:result.digest};
+   } catch (error) {
+    if (error instanceof HttpError && error.status === 409 && problemCode(error) === 'review_conflict' &&
+     record(error.problem) && digest(error.problem.currentDigest)) {
+     return {kind:'conflict',digest:error.problem.currentDigest};
+    }
+    throw error;
+   }
   },
   async stats(view,generation,ids,signal) {
    const query = new URLSearchParams({view,generation});

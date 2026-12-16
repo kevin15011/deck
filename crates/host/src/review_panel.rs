@@ -1,6 +1,9 @@
-//! Session-bound, read-only Review catalogs and selected documents.
+//! Session-bound Review catalogs, documents and working-tree edits.
 mod catalog;
 mod document;
+mod save;
+
+pub(crate) use save::{BODY_LIMIT, save};
 
 use crate::{
     git_review,
@@ -22,7 +25,10 @@ use std::{
     fs::File,
     os::unix::fs::MetadataExt,
     path::Path as FsPath,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::{Semaphore, watch};
@@ -302,6 +308,8 @@ type InFlight = watch::Receiver<Option<Outcome>>;
 
 pub(crate) struct Runtime {
     gate: Arc<Semaphore>,
+    saves: Mutex<()>,
+    catalog_epoch: AtomicU64,
     catalogs: Mutex<VecDeque<(Scope, Arc<Catalog>)>>,
     in_flight: Mutex<HashMap<Flight, InFlight>>,
 }
@@ -310,6 +318,8 @@ impl Default for Runtime {
     fn default() -> Self {
         Self {
             gate: Arc::new(Semaphore::new(2)),
+            saves: Mutex::new(()),
+            catalog_epoch: AtomicU64::new(0),
             catalogs: Mutex::new(VecDeque::new()),
             in_flight: Mutex::new(HashMap::new()),
         }
@@ -339,8 +349,17 @@ impl Runtime {
             .map(|(_, catalog)| catalog.clone())
     }
 
-    fn insert(&self, scope: Scope, catalog: Arc<Catalog>) {
+    fn invalidate(&self, project: &ProjectBinding) {
         let mut catalogs = self.catalogs.lock().unwrap();
+        self.catalog_epoch.fetch_add(1, Ordering::Relaxed);
+        catalogs.retain(|(scope, _)| scope.project != project.id);
+    }
+
+    fn insert(&self, scope: Scope, catalog: Arc<Catalog>, epoch: u64) -> Result<()> {
+        let mut catalogs = self.catalogs.lock().unwrap();
+        if self.catalog_epoch.load(Ordering::Relaxed) != epoch {
+            return Err(STALE);
+        }
         let mut bytes: usize = catalogs.iter().map(|(_, c)| c.bytes).sum();
         while catalogs.len() >= MAX_CATALOGS || bytes + catalog.bytes > MAX_CATALOG_BYTES {
             let Some((_, oldest)) = catalogs.pop_front() else {
@@ -349,6 +368,7 @@ impl Runtime {
             bytes -= oldest.bytes;
         }
         catalogs.push_back((scope, catalog));
+        Ok(())
     }
 }
 
@@ -491,13 +511,14 @@ fn execute(
             filter,
             ..
         } => {
+            let epoch = runtime.catalog_epoch.load(Ordering::Relaxed);
             let observation = open(view)?;
             let catalog = Arc::new(observation.catalog()?);
             observation.check_budget()?;
             let page = catalog.page(limit, cursor.as_deref(), &filter)?;
             observation.verify_metadata()?;
             verify()?;
-            runtime.insert(flight.scope, catalog);
+            runtime.insert(flight.scope, catalog, epoch)?;
             return Ok(page);
         }
         Request::File {
@@ -521,6 +542,13 @@ fn execute(
                 row,
                 current[0].as_ref(),
                 known.as_deref(),
+                catalog.view == View::All
+                    && app
+                        .store
+                        .lock()
+                        .unwrap()
+                        .trusted_project(&project.root)
+                        .unwrap_or(false),
             )?;
             observation.verify_metadata()?;
             file

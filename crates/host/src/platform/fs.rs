@@ -14,7 +14,7 @@ pub use super::imp::{
 pub(crate) use super::imp::{pin_entry, read_pinned, read_pinned_link};
 
 #[cfg(target_os = "macos")]
-pub(crate) use super::imp::open_trust_candidate;
+pub(crate) use super::imp::{has_empty_acl, open_trust_candidate};
 
 pub(crate) fn name(value: &OsStr) -> io::Result<CString> {
     if !matches!(
@@ -31,6 +31,30 @@ pub fn child_path(dir: &File, entry: impl AsRef<OsStr>) -> io::Result<PathBuf> {
     let entry = entry.as_ref();
     name(entry)?;
     Ok(current_path(dir)?.join(entry))
+}
+
+/// Atomically swap two existing siblings. Never degrade to a clobbering rename.
+pub(crate) fn exchange(dir: &File, a: &std::ffi::CStr, b: &std::ffi::CStr) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let fd = dir.as_raw_fd();
+    #[cfg(target_os = "linux")]
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            fd,
+            a.as_ptr(),
+            fd,
+            b.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    let result = unsafe { libc::renameatx_np(fd, a.as_ptr(), fd, b.as_ptr(), libc::RENAME_SWAP) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 pub fn rename_noreplace(
