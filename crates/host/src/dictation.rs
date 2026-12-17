@@ -344,10 +344,28 @@ async fn service(app: &App) -> Result<Arc<Service>> {
         .await
         .cloned()
 }
-fn response(r: Result<Value>) -> Response {
+struct RequestError {
+    code: &'static str,
+    cleanup_warning: Option<&'static str>,
+}
+
+impl From<&'static str> for RequestError {
+    fn from(code: &'static str) -> Self {
+        Self {
+            code,
+            cleanup_warning: None,
+        }
+    }
+}
+
+fn response(r: std::result::Result<Value, impl Into<RequestError>>) -> Response {
     match r {
         Ok(v) => Json(v).into_response(),
-        Err(code) => {
+        Err(error) => {
+            let RequestError {
+                code,
+                cleanup_warning,
+            } = error.into();
             let status = match code {
                 "device-required" => 403,
                 "dictation-busy" => 429,
@@ -368,11 +386,11 @@ fn response(r: Result<Value>) -> Response {
                 "dictation-cancelled" => 408,
                 _ => 409,
             };
-            (
-                StatusCode::from_u16(status).unwrap(),
-                Json(json!({"ok":false,"code":code})),
-            )
-                .into_response()
+            let mut body = json!({"ok":false,"code":code});
+            if let Some(warning) = cleanup_warning {
+                body["cleanupWarning"] = json!(warning);
+            }
+            (StatusCode::from_u16(status).unwrap(), Json(body)).into_response()
         }
     }
 }
@@ -383,15 +401,19 @@ impl Drop for CancelOnDrop {
     }
 }
 // The detached owner retains its lease and tempfiles through confirmed process cleanup.
-async fn owned<F, Fut>(app: App, f: F) -> Response
+async fn owned<F, Fut, E>(app: App, f: F) -> Response
 where
     F: FnOnce(App, watch::Receiver<bool>) -> Fut + Send + 'static,
-    Fut: Future<Output = Result<Value>> + Send + 'static,
+    Fut: Future<Output = std::result::Result<Value, E>> + Send + 'static,
+    E: Into<RequestError> + Send + 'static,
 {
     let (sender, receiver) = watch::channel(false);
     let _guard = CancelOnDrop(sender);
     let task = tokio::spawn(crate::web_identity::inherit(f(app, receiver)));
-    response(task.await.unwrap_or(Err("dictation-unavailable")))
+    match task.await {
+        Ok(result) => response(result),
+        Err(_) => response(Err("dictation-unavailable")),
+    }
 }
 pub(crate) async fn transcribe(State(app): State<App>, request: Request) -> Response {
     if !request
@@ -422,8 +444,8 @@ pub(crate) async fn transcribe(State(app): State<App>, request: Request) -> Resp
         let bytes = tokio::select! {
             result = tokio::time::timeout(Duration::from_secs(90), read) =>
                 result.map_err(|_| "dictation-audio-too-large")?.map_err(|_| "dictation-audio-too-large")?,
-            _ = cancel.changed() => return Err("dictation-cancelled"),
-            code = stopping(&app) => return Err(code),
+            _ = cancel.changed() => return Err("dictation-cancelled".into()),
+            code = stopping(&app) => return Err(code.into()),
         };
         s.perform(&app, &bytes, &mut cancel).await
     }).await
@@ -660,7 +682,7 @@ impl Service {
         app: &App,
         bytes: &[u8],
         cancel: &mut watch::Receiver<bool>,
-    ) -> Result<Value> {
+    ) -> std::result::Result<Value, RequestError> {
         let audio_ms = parse_wav(bytes)?;
         let prefs = self.read_settings()?;
         let cached = self
@@ -674,7 +696,7 @@ impl Service {
         let tool = {
             let info = self.info.lock().unwrap();
             if let Some(code) = info.unavailable() {
-                return Err(code);
+                return Err(code.into());
             }
             info.tool.clone().ok_or("dictation-missing")?
         };
@@ -753,21 +775,19 @@ impl Service {
             }
         }
         // Cleanup still owns the lease. Its failure must not invite a replay of valid audio.
-        let cleanup = remove_owned(&path).await;
-        let mut run = match result {
-            Ok(run) => run,
-            Err(code) => {
-                cleanup?;
-                return Err(code);
-            }
+        let cleanup_warning = remove_owned(&path).await.err();
+        let failure = |code| RequestError {
+            code,
+            cleanup_warning,
         };
-        if let Err(code) = cleanup {
+        let mut run = result.map_err(failure)?;
+        if let Some(code) = cleanup_warning {
             self.info.lock().unwrap().error = Some(code);
             run["code"] = json!(code);
         }
-        admitted(app)?;
+        admitted(app).map_err(failure)?;
         if *cancel.borrow() {
-            return Err("dictation-cancelled");
+            return Err(failure("dictation-cancelled"));
         }
         Ok(run)
     }
@@ -796,7 +816,7 @@ pub(crate) async fn test(State(app): State<App>) -> Response {
         let s = service(&app).await?;
         let _lease = s.lease()?;
         s.perform(&app, &protocol::wav(16000), &mut cancel).await?;
-        s.snapshot(false)
+        s.snapshot(false).map_err(RequestError::from)
     })
     .await
 }

@@ -1,7 +1,7 @@
 import React,{useEffect,useRef,useState} from 'react';
 import {livePreviewEnabled,saveLivePreview} from './live-preview';
 import {copyText} from '../clipboard';
-import {dictation,dictationMessage,guidance,type DictationState,type DictationSummary,type LegacyPreview,type SetupOptions} from './contract';
+import {CleanupFailure,dictation,dictationMessage,guidance,type DictationState,type DictationSummary,type LegacyPreview,type SetupOptions} from './contract';
 
 const labels:Record<DictationState,string>={
  disabled:'Disabled',missing:'Handy not found',invalid:'Unsafe location',incompatible:'Incompatible version',
@@ -136,6 +136,7 @@ export function DictationSettings(){
  const [summary,setSummary]=useState<DictationSummary>();
  const [pending,setPending]=useState('');
  const [error,setError]=useState('');
+ const [cleanupFailed,setCleanupFailed]=useState(false);
  const [preview,setPreview]=useState<LegacyPreview>();
  const previewButton=useRef<HTMLButtonElement>(null);
  const [cleanupNote,setCleanupNote]=useState('');
@@ -149,10 +150,12 @@ export function DictationSettings(){
   const controller=new AbortController();
   current.current=controller;
   setPending(label);
+  setCleanupFailed(false);
   setError('');
   try{await action(controller.signal);}
   catch(e){
    if(controller.signal.aborted)return;
+   setCleanupFailed(e instanceof CleanupFailure&&e.message!=='dictation-unsafe-path');
    setError(dictationMessage(e));
    // Never leave a previous verification on screen after a failed check.
    if(label!=='cleanup'&&label!=='remove'){
@@ -266,6 +269,7 @@ export function DictationSettings(){
    {summary&&<p id="handy-download">To get Parakeet Ultra, open Handy on the host and download it in Settings → Models. Deck can’t download models for you. {summary.enabled?'Return here when it finishes or use Refresh.':'Enable dictation here when it finishes, then refresh.'}</p>}
    <p id="handy-test">Test uses synthetic audio without opening your microphone.</p>
    {error&&error!==advice&&<p role="alert">{error}</p>}
+   {cleanupFailed&&<p role="alert">{dictationMessage('dictation-unsafe-path')}</p>}
    {summary&&<HostDetails summary={summary}/>}
   </div>
   <div className="settings-row settings-tool-row">

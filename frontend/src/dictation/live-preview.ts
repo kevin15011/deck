@@ -1,4 +1,4 @@
-import {dictation,HostBusy} from './contract';
+import {CleanupFailure,dictation,HostBusy} from './contract';
 import type {Capture} from './capture';
 
 const preference='deck.handy.livePreview';
@@ -49,7 +49,7 @@ export function livePreview(capture:Capture,show:(text:string)=>void,warnCleanup
    uploading=false;
    stop();
    show('');
-   if(error instanceof Error&&error.message==='dictation-unsafe-path')warnCleanup();
+   if(error instanceof CleanupFailure||(error instanceof Error&&error.message==='dictation-unsafe-path'))warnCleanup();
   }finally{clearTimeout(timeout);}
  }
  return {update,stop};

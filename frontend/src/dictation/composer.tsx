@@ -1,7 +1,7 @@
 import React,{useEffect,useLayoutEffect,useRef,useState} from 'react';
 import {gsap,reducedMotion,useContentMotion} from './motion';
 export interface DraftStore {get(id:string):string|undefined;set(id:string,value:string):void}
-import {dictation,dictationMessage} from './contract';
+import {CleanupFailure,dictation,dictationMessage} from './contract';
 import {captureAvailable,startCapture,type Capture} from './capture';
 import {insertDictation} from './audio-pcm';
 import {livePreview,livePreviewEnabled,transcribeFinal} from './live-preview';
@@ -128,7 +128,10 @@ export function DictationControl({sessionId,drafts,navigationKey,disabled,onSett
    if(error instanceof Error&&error.message==='dictation-unsafe-path'){
     setCleanupWarning(dictationMessage(error));
     cancel('');
-   }else cancel(dictationMessage(error));
+   }else{
+    if(error instanceof CleanupFailure)setCleanupWarning(dictationMessage('dictation-unsafe-path'));
+    cancel(dictationMessage(error));
+   }
   }
  }
  if(!captureAvailable())return null;

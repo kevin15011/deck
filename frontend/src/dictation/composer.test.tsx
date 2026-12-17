@@ -9,6 +9,7 @@ beforeAll(async()=>{
   files:{'./mic.tsx':`
    import React,{useState,useMemo} from 'react';
    import {createRoot} from 'react-dom/client';
+   import {DictationSettings} from './frontend/src/dictation/settings';
    import {DictationControl} from './frontend/src/dictation/composer';
    import {startCapture} from './frontend/src/dictation/capture';
    Object.assign(window,{startCapture});
@@ -21,7 +22,7 @@ beforeAll(async()=>{
      <DictationControl sessionId="one" navigationKey={key} drafts={drafts} disabled={false} onSettings={()=>{}}/>
     </>;
    }
-   createRoot(document.getElementById('root')).render(<Fixture/>);
+   createRoot(document.getElementById('root')).render(location.pathname==='/settings'?<DictationSettings/>:<Fixture/>);
   `},
  });
  const script=await fixture.outputs[0].text();
@@ -103,14 +104,34 @@ test('with preview off only Stop sends one flushed WAV, preserving repetition, s
  }finally{await page.close();}
 });
 
-for(const mode of ['off','successful preview','failed preview','both failed'])test('cleanup warning with '+mode,async()=>{
- const preview=mode!=='off';
+test('Settings keeps the test failure and cleanup warning after refreshing',async()=>{
+ const page=await browser.newPage();
+ try{
+  page.setDefaultTimeout(2000);
+  await page.route('**/dictation/test',route=>route.fulfill({
+   status:502,json:{ok:false,code:'dictation-engine-failed',cleanupWarning:'dictation-unsafe-path'},
+  }));
+  await page.goto(new URL('/settings',server.url).href);
+  const check=page.getByRole('button',{name:'Test',exact:true});
+  await check.click();
+  await check.click({trial:true});
+  await page.getByText(/Handy can load the model/i).waitFor();
+  await page.getByText(/temporary audio/i).waitFor();
+ }finally{await page.close();}
+});
+
+for(const mode of ['off','successful preview','failed preview','both failed','provider preview','provider final','provider both'])test('cleanup warning with '+mode,async()=>{
+ const preview=mode!=='off'&&mode!=='provider final';
+ const finalFailed=mode==='both failed'||mode==='provider final'||mode==='provider both';
  const page=await browser.newPage();
  let uploads=0;
  try{
   if(!preview)await page.addInitScript(()=>localStorage.setItem('deck.handy.livePreview','off'));
   await page.route('**/transcriptions',route=>{
    uploads++;
+   if(mode==='provider both'||mode==='provider final'||(mode==='provider preview'&&uploads===1)){
+    return route.fulfill({status:502,json:{ok:false,code:'dictation-engine-failed',cleanupWarning:'dictation-unsafe-path'}});
+   }
    if(mode==='both failed'||(mode==='failed preview'&&uploads===1)){
     return route.fulfill({status:409,json:{ok:false,code:'dictation-unsafe-path'}});
    }
@@ -125,10 +146,11 @@ for(const mode of ['off','successful preview','failed preview','both failed'])te
   }
   await page.getByLabel('Stop dictation').click();
   await page.getByLabel('Start dictation').click({trial:true});
-  if(mode!=='both failed')await page.waitForFunction(()=>document.activeElement?.id==='prompt');
-  expect(await page.locator('#prompt').inputValue()).toBe(mode==='both failed'?'left right':'left '+spoken+' right');
+  if(!finalFailed)await page.waitForFunction(()=>document.activeElement?.id==='prompt');
+  expect(await page.locator('#prompt').inputValue()).toBe(finalFailed?'left right':'left '+spoken+' right');
   expect(uploads).toBe(preview?2:1);
   await warning.waitFor();
+  expect(await page.getByText(/Handy can load the model/i).count()).toBe(finalFailed&&mode!=='both failed'?1:0);
  }finally{await page.close();}
 });
 

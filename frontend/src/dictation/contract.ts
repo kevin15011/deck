@@ -15,6 +15,7 @@ export type SetupOptions = {canInstall:boolean;canOpen:boolean};
 export type LegacyPreview = {bytes:number; items:{name:string;bytes:number}[]; token:string};
 
 export class HostBusy extends Error {}
+export class CleanupFailure extends Error {}
 
 async function request<T>(path:string,signal:AbortSignal|null,method='POST',body?:Preferences|{confirm:true}|{token:string}|Uint8Array):Promise<T>{
  const wav=body instanceof Uint8Array;
@@ -26,6 +27,7 @@ async function request<T>(path:string,signal:AbortSignal|null,method='POST',body
  });
  const data=await response.json().catch(()=>null);
  if(!data)throw Error(response.status===413?'dictation-audio-too-large':'dictation-response');
+ if(data.ok===false&&data.cleanupWarning==='dictation-unsafe-path')throw new CleanupFailure(data.code??'dictation-failed');
  if(response.status===429&&data.ok===false&&data.code==='dictation-busy')throw new HostBusy(data.code);
  if(!response.ok||data?.ok===false)throw Error(data?.code??'dictation-failed');
  if(path==='/setup'&&(typeof data.canInstall!=='boolean'||typeof data.canOpen!=='boolean'))throw Error('dictation-setup-invalid');

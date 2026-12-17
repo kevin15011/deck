@@ -896,9 +896,24 @@ async fn cleanup_warning_preserves_validated_transcript_once() {
     assert_eq!(std::fs::read(temp.path().join("runs")).unwrap(), b"1");
 
     std::fs::write(temp.path().join("fail"), []).unwrap();
-    let (status, failed) = post(&app, &c, "test").await;
-    assert_eq!(status, 409);
-    assert_eq!(failed, json!({"ok":false,"code":UNSAFE}));
+    for (status, failed) in [
+        post(&app, &c, "test").await,
+        call(
+            &app,
+            &c,
+            "POST",
+            "/api/dictation/transcriptions",
+            "audio/wav",
+            wav(16000),
+        )
+        .await,
+    ] {
+        assert_eq!(status, 502, "{failed}");
+        assert_eq!(
+            failed,
+            json!({"ok":false,"code":"dictation-engine-failed","cleanupWarning":UNSAFE})
+        );
+    }
 }
 
 #[tokio::test]
