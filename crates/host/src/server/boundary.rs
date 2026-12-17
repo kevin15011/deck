@@ -164,7 +164,9 @@ pub(crate) async fn boundary(State(app): State<App>, req: Request, next: Next) -
 
     let ctx = BoundaryContext::from_request(&app, &req);
     let mut changes = ctx.identity.remote.subscribe();
-    let admission = if ctx.response.managed {
+    let admission = if crate::dictation::setup::control_path(ctx.path) {
+        admit_remote_control(&app, &ctx)
+    } else if ctx.response.managed {
         admit_managed(&ctx)
     } else if ctx.remote_control {
         admit_remote_control(&app, &ctx)
@@ -249,14 +251,25 @@ fn admit_managed(ctx: &BoundaryContext<'_>) -> AdmissionOutcome {
 
 fn admit_remote_control(app: &App, ctx: &BoundaryContext<'_>) -> AdmissionOutcome {
     if !remote_http::can_manage(app, &ctx.identity, ctx.headers, ctx.method, ctx.peer) {
-        let message = if ctx.response.migration_control {
+        let message = if crate::dictation::setup::control_path(ctx.path) {
+            "Open Deck on this computer to set up Handy"
+        } else if ctx.response.migration_control {
             "Open Deck on this computer to manage migration"
         } else {
             "Open Deck on this computer to manage remote access"
         };
         return AdmissionOutcome::Denied("remote-control-required", message);
     }
-    deny_cross_site(ctx).unwrap_or(AdmissionOutcome::Admitted(None))
+    if let Some(denied) = deny_cross_site(ctx) {
+        return denied;
+    }
+    if crate::dictation::setup::control_path(ctx.path) && !app.browser_session(ctx.headers) {
+        return match ctx.identity.access(ctx.headers, ctx.peer) {
+            Ok(device) => AdmissionOutcome::Admitted(Some(device)),
+            Err(_) => AdmissionOutcome::Denied("device-required", "Device access ended"),
+        };
+    }
+    AdmissionOutcome::Admitted(None)
 }
 
 fn admit_local_launcher(app: &App, ctx: &BoundaryContext<'_>) -> AdmissionOutcome {
@@ -333,6 +346,12 @@ fn admission_rejection(
     ctx: &BoundaryContext<'_>,
     outcome: AdmissionOutcome,
 ) -> Response {
+    let passive_denial = ctx.method == Method::GET
+        && ctx.path == crate::dictation::setup::SETUP
+        && matches!(
+            outcome,
+            AdmissionOutcome::Denied("remote-control-required", _)
+        );
     let response = match outcome {
         AdmissionOutcome::Admitted(_) => {
             unreachable!("admitted requests have no rejection response")
@@ -347,7 +366,7 @@ fn admission_rejection(
         )),
         AdmissionOutcome::RemoteError(code) => remote_http::error(code),
     };
-    if !ctx.response.storage_request {
+    if !ctx.response.storage_request && !passive_denial {
         record_problem(app, &response);
     }
     response

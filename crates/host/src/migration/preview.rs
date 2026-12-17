@@ -678,6 +678,12 @@ impl Inventory {
                 return Ok(false);
             }
         }
+        // Keep recording source stamps for the revision, but never plan to
+        // reclaim legacy dictation files or their containing directories.
+        if scope == Root::State && relative.starts_with("dictation") {
+            self.retain(path, "Legacy dictation data retained for manual review");
+            return Ok(false);
+        }
         self.remove.insert(
             path.into(),
             Deletion {

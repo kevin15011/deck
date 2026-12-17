@@ -138,12 +138,6 @@ export function SessionComposer({
  const oversized = bytes > messageByteLimit;
  const statusLine = narrow ? mobileStatus : undefined;
  const acceptsImages = !pending && (mode === 'session_v1' || mode === 'read_only' || mode.startsWith('ordinary_'));
- const [dictationPreview, setDictationPreview] = React.useState('');
- const dictationPreviewNode = React.useRef<HTMLOutputElement>(null);
- React.useLayoutEffect(() => {
-  const node = dictationPreviewNode.current;
-  if (node) node.scrollTop = node.scrollHeight;
- }, [dictationPreview]);
 
  return (
   <div ref={composerDock} className="composer-dock">
@@ -338,11 +332,6 @@ export function SessionComposer({
        }
       }}
      />
-     {dictationPreview && (
-      <output ref={dictationPreviewNode} className="dictation-preview" aria-live="off" aria-label="Dictation in progress" dir="auto">
-       {dictationPreview}
-      </output>
-     )}
      <div id="message-size" className="message-size">
       {oversized && <strong role="alert">Message too long. Shorten it to send. </strong>}
       {bytes.toLocaleString()} / {messageByteLimit.toLocaleString()} bytes
@@ -361,7 +350,6 @@ export function SessionComposer({
        <DictationControl
         sessionId={selected}
         drafts={dictationDrafts}
-        onPreview={setDictationPreview}
         navigationKey={Number(
          !!original.selection ||
           settingsOpen ||

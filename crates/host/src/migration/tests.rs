@@ -585,6 +585,16 @@ async fn mixed_import_survives_removing_every_legacy_store() {
             .len(),
         preview.runner_edits.len()
     );
+    // Only legacy preferences and their ancestors survive. Simulate the
+    // operator removing them before verifying the destination in isolation.
+    let prefs = dictation.join("settings.json");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&prefs).unwrap()).unwrap(),
+        json!({"selected":null,"language":"en"})
+    );
+    fs::remove_file(prefs).unwrap();
+    fs::remove_dir(dictation).unwrap();
+    fs::remove_dir(&f.sources.state).unwrap();
     for root in f.environment().roots() {
         assert!(!root.exists(), "retained {root:?}");
     }
@@ -2181,4 +2191,231 @@ fn remove_settled_adopted_session_purges_navigation() {
     assert!(!navigation.sessions.contains_key(&key));
     assert!(navigation.session_order[&session.project.id].is_empty());
     assert!(store.session_by_id(id).is_err());
+}
+
+#[test]
+fn dictation_import_retains_source_tree_and_only_carries_language() {
+    let f = Fixture::new();
+    let source = f.sources.state.join("dictation");
+    directory(&source.join("models"));
+    let model = source.join("models/ggml-large-v3-turbo-q5_0.bin");
+    write(&model, b"obsolete weights");
+    write(
+        &source.join("settings.json"),
+        br#"{"selected":"large-v3-turbo-q5_0","language":"auto"}"#,
+    );
+    let mut store = f.open();
+    let plan = f.scan(&store);
+    assert!(plan.summary.dictation_model);
+    assert!(
+        plan.deletions
+            .iter()
+            .all(|d| !d.path.starts_with(&source) && !source.starts_with(&d.path))
+    );
+    let work = f.admit(&mut store, &plan.revision);
+    cleanup::execute(&mut store, work).unwrap();
+    assert_eq!(cleanup::status(&store).unwrap().unwrap().stage, "completed");
+    assert_eq!(fs::read(model).unwrap(), b"obsolete weights");
+    assert!(source.join("settings.json").exists());
+    let dest = f.sources.artifact_store.unwrap().join("dictation");
+    assert!(!dest.join("models").exists());
+    let settings: Value =
+        serde_json::from_slice(&fs::read(dest.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(settings["language"], "auto");
+    assert!(settings["selected"].is_null());
+}
+
+#[test]
+fn dictation_optional_preferences_survive_verified_restart() {
+    let obsolete = r#"{"language":"en","selected":"retired"}"#;
+    for (incoming, current, language) in [
+        ("{", None, None),
+        (r#"{"language":"unsupported"}"#, None, None),
+        (obsolete, None, Some("en")),
+        (obsolete, Some("{"), None),
+        (
+            obsolete,
+            Some(r#"{"language":"es","selected":"old"}"#),
+            Some("es"),
+        ),
+    ] {
+        let f = Fixture::new();
+        let source = f.sources.state.join("dictation");
+        directory(&source);
+        let prefs = source.join("settings.json");
+        write(&prefs, incoming);
+        let dest = f.sources.artifact_store.as_ref().unwrap().join("dictation");
+        let target = dest.join("settings.json");
+        if let Some(current) = current {
+            directory(&dest);
+            write(&target, current);
+        }
+        let mut store = f.open();
+        let plan = f.scan(&store);
+        assert!(plan.deletions.iter().all(|d| !prefs.starts_with(&d.path)));
+        let work = f.admit(&mut store, &plan.revision);
+        cleanup::prepare_verified_for_restart(&mut store, work).unwrap();
+        let detail: String = store
+            .conn
+            .query_row(
+                "SELECT detail FROM migration_items WHERE kind='dictation'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let receipt: Value = serde_json::from_str(&detail).unwrap();
+        if let Some(language) = language {
+            assert_eq!(receipt["legacyLanguage"], language);
+        } else {
+            assert_eq!(receipt["disposition"], "skipped");
+        }
+        drop(store);
+        let mut store = f.open();
+        cleanup::execute(&mut store, cleanup::Work::Resume).unwrap();
+        let status = cleanup::status(&store).unwrap().unwrap();
+        assert_eq!(status.stage, "completed");
+        assert_eq!(
+            status.report.imported.contains_key("dictation"),
+            language.is_some()
+        );
+        assert_eq!(fs::read_to_string(prefs).unwrap(), incoming);
+        assert_eq!(
+            crate::dictation::legacy::language(&dest).as_deref(),
+            language
+        );
+        if let Some(current) = current {
+            assert_eq!(fs::read_to_string(target).unwrap(), current);
+        } else if language.is_none() {
+            assert!(!target.exists());
+        } else {
+            let data: Value = serde_json::from_slice(&fs::read(target).unwrap()).unwrap();
+            assert!(data["selected"].is_null());
+        }
+    }
+}
+
+#[test]
+fn dictation_optional_import_rejects_linked_preferences_on_either_side() {
+    use crate::dictation::legacy::import_deck1;
+    for hardlink in [false, true] {
+        for at_source in [false, true] {
+            let f = Fixture::new();
+            let source = f.sources.state.join("dictation");
+            let dest = f.sources.artifact_store.unwrap().join("dictation");
+            directory(&source);
+            directory(&dest);
+            let outside = f.destination.join("other");
+            write(&outside, b"{");
+            if !at_source {
+                write(&source.join("settings.json"), br#"{"language":"en"}"#);
+            }
+            let link = if at_source { &source } else { &dest }.join("settings.json");
+            if hardlink {
+                fs::hard_link(&outside, link).unwrap();
+            } else {
+                std::os::unix::fs::symlink(&outside, link).unwrap();
+            }
+            assert!(import_deck1(&source, &dest).is_err());
+            assert_eq!(fs::read(outside).unwrap(), b"{");
+        }
+    }
+}
+
+#[test]
+fn dictation_historical_verification_rejects_invalid_settings() {
+    let f = Fixture::new();
+    let dest = f.sources.artifact_store.unwrap().join("dictation");
+    directory(&dest);
+    let receipt = json!({"selected":null,"language":"en","modelDigest":null});
+    for content in ["{", r#"{"language":"en","selected":"retired"}"#] {
+        write(&dest.join("settings.json"), content);
+        assert!(crate::dictation::legacy::verify_migrated(&dest, &receipt).is_err());
+    }
+}
+
+#[test]
+fn dictation_historical_receipt_rechecks_destination_then_resumes_only_verified_sources() {
+    for changed in [false, true] {
+        let f = Fixture::new();
+        let source = f.sources.state.join("dictation");
+        directory(&source);
+        let prefs = source.join("settings.json");
+        write(&prefs, br#"{"language":"en","selected":null}"#);
+        let mut store = f.open();
+        let plan = f.scan(&store);
+        let work = f.admit(&mut store, &plan.revision);
+        cleanup::prepare_verified_for_restart(&mut store, work).unwrap();
+
+        // Recreate a pre-cutover receipt and its already confirmed source entry.
+        let old = json!({"selected":null,"language":"en","modelDigest":null});
+        store
+            .conn
+            .execute(
+                "UPDATE migration_items SET detail=?1 WHERE kind='dictation'",
+                [old.to_string()],
+            )
+            .unwrap();
+        let job: String = store
+            .conn
+            .query_row(
+                "SELECT job FROM migration_items WHERE kind='dictation'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let deletion = preview::Deletion {
+            root: f.sources.state.clone(),
+            path: prefs.clone(),
+            kind: preview::Kind::File,
+            stamp: super::fs::Stamp::of(&fs::metadata(&prefs).unwrap()),
+        };
+        store
+            .conn
+            .execute(
+                "INSERT INTO migration_reclamation(run,path,body,status)
+            SELECT id,?1,?2,'verified' FROM migration_runs",
+                params![prefs.to_str(), serde_json::to_string(&deletion).unwrap()],
+            )
+            .unwrap();
+        f.verify(&mut store, &job).unwrap();
+        let dest = f.sources.artifact_store.as_ref().unwrap().join("dictation");
+        assert!(!dest.join("engine").exists());
+        write(
+            &dest.join("settings.json"),
+            br#"{"language":"es","selected":null}"#,
+        );
+        assert!(f.verify(&mut store, &job).is_err());
+        drop(store);
+        if changed {
+            write(&prefs, br#"{"language":"auto","selected":null}"#);
+        }
+        let mut store = f.open();
+        cleanup::execute(&mut store, cleanup::Work::Resume).unwrap();
+        assert_eq!(cleanup::status(&store).unwrap().unwrap().stage, "completed");
+        assert_eq!(prefs.exists(), changed);
+    }
+}
+
+#[test]
+fn dictation_interruption_before_verification_preserves_sources() {
+    for stage in ["importing", "patching"] {
+        let f = Fixture::new();
+        let source = f.sources.state.join("dictation");
+        directory(&source);
+        let prefs = source.join("settings.json");
+        write(&prefs, br#"{"language":"en","selected":null}"#);
+        let mut store = f.open();
+        let plan = f.scan(&store);
+        let _work = f.admit(&mut store, &plan.revision);
+        store
+            .conn
+            .execute("UPDATE migration_runs SET stage=?1", [stage])
+            .unwrap();
+        drop(store);
+        let mut store = f.open();
+        cleanup::execute(&mut store, cleanup::Work::Resume).unwrap();
+        assert_eq!(cleanup::status(&store).unwrap().unwrap().stage, "failed");
+        assert!(prefs.exists());
+        assert!(f.sources.config.unwrap().exists());
+    }
 }

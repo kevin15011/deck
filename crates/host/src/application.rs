@@ -172,7 +172,6 @@ pub(crate) fn inspect_work(
     let busy = !active.is_empty()
         || !rows.is_empty()
         || auxiliary
-        || app.dictation.get().is_some_and(|s| s.downloading())
         || store.ordinary_preparing()?
         || store
             .runner_operations()?

@@ -21,6 +21,14 @@ compile_error!("Deck supports x86_64 Linux (GNU) and Apple Silicon macOS.");
 
 pub use imp::{PLATFORM, SUN_PATH_MAX, catalog_key};
 
+#[cfg(target_os = "linux")]
+pub(crate) fn is_wsl() -> bool {
+    std::env::var_os("WSL_DISTRO_NAME").is_some()
+        || std::env::var_os("WSL_INTEROP").is_some()
+        || std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .is_ok_and(|release| release.to_ascii_lowercase().contains("microsoft"))
+}
+
 pub const fn release_target() -> &'static str {
     env!("DECK_BUILD_TARGET")
 }

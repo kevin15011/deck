@@ -19,7 +19,7 @@ beforeAll(async () => {
     const [open, setOpen] = useState(true);
     return <Appearance open={open} narrow={innerWidth < 1000} installDeck={useInstallDeck()}
      resources={<AgentSettings autoCompact={useAutoCompact(false,'test')} w={{host_id:'test'}} connected={false}/>}
-     notifications={{statusLabel:'Off'}} dictation={false} onDictation={()=>{}}
+     notifications={{statusLabel:'Off'}} dictation={location.hash==="#handy"}
      theme="dark" font="system" chatWidth="full" onChatWidth={()=>{}} onTheme={()=>{}}
      onFont={()=>{}} onBack={()=>setOpen(false)}/>;
    }
@@ -63,7 +63,7 @@ test('searches settings across sections and filters the sidebar by matching sett
   const nav = page.getByRole('navigation', {name:'Settings sections'});
   for (const [query, title, section] of [
    ['  PhÓne  TAILSCALE ', 'Connect phone', 'Application'],
-   ['whisper', 'Local engine', 'Dictation'],
+   ['microphone', 'Handy', 'Agents & tools'],
    ['tokens', 'RTK', 'Agents & tools'],
    ['playwright-cli', 'Playwright CLI', 'Agents & tools'],
    ['logs', 'Storage', 'Application'],
@@ -144,4 +144,249 @@ test('installs Playwright CLI from Agents & tools and shows the detected binary'
   await row.getByText(binaryPath, {exact:true}).waitFor({timeout:1500});
   expect(installBody).toEqual({api:API, action:'install'});
  } finally { await page.close(); }
+});
+
+test('mobile mic setup saves only host preferences, verifies inference and confirms a cleanup preview', async()=>{
+ const page=await browser.newPage({viewport:{width:390,height:800},reducedMotion:'reduce'});
+ page.setDefaultTimeout(1800);
+ const models=[
+  {id:'local',label:'Local',downloaded:true,downloading:false,languages:['es']},
+  {id:'partial',label:'Partial',downloaded:true,downloading:true,languages:[]},
+  {id:'absent',label:'Absent',downloaded:false,downloading:false,languages:[]},
+ ];
+ let preferences={enabled:false,selected:null as string|null};
+ let verified=false;
+ const cleanups:unknown[]=[];
+ await page.route('**/api/dictation{,/**}',route=>{
+  const req=route.request(),path=new URL(req.url()).pathname;
+  if(path.endsWith('/settings'))preferences=req.postDataJSON();
+  if(path.endsWith('/test'))verified=true;
+  if(path.endsWith('/cleanup'))cleanups.push(req.postDataJSON());
+  if(path.includes('/legacy/'))return route.fulfill({json:cleanups.length?{items:[],bytes:0,token:''}:{items:[{name:'old',bytes:42}],bytes:42,token:'proof'}});
+  return route.fulfill({json:{...preferences,platform:'wsl',arch:'x86_64',models,active:false,
+   available:preferences.enabled,state:verified?'verified':preferences.enabled?'unverified':'disabled'}});
+ });
+ try{
+  await page.goto(new URL('#handy',server.url).toString());
+  const card=page.locator('[data-setting-id="handy"]');
+  await card.getByRole('switch').click();
+  const select=card.getByRole('combobox');
+  await select.selectOption('local');
+  expect(await select.locator('option:disabled').evaluateAll(items=>items.map(i=>(i as HTMLOptionElement).value))).toEqual(['partial','absent']);
+  await card.getByRole('button',{name:'Test',exact:true}).click();
+  await card.locator('[data-state="verified"]').waitFor();
+  expect(preferences).toEqual({enabled:true,selected:'local'});
+  await select.selectOption('');
+  const live=card.getByRole('checkbox',{name:'Live preview'});
+  expect(await live.isChecked()).toBe(true);
+  await live.uncheck();
+  expect(await live.isChecked()).toBe(false);
+  const preview=card.getByRole('button',{name:'Preview cleanup'});
+  await preview.click();
+  expect(preferences).toEqual({enabled:true,selected:null});
+  const dialog=card.getByRole('dialog');
+  await dialog.waitFor();
+  await page.keyboard.press('Escape');
+  await dialog.waitFor({state:'hidden'});
+  expect(await preview.isVisible()).toBe(true);
+  expect(await preview.evaluate(button=>button===document.activeElement)).toBe(true);
+  expect(cleanups).toEqual([]);
+  await preview.press('Enter');
+  await dialog.getByRole('button',{name:'Cancel'}).click();
+  expect(cleanups).toEqual([]);
+  await preview.click();
+  await dialog.getByRole('button',{name:'Delete files'}).click();
+  await dialog.waitFor({state:'hidden'});
+  await preview.waitFor();
+  await preview.and(page.locator(':focus')).waitFor({timeout:900});
+  expect(cleanups).toEqual([{token:'proof'}]);
+  expect(await card.evaluate(node=>node.scrollWidth<=node.clientWidth)).toBe(true);
+ }finally{await page.close();}
+});
+
+test('Handy refresh recovers from missing graphics and a failed test clears verification',async()=>{
+ const page=await browser.newPage({reducedMotion:'reduce'});
+ page.setDefaultTimeout(1800);
+ let state='display';
+ await page.route('**/api/dictation{,/**}',route=>{
+  const request=route.request();
+  if(request.url().endsWith('/refresh')&&request.method()==='POST')state='unverified';
+  if(request.url().endsWith('/test')){
+   if(state==='verified'){
+    state='error';
+    return route.fulfill({status:504,json:{ok:false,code:'dictation-timeout'}});
+   }
+   state='verified';
+  }
+  return route.fulfill({json:{enabled:true,active:false,platform:'linux',arch:'x86_64',state,
+   models:[],selected:null,available:state!=='display'}});
+ });
+ try{
+  await page.goto(server.url.toString());
+  await searchBox(page).fill('dictation');
+  await result(page,'Handy').press('Enter');
+  const card=page.locator('[data-setting-id="handy"]');
+  const check=card.getByRole('button',{name:'Test',exact:true});
+  await card.locator('[data-state="display"]').waitFor();
+  expect(await check.isDisabled()).toBe(true);
+  await card.getByRole('button',{name:'Refresh',exact:true}).click();
+  await card.locator('[data-state="unverified"]').waitFor();
+  await check.click();
+  await card.locator('[data-state="verified"]').waitFor();
+  await check.click();
+  await card.locator('[data-state="error"]').waitFor();
+  expect(await check.isEnabled()).toBe(true);
+ }finally{await page.close();}
+});
+
+test('local Handy install requires confirmation and rediscovers while disabled',async()=>{
+ const page=await browser.newPage({viewport:{width:360,height:800},reducedMotion:'reduce'});
+ page.setDefaultTimeout(1800);
+ const posts:unknown[]=[];
+ let installed=false,reads=0;
+ const gate=Promise.withResolvers<void>();
+ await page.route('**/api/dictation{,/**}',async route=>{
+  const request=route.request(),path=new URL(request.url()).pathname;
+  if(request.method()!=='GET')posts.push([request.method(),path,request.postDataJSON()]);
+  if(path.endsWith('/setup'))return route.fulfill({json:{canInstall:!installed,canOpen:installed}});
+  if(path.endsWith('/install')){
+   await gate.promise;
+   installed=true;
+   return route.fulfill({json:{ok:true}});
+  }
+  if(path.endsWith('/open'))return route.fulfill({json:{ok:true}});
+  reads++;
+  return route.fulfill({json:{enabled:false,active:false,platform:'macos',arch:'arm64',state:'disabled',models:[],selected:null}});
+ });
+ try{
+  await page.goto(new URL('#handy',server.url).toString());
+  const card=page.locator('[data-setting-id="handy"]');
+  const install=card.getByRole('button',{name:'Install Handy',exact:true});
+  await install.click();
+  const dialog=card.getByRole('dialog');
+  await dialog.waitFor();
+  await page.keyboard.press('Escape');
+  await install.and(page.locator(':focus')).waitFor();
+  expect(posts).toEqual([]);
+  await install.press('Enter');
+  await dialog.getByRole('button',{name:'Install Handy'}).click();
+  await dialog.waitFor({state:'hidden'});
+  expect(await install.isDisabled()).toBe(true);
+  gate.resolve();
+  const open=card.getByRole('button',{name:'Open Handy',exact:true});
+  await open.click();
+  await page.evaluate(()=>window.dispatchEvent(new Event('focus')));
+  await open.and(page.locator(':enabled')).waitFor();
+  expect(reads).toBe(3);
+  expect(posts).toEqual([['POST','/api/dictation/install',{confirm:true}],['POST','/api/dictation/open',{confirm:true}]]);
+  expect(await card.getByRole('switch').getAttribute('aria-checked')).toBe('false');
+  expect(await card.evaluate(node=>node.scrollWidth<=node.clientWidth)).toBe(true);
+ }finally{gate.resolve();await page.close();}
+});
+
+test('Handy refreshes once on early return and rediscovers after a rejected launch',async()=>{
+ const page=await browser.newPage({reducedMotion:'reduce'});
+ page.setDefaultTimeout(1800);
+ let opens=0,refreshes=0,denied=false;
+ const gate=Promise.withResolvers<void>();
+ await page.route('**/api/dictation{,/**}',async route=>{
+  const path=new URL(route.request().url()).pathname;
+  if(path.endsWith('/setup'))return denied?route.fulfill({status:403,json:{code:'remote-control-required'}}):
+   route.fulfill({json:{canInstall:false,canOpen:true}});
+  if(path.endsWith('/open')){
+   if(++opens===1){await gate.promise;return route.fulfill({json:{ok:true}});}
+   denied=true;
+   return route.fulfill({status:504,json:{ok:false,code:'dictation-timeout'}});
+  }
+  if(path.endsWith('/refresh'))refreshes++;
+  return route.fulfill({json:{enabled:true,active:false,platform:'linux',arch:'x86_64',state:'unverified',
+   models:refreshes?[{id:'saved',label:'Saved',languages:[],downloaded:true,downloading:false}]:[],selected:'saved'}});
+ });
+ try{
+  await page.goto(new URL('#handy',server.url).toString());
+  const card=page.locator('[data-setting-id="handy"]');
+  const open=card.getByRole('button',{name:'Open Handy',exact:true});
+  await open.click();
+  await page.evaluate(()=>window.dispatchEvent(new Event('focus')));
+  gate.resolve();
+  await card.locator('option[value="saved"]:enabled').waitFor({state:'attached'});
+  expect(await card.getByRole('combobox').inputValue()).toBe('saved');
+  await page.evaluate(()=>window.dispatchEvent(new Event('focus')));
+  await open.click();
+  await card.getByRole('alert').waitFor();
+  await open.waitFor({state:'hidden'});
+  expect(refreshes).toBe(1);
+  expect(opens).toBe(2);
+  expect(await card.getByRole('button',{name:'Install Handy'}).count()).toBe(0);
+  await card.locator('summary').first().click();
+  await card.getByRole('button',{name:'Copy AppImage command'}).waitFor();
+ }finally{gate.resolve();await page.close();}
+});
+
+test('confirmed Handy installation survives leaving Settings and is not replayed on return',async()=>{
+ const page=await browser.newPage({reducedMotion:'reduce'});
+ page.setDefaultTimeout(1800);
+ const gate=Promise.withResolvers<void>();
+ let installs=0,installed=false,reads=0;
+ await page.route('**/api/dictation{,/**}',async route=>{
+  const path=new URL(route.request().url()).pathname;
+  if(path.endsWith('/install')){
+   installs++;
+   await gate.promise;
+   installed=true;
+   return route.fulfill({json:{ok:true}});
+  }
+  if(path.endsWith('/setup'))return route.fulfill({json:{canInstall:!installed,canOpen:installed}});
+  reads++;
+  return route.fulfill({json:{enabled:false,active:installs>0&&!installed,state:'disabled',models:[],selected:null}});
+ });
+ try{
+  await page.goto(new URL('#handy',server.url).toString());
+  const card=page.locator('[data-setting-id="handy"]');
+  await card.getByRole('button',{name:'Install Handy'}).click();
+  const started=page.waitForRequest('**/api/dictation/install');
+  await card.getByRole('dialog').getByRole('button',{name:'Install Handy'}).click();
+  const request=await started;
+  const nav=page.getByRole('navigation',{name:'Settings sections'});
+  await nav.getByRole('button',{name:'Appearance'}).click();
+  await card.waitFor({state:'detached'});
+  await nav.getByRole('button',{name:'Agents & tools'}).click();
+  await card.getByRole('switch').waitFor();
+  gate.resolve();
+  expect((await request.response())?.ok()).toBe(true);
+  await card.getByRole('button',{name:'Refresh'}).click();
+  await card.getByRole('button',{name:'Open Handy'}).waitFor();
+  expect(installs).toBe(1);
+  expect(reads).toBe(3);
+ }finally{gate.resolve();await page.close();}
+});
+
+test('Handy install timeout rechecks eligibility without replaying installation',async()=>{
+ const page=await browser.newPage({reducedMotion:'reduce'});
+ page.setDefaultTimeout(1800);
+ let installs=0;
+ await page.route('**/api/dictation{,/**}',route=>{
+  const path=new URL(route.request().url()).pathname;
+  if(path.endsWith('/setup'))return route.fulfill({json:{canInstall:installs?'false':true,canOpen:false}});
+  if(path.endsWith('/install')){
+   installs++;
+   return route.fulfill({status:504,json:{ok:false,code:'dictation-timeout'}});
+  }
+  return route.fulfill({json:{enabled:false,active:false,platform:'macos',arch:'arm64',state:'disabled',models:[],selected:null}});
+ });
+ try{
+  await page.goto(new URL('#handy',server.url).toString());
+  const card=page.locator('[data-setting-id="handy"]');
+  const install=card.getByRole('button',{name:'Install Handy',exact:true});
+  await install.click();
+  await card.getByRole('dialog').getByRole('button',{name:'Install Handy'}).click();
+  await card.getByRole('alert').waitFor();
+  await install.waitFor({state:'hidden'});
+  await card.getByRole('button',{name:'Refresh'}).click();
+  await card.getByRole('button',{name:'Refresh'}).and(page.locator(':enabled')).waitFor();
+  expect(installs).toBe(1);
+  expect(await install.count()).toBe(0);
+  await card.locator('summary').first().click();
+  await card.getByRole('link').waitFor();
+ }finally{await page.close();}
 });
