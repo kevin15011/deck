@@ -6,10 +6,7 @@ use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
-    os::{
-        fd::AsRawFd,
-        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
-    },
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
@@ -203,6 +200,24 @@ fn read_registry(dir: &File) -> Result<Option<(String, Registry)>, String> {
     Ok(Some((body, registry)))
 }
 
+struct RegistryWriter(File);
+
+impl Drop for RegistryWriter {
+    fn drop(&mut self) {
+        // A child may still hold a duplicate between fork and exec.
+        let _ = self.0.unlock();
+    }
+}
+
+fn lock_project(project: &Path) -> Result<RegistryWriter, String> {
+    // Serialize writers using the project directory handle even before .atl exists.
+    let guard = File::open(project).map_err(|_| "Project unavailable")?;
+    guard
+        .try_lock()
+        .map_err(|_| "Project skill registry is busy")?;
+    Ok(RegistryWriter(guard))
+}
+
 fn refresh(
     project: &Path,
     runner: &str,
@@ -221,11 +236,7 @@ fn refresh(
     if snapshot.as_ref().and_then(|(_, r)| r.get(runner)) == Some(&expected) {
         return Ok("ready");
     }
-    // Serialize writers using the project directory handle even before .atl exists.
-    let guard = File::open(project).map_err(|_| "Project unavailable")?;
-    if unsafe { libc::flock(guard.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err("Project skill registry is busy".into());
-    }
+    let _writer = lock_project(project)?;
     let current = registry_dir(project)?
         .as_ref()
         .map(read_registry)
@@ -317,6 +328,22 @@ pub fn run(operation: Operation, project: &Path, runner: &str) -> Result<Value, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writer_releases_lock_even_with_a_duplicate_descriptor() {
+        let project = tempfile::tempdir().unwrap();
+        let writer = lock_project(project.path()).unwrap();
+        let _duplicate = writer.0.try_clone().unwrap();
+        assert_eq!(
+            refresh(project.path(), "opencode", &[], vec![]).unwrap_err(),
+            "Project skill registry is busy"
+        );
+        drop(writer);
+        assert_eq!(
+            refresh(project.path(), "opencode", &[], vec![]).unwrap(),
+            "changed"
+        );
+    }
 
     #[test]
     fn refresh_is_runner_scoped_and_preserves_unowned_metadata() {
