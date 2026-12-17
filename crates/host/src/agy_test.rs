@@ -85,7 +85,7 @@ impl Browser {
 }
 
 fn fixture() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::external_path::external_tempdir();
     let path = dir.path();
     for (name, contents) in [
         ("agy", include_str!("../tests/fake_agy_acp.py")),

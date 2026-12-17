@@ -153,7 +153,7 @@ async fn external_path_codex_patch_requires_trusted_write_role_and_profile() {
         context7: false,
     };
     n.external_tools = Some((settings, true, dir.path().into()));
-    let other = tempfile::tempdir().unwrap();
+    let other = crate::external_path::external_tempdir();
     let path = other.path().canonicalize().unwrap().join("change.rs");
     std::fs::write(&path, "before").unwrap();
     let params = json!({"threadId":"thread","turnId":"turn","itemId":"file",
