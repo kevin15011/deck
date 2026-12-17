@@ -10,7 +10,7 @@ export type DictationSummary = Preferences & {
  platform:'macos'|'linux'|'wsl'; arch:string; path?:string; source?:string; version?:string;
  checkedAt?:number; code?:string; legacyLanguage?:string; lastRun?:Run;
 };
-export type DictationResult = Run & {ok:true; text:string};
+export type DictationResult = Run & {ok:true; text:string; code?:'dictation-unsafe-path'};
 export type SetupOptions = {canInstall:boolean;canOpen:boolean};
 export type LegacyPreview = {bytes:number; items:{name:string;bytes:number}[]; token:string};
 
@@ -95,7 +95,7 @@ const messages:Record<string,string>={
  'dictation-engine-unavailable':'Check Handy and its permissions on the host, then refresh.',
  'dictation-legacy-changed':'Legacy files changed. Preview again before deleting.',
  'dictation-legacy-token-invalid':'This preview is no longer valid. Preview again before deleting.',
- 'dictation-unsafe-path':'Check the permissions of the managed dictation directory on the host.',
+ 'dictation-unsafe-path':'Temporary audio may remain on the host. Check dictation directory permissions and restart Deck.',
  'dictation-settings-invalid':'Check the host dictation settings, then refresh.',
  'dictation-timeout':'Handy took too long. Try a shorter recording.',
  'dictation-cancelled':'Dictation cancelled.',

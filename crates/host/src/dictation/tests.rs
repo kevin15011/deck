@@ -47,6 +47,7 @@ assert '--json' in sys.argv
 if '--list-models' in sys.argv:
  with (root/'probes').open('a') as log: log.write('1')
  while (root/'slow').exists(): time.sleep(.01)
+ if (root/'catalog-exit').exists(): sys.exit(int((root/'catalog-exit').read_text()))
  if (root/'display').exists(): print('cannot open display',file=sys.stderr);sys.exit(1)
  if (root/'catalog').exists(): print((root/'catalog').read_text())
  else: print(json.dumps([dict(id='local',name='Local',is_downloaded=True,is_downloading=False,supported_languages=['es','en'],secret='hidden')]))
@@ -64,6 +65,10 @@ if (root/'hold').exists():
  child=subprocess.Popen(['/bin/sleep','600']);(root/'descendant.tmp').write_text(str(child.pid));os.replace(root/'descendant.tmp',root/'descendant')
  while (root/'hold').exists():time.sleep(.01)
 
+if (root/'block-cleanup').exists():
+ audio.unlink()
+ audio.parent.rmdir()
+ audio.parent.touch()
 if (root/'flood').exists(): print('X'*1100000);sys.exit(0)
 if (root/'stderr').exists(): print('X'*140000,file=sys.stderr);sys.exit(0)
 if (root/'usage').exists(): print('Usage: handy [OPTIONS]',file=sys.stderr);sys.exit(2)
@@ -864,6 +869,61 @@ async fn disabling_during_slow_preparation_prevents_inference() {
     assert_eq!(job.await.unwrap().1["code"], "dictation-changed");
     assert_eq!(s.snapshot(false).unwrap()["state"], "disabled");
     assert!(!temp.path().join("entered").exists());
+}
+
+#[tokio::test]
+async fn cleanup_warning_preserves_validated_transcript_once() {
+    let (temp, app, _) = fixture().await;
+    let c = cookie(&app).await;
+    std::fs::write(temp.path().join("block-cleanup"), []).unwrap();
+    let (status, body) = call(
+        &app,
+        &c,
+        "POST",
+        "/api/dictation/transcriptions",
+        "audio/wav",
+        wav(16000),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["text"], "¡Hola! ¡Hola!");
+    assert_eq!(body["code"], UNSAFE);
+    let summary = call(&app, &c, "GET", "/api/dictation", "", vec![]).await.1;
+    assert_eq!(summary["code"], UNSAFE);
+    assert_eq!(summary["lastRun"]["backend"], "CPU");
+    assert!(!summary.to_string().contains("¡Hola!"));
+    assert_eq!(std::fs::read(temp.path().join("runs")).unwrap(), b"1");
+
+    std::fs::write(temp.path().join("fail"), []).unwrap();
+    let (status, failed) = post(&app, &c, "test").await;
+    assert_eq!(status, 409);
+    assert_eq!(failed, json!({"ok":false,"code":UNSAFE}));
+}
+
+#[tokio::test]
+async fn catalog_rejection_invalidates_suspended_verification() {
+    for (exit, code) in [
+        ("2", "dictation-incompatible"),
+        ("127", "dictation-dependencies"),
+    ] {
+        let (temp, app, _) = fixture().await;
+        let c = cookie(&app).await;
+        assert_eq!(post(&app, &c, "test").await.1["state"], "verified");
+        let off = json!({"enabled":false,"selected":null});
+        assert_eq!(save(&app, &c, off).await.1["state"], "disabled");
+        let marker = temp.path().join("catalog-exit");
+        std::fs::write(&marker, exit).unwrap();
+        let on = json!({"enabled":true,"selected":null});
+        let failed = save(&app, &c, on).await.1;
+        assert_eq!(failed["code"], code);
+        assert!(failed.get("lastRun").is_none());
+        std::fs::remove_file(marker).unwrap();
+        let recovered = post(&app, &c, "refresh").await.1;
+        assert_eq!(recovered["state"], "unverified", "{code}");
+        assert!(recovered.get("lastRun").is_none());
+        assert_eq!(std::fs::read(temp.path().join("runs")).unwrap(), b"1");
+    }
 }
 
 #[tokio::test]

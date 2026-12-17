@@ -13,7 +13,7 @@ export function saveLivePreview(enabled:boolean){
 }
 
 // Schedule from captured audio so a stalled microphone cannot repeat a snapshot.
-export function livePreview(capture:Capture,show:(text:string)=>void){
+export function livePreview(capture:Capture,show:(text:string)=>void,warnCleanup:()=>void){
  const controller=new AbortController();
  const {signal}=controller;
  let next=3,latest=0,uploading=false,drainUntil=0;
@@ -38,13 +38,18 @@ export function livePreview(capture:Capture,show:(text:string)=>void){
     const result=await dictation.transcribe(signal,wav);
     uploading=false;
     if(signal.aborted)return;
+    if(result.code==='dictation-unsafe-path')throw Error(result.code);
     if(performance.now()-start>=5000)throw Error('dictation-timeout');
     show(result.text.trim());
    }else show('');
    const elapsedSeconds=(performance.now()-start)/1000;
    next=latest+Math.max(2,2*elapsedSeconds);
-  }catch{
-   if(!signal.aborted){uploading=false;stop();show('');}
+  }catch(error){
+   if(signal.aborted)return;
+   uploading=false;
+   stop();
+   show('');
+   if(error instanceof Error&&error.message==='dictation-unsafe-path')warnCleanup();
   }finally{clearTimeout(timeout);}
  }
  return {update,stop};

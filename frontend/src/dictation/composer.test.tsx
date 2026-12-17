@@ -103,6 +103,35 @@ test('with preview off only Stop sends one flushed WAV, preserving repetition, s
  }finally{await page.close();}
 });
 
+for(const mode of ['off','successful preview','failed preview','both failed'])test('cleanup warning with '+mode,async()=>{
+ const preview=mode!=='off';
+ const page=await browser.newPage();
+ let uploads=0;
+ try{
+  if(!preview)await page.addInitScript(()=>localStorage.setItem('deck.handy.livePreview','off'));
+  await page.route('**/transcriptions',route=>{
+   uploads++;
+   if(mode==='both failed'||(mode==='failed preview'&&uploads===1)){
+    return route.fulfill({status:409,json:{ok:false,code:'dictation-unsafe-path'}});
+   }
+   return route.fulfill({json:{ok:true,text:preview&&uploads===1?'partial':spoken,code:uploads===1?'dictation-unsafe-path':undefined}});
+  });
+  await record(page);
+  const warning=page.getByText(/temporary audio/i);
+  if(preview){
+   await warning.waitFor();
+   expect(await page.locator('#prompt').inputValue()).toBe('left right');
+   await feed(page,8);
+  }
+  await page.getByLabel('Stop dictation').click();
+  await page.getByLabel('Start dictation').click({trial:true});
+  if(mode!=='both failed')await page.waitForFunction(()=>document.activeElement?.id==='prompt');
+  expect(await page.locator('#prompt').inputValue()).toBe(mode==='both failed'?'left right':'left '+spoken+' right');
+  expect(uploads).toBe(preview?2:1);
+  await warning.waitFor();
+ }finally{await page.close();}
+});
+
 for(const action of ['Cancel','Navigate'])test(action+' discards a late response without replay',async()=>{
  const page=await browser.newPage();
  try{

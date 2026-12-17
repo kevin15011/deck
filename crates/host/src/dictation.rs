@@ -605,8 +605,13 @@ impl Service {
                         return Err(code);
                     }
                     Err(code) => {
-                        catalog_inconclusive =
-                            !matches!(code, "dictation-changed" | "dictation-invalid");
+                        catalog_inconclusive = !matches!(
+                            code,
+                            "dictation-changed"
+                                | "dictation-invalid"
+                                | "dictation-incompatible"
+                                | "dictation-dependencies"
+                        );
                         next.error = Some(code);
                     }
                 }
@@ -616,7 +621,7 @@ impl Service {
             let previous = self.info.lock().unwrap();
             if (next.error.is_none() || catalog_inconclusive) && previous.version == next.version {
                 if let Some((models, run)) = &previous.suspended {
-                    // A failed listing cannot confirm or disprove the suspended run.
+                    // An inconclusive listing cannot confirm or disprove the suspended run.
                     if !next.catalog_ok || (!next.prefs.enabled && next.models == *models) {
                         next.suspended = previous.suspended.clone();
                     } else if next.prefs.enabled && next.models == *models {
@@ -747,8 +752,24 @@ impl Service {
                 info.checked = None;
             }
         }
-        remove_owned(&path).await?;
-        result
+        // Cleanup still owns the lease. Its failure must not invite a replay of valid audio.
+        let cleanup = remove_owned(&path).await;
+        let mut run = match result {
+            Ok(run) => run,
+            Err(code) => {
+                cleanup?;
+                return Err(code);
+            }
+        };
+        if let Err(code) = cleanup {
+            self.info.lock().unwrap().error = Some(code);
+            run["code"] = json!(code);
+        }
+        admitted(app)?;
+        if *cancel.borrow() {
+            return Err("dictation-cancelled");
+        }
+        Ok(run)
     }
 }
 
