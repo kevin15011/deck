@@ -16,10 +16,14 @@ beforeAll(async()=>{
    function Fixture(){
     const [draft,setDraft]=useState('left right');
     const [key,navigate]=useState(0);
-    const drafts=useMemo(()=>({get:()=>document.querySelector('textarea').value,set:(_,text)=>setDraft(text)}),[]);
+    const [disabled,setDisabled]=useState(false);
+    const [session,setSession]=useState('one');
+    const drafts=useMemo(()=>({get:()=>document.querySelector('textarea').value,set:(_,text)=>setDraft(text)}),[key]);
     return <><textarea id="prompt" value={draft} onChange={e=>setDraft(e.target.value)}/>
      <button onClick={()=>navigate(key+1)}>Navigate</button>
-     <DictationControl sessionId="one" navigationKey={key} drafts={drafts} disabled={false} onSettings={()=>{}}/>
+     <button onClick={()=>setDisabled(!disabled)}>Toggle sending</button>
+     <button onClick={()=>setSession('two')}>Switch session</button>
+     <DictationControl sessionId={session} navigationKey={key} drafts={drafts} disabled={disabled} onSettings={()=>{}}/>
     </>;
    }
    createRoot(document.getElementById('root')).render(location.pathname==='/settings'?<DictationSettings/>:<Fixture/>);
@@ -104,6 +108,27 @@ test('with preview off only Stop sends one flushed WAV, preserving repetition, s
  }finally{await page.close();}
 });
 
+test('Settings shows a cleanup warning only for the affected successful Test',async()=>{
+ const page=await browser.newPage();
+ try{
+  page.setDefaultTimeout(2000);
+  let warned=true;
+  await page.route('**/dictation/test',route=>route.fulfill({json:{
+   enabled:true,available:true,state:'verified',models:[],
+   cleanupWarning:warned?'dictation-unsafe-path':undefined,
+  }}));
+  await page.goto(new URL('/settings',server.url).href);
+  const check=page.getByRole('button',{name:'Test',exact:true});
+  await check.click();
+  await page.getByText('Verified',{exact:true}).waitFor();
+  const warning=page.getByText(/temporary audio/i);
+  await warning.waitFor();
+  warned=false;
+  await check.click();
+  await warning.waitFor({state:'detached'});
+ }finally{await page.close();}
+});
+
 test('Settings keeps the test failure and cleanup warning after refreshing',async()=>{
  const page=await browser.newPage();
  try{
@@ -151,6 +176,15 @@ for(const mode of ['off','successful preview','failed preview','both failed','pr
   expect(uploads).toBe(preview?2:1);
   await warning.waitFor();
   expect(await page.getByText(/Handy can load the model/i).count()).toBe(finalFailed&&mode!=='both failed'?1:0);
+  if(mode==='off'||mode==='provider final'){
+   for(const name of ['Toggle sending','Toggle sending','Navigate']){
+    await page.getByRole('button',{name}).click();
+    expect(await warning.isVisible()).toBe(true);
+   }
+   if(mode==='off')await page.getByRole('button',{name:'Switch session'}).click();
+   else await page.getByLabel('Start dictation').click();
+   await warning.waitFor({state:'detached'});
+  }
  }finally{await page.close();}
 });
 
@@ -163,7 +197,7 @@ for(const action of ['Cancel','Navigate'])test(action+' discards a late response
    Object.assign(window,{uploads:0,fetch:(url:string,init:RequestInit)=>{
     if(!url.endsWith('/transcriptions'))return real(url,init);
     (window as any).uploads++;
-    return new Promise(resolve=>Object.assign(window,{finish:()=>resolve(Response.json({ok:true,text:'late'}))}));
+    return new Promise(resolve=>Object.assign(window,{finish:()=>resolve(Response.json({ok:true,text:'late',code:'dictation-unsafe-path'}))}));
    }});
   });
   await record(page);
@@ -174,6 +208,7 @@ for(const action of ['Cancel','Navigate'])test(action+' discards a late response
   await page.evaluate(()=>(window as any).finish());
   await page.waitForFunction(()=>!(document.querySelector('[aria-label="Start dictation"]') as HTMLButtonElement).disabled);
   expect(await page.locator('#prompt').inputValue()).toBe('new edit');
+  expect(await page.getByText(/temporary audio/i).count()).toBe(0);
   expect(await page.evaluate(()=>(window as any).uploads)).toBe(1);
  }finally{await page.close();}
 });

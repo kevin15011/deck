@@ -8,7 +8,7 @@ type Preferences = {enabled:boolean; selected:string|null};
 export type DictationSummary = Preferences & {
  available:boolean; active:boolean; state:DictationState; models:DictationModel[];
  platform:'macos'|'linux'|'wsl'; arch:string; path?:string; source?:string; version?:string;
- checkedAt?:number; code?:string; legacyLanguage?:string; lastRun?:Run;
+ checkedAt?:number; code?:string; legacyLanguage?:string; lastRun?:Run; cleanupWarning?:'dictation-unsafe-path';
 };
 export type DictationResult = Run & {ok:true; text:string; code?:'dictation-unsafe-path'};
 export type SetupOptions = {canInstall:boolean;canOpen:boolean};

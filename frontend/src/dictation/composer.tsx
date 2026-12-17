@@ -46,7 +46,8 @@ export function DictationControl({sessionId,drafts,navigationKey,disabled,onSett
   release();
   setPhase('idle');setPreview('');setNotice(message);setAnnouncement('');
  }
- useLayoutEffect(()=>{setCleanupWarning('');cancel('');return release;},[sessionId,navigationKey,disabled,drafts]);
+ useLayoutEffect(()=>{setCleanupWarning('');},[sessionId]);
+ useLayoutEffect(()=>{cancel('');return release;},[sessionId,navigationKey,disabled,drafts]);
  useEffect(()=>{
   const interrupt=()=>{if(work.current)cancel('Recording interrupted. Your draft is kept.');};
   const visibility=()=>{if(document.hidden&&!work.current?.transcribing)interrupt();};

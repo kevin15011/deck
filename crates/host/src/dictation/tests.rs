@@ -890,11 +890,31 @@ async fn cleanup_warning_preserves_validated_transcript_once() {
     assert_eq!(body["text"], "¡Hola! ¡Hola!");
     assert_eq!(body["code"], UNSAFE);
     let summary = call(&app, &c, "GET", "/api/dictation", "", vec![]).await.1;
-    assert_eq!(summary["code"], UNSAFE);
+    assert_eq!(summary["state"], "verified");
+    assert_eq!(summary["available"], true);
+    assert!(summary.get("code").is_none());
+    assert_eq!(summary["cleanupWarning"], UNSAFE);
     assert_eq!(summary["lastRun"]["backend"], "CPU");
     assert!(!summary.to_string().contains("¡Hola!"));
     assert_eq!(std::fs::read(temp.path().join("runs")).unwrap(), b"1");
 
+    let (status, warned) = post(&app, &c, "test").await;
+    assert_eq!(status, 200);
+    assert_eq!(warned["state"], "verified");
+    assert_eq!(warned["cleanupWarning"], UNSAFE);
+    assert!(warned.get("code").is_none());
+    assert!(!warned.to_string().contains("¡Hola!"));
+
+    std::fs::remove_file(temp.path().join("block-cleanup")).unwrap();
+    let (status, clean) = post(&app, &c, "test").await;
+    assert_eq!(status, 200);
+    assert_eq!(clean["state"], "verified");
+    assert_eq!(clean["available"], true);
+    assert!(clean.get("cleanupWarning").is_none());
+    assert!(clean.get("code").is_none());
+    assert_eq!(std::fs::read(temp.path().join("probes")).unwrap(), b"1");
+
+    std::fs::write(temp.path().join("block-cleanup"), []).unwrap();
     std::fs::write(temp.path().join("fail"), []).unwrap();
     for (status, failed) in [
         post(&app, &c, "test").await,

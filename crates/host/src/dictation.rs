@@ -113,6 +113,12 @@ const SETTINGS: &str = "handy.json";
 const UNSAFE: &str = "dictation-unsafe-path";
 const BAD_SETTINGS: &str = "dictation-settings-invalid";
 
+#[derive(Clone)]
+struct LastRun {
+    metadata: Value,
+    cleanup_warning: Option<&'static str>,
+}
+
 #[derive(Default)]
 struct Observation {
     prefs: Preferences,
@@ -126,10 +132,10 @@ struct Observation {
     checked_at: u128,
     catalog_ok: bool,
     platform: &'static str,
-    suspended: Option<(Vec<Model>, Value)>,
+    suspended: Option<(Vec<Model>, LastRun)>,
     graphical: bool,
     error: Option<&'static str>,
-    last: Option<Value>,
+    last: Option<LastRun>,
 }
 
 impl Observation {
@@ -191,7 +197,10 @@ impl Observation {
             value["version"] = json!(version);
         }
         if let Some(last) = &self.last {
-            value["lastRun"] = last.clone()
+            value["lastRun"] = last.metadata.clone();
+            if let Some(code) = last.cleanup_warning {
+                value["cleanupWarning"] = json!(code);
+            }
         }
         if let Some(code) = code {
             value["code"] = json!(code)
@@ -734,7 +743,7 @@ impl Service {
                 self.reconcile(app, prefs.clone(), Probe::Recheck, cancel)
                     .await?;
             }
-            let mut info = self.info.lock().unwrap();
+            let info = self.info.lock().unwrap();
             if info.tool.as_ref() != Some(&tool) {
                 return Err("dictation-changed");
             }
@@ -752,10 +761,10 @@ impl Service {
             if let Some(backend) = result.bound_backend {
                 run["backend"] = json!(backend);
             }
-            info.last = Some(run.clone());
+            let metadata = run.clone();
             run["text"] = json!(result.text);
             run["ok"] = json!(true);
-            Ok(run)
+            Ok((metadata, run))
         }
         .await;
         if let Err(code) = result {
@@ -780,9 +789,12 @@ impl Service {
             code,
             cleanup_warning,
         };
-        let mut run = result.map_err(failure)?;
+        let (metadata, mut run) = result.map_err(failure)?;
+        self.info.lock().unwrap().last = Some(LastRun {
+            metadata,
+            cleanup_warning,
+        });
         if let Some(code) = cleanup_warning {
-            self.info.lock().unwrap().error = Some(code);
             run["code"] = json!(code);
         }
         admitted(app).map_err(failure)?;

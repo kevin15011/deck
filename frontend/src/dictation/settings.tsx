@@ -243,6 +243,7 @@ export function DictationSettings(){
  }
  const busy=!!pending;
  const advice=summary&&hostAdvice(summary);
+ const warning=dictationMessage('dictation-unsafe-path');
  return <section className="settings-card handy-settings" data-setting-id="handy" aria-labelledby="handy-title">
   <div className="settings-row settings-tool-row">
    <div><h3 id="handy-title">Handy</h3>
@@ -269,7 +270,7 @@ export function DictationSettings(){
    {summary&&<p id="handy-download">To get Parakeet Ultra, open Handy on the host and download it in Settings → Models. Deck can’t download models for you. {summary.enabled?'Return here when it finishes or use Refresh.':'Enable dictation here when it finishes, then refresh.'}</p>}
    <p id="handy-test">Test uses synthetic audio without opening your microphone.</p>
    {error&&error!==advice&&<p role="alert">{error}</p>}
-   {cleanupFailed&&<p role="alert">{dictationMessage('dictation-unsafe-path')}</p>}
+   {(cleanupFailed||summary?.cleanupWarning==='dictation-unsafe-path')&&error!==warning&&advice!==warning&&<p role="alert">{warning}</p>}
    {summary&&<HostDetails summary={summary}/>}
   </div>
   <div className="settings-row settings-tool-row">
