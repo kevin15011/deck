@@ -82,10 +82,30 @@ pub(super) async fn exercise(host: &App, browser: &Browser, dir: &Path, action: 
         .lock()
         .unwrap()
         .expire_cooldown_for_test();
+    // Sign-in overlaps the trailing request until the first query settles.
+    if expected == Phase::Completed {
+        host.active
+            .lock()
+            .unwrap()
+            .insert("login:fixture".into(), tokio::sync::watch::channel(false).0);
+    }
     for _ in 0..3 {
         crate::quota::refresh_agy_after_member(host.clone(), task.id.clone(), attempt.id.clone());
     }
     std::fs::remove_file(dir.join("hold-quota")).unwrap();
+    if expected == Phase::Completed {
+        wait(|| {
+            (!host
+                .active
+                .lock()
+                .unwrap()
+                .contains_key(crate::quota::AGY_REFRESH_KEY))
+            .then_some(())
+        })
+        .await;
+        assert_eq!(wire(dir, "quota"), [Value::Null]);
+        host.clear_active("login:fixture");
+    }
     wait(|| {
         (wire(dir, "quota").len() >= 2
             && !host

@@ -423,9 +423,11 @@ pub(crate) fn refresh_agy_after_member(app: App, task: String, attempt: String) 
     }
     let weak = std::sync::Arc::downgrade(&app.inner);
     tokio::spawn(async move {
+        // 1, 2, 4, 8, 16, then 21 waits of 30 seconds cover a ten-minute update.
+        let mut retries = 0..26;
         while let Some(app) = weak.upgrade().map(App::from_inner) {
-            match refresh_with_origin(app, AGY, true).await {
-                Err(RefreshError::Cooldown(delay)) => tokio::time::sleep(delay).await,
+            match refresh_with_origin(app, AGY, Some(&mut retries)).await {
+                Err(RefreshError::RetryAfter(delay)) => tokio::time::sleep(delay).await,
                 Err(RefreshError::Cleanup(wake)) => {
                     if wake.await.is_err() {
                         return;
@@ -485,7 +487,7 @@ fn member_binary(
 enum RefreshError {
     Unavailable(String),
     Failed(String),
-    Cooldown(std::time::Duration),
+    RetryAfter(std::time::Duration),
     Cleanup(tokio::sync::oneshot::Receiver<()>),
 }
 
@@ -496,13 +498,13 @@ impl From<String> for RefreshError {
 }
 
 async fn run_refresh(app: App, runner: &'static str) -> Result<(), RefreshError> {
-    refresh_with_origin(app, runner, false).await
+    refresh_with_origin(app, runner, None).await
 }
 
 async fn refresh_with_origin(
     app: App,
     runner: &'static str,
-    trailing_member: bool,
+    member_retries: Option<&mut std::ops::Range<u32>>,
 ) -> Result<(), RefreshError> {
     // Match native admission's active -> Store -> auth lock order. Selection and
     // its digest are bound while exclusive operations cannot enter this host.
@@ -511,48 +513,83 @@ async fn refresh_with_origin(
         let store = app.store.lock().unwrap();
         let mut runtime = app.quota_runtime(runner).lock().unwrap();
         // The pending slot also owns the single worker. Consume it under the
-        // admission locks and retain it only for a transient quota conflict.
-        let member = if trailing_member {
-            runtime.pending_member.take()
+        // admission locks and restore it only for transient contention.
+        let member = if member_retries.is_some() {
+            Some(
+                runtime
+                    .pending_member
+                    .take()
+                    .ok_or_else(|| "Missing pending member".to_owned())?,
+            )
         } else {
             None
+        };
+        let unavailable = || {
+            RefreshError::Unavailable(
+                "Settle sign-in and maintenance before refreshing quota".into(),
+            )
         };
         if app
             .shutdown_requested
             .load(std::sync::atomic::Ordering::Acquire)
             || !app.persistence_available()
-            || store.runner_busy()?
+        {
+            return Err(unavailable());
+        }
+        let delay = runtime.after.saturating_sub(crate::now());
+        let defer = |runtime: &mut Runtime, ids| {
+            runtime.pending_member = ids;
+            if delay > 0 {
+                return RefreshError::RetryAfter(std::time::Duration::from_millis(delay));
+            }
+            if runtime.busy {
+                let (tx, wake) = tokio::sync::oneshot::channel();
+                runtime.member_wake = Some(tx);
+                return RefreshError::Cleanup(wake);
+            }
+            // A stale preparation or permanent scope-lock fault can look busy.
+            // Release the slot here under admission locks, never after returning.
+            let Some(n) = member_retries.and_then(|retries| retries.next()) else {
+                runtime.pending_member = None;
+                return unavailable();
+            };
+            RefreshError::RetryAfter(std::time::Duration::from_secs((1 << n).min(30)))
+        };
+        let busy = store.runner_busy()?;
+        if busy
             || active
                 .keys()
                 .any(|id| id.starts_with("login:") || id == "maintenance-help")
         {
-            return Err(RefreshError::Unavailable(
-                "Settle sign-in and maintenance before refreshing quota".into(),
-            ));
+            if member.is_some()
+                && (!busy
+                    || !store
+                        .runner_operations()?
+                        .iter()
+                        .any(|op| op.phase == "uncertain"))
+            {
+                return Err(defer(&mut runtime, member));
+            }
+            return Err(unavailable());
         }
         if let Some(reason) = crate::runner_updates::selected_update_blocker(&app, &store, runner)?
         {
+            // Failed qualification returns a maintenance hold, not a running update.
+            if member.is_some() && reason == format!("Waiting for {runner} update") {
+                return Err(defer(&mut runtime, member));
+            }
             return Err(reason.into());
         }
-        let delay = runtime.after.saturating_sub(crate::now());
         if runtime.busy || delay > 0 {
             if member.is_some() {
-                runtime.pending_member = member;
-                if delay > 0 {
-                    return Err(RefreshError::Cooldown(std::time::Duration::from_millis(
-                        delay,
-                    )));
-                }
-                let (tx, wake) = tokio::sync::oneshot::channel();
-                runtime.member_wake = Some(tx);
-                return Err(RefreshError::Cleanup(wake));
+                return Err(defer(&mut runtime, member));
             }
             return Err(RefreshError::Unavailable(
                 "Wait a minute between refreshes for this runner.".into(),
             ));
         }
-        let (binary, member_hash) = if let Some((task, attempt)) = member {
-            let (binary, hash) = member_binary(&store, &task, &attempt)?;
+        let (binary, member_hash) = if let Some((task, attempt)) = &member {
+            let (binary, hash) = member_binary(&store, task, attempt)?;
             (Some(binary), Some(hash))
         } else if runner == CODEX {
             let binding = store.configuration()?.runner;
@@ -575,7 +612,12 @@ async fn refresh_with_origin(
         };
         // A separate shared file belongs to this query, so another host's
         // exclusive admission cannot enter until its child group is reaped.
-        let scope = app.scope_lock(false)?;
+        let scope = match app.scope_lock(false) {
+            Err(_) if member.is_some() => {
+                return Err(defer(&mut runtime, member));
+            }
+            result => result?,
+        };
         let (tx, cancel) = tokio::sync::watch::channel(false);
         active.insert(active_key(runner).into(), tx);
         runtime.after = crate::now() + 60_000;
@@ -1081,11 +1123,21 @@ for line in sys.stdin:
             "r".into(),
         );
         let runtime = &app.agy_quota_runtime;
-        runtime.lock().unwrap().after = crate::now() + 60_000;
+        app.active.lock().unwrap().insert(
+            "maintenance-help".into(),
+            tokio::sync::watch::channel(false).0,
+        );
         refresh_agy_after_member(app.clone(), "first".into(), "a".into());
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        runtime.lock().unwrap().after = crate::now() + 120_000;
+        assert!(
+            runtime.lock().unwrap().pending_member.is_some(),
+            "maintenance lost refresh"
+        );
         refresh_agy_after_member(app.clone(), "latest".into(), "b".into());
+        runtime.lock().unwrap().after = crate::now() + 60_000;
+        app.clear_active("maintenance-help");
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        runtime.lock().unwrap().after = crate::now() + 120_000;
         let latest = Some(("latest".to_string(), "b".to_string()));
         tokio::time::sleep(std::time::Duration::from_secs(61)).await;
         assert_eq!(
@@ -1114,6 +1166,90 @@ for line in sys.stdin:
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         assert!(runtime.lock().unwrap().pending_member.is_none());
         assert!(!runtime.lock().unwrap().busy);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn member_quota_exhausts_stuck_admission_and_restarts() {
+        let app = App::new(
+            Store::open_memory("/fixture").unwrap(),
+            "127.0.0.1:12346".into(),
+            "codex-unused".into(),
+            None,
+            "a".into(),
+            "r".into(),
+        );
+        let runtime = &app.agy_quota_runtime;
+        app.active.lock().unwrap().insert(
+            "maintenance-help".into(),
+            tokio::sync::watch::channel(false).0,
+        );
+        refresh_agy_after_member(app.clone(), "old".into(), "a".into());
+        tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+        assert!(runtime.lock().unwrap().pending_member.is_some());
+        tokio::time::sleep(std::time::Duration::from_secs(420)).await;
+        assert!(
+            runtime.lock().unwrap().pending_member.is_none(),
+            "stuck admission retained the worker"
+        );
+
+        refresh_agy_after_member(app.clone(), "new".into(), "b".into());
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(runtime.lock().unwrap().pending_member.is_some());
+        app.clear_active("maintenance-help");
+        // The new worker retries promptly and rejects the nonexistent task.
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        assert!(runtime.lock().unwrap().pending_member.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn member_quota_wait_releases_host_and_stops_on_shutdown() {
+        for shutdown in [false, true] {
+            let app = App::new(
+                Store::open_memory("/fixture").unwrap(),
+                "127.0.0.1:12346".into(),
+                "codex-unused".into(),
+                None,
+                "a".into(),
+                "r".into(),
+            );
+            app.active.lock().unwrap().insert(
+                "ordinary:fixture".into(),
+                tokio::sync::watch::channel(false).0,
+            );
+            app.store
+                .lock()
+                .unwrap()
+                .conn
+                .execute(
+                    "INSERT OR REPLACE INTO meta VALUES('ordinary_preparing','ordinary:fixture')",
+                    [],
+                )
+                .unwrap();
+            refresh_agy_after_member(app.clone(), "task".into(), "attempt".into());
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            assert!(
+                app.agy_quota_runtime
+                    .lock()
+                    .unwrap()
+                    .pending_member
+                    .is_some()
+            );
+            if shutdown {
+                app.shutdown_requested
+                    .store(true, std::sync::atomic::Ordering::Release);
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                assert!(
+                    app.agy_quota_runtime
+                        .lock()
+                        .unwrap()
+                        .pending_member
+                        .is_none()
+                );
+            }
+            let weak = std::sync::Arc::downgrade(&app.inner);
+            drop(app);
+            assert!(weak.upgrade().is_none());
+        }
     }
 
     #[tokio::test]
