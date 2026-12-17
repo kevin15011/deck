@@ -752,11 +752,127 @@ fn ambiguous_protocol_is_rejected() {
 }
 
 // Inject EACCES at the filesystem boundary even when CI can bypass mode bits.
-pub(super) fn remove_file(path: PathBuf) -> std::io::Result<()> {
-    if path.with_file_name("deny-unlink").exists() {
+pub(super) fn unlink_entry(
+    parent: &std::fs::File,
+    name: &std::ffi::OsStr,
+    directory: bool,
+) -> std::io::Result<()> {
+    if !directory && probe_entry(parent, "deny-unlink".as_ref(), false).is_ok() {
         return Err(std::io::ErrorKind::PermissionDenied.into());
     }
-    std::fs::remove_file(path)
+    crate::migration::fs::unlink_entry(parent, name, directory)
+}
+
+pub(super) fn before_unlink() {
+    if let Some(swap) = BEFORE_UNLINK.take() {
+        swap();
+    }
+}
+
+thread_local! {
+    static BEFORE_UNLINK: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
+#[tokio::test]
+async fn stranded_audio_recovery_skips_replacements() {
+    for directory in [true, false] {
+        let (temp, _, s) = fixture().await;
+        let name = format!("handy-{}", uuid::Uuid::new_v4());
+        let dir = s.tmp.directory(&name, true).unwrap();
+        dir.write("audio.wav", b"owned").unwrap();
+        let scratch = s.tmp.path().unwrap().join(name);
+        let audio = scratch.join("audio.wav");
+        let replacement = audio.clone();
+        BEFORE_UNLINK.set(Some(Box::new(move || {
+            if directory {
+                std::fs::rename(&scratch, scratch.with_file_name("moved")).unwrap();
+                std::fs::create_dir(&scratch).unwrap();
+                std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o700)).unwrap();
+            } else {
+                std::fs::rename(&replacement, scratch.join("moved")).unwrap();
+            }
+            std::fs::write(&replacement, b"preserve").unwrap();
+            std::fs::set_permissions(replacement, std::fs::Permissions::from_mode(0o600)).unwrap();
+        })));
+        let reopened = Service::open(&temp.path().join("dictation")).unwrap();
+        assert_eq!(std::fs::read(audio).unwrap(), b"preserve");
+        assert_eq!(reopened.snapshot(false).unwrap()["cleanupWarning"], UNSAFE);
+    }
+}
+
+fn scratch_path(s: &Service) -> std::path::PathBuf {
+    std::fs::read_dir(s.tmp.path().unwrap())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+}
+
+#[tokio::test]
+async fn stranded_audio_refresh_while_disabled_preserves_verified_run() {
+    let (temp, app, s) = fixture().await;
+    let c = cookie(&app).await;
+    std::fs::write(temp.path().join("strand"), []).unwrap();
+    let warned = post(&app, &c, "test").await.1;
+    assert_eq!(warned["cleanupWarning"], UNSAFE);
+    let off = json!({"enabled":false,"selected":null});
+    assert_eq!(save(&app, &c, off).await.1["state"], "disabled");
+    std::fs::remove_file(scratch_path(&s).join("audio.wav")).unwrap();
+    let refreshed = post(&app, &c, "refresh").await.1;
+    assert_eq!(refreshed["state"], "disabled");
+    assert!(refreshed.get("cleanupWarning").is_none());
+    let on = json!({"enabled":true,"selected":null});
+    let restored = save(&app, &c, on).await.1;
+    assert_eq!(restored["state"], "verified");
+    assert_eq!(restored["lastRun"], warned["lastRun"]);
+    assert!(restored.get("cleanupWarning").is_none());
+    assert_eq!(std::fs::read(temp.path().join("runs")).unwrap(), b"1");
+}
+
+#[tokio::test]
+async fn stranded_audio_refresh_clears_run_only_warning_after_safe_inspection() {
+    let (temp, app, s) = fixture().await;
+    let c = cookie(&app).await;
+    std::fs::write(temp.path().join("block-cleanup"), []).unwrap();
+    let warned = post(&app, &c, "test").await.1;
+    assert_eq!(warned["cleanupWarning"], UNSAFE);
+    assert_eq!(post(&app, &c, "refresh").await.1["cleanupWarning"], UNSAFE);
+    std::fs::remove_file(scratch_path(&s)).unwrap();
+    let refreshed = post(&app, &c, "refresh").await.1;
+    assert!(refreshed.get("cleanupWarning").is_none());
+    assert_eq!(refreshed["lastRun"], warned["lastRun"]);
+}
+
+#[tokio::test]
+async fn stranded_audio_refresh_only_clears_after_confirmed_removal() {
+    let (temp, app, s) = fixture().await;
+    let c = cookie(&app).await;
+    std::fs::write(temp.path().join("strand"), []).unwrap();
+    let warned = post(&app, &c, "test").await.1;
+    assert_eq!(warned["cleanupWarning"], UNSAFE);
+    let scratch = scratch_path(&s);
+    let audio = scratch.join("audio.wav");
+    std::fs::remove_file(scratch.join("deny-unlink")).unwrap();
+    assert_eq!(post(&app, &c, "refresh").await.1["cleanupWarning"], UNSAFE);
+    assert!(audio.is_file());
+    std::fs::remove_file(&audio).unwrap();
+    std::os::unix::fs::symlink("missing", &audio).unwrap();
+    assert_eq!(post(&app, &c, "refresh").await.1["cleanupWarning"], UNSAFE);
+    assert!(audio.is_symlink());
+    std::fs::remove_file(audio).unwrap();
+    let passive = call(&app, &c, "GET", "/api/dictation", "", vec![]).await.1;
+    assert_eq!(passive["cleanupWarning"], UNSAFE);
+    let tmp = s.tmp.path().unwrap();
+    for i in 0..REFRESH_ENTRY_LIMIT {
+        std::fs::write(tmp.join(i.to_string()), []).unwrap();
+    }
+    assert_eq!(post(&app, &c, "refresh").await.1["cleanupWarning"], UNSAFE);
+    std::fs::remove_file(tmp.join("0")).unwrap();
+    let refreshed = post(&app, &c, "refresh").await.1;
+    assert!(refreshed.get("cleanupWarning").is_none());
+    assert_eq!(refreshed["lastRun"], warned["lastRun"]);
+    assert!(scratch.is_dir());
 }
 
 pub(super) fn remove_dir_all(path: &FsPath) -> std::io::Result<()> {
@@ -774,7 +890,7 @@ async fn stranded_audio_does_not_block_restart_or_other_recovery() {
         let name = format!("handy-{}", uuid::Uuid::new_v4());
         let dir = s.tmp.directory(&name, true).unwrap();
         dir.write("audio.wav", b"owned").unwrap();
-        dir.path().unwrap()
+        s.tmp.path().unwrap().join(name)
     };
     let blocked = abandoned();
     let other = abandoned();
@@ -804,12 +920,7 @@ async fn stranded_audio_outlives_provider_state_and_clean_runs() {
             std::fs::remove_file(failure).unwrap();
         }
         std::fs::remove_file(strand).unwrap();
-        let scratch = std::fs::read_dir(s.tmp.path().unwrap())
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
+        let scratch = scratch_path(&s);
         assert!(scratch.join("audio.wav").is_file());
         for enabled in [true, false, true] {
             let (status, summary) =

@@ -1,5 +1,9 @@
 //! Local dictation. Browser values never choose paths, URLs or engine flags.
-use crate::{managed_tools::Directory, server::App};
+use crate::{
+    managed_tools::Directory,
+    platform::fs::{probe_entry, read_dir_fd},
+    server::App,
+};
 use axum::{
     Json,
     extract::{Request, State},
@@ -26,9 +30,11 @@ pub(crate) mod setup;
 #[cfg(test)]
 mod tests;
 #[cfg(not(test))]
-use std::fs::{remove_dir_all, remove_file};
+use crate::migration::fs::unlink_entry;
+#[cfg(not(test))]
+use std::fs::remove_dir_all;
 #[cfg(test)]
-use tests::{remove_dir_all, remove_file};
+use tests::{remove_dir_all, unlink_entry};
 const MAX_BYTES: usize = 10 * 1024 * 1024;
 type Result<T> = std::result::Result<T, &'static str>;
 fn parse_wav(b: &[u8]) -> Result<u64> {
@@ -224,7 +230,7 @@ pub(crate) struct Service {
     tmp: Directory,
     engine_override: Option<PathBuf>,
     info: Mutex<Observation>,
-    // Only startup recovery can account for audio from earlier jobs.
+    // Cleared only by a complete read-only refresh under the lease.
     unresolved_audio: AtomicBool,
     serial: Arc<AsyncMutex<()>>,
     #[cfg(test)]
@@ -232,6 +238,13 @@ pub(crate) struct Service {
     #[cfg(test)]
     graphical: bool,
 }
+#[derive(Clone, Copy, PartialEq)]
+enum ScratchScan {
+    Recover,
+    Inspect,
+}
+const REFRESH_ENTRY_LIMIT: usize = 256;
+
 struct Lease {
     _file: crate::managed_tools::OwnedLock,
     _serial: tokio::sync::OwnedMutexGuard<()>,
@@ -254,13 +267,30 @@ impl Service {
             graphical: discovery::graphical(),
         });
         let _lease = service.lease()?;
-        service.recover()?;
+        service.unresolved_audio.store(
+            service.scan_scratch(ScratchScan::Recover)?,
+            Ordering::Release,
+        );
         service.info.lock().unwrap().prefs = service.read_settings()?;
         Ok(service)
     }
-    fn recover(&self) -> Result<()> {
-        let path = self.tmp.path().map_err(|_| UNSAFE)?;
-        for entry in std::fs::read_dir(path).map_err(|_| UNSAFE)? {
+    // Both callers hold the lease. Only startup may remove abandoned files.
+    fn scan_scratch(&self, mode: ScratchScan) -> Result<bool> {
+        let inspect = mode == ScratchScan::Inspect;
+        let stamp = || {
+            self.tmp
+                .0
+                .metadata()
+                .map(|m| Identity::of(&m))
+                .map_err(|_| UNSAFE)
+        };
+        let before = if inspect { Some(stamp()?) } else { None };
+        let entries = read_dir_fd(&self.tmp.0).map_err(|_| UNSAFE)?;
+        let mut unresolved = false;
+        for (index, entry) in entries.enumerate() {
+            if inspect && index >= REFRESH_ENTRY_LIMIT {
+                return Ok(true);
+            }
             let entry = entry.map_err(|_| UNSAFE)?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
@@ -271,26 +301,41 @@ impl Service {
                 continue;
             }
             let Ok(dir) = self.tmp.existing_dir(name) else {
-                if !entry.file_type().is_ok_and(|kind| !kind.is_dir()) {
-                    self.unresolved_audio.store(true, Ordering::Release);
-                }
+                unresolved |= inspect || !entry.file_type().is_ok_and(|kind| !kind.is_dir());
                 continue;
             };
-            if dir.file("audio.wav", false).is_ok() {
-                if remove_file(entry.path().join("audio.wav"))
-                    .is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+            if inspect {
+                if audio_may_remain(&dir) || !matches_private(&self.tmp, name, &dir.0) {
+                    return Ok(true);
+                }
+                continue;
+            }
+            if let Ok(audio) = dir.file("audio.wav", false) {
+                #[cfg(test)]
+                tests::before_unlink();
+                if !matches_private(&self.tmp, name, &dir.0)
+                    || !matches_private(&dir, "audio.wav", &audio)
+                    || unlink_entry(&dir.0, "audio.wav".as_ref(), false)
+                        .is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
                 {
-                    self.unresolved_audio.store(true, Ordering::Release);
+                    unresolved = true;
                     continue;
                 }
             } else if audio_may_remain(&dir) {
-                self.unresolved_audio.store(true, Ordering::Release);
+                unresolved = true;
                 continue;
             }
-            // Never recursively remove unknown files encountered on restart.
-            let _ = std::fs::remove_dir(entry.path());
+            // AT_REMOVEDIR preserves unknown contents. Never follow a renamed child.
+            if matches_private(&self.tmp, name, &dir.0) {
+                let _ = unlink_entry(&self.tmp.0, name.as_ref(), true);
+            } else {
+                unresolved = true;
+            }
         }
-        Ok(())
+        if let Some(before) = before {
+            unresolved |= before != stamp()? || !matches_private(&self.root, "tmp", &self.tmp.0);
+        }
+        Ok(unresolved)
     }
     fn lease(&self) -> Result<Lease> {
         let serial = self
@@ -341,21 +386,24 @@ impl Service {
         self.root.0.sync_all().map_err(|_| BAD_SETTINGS)
     }
 }
-// Check the original directory even if its path was replaced. Only ENOENT
-// proves absence. Never follow a link or open an untrusted replacement.
-fn audio_may_remain(dir: &Directory) -> bool {
-    use std::os::fd::AsRawFd;
-    let mut stat = std::mem::MaybeUninit::uninit();
-    // SAFETY: the directory stays open and fstatat writes to a valid stat buffer.
-    let result = unsafe {
-        libc::fstatat(
-            dir.0.as_raw_fd(),
-            c"audio.wav".as_ptr(),
-            stat.as_mut_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
+// Compare the no-follow entry with the still-open validated object immediately
+// before unlinkat. A rename must never redirect cleanup through a new parent.
+fn matches_private(parent: &Directory, name: &str, held: &std::fs::File) -> bool {
+    let Ok(meta) = held.metadata() else {
+        return false;
     };
-    result == 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::NotFound
+    probe_entry(&parent.0, name.as_ref(), false).is_ok_and(|entry| {
+        (entry.dev, entry.ino) == (meta.dev(), meta.ino())
+            && entry.uid == unsafe { libc::geteuid() }
+            && entry.mode & 0o077 == 0
+            && (entry.is_dir() || (entry.is_file() && entry.links == 1))
+    })
+}
+
+// Only ENOENT through the original directory proves absence.
+fn audio_may_remain(dir: &Directory) -> bool {
+    !probe_entry(&dir.0, "audio.wav".as_ref(), false)
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
 // Keep the lease through bounded cleanup. Startup recovers abandoned recordings.
@@ -712,6 +760,19 @@ impl Service {
         Ok(Some(next))
     }
 
+    fn cleanup_pending(&self) -> bool {
+        let info = self.info.lock().unwrap();
+        self.unresolved_audio.load(Ordering::Acquire)
+            || info
+                .last
+                .as_ref()
+                .is_some_and(|run| run.cleanup_warning.is_some())
+            || info
+                .suspended
+                .as_ref()
+                .is_some_and(|(_, run)| run.cleanup_warning.is_some())
+    }
+
     async fn summary(
         &self,
         app: &App,
@@ -722,8 +783,20 @@ impl Service {
         let Ok(_lease) = self.lease() else {
             return self.snapshot(true);
         };
+        let refresh = probe == Probe::Refresh;
         self.reconcile(app, self.read_settings()?, probe, cancel)
             .await?;
+        if refresh && self.cleanup_pending() && self.scan_scratch(ScratchScan::Inspect) == Ok(false)
+        {
+            let mut info = self.info.lock().unwrap();
+            if let Some(last) = &mut info.last {
+                last.cleanup_warning = None;
+            }
+            if let Some((_, run)) = &mut info.suspended {
+                run.cleanup_warning = None;
+            }
+            self.unresolved_audio.store(false, Ordering::Release);
+        }
         self.snapshot(false)
     }
 
