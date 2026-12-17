@@ -639,7 +639,7 @@ mod tests {
 
     #[test]
     fn external_path_only_allows_bounded_claude_reads() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::external_path::external_tempdir();
         let root = tmp.path().canonicalize().unwrap();
         let project = ProjectBinding {
             id: "fixture".into(),
