@@ -80,7 +80,7 @@ export function useTerminalBridge({
   if (!owner || selectedRef.current !== selected) return;
   const next = terminalDraft(draftRef.current, output);
   if (next === undefined) {
-   setError('There is no space left in this draft for terminal output.');
+   setError('This terminal has no output to copy.');
    return;
   }
   const baseline = volatileDrafts.current.get(owner)?.baseline ?? load(owner + '.draft');

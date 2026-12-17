@@ -27,9 +27,10 @@ export function terminalPaste(snippet:string, bracketed:boolean):string {
  return text;
 }
 
-export function terminalDraft(draft:string,output:string,limit=16384):string|undefined{
+export function terminalDraft(draft:string,output:string,limit?:number):string|undefined{
  if(!output.trim())return;
  const separator=draft?'\n\n':'';
+ if(limit===undefined)return draft+separator+output;
  const remaining=limit-draft.length-separator.length;
  if(remaining<=0)return;
  return draft+separator+output.slice(-remaining);

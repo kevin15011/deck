@@ -137,6 +137,64 @@ async fn trusted_write_capable_members_share_the_lead_relay_baseline() {
     assert_eq!(n.permission_policy(false), (":read-only", "on-request", "readOnly"));
     n.terminate().await.unwrap();
 }
+#[tokio::test]
+async fn external_path_codex_patch_requires_trusted_write_role_and_profile() {
+    let (dir, app, _bridge) = crate::session_mcp::tests::fixture().await;
+    let binary = dir.path().join("codex");
+    std::fs::write(&binary, include_str!("../../tests/fake_session_native.py")).unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut n = Native::start(&binary).await.unwrap();
+    n.connected = true;
+    n.session_member = true;
+    n.set_approval_mode("yolo");
+    let settings = crate::external_tools::Settings {
+        codebase_memory: false,
+        rtk: false,
+        context7: false,
+    };
+    n.external_tools = Some((settings, true, dir.path().into()));
+    let other = crate::external_path::external_tempdir();
+    let path = other.path().canonicalize().unwrap().join("change.rs");
+    std::fs::write(&path, "before").unwrap();
+    let params = json!({"threadId":"thread","turnId":"turn","itemId":"file",
+        "changes":[{"path":path,"kind":{"type":"update"},"diff":"patch"}]});
+    let decision = {
+        let mut store = app.store.lock().unwrap();
+        store.set_trust(&app.project, true).unwrap();
+        let r = store.get("coordination-root").unwrap().unwrap();
+        let mut d = crate::codex_protocol::native_decision(
+            &r,
+            &r.generation,
+            "thread",
+            "turn",
+            &json!({"id":899,"method":"item/fileChange/requestApproval","params":params}),
+        )
+        .unwrap();
+        crate::permission_bounds::correlate_files(&mut d);
+        store.bind_permission(&mut d).unwrap();
+        d
+    };
+    let allowed = |native: &Native, role: &str| {
+        let mut d = decision.clone();
+        d.native
+            .as_mut()
+            .unwrap()
+            .permission
+            .as_mut()
+            .unwrap()
+            .actor["role"] = json!(role);
+        native.allow_residual_yolo(&mut d, &params, dir.path())
+    };
+    assert!(allowed(&n, "apply-deep"));
+    assert!(!allowed(&n, "quality"));
+    n.read_only_role = true;
+    assert!(!allowed(&n, "apply-deep"));
+    n.read_only_role = false;
+    n.external_tools.as_mut().unwrap().1 = false;
+    assert!(!allowed(&n, "apply-deep"));
+    n.terminate().await.unwrap();
+}
+
 // DAILY52-Q01: HTTP cancellation plus unobserved reaping retain admission.
 #[tokio::test]
 async fn quota_cleanup_failure_retains_scope_until_reaper_confirms() {

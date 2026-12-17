@@ -2,6 +2,7 @@
 #[cfg(target_os = "linux")]
 use super::sandbox;
 use super::*;
+use approval::Denial;
 use crate::session_tasks::{handoff, update, validate_authority, validate_original_task};
 use deck2_shared::{Task, TaskAttempt, TaskReport};
 use futures_util::{
@@ -179,9 +180,68 @@ struct ShellReview {
     abort: AbortHandle,
 }
 
+#[derive(Default)]
+struct ReadStatus {
+    permission: Option<bool>,
+    completed: Option<bool>,
+}
+
+#[derive(Default)]
+struct Diagnostics {
+    denials: std::collections::BTreeMap<Denial, usize>,
+    reads: HashMap<String, ReadStatus>,
+}
+
+impl Diagnostics {
+    fn denied(&mut self, reason: Denial) {
+        *self.denials.entry(reason).or_default() += 1;
+    }
+
+    fn read(&mut self, tool: &Value) -> Option<&mut ReadStatus> {
+        let id = tool["toolCallId"].as_str().filter(|id| valid_id(id, 200))?;
+        if matches!(tool["name"].as_str(), Some("read_file" | "view_file"))
+            && self.reads.len() < MAX_PERMISSION_IDS
+        {
+            return Some(self.reads.entry(id.into()).or_default());
+        }
+        self.reads.get_mut(id)
+    }
+
+    fn detail(&self) -> String {
+        let mut detail = String::new();
+        if !self.denials.is_empty() {
+            detail.push_str("; tool permission denied");
+            for (reason, count) in &self.denials {
+                detail.push_str(&format!(", {}={count}", reason.label()));
+            }
+        }
+        if !self.reads.is_empty() {
+            let completed = self
+                .reads
+                .values()
+                .filter(|r| r.completed == Some(true))
+                .count();
+            let mut denied = 0;
+            let mut allowed = 0;
+            let mut unknown = 0;
+            for read in self.reads.values().filter(|r| r.completed == Some(false)) {
+                match read.permission {
+                    Some(true) => allowed += 1,
+                    Some(false) => denied += 1,
+                    None => unknown += 1,
+                }
+            }
+            let failed = denied + allowed + unknown;
+            let unresolved = self.reads.len() - completed - failed;
+            detail.push_str(&format!("; provider file reads completed={completed}, failed={failed} (denied={denied}, allowed={allowed}, unknown={unknown}), unresolved={unresolved}"));
+        }
+        detail
+    }
+}
+
 struct MemberStop {
     reason: &'static str,
-    permission_denied: bool,
+    diagnostics: Diagnostics,
 }
 
 impl MemberStop {
@@ -197,14 +257,9 @@ impl MemberStop {
         } else {
             return Ok(());
         };
-        let denial = if self.permission_denied {
-            "; tool permission denied"
-        } else {
-            ""
-        };
         Err(format!(
-            "Antigravity {problem} (ACP stop reason: {}{denial}).",
-            self.reason
+            "Antigravity {problem} (ACP stop reason: {}{}). Verify the assignment directory and permissions. Use absolute paths for reads and request a text report even if blocked.",
+            self.reason, self.diagnostics.detail()
         ))
     }
 }
@@ -247,7 +302,13 @@ impl Member<'_> {
         Ok(())
     }
 
-    fn dispatch(&self, thread: &str, fresh: bool, started: Instant) -> Result<String, String> {
+    fn dispatch(
+        &self,
+        thread: &str,
+        cwd: &Path,
+        fresh: bool,
+        started: Instant,
+    ) -> Result<String, String> {
         self.app.check_original_context(&self.task.session)?;
         validate_original_task(self.app, self.task)?;
         let store = self.app.store.lock().map_err(|_| "State lock failed")?;
@@ -264,6 +325,12 @@ impl Member<'_> {
             return Err("Antigravity member preparation lease revoked.".into());
         }
         let mut prompt = handoff(&task, attempt, fresh)?;
+        if self.trusted {
+            prompt.insert_str(0, &format!(
+                "Member cwd (JSON string): {}. Relative tool paths start there. If the assignment names a nested directory or worktree, resolve its abbreviated paths against that directory before the first read. Pass the full absolute Path as one string, preserving spaces without shell escaping. If the base is unclear, verify by listing or report the ambiguity. Never guess a replacement file. Return a text report even if blocked.\n\n",
+                json!(cwd)
+            ));
+        }
         if !self.can_shell() {
             // Also sent on native resume, which does not reapply the system prompt.
             prompt.insert_str(0, NO_SHELL_GUIDANCE);
@@ -295,6 +362,29 @@ impl Member<'_> {
         Ok(attempt.phase.clone())
     }
 
+    fn native_permission(&self, tool: &Value, can_write: bool, bearer: &str) -> Result<(), Denial> {
+        let target = if matches!(tool["name"].as_str(), Some("read_file" | "view_file")) {
+            let Some(target) = approval::member_file_read(tool, self.project, bearer)? else {
+                return Ok(());
+            };
+            target
+        } else {
+            if approval::member_workspace_permission(tool, self.project, can_write) {
+                return Ok(());
+            }
+            approval::external_target(tool, self.project, can_write, bearer)
+                .ok_or(Denial::Policy)?
+        };
+        // Linux mount isolation remains authoritative after ACP admission.
+        let store = self.app.store.lock().map_err(|_| Denial::Authority)?;
+        self.current_attempt(&store)
+            .map_err(|_| Denial::Authority)?;
+        target
+            .allowed(&store, self.project)
+            .then_some(())
+            .ok_or(Denial::Unsafe)
+    }
+
     fn stream_delta(&self, batch: &mut String) -> Result<(), String> {
         if !batch.is_empty() {
             update(self.app, &self.task.id, &self.attempt.id, |a| {
@@ -321,7 +411,7 @@ impl Member<'_> {
         let mut tool_names = HashMap::new();
         let mut tick = tokio::time::interval(crate::claude::DELTA_BATCH_WINDOW);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let can_write = !matches!(self.task.owner.as_str(), "investigate" | "quality");
+        let can_write = crate::external_path::writable_member(&self.task.owner);
         let can_shell = self.can_shell();
         let yolo = cfg!(target_os = "linux") && self.attempt.configuration.as_ref()
             .and_then(|snapshot| snapshot.session_contract.as_ref())
@@ -332,7 +422,7 @@ impl Member<'_> {
             .ok_or("Member bridge credential missing")?;
         let mut pending = HashMap::<String, ShellReview>::new();
         let mut replies = FuturesUnordered::<BoxFuture<'_, (String, bool)>>::new();
-        let mut permission_denied = false;
+        let mut diagnostics = Diagnostics::default();
         let result = async {
             loop {
                 let message = tokio::select! {
@@ -345,9 +435,11 @@ impl Member<'_> {
                     message = client.read() => message?,
                     Some((wire, allow)) = replies.next(), if !replies.is_empty() => {
                         if let Some(review) = pending.remove(&wire) {
-                            let allow = allow && self.check_live().is_ok();
-                            let outcome = approval::outcome(&review.options, allow);
-                            permission_denied |= !allow || outcome["outcome"]["outcome"] != "selected";
+                            let live = self.check_live().is_ok();
+                            if !live || !allow {
+                                diagnostics.denied(if live { Denial::Review } else { Denial::Authority });
+                            }
+                            let outcome = approval::outcome(&review.options, allow && live);
                             client.reply(json!(wire), outcome).await?;
                         }
                         continue;
@@ -364,7 +456,7 @@ impl Member<'_> {
                         None => "missing or invalid",
                         Some(_) => "unrecognized",
                     };
-                    return Ok(MemberStop { reason, permission_denied });
+                    return Ok(MemberStop { reason, diagnostics });
                 };
                 let params = &message["params"];
                 if let Some(id) = message.get("id") {
@@ -385,14 +477,21 @@ impl Member<'_> {
                         client.reply(json!(prior), approval::outcome(&Value::Null, false)).await?;
                     }
                     if !fresh_wire || !fresh_tool {
-                        permission_denied = true;
+                        diagnostics.denied(if !fresh_wire { Denial::RequestId } else { Denial::ToolId });
+                        if let Some(read) = diagnostics.read(tool) {
+                            read.permission = fresh_tool.then_some(false);
+                        }
                         client.reply(id.clone(), approval::outcome(&Value::Null, false)).await?;
                         continue;
                     }
-                    let authorized = params["sessionId"] == thread && self.check_live().is_ok();
+                    let authorized = if params["sessionId"] != thread {
+                        Err(Denial::Session)
+                    } else {
+                        self.check_live().map_err(|_| Denial::Authority)
+                    };
                     let identity = tools.identity(tool);
                     let options = &params["options"];
-                    if authorized && can_shell && identity == approval::ToolIdentity::Native
+                    if authorized.is_ok() && can_shell && identity == approval::ToolIdentity::Native
                         && approval::outcome(options, true)["outcome"]["outcome"] == "selected"
                         && let Some((wire, item)) = wire.zip(item)
                         && let Some(args) = approval::member_shell_args(tool, self.project, item, bearer)
@@ -420,15 +519,23 @@ impl Member<'_> {
                         }));
                         continue;
                     }
-                    let allow = authorized && match identity {
-                        approval::ToolIdentity::Session => true,
-                        approval::ToolIdentity::External => self.trusted,
-                        approval::ToolIdentity::Native => self.trusted
-                            && approval::member_workspace_permission(tool, self.project, can_write),
-                        approval::ToolIdentity::UnrecognizedMcp => false,
-                    };
-                    let outcome = approval::outcome(options, allow);
-                    permission_denied |= !allow || outcome["outcome"]["outcome"] != "selected";
+                    let permission = authorized.and_then(|()| match identity {
+                        approval::ToolIdentity::Session => Ok(()),
+                        approval::ToolIdentity::UnrecognizedMcp => Err(Denial::Policy),
+                        _ if !self.trusted => Err(Denial::Authority),
+                        approval::ToolIdentity::External => Ok(()),
+                        approval::ToolIdentity::Native => self.native_permission(tool, can_write, bearer),
+                    });
+                    let outcome = approval::outcome(options, permission.is_ok());
+                    let result = permission.and_then(|()| {
+                        (outcome["outcome"]["outcome"] == "selected").then_some(()).ok_or(Denial::AllowOnce)
+                    });
+                    if let Err(reason) = result {
+                        diagnostics.denied(reason);
+                    }
+                    if let Some(read) = diagnostics.read(tool) {
+                        read.permission = Some(result.is_ok());
+                    }
                     client.reply(id.clone(), outcome).await?;
                 } else if method == "session/update" && params["sessionId"] == thread {
                     let event = &params["update"];
@@ -446,6 +553,13 @@ impl Member<'_> {
                         }
                         Some("tool_call" | "tool_call_update") => {
                             self.stream_delta(&mut batch)?;
+                            if let Some(read) = diagnostics.read(event) {
+                                match event["status"].as_str() {
+                                    Some("completed") => read.completed = Some(true),
+                                    Some("failed") => read.completed = Some(false),
+                                    _ => {}
+                                }
+                            }
                             if let Some(event) =
                                 activity(&mut tool_names, thread, &self.attempt.id, event)
                             {
@@ -631,7 +745,7 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
                 a.structured = Some(state.to_string())
             })?;
         }
-        let text = member.dispatch(thread, resume.is_none() || replaced, started)?;
+        let text = member.dispatch(thread, cwd, resume.is_none() || replaced, started)?;
         let request = client.request("session/prompt", json!({"sessionId":thread,"prompt":[{"type":"text","text":text}]})).await?;
         update(app, &task.id, &attempt.id, |a| {
             a.phase = Phase::Running;

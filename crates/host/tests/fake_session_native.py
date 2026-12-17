@@ -248,6 +248,12 @@ for line in sys.stdin:
   if 'Host task outcome' in text and (root/'coordination-task').exists():
    task=(root/'coordination-task').read_text();report=tool('deck_task_result',{'taskId':task,'attempt':1})
    tool('deck_task_integrate',{'taskId':task,'attempt':1,'commandId':'coordination-integrate','state':'integrated','note':'Exact report reviewed','evidenceSeqs':report['evidenceSeqs'],'findingResolutions':[{'taskId':task,'findingId':'FIXTURE-Q1','state':'resolved','reason':'Lead inspected exact fixture report','evidenceSeqs':report['evidenceSeqs']}]})
+  if text=='External patch fixture':
+   path=(root/'external-target').read_text()
+   item={'type':'fileChange','id':'external-patch','changes':[{'path':path,'kind':{'type':'update','move_path':None},'diff':'-before\n+after\n'}],'status':'inProgress'}
+   out({'method':'item/started','params':{'threadId':thread,'turnId':turn,'item':item}})
+   out({'id':80,'method':'item/fileChange/requestApproval','params':{'threadId':thread,'turnId':turn,'itemId':item['id'],'startedAtMs':42,'grantRoot':None}})
+   continue
   if text.startswith('Direct Codex workspace edits'):
    _,mode=text.rsplit(' ',1)
    profile={ 'relay':':workspace', 'yolo':':danger-full-access', 'untrusted':':read-only' }[mode]

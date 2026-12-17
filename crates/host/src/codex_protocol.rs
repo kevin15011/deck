@@ -151,11 +151,34 @@ pub(crate) fn allow_admitted_yolo(
         "item/fileChange/requestApproval" => {
             !d.item.is_empty()
                 && params["grantRoot"].is_null()
-                && (full_access || native.permission.as_ref().is_some_and(|scope| {
+                && native.permission.as_ref().is_some_and(|scope| {
                     scope.options.iter().any(|option| option.kind == "file_set")
-                }))
+                })
         }
-        "item/permissions/requestApproval" => full_access && params["permissions"].is_object(),
+        // The native reply lasts for the turn. A workspace profile may
+        // receive only the exact, pinned file reads, never a root, network
+        // capability, or write permission usable by a later shell command.
+        "item/permissions/requestApproval" => native.permission.as_ref().is_some_and(|scope| {
+            !d.item.is_empty()
+                && scope.material["request"]["permissions"] == params["permissions"]
+                && scope.options.iter().any(|option| {
+                    let b = &option.bounds;
+                    option.kind == "capability_subset"
+                        && b["network"] == false
+                        && (full_access
+                            || b["write"] == json!([])
+                                && b["read"].as_array().is_some_and(|paths| {
+                                    !paths.is_empty()
+                                        && scope.material["external"].as_array().is_some_and(
+                                            |pins| {
+                                                paths.iter().all(|p| {
+                                                    pins.iter().any(|pin| pin["path"] == *p)
+                                                })
+                                            },
+                                        )
+                                }))
+                })
+        }),
         "mcpServer/elicitation/request" => params["serverName"] != "deck-session"
             && native_tool_name(params).is_some_and(|tool| !matches!(tool, "deck_approve" | "AskUserQuestion")),
         _ => false,

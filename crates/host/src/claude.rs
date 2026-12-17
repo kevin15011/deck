@@ -1498,7 +1498,7 @@ async fn reply_to_stream_write(
         let receipt = store.get(id)?.ok_or("Claude receipt missing")?;
         approval::lead_permission_current(&store, &receipt)?
             && approval::project_current(&store, &receipt, project)?
-            && approval::workspace_write_target(event, project)
+            && approval::native_permit(&store, event, project, true).is_some()
     } else {
         false
     };

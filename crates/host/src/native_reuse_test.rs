@@ -252,6 +252,124 @@
     }
 
     #[tokio::test]
+    async fn codex_failure_preserves_member_result_and_dispatches_next_input_once() {
+        use std::fs;
+        use std::sync::atomic::Ordering;
+
+        for restart in [false, true] {
+            let (dir, app) = fixture_with_store(|script| {
+                script.replace("  turn='normal-turn' if turn_serial==1 else 'normal-turn-'+str(turn_serial)",
+                    "  turn=str(os.getpid())+'-'+str(turn_serial)")
+                .replace("   retrieved=json.loads(retrieved['content'][0]['text'])", r#"   retrieved=json.loads(retrieved['content'][0]['text'])
+   ids={'threadId':thread,'turnId':turn}
+   out({'method':'item/agentMessage/delta','params':dict(ids,delta='Reviewing result')})
+   (root/'retrieved').touch()
+   deadline=time.monotonic()+10
+   while not (root/'release').exists():
+    assert time.monotonic()<deadline
+    time.sleep(.005)
+   def failure(status):
+    return {'message':'https://private.invalid/token','additionalDetails':'Bearer secret','codexErrorInfo':{'responseStreamDisconnected':{'httpStatusCode':status}}}
+   out({'method':'error','params':dict(ids,willRetry=False,error=failure(429))})
+   terminal=failure(503) if (root/'terminal').exists() else None
+   out({'method':'turn/completed','params':{'threadId':thread,'turn':{'id':turn,'status':'failed','error':terminal}}})
+   continue"#)
+            }, true);
+            let submit = |id, prompt, queue| serde_json::from_value(json!({
+                "api":API,"id":id,"session":"reuse-session","prompt":prompt,
+                "mode":"session_v1","queue":queue
+            })).unwrap();
+            let id = "delegate-before-failure";
+            let queued = "continue-after-failure";
+            {
+                let mut store = app.store.lock().unwrap();
+                let mut session = store.session_by_id("reuse-session").unwrap();
+                let contract = session.contract.as_mut().unwrap();
+                contract.members.insert("apply-deep".into(), contract.members["lead"].clone());
+                store.save_session(&session).unwrap();
+                store.admit(&submit(id, "Delegate fixture apply-deep member", false)).unwrap();
+            }
+            let (tx, rx) = watch::channel(false);
+            app.active.lock().unwrap().insert(id.into(), tx);
+            super::super::run(app.clone(), id.into(), app.binary.clone(), rx).await;
+            assert_eq!(app.receipt(id).unwrap().phase, Phase::Completed);
+            tokio::time::timeout(Duration::from_secs(15), async {
+                while !dir.path().join("retrieved").exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+            assert_eq!(app.store.lock().unwrap().admit(&submit(queued, "New queued input", true)).unwrap().phase, Phase::Queued);
+            if restart {
+                app.shutdown_requested.store(true, Ordering::SeqCst);
+            } else {
+                fs::write(dir.path().join("terminal"), "").unwrap();
+            }
+            fs::write(dir.path().join("release"), "").unwrap();
+            let idle = |app: App| async move {
+                tokio::time::timeout(Duration::from_secs(15), async {
+                    while !app.active.lock().unwrap().is_empty() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }).await.unwrap();
+            };
+            let app = if restart {
+                idle(app.clone()).await;
+                assert_eq!(app.receipt(queued).unwrap().phase, Phase::Queued);
+                let (project, host, binary) = (app.project.clone(), app.host.clone(), app.binary.clone());
+                drop(app);
+                let reopened = App::new(Store::open(&dir.path().join("turn-state.db"), &project).unwrap(),
+                    host, binary, None, "admin".into(), "recover".into());
+                *reopened.scope_root.lock().unwrap() = Some(dir.path().join("scope-locks"));
+                *reopened.native_role_root.lock().unwrap() = dir.path().join("native-home");
+                reopened.pump_queue();
+                reopened
+            } else { app };
+            tokio::time::timeout(Duration::from_secs(15), async {
+                while app.receipt(queued).unwrap().phase == Phase::Queued {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+            idle(app.clone()).await;
+            let next = app.receipt(queued).unwrap();
+            assert_eq!(next.phase, Phase::Completed, "{}", next.detail);
+            let outcomes: Vec<_> = app.store.lock().unwrap().all().unwrap().into_iter()
+                .filter(|r| r.continuation.is_some()).collect();
+            let [failed] = outcomes.as_slice() else { panic!("expected one outcome") };
+            assert_eq!(failed.phase, Phase::Failed);
+            assert_eq!(failed.text, "Reviewing result");
+            assert_eq!(failed.thread, next.thread);
+            let task = app.store.lock().unwrap().task(&failed.continuation.as_ref().unwrap().task).unwrap();
+            assert_eq!(task.attempts.len(), 1);
+            assert_eq!(task.attempts[0].phase, Phase::Completed);
+            assert!(task.attempts[0].report.is_some());
+            app.pump_queue();
+            idle(app.clone()).await;
+            app.retire_native().await.unwrap();
+            assert_eq!(fs::read_to_string(dir.path().join("dispatch-count")).unwrap().lines().count(), 4);
+            assert!(failed.detail.contains(if restart { "429" } else { "503" }), "{}", failed.detail);
+            assert!(!failed.detail.contains(if restart { "503" } else { "429" }));
+            assert!(!failed.detail.contains("private") && !failed.detail.contains("secret"));
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_failure_rejects_unattributed_retry_and_sensitive_diagnostics() {
+        let (_dir, app) = fixture_with_script(|script| script.replace("  def tool(name,args):", r#"  ids={'threadId':thread,'turnId':turn}
+  error={'message':'Bearer secret','codexErrorInfo':{'httpConnectionFailed':{'httpStatusCode':403}}}
+  for fields in [{'turnId':turn},{'threadId':thread},dict(ids,threadId='foreign'),dict(ids,turnId='foreign'),dict(ids,willRetry=True)]:
+   out({'method':'error','params':dict({'willRetry':False,'error':error},**fields)})
+  error={'message':'https://secret.invalid','codexErrorInfo':{'secret':{'httpStatusCode':418}}}
+  out({'method':'turn/completed','params':{'threadId':thread,'turn':{'id':turn,'status':'failed','error':error}}})
+  continue
+  def tool(name,args):"#));
+        let failed = turn(&app, "unknown-provider-failure").await;
+        assert_eq!(failed.phase, Phase::Failed);
+        for forbidden in ["403", "418", "secret", "authentication", "network"] {
+            assert!(!failed.detail.contains(forbidden), "{}", failed.detail);
+        }
+    }
+
+    #[tokio::test]
     async fn unknown_codex_turn_preserves_partial_output_and_dispatches_queued_input_once() {
         use std::sync::atomic::Ordering;
 
@@ -2147,6 +2265,33 @@ if '--version' in sys.argv:"#), true);
                 tokio::time::sleep(Duration::from_millis(15)).await;
             }
         }).await.unwrap();
+        assert_eq!(std::fs::read_to_string(dir.path().join("native-created.txt")).unwrap(), "allowed\n");
+        app.retire_native().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn external_path_codex_connected_patch() {
+        let (dir, app) = fixture();
+        let sibling = crate::external_path::external_tempdir();
+        let file = sibling.path().canonicalize().unwrap().join("file");
+        std::fs::write(&file, "before").unwrap();
+        std::fs::write(dir.path().join("external-target"), file.to_str().unwrap()).unwrap();
+        let id = "codex-external-patch";
+        let command = serde_json::from_value(json!({
+            "api": API, "id": id, "session": "reuse-session",
+            "prompt": "External patch fixture", "mode": "session_v1"
+        })).unwrap();
+        {
+            let mut store = app.store.lock().unwrap();
+            store.set_trust(dir.path().to_str().unwrap(), true).unwrap();
+            store.set_approvals("reuse-session", "yolo").unwrap();
+            store.admit(&command).unwrap();
+        }
+        let (tx, rx) = watch::channel(false);
+        app.active.lock().unwrap().insert(id.into(), tx);
+        tokio::time::timeout(Duration::from_secs(10),
+            super::super::run(app.clone(), id.into(), app.binary.clone(), rx)).await.unwrap();
+        assert_eq!(app.receipt(id).unwrap().phase, Phase::Completed);
         assert_eq!(std::fs::read_to_string(dir.path().join("native-created.txt")).unwrap(), "allowed\n");
         app.retire_native().await.unwrap();
     }

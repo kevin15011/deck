@@ -91,11 +91,47 @@ fn scoped_target(
     path: &str,
     directories: bool,
 ) -> Result<String, String> {
-    use std::io::Read;
     validate_relative(path)?;
     if !scope.iter().any(|s| Path::new(path).starts_with(s)) {
         return Err("Path outside assigned scope".into());
     }
+    read_target(project, path, directories, None)
+}
+
+fn assigned_read(s: &ReadScope, path: &str, directories: bool) -> Result<String, String> {
+    if validate_relative(path).is_ok() {
+        return scoped_read(&s.project, &s.paths.lock().unwrap(), path);
+    }
+    let target = {
+        let owner = s.owner.lock().unwrap();
+        let owner = owner.as_ref().ok_or("Read owner unavailable")?;
+        let app = App::from_inner(owner.app.upgrade().ok_or("Read host unavailable")?);
+        let store = app.store.lock().unwrap();
+        let task = store.task(&owner.task)?;
+        if !task.scope.iter().any(|p| p == path) {
+            return Err("Path outside assigned scope".into());
+        }
+        store.assigned_external(&task.session, path)?
+    };
+    let text = read_target(
+        Path::new("/"),
+        &target.path[1..],
+        directories,
+        Some(&target),
+    )?;
+    if !read_live(s) {
+        return Err("Read authority expired".into());
+    }
+    Ok(text)
+}
+
+fn read_target(
+    project: &Path,
+    path: &str,
+    directories: bool,
+    external: Option<&crate::external_path::Target>,
+) -> Result<String, String> {
+    use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
     let root = std::fs::OpenOptions::new()
         .read(true)
@@ -123,6 +159,9 @@ fn scoped_target(
         file = unsafe { std::fs::File::from_raw_fd(fd) };
     }
     let meta = file.metadata().map_err(|_| "Cannot inspect target")?;
+    if external.is_some_and(|target| !target.matches_metadata(&meta)) {
+        return Err("Assigned target changed".into());
+    }
     if meta.is_dir() {
         if !directories {
             return Err("Directory is not a source snapshot".into());
@@ -266,7 +305,7 @@ async fn mcp(
                 );
             }
             let read = if matches!(name, "read" | "search") {
-                scoped_read(&s.project, &s.paths.lock().unwrap(), path)
+                assigned_read(&s, path, name == "read")
             } else {
                 Err("Unknown tool denied".into())
             };
@@ -1459,7 +1498,7 @@ pub(crate) fn restrict_writes(paths: &[std::ffi::CString]) -> std::io::Result<()
 }
 
 pub fn read_tools() -> Value {
-    json!([{"name":"read","description":"Read a bounded UTF-8 project file or list a directory within the assigned scope. Symlinks and traversal denied.","inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}},{"name":"search","description":"Literal search within one scoped UTF-8 file, at most 100 matching lines.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"query":{"type":"string"}},"required":["path","query"],"additionalProperties":false}}])
+    json!([{"name":"read","description":"Read a bounded UTF-8 file or list a directory within the assigned scope. Symlinks and traversal denied.","inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}},{"name":"search","description":"Literal search within one scoped UTF-8 file, at most 100 matching lines.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"query":{"type":"string"}},"required":["path","query"],"additionalProperties":false}}])
 }
 
 pub fn compact_tools() -> Value {
@@ -2026,8 +2065,14 @@ mod tests {
                 thread: "lead-thread".into(),
                 turn: "lead-turn".into(),
             };
+            let sibling = crate::external_path::external_tempdir();
+            let external = sibling.path().canonicalize().unwrap().join("readme");
+            std::fs::write(&external, "assigned sibling source").unwrap();
+            std::fs::write(external.with_file_name("foreign"), "PRIVATE-FOREIGN-SOURCE").unwrap();
+            std::fs::write(d.path().join("external"), external.to_str().unwrap()).unwrap();
+            store.set_trust(d.path().to_str().unwrap(), true).unwrap();
             let op = serde_json::from_value(
-                json!({"prompt":"Find handler","scope":["file"],"acceptance":"Cite exact source"}),
+                json!({"prompt":"Find handler","scope":["file",external],"acceptance":"Cite exact source"}),
             )
             .unwrap();
             let child = store
@@ -2082,6 +2127,7 @@ mod tests {
             assert!(!wire.contains("PRIVATE-FOREIGN-SOURCE"));
             if case == "ready" {
                 assert!(wire.contains("exact admitted source"));
+                assert!(wire.contains("assigned sibling source"));
                 assert!(wire.contains("Path outside assigned scope"));
                 assert!(wire.contains("exact scoped read/search fallback"));
                 let store = app.store.lock().unwrap();
@@ -2103,11 +2149,29 @@ mod tests {
                         .any(|b| b.contains("graph_fallback_used") && b.contains("true"))
                 );
                 assert!(bodies.iter().any(|b| b.contains("source_digest")));
-                let mut stmt = store.conn.prepare("SELECT body FROM activity_steps WHERE task=?1 ORDER BY seq").unwrap();
-                let steps: Vec<serde_json::Value> = stmt.query_map([task], |row| row.get::<_, String>(0)).unwrap()
-                    .map(|row| serde_json::from_str(&row.unwrap()).unwrap()).collect();
-                assert_eq!(steps.iter().map(|step| step["tool"].as_str().unwrap()).collect::<Vec<_>>(),
-                    ["graph_search", "read", "read", "graph_trace"]);
+                let mut stmt = store
+                    .conn
+                    .prepare("SELECT body FROM activity_steps WHERE task=?1 ORDER BY seq")
+                    .unwrap();
+                let steps: Vec<serde_json::Value> = stmt
+                    .query_map([task], |row| row.get::<_, String>(0))
+                    .unwrap()
+                    .map(|row| serde_json::from_str(&row.unwrap()).unwrap())
+                    .collect();
+                assert_eq!(
+                    steps
+                        .iter()
+                        .map(|step| step["tool"].as_str().unwrap())
+                        .collect::<Vec<_>>(),
+                    [
+                        "graph_search",
+                        "read",
+                        "read",
+                        "graph_trace",
+                        "read",
+                        "search"
+                    ]
+                );
                 assert_eq!(steps[2]["status"], "failed");
                 assert_eq!(steps[1]["status"], "done");
             }

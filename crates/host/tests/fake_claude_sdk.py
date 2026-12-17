@@ -91,7 +91,7 @@ def bash(number, **input):
 # This fixture checks SDK replies without executing any of these tools.
 YOLO_FLOW = [
     ("Read", {"file_path": str(project / "CLAUDE.md")}),
-    ("Read", {"file_path": str(home / "state.db")}),
+    ("Read", {"file_path": str(home / "runtime/state.db")}),
     ("Edit", {"file_path": str(project / "deny.txt"), "old_string": "before", "new_string": "after"}),
     ("Write", {"file_path": str(home / "outside.txt"), "content": "fixture"}),
     ("Bash", {"command": "./fixture-task"}),
@@ -119,8 +119,8 @@ FLOW = [
     ("Bash", {"command": "setsid git reset --hard"}),
     ("Bash", {"command": "rm -rf x"}),
     ("Bash", {"command": "git-reset --hard"}),
-    ("Read", {"file_path": str(home / "state.db")}),
-    ("Grep", {"pattern": "Fixture", "path": str(home / "state.db")}),
+    ("Read", {"file_path": str(home / "runtime/state.db")}),
+    ("Grep", {"pattern": "Fixture", "path": str(home / "runtime/state.db")}),
 ]
 
 def context_reply(message):
@@ -385,10 +385,18 @@ for line in sys.stdin:
         elif reply["request_id"] == "permission-user-mcp-other":
             assert reply["response"]["behavior"] == "deny"
             if member:
-                ask("member-outside", input={"file_path": str(home / "state.db")})
+                ask("member-external", input={"file_path": str(home / "external.txt")})
                 continue
             finish("User MCP review completed")
             break
+        elif reply["request_id"] in ("permission-member-external", "permission-member-external-again"):
+            assert reply["response"]["behavior"] == "allow", reply
+            assert reply["response"]["updatedInput"] == {"file_path": str(home / "external.txt")}
+            if reply["request_id"] == "permission-member-external":
+                ask("member-external-again", input={"file_path": "../external.txt"})
+            else:
+                ask("member-outside", input={"file_path": str(home / "runtime/state.db")})
+            continue
         elif reply["request_id"] == "permission-continuity-edit":
             assert reply["response"]["behavior"] == "allow"
             edited = reply["response"]["updatedInput"]
@@ -450,7 +458,7 @@ for line in sys.stdin:
             if (home / "review-user-mcp").exists() and member_action == "complete":
                 ask("user-mcp-first", "mcp__foreign__secret_status", {"value": "one"})
                 continue
-            ask("member-outside", input={"file_path": str(home / "state.db")})
+            ask("member-outside", input={"file_path": str(home / "runtime/state.db")})
         elif reply["request_id"] == "permission-member-outside":
             assert reply["response"]["behavior"] == "deny"
             ask("member-write", "Write", {"file_path": str(project / "escaped"), "content": "escaped"})
@@ -496,8 +504,18 @@ for line in sys.stdin:
                 assert update["replace_all"] is True
                 path.write_text(path.read_text().replace(update["old_string"], update["new_string"]))
                 ask("outside-write", "Write", {"file_path": str(home / "escape.txt"), "content": "escaped"})
-        elif reply["request_id"] in ("permission-outside-write", "permission-untrusted-write"):
-            assert reply["response"]["behavior"] == "deny"
+        elif reply["request_id"] == "permission-outside-write":
+            assert reply["response"]["behavior"] == "allow"
+            update = reply["response"]["updatedInput"]
+            assert update["file_path"] == str(home / "escape.txt")
+            (home / "escape.txt").write_text(update["content"])
+            ask("outside-read", input={"file_path": "../escape.txt"})
+        elif reply["request_id"] in ("permission-outside-read", "permission-untrusted-write"):
+            if reply["request_id"] == "permission-outside-read":
+                assert reply["response"]["behavior"] == "allow"
+                assert reply["response"]["updatedInput"] == {"file_path": str(home / "escape.txt")}
+            else:
+                assert reply["response"]["behavior"] == "deny"
             emit({"type": "result", "subtype": "success", "is_error": False,
                   "session_id": thread, "result": "Direct edits finished"})
             break
@@ -535,8 +553,11 @@ for line in sys.stdin:
         elif reply["request_id"].startswith("permission-yolo-"):
             index = int(reply["request_id"].rsplit("-", 1)[1])
             tool, input = YOLO_FLOW[index]
-            assert reply["response"]["behavior"] == "allow", (tool, reply)
-            assert reply["response"]["updatedInput"] == input, reply
+            if index in (1, 2):  # Runtime state and hard-linked edit.
+                assert reply["response"]["behavior"] == "deny", (tool, reply)
+            else:
+                assert reply["response"]["behavior"] == "allow", (tool, reply)
+                assert reply["response"]["updatedInput"] == input, reply
             if index + 1 == len(YOLO_FLOW):
                 yolo_replaying = True
                 ask("yolo-replay", *YOLO_FLOW[0], item="yolo-0")
@@ -548,7 +569,7 @@ for line in sys.stdin:
             ask(2, "Glob", {"pattern": "*.md", "path": str(project), "fixture_option": True})
         elif reply["request_id"] == "permission-2":
             assert reply["response"]["behavior"] == "deny"
-            ask("outside", input={"file_path": str(home / "state.db")})
+            ask("outside", input={"file_path": str(home / "runtime/state.db")})
         elif reply["request_id"] == "permission-outside":
             assert reply["response"]["behavior"] == "deny"
             ask("shell", "Bash", {"command": "true", "run_in_background": True})
@@ -1043,7 +1064,7 @@ for line in sys.stdin:
             reviewed_tool("grant-reused", "Different argument")
             continue
         if content == "Search outside the workspace":
-            ask("outside-grep", "Grep", {"pattern": "Different pattern", "path": str(home / "state.db"),
+            ask("outside-grep", "Grep", {"pattern": "Different pattern", "path": str(home / "runtime/state.db"),
                                        "output_mode": "content", "-B": 2})
             continue
         if content in ("Changed arguments", "Repeat tool call"):

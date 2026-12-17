@@ -12,6 +12,9 @@ use tokio::{
 };
 use tower::ServiceExt;
 
+#[path = "agy_member_quota_test.rs"]
+mod member_quota;
+
 const HOST: &str = "127.0.0.1:32127";
 const SESSION: &str = "agy-fixture-session";
 const TEST: &str = "agy::tests::agy_acp_normal_entrypoint_and_restart";
@@ -82,7 +85,7 @@ impl Browser {
 }
 
 fn fixture() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::external_path::external_tempdir();
     let path = dir.path();
     for (name, contents) in [
         ("agy", include_str!("../tests/fake_agy_acp.py")),
@@ -155,7 +158,8 @@ fn member_errors(dir: &Path) -> String {
 fn host(dir: &Path) -> App {
     let project = dir.join("project");
     let binary = dir.join("codex");
-    let mut store = Store::open(&dir.join("state.db"), project.to_str().unwrap()).unwrap();
+    std::fs::create_dir_all(dir.join("runtime")).unwrap();
+    let mut store = Store::open(&dir.join("runtime/state.db"), project.to_str().unwrap()).unwrap();
     store.register_codex(file_digest(&binary).unwrap()).unwrap();
     let host = App::new(
         store,
@@ -325,6 +329,22 @@ async fn agy_acp_normal_entrypoint_and_restart() {
     };
     let action = std::env::var("DECK2_AGY_CASE").unwrap();
     let host = host(&dir);
+    if action == "external-reopen" {
+        let browser = Browser::open(&host).await;
+        browser.send("external-lead", "external-reuse", false).await;
+        browser.send("external-queued", "queued", true).await;
+        let finished = receipt(&host, "external-lead", |r| r.phase == Phase::Completed).await;
+        assert!(finished.decisions.is_empty());
+        receipt(&host, "external-queued", |r| r.phase == Phase::Completed).await;
+        assert_eq!(
+            wire(&dir, "prompt")
+                .iter()
+                .filter(|p| *p == "queued")
+                .count(),
+            1
+        );
+        return;
+    }
     if action == "restart" {
         let previous = host.receipt("interrupted").unwrap();
         assert_eq!(previous.phase, Phase::Uncertain);
@@ -382,6 +402,9 @@ async fn agy_acp_normal_entrypoint_and_restart() {
     assert_eq!(wire(&dir, "probe"), [Value::Null]);
     assert_eq!(wire(&dir, "close"), [json!("native-agy-fixture")]);
 
+    if action.starts_with("member-quota-") {
+        return member_quota::exercise(&host, &browser, &dir, &action).await;
+    }
     let model = json!({"runnerId":"agy","modelId":"gemini-3.8-flash"});
     browser
         .request(
@@ -414,6 +437,11 @@ async fn agy_acp_normal_entrypoint_and_restart() {
         return;
     }
     if action == "member-no-report" {
+        let nested = dir.join("project/Nested tree/src");
+        std::fs::create_dir_all(&nested).unwrap();
+        for file in ["first.ts", "second.ts"] {
+            std::fs::write(nested.join(file), "fixture").unwrap();
+        }
         let saved = browser
             .request(
                 "POST",
@@ -428,6 +456,11 @@ async fn agy_acp_normal_entrypoint_and_restart() {
         })
         .await;
         for (prompt, reason, denied) in [
+            (
+                "Review src/first.ts and src/second.ts in Nested tree.",
+                "end_turn",
+                true,
+            ),
             ("Denied shell fixture.", "end_turn", true),
             ("Whitespace report fixture.", "max_tokens", false),
         ] {
@@ -444,6 +477,31 @@ async fn agy_acp_normal_entrypoint_and_restart() {
             assert!(attempt.detail.contains(reason), "{}", attempt.detail);
             assert_eq!(attempt.detail.contains("permission denied"), denied);
             assert!(!attempt.detail.contains("PRIVATE_TEST_COMMAND"));
+            if prompt.starts_with("Review ") {
+                use approval::Denial::*;
+                for reason in [
+                    Missing, Unsafe, Schema, RequestId, ToolId, AllowOnce, Session,
+                ] {
+                    assert!(
+                        attempt.detail.contains(reason.label()),
+                        "{}",
+                        attempt.detail
+                    );
+                }
+                for evidence in [
+                    "completed=3",
+                    "unresolved=10",
+                    "failed=3",
+                    "denied=1",
+                    "allowed=1",
+                    "unknown=1",
+                ] {
+                    assert!(attempt.detail.contains(evidence), "{}", attempt.detail);
+                }
+                for private in ["PRIVATE", "Nested tree", ".ts", &dir.to_string_lossy()] {
+                    assert!(!attempt.detail.contains(private), "{}", attempt.detail);
+                }
+            }
         }
         return;
     }
@@ -790,8 +848,8 @@ async fn agy_acp_normal_entrypoint_and_restart() {
             "https://example.invalid/hooks/6fa29b375c048da71bf34e8f"
         )]
     );
-    let mut db = std::fs::read(dir.join("state.db")).unwrap();
-    if let Ok(wal) = std::fs::read(dir.join("state.db-wal")) {
+    let mut db = std::fs::read(dir.join("runtime/state.db")).unwrap();
+    if let Ok(wal) = std::fs::read(dir.join("runtime/state.db-wal")) {
         db.extend(wal);
     }
     // Protects credential-safe tool review. Fails if a fetch header or path,
@@ -904,6 +962,14 @@ async fn agy_member_host_context_requires_fresh_shell_approval_in_yolo() {
 }
 
 #[cfg(target_os = "macos")]
+#[tokio::test]
+async fn agy_member_external_path_without_consent() {
+    let fixture = fixture();
+    run_case(fixture.path(), "host-context-external").await;
+    run_case(fixture.path(), "external-reopen").await;
+}
+
+#[cfg(target_os = "macos")]
 async fn exercise_host_context(
     dir: &Path,
     host: &App,
@@ -915,6 +981,49 @@ async fn exercise_host_context(
     let profile = dir.join(".gemini/antigravity-cli");
     std::fs::create_dir_all(&profile).unwrap();
     std::fs::write(profile.join("antigravity-oauth-token"), "fixture account").unwrap();
+    if action == "host-context-external" {
+        let target = dir.join("other");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join(".git"), "gitdir: fixture").unwrap();
+        std::fs::write(target.join("readme"), "fixture").unwrap();
+        browser
+            .request(
+                "POST",
+                assignments,
+                json!({
+                    "api":API,"memberId":"quality","expectedRevision":2,"assignment":thinking
+                }),
+            )
+            .await;
+        browser
+            .send("context-first", "external-delegate", false)
+            .await;
+        let done = receipt(host, "context-first", |r| {
+            !r.decisions.is_empty() || r.phase == Phase::Completed
+        })
+        .await;
+        assert!(done.decisions.is_empty(), "unexpected path prompt");
+        let result = wait(|| {
+            host.store
+                .lock()
+                .unwrap()
+                .tasks()
+                .unwrap()
+                .into_iter()
+                .find(|task| task.root == "context-first")
+                .map(|task| task.attempts[0].clone())
+                .filter(|attempt| !attempt.phase.active())
+        })
+        .await;
+        assert!(host.receipt("context-first").unwrap().decisions.is_empty());
+        assert_eq!(
+            result.report.map(|r| r.text).as_deref(),
+            Some("external reviewed"),
+            "{}",
+            result.detail
+        );
+        return;
+    }
     let trusted = action == "host-context-trusted";
     assert_eq!(host.store.lock().unwrap().trusted_project(&host.project).unwrap(), trusted);
     browser.request("POST", assignments, json!({
@@ -1043,8 +1152,8 @@ async fn run_permission_regression(
                 _ => String::new(),
             };
             if !secret.is_empty() {
-                let mut db = std::fs::read(dir.join("state.db")).unwrap();
-                db.extend(std::fs::read(dir.join("state.db-wal")).unwrap());
+                let mut db = std::fs::read(dir.join("runtime/state.db")).unwrap();
+                db.extend(std::fs::read(dir.join("runtime/state.db-wal")).unwrap());
                 let workspace = browser.request("GET", "/api/workspace", Value::Null).await;
                 let leak = safe.contains(&secret)
                     || workspace.to_string().contains(&secret)

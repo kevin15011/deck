@@ -189,7 +189,7 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
         return Err(status.message().into());
     }
     let bridge = crate::session_mcp::Bridge::start_member(app, task, attempt).await?;
-    let can_write = trusted && !matches!(t.owner.as_str(), "investigate" | "quality");
+    let can_write = trusted && crate::external_path::writable_member(&t.owner);
     let allow_bash = can_write && matches!(t.owner.as_str(), "apply-fast" | "apply-deep");
     let yolo = can_write && contract.approvals == "yolo";
     let script = bridge_script()?;
@@ -282,6 +282,8 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
         let mut first_delta = true;
         let mut deferred: Option<Result<Value, String>> = None;
         let mut relay_decisions = bash::Decisions::default();
+        let mut native_requests = HashSet::new();
+        let mut tool_uses = HashSet::new();
         let mut yolo_requests = HashSet::new();
         let mut yolo_tools = HashSet::new();
         let bash_project = allow_bash.then_some(&project);
@@ -339,6 +341,9 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
             }
             if event["session_id"] != thread {
                 return Err("Claude member bridge returned a foreign session ID".into());
+            }
+            if initialized && !super::accept_stream_permission(&event,&mut stdin,&mut native_requests,&mut tool_uses).await? {
+                continue;
             }
             match event["type"].as_str() {
                 Some("init") if !initialized => {
@@ -441,10 +446,8 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
                         current(&store, &t, a, &project, trusted)?;
                         if !trusted {
                             None
-                        } else if event["type"] == "permission" {
-                            approval::workspace_read_permit(&event, &project)
                         } else {
-                            (can_write && approval::workspace_write_target(&event, &project)).then(|| json!({}))
+                            approval::native_permit(&store, &event, &project, can_write)
                         }
                     };
                     send(&mut stdin, json!({"type":"permission_reply","request":request,"allowed":permit.is_some(),"permit":permit})).await?;

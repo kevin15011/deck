@@ -327,14 +327,14 @@ async function runNative(
         if (bash && !leadYolo && input.run_in_background !== undefined && input.run_in_background !== false) {
           return {...deny, message: 'Deck requires Bash to run in the foreground.'};
         }
-        if (edit && !leadYolo && (typeof input.file_path !== 'string' || input.file_path.length > 4096)) return deny;
+        if (edit && (typeof input.file_path !== 'string' || input.file_path.length > 4096)) return deny;
         const request = randomUUID();
         const identity = {session_id: thread, request, native_request_id: requestId, tool, tool_use_id: toolUseID};
         const abort = new AbortController();
         const permit = await new Promise<Permit | null>(resolve => {
           pending.set(request, resolve);
           signal.addEventListener('abort', () => resolve(null), {once: true, signal: abort.signal});
-          if (leadYolo) {
+          if (leadYolo && (bash || userMcp)) {
             // The host checks the live admission. Keep tool arguments in the SDK.
             emit({type: 'yolo_permission', ...identity});
           } else if (edit) {
@@ -350,7 +350,7 @@ async function runNative(
         }
         if (!permit || stopped || signal.aborted) return deny;
         if (permit.denial) return {...deny, message: permit.denial};
-        return {behavior: 'allow', updatedInput: leadYolo || edit || bash || userMcp ? input : permit.input};
+        return {behavior: 'allow', updatedInput: edit || bash || userMcp ? input : permit.input};
       },
     },
   });

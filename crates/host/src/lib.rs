@@ -2,6 +2,8 @@ pub mod platform;
 pub mod migration;
 pub mod updater;
 
+const MAX_USER_MESSAGE_BYTES: usize = 256 * 1024;
+
 /// Storage contract understood by the rollback binary. Compatible revisions
 /// leave this value intact and use a separate schema_revision metadata key.
 /// Scope additive changes to independent tables, indexes, or metadata keys.
@@ -87,6 +89,7 @@ pub mod session_roles;
 mod session_skills;
 mod standalone_skills;
 mod execution_view;
+mod external_path;
 mod session_transition;
 mod session_source;
 pub mod session_structured;
@@ -164,6 +167,7 @@ pub struct Store {
     pub project: String,
     workspace_updates: workspace_events::Updates,
     default_codex: Option<std::path::PathBuf>,
+    artifact_store: std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
 }
 impl Store {
     pub fn open(path: &Path, project: &str) -> Result<Self, String> {
@@ -695,6 +699,7 @@ impl Store {
             conn,
             workspace_updates: Default::default(),
             default_codex: None,
+            artifact_store: Default::default(),
         };
         execution_issue::init(&store.conn)?;
         store.init_configuration()?;
@@ -1023,8 +1028,10 @@ impl Store {
         {
             return Err("Invalid command identity".into());
         }
-        if (c.prompt.trim().is_empty() && c.attachments.is_empty()) || c.prompt.len() > 16384 {
-            return Err("Enter a prompt of at most 16 KiB".into());
+        if (c.prompt.trim().is_empty() && c.attachments.is_empty())
+            || c.prompt.len() > MAX_USER_MESSAGE_BYTES
+        {
+            return Err("Enter a prompt of at most 256 KiB".into());
         }
         if let Some(r) = self.get(&c.id).map_err(storage_error)? {
             return if r.prompt == c.prompt

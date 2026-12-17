@@ -347,6 +347,7 @@ impl Process {
         }));
         if matches!(agent, "investigate" | "quality") {
             let mut allowed = vec![
+                "external_directory".to_string(),
                 "read".to_string(),
                 "glob".into(),
                 "grep".into(),
@@ -453,6 +454,21 @@ pub fn launch_config(
     if readonly {
         permissions =
             json!({"*":"deny","read":"allow","glob":"allow","grep":"allow","list":"allow"});
+    }
+    // OpenCode asks for location independently of the tool. Never install
+    // a wildcard allow or replace an explicit native directory policy.
+    if trusted
+        && readonly
+        && config["permission"] != "deny"
+        && config["permission"]["*"] != "deny"
+        && config["agent"][member]["permission"] != "deny"
+        && config["agent"][member]["permission"]["*"] != "deny"
+        && config["permission"].get("external_directory").is_none()
+        && config["agent"][member]["permission"]
+            .get("external_directory")
+            .is_none()
+    {
+        permissions["external_directory"] = json!("ask");
     }
     if !role.hooks.is_empty() {
         let mut plugins = config["plugin"].as_array().cloned().unwrap_or_default();
