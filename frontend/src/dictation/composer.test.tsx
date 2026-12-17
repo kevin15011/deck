@@ -186,18 +186,24 @@ async function holdPreview(page:Page){
 }
 test('Stop aborts pending preview and drains explicit host busy without replaying accepted audio',async()=>{
  const page=await browser.newPage();
- const sizes:number[]=[];
  try{
-  await page.route('**/transcriptions',route=>{
-   sizes.push(route.request().postDataBuffer()!.length);
-   return sizes.length<5?route.fulfill({status:429,json:{ok:false,code:'dictation-busy'}}):route.fulfill({json:{ok:true,text:spoken}});
-  });
   await holdPreview(page);
   await feed(page,12);
+  // Keep Playwright's WAV transfer time out of the host drain deadline.
+  await page.evaluate(text=>{
+   const real=window.fetch;
+   const sizes:number[]=[];
+   const fetch=async(url:RequestInfo|URL,init?:RequestInit):Promise<Response>=>{
+    if(!String(url).endsWith('/transcriptions')||!(window as any).signal.aborted)return real(url,init);
+    sizes.push((await new Request(url,init).arrayBuffer()).byteLength);
+    return sizes.length<5?Response.json({ok:false,code:'dictation-busy'},{status:429}):Response.json({ok:true,text});
+   };
+   Object.assign(window,{sizes,fetch});
+  },spoken);
   await page.getByLabel('Stop dictation').click();
   await page.waitForFunction(()=>document.activeElement?.id==='prompt');
   expect(await page.evaluate(()=>{const w=window as any;w.release();return [w.previews,w.signal.aborted];})).toEqual([1,true]);
-  expect(sizes).toEqual(Array(5).fill(44+15*32000+256));
+  expect(await page.evaluate(()=>(window as any).sizes)).toEqual(Array(5).fill(44+15*32000+256));
   expect(await page.locator('#prompt').inputValue()).toBe('left '+spoken+' right');
  }finally{await page.close();}
 });
