@@ -35,6 +35,7 @@ const TARGETS: [&str; 7] = [
 const FRESH_MS: u64 = 6 * 60 * 60 * 1000;
 const TIMEOUT: Duration = Duration::from_secs(600);
 const OUTPUT_LIMIT: usize = 8192;
+const SPAWN_FAILED: &str = "Cannot start runner updater";
 const REGISTRY: &str = "https://registry.npmjs.org/@openai%2fcodex/latest";
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -175,6 +176,8 @@ pub(crate) struct Update {
     result_qualified: bool,
     #[serde(default)]
     process_settled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    updater_error: Option<String>,
     #[serde(default)]
     recovery_deadline_ms: Option<u64>,
     installed: Option<String>,
@@ -803,7 +806,7 @@ async fn run_process(
     started: impl FnOnce(&Child) -> Result<(), String>,
     mut output: impl FnMut(&str) -> Result<(), String>,
 ) -> Result<(), String> {
-    let mut child = command.spawn().map_err(|_| "Cannot start runner updater")?;
+    let mut child = command.spawn().map_err(|_| SPAWN_FAILED)?;
     let mut group = Group(
         child
             .id()
@@ -1274,6 +1277,7 @@ pub(crate) async fn submit(app: &App, req: Request) -> Result<serde_json::Value,
             recovery_deadline_ms: None,
             result_qualified: false,
             process_settled: false,
+            updater_error: None,
         };
         store.save_update(&op)?;
         op
@@ -1283,14 +1287,98 @@ pub(crate) async fn submit(app: &App, req: Request) -> Result<serde_json::Value,
     Ok(view)
 }
 
-async fn qualify(app: &App, op: &mut Update) -> Result<(), String> {
+// A missing exit result means recovery. Never infer updater success from
+// readiness, even when the launcher has not changed.
+async fn qualify(app: &App, op: &mut Update, exit: Option<Result<(), String>>) -> Result<(), String> {
+    op.pid = None;
+    op.process_settled = true;
+    op.requires_qualification = true;
+    op.phase = "qualifying".into();
+    op.detail = "Checking runner readiness before allowing dispatch".into();
+    let interrupted = exit.is_none();
+    if let Some(result) = exit {
+        op.updater_error = result.err();
+    }
+    app.store.lock().unwrap().save_update(op)?;
+
+    // Keep the qualifying claim across the short backoff. Check now can
+    // reclaim a failed hold once this worker exhausts its probes.
+    let mut delays = [1, 2].into_iter();
+    let actual = loop {
+        if !app.persistence_available()
+            || app.shutdown_requested.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err("Deck stopped before verifying runner readiness".into());
+        }
+        match verify_runner(app, op).await {
+            Ok(actual) => break actual,
+            Err(error) => {
+                let Some(seconds) = delays.next().filter(|_| app.persistence_available()) else {
+                    return Err(error);
+                };
+                op.detail = format!("Readiness check failed: {error}. Retrying in {seconds}s.");
+                app.store.lock().unwrap().save_update(op)?;
+                tokio::time::sleep(Duration::from_secs(seconds)).await;
+            }
+        }
+    };
+    let store = app.store.lock().unwrap();
+    // Qualification owns the outer transaction. A nested savepoint could
+    // report success before the shared connection has committed.
+    let tx = store
+        .conn
+        .unchecked_transaction()
+        .map_err(|_| "Cannot begin runner qualification")?;
+    let result = (|| {
+        if op.target == "codex" {
+            crate::runner_management::publish_qualified_update(
+                &store, &op.identity.path, &op.identity.resolved, &op.identity.digest, &actual.digest,
+            )?;
+        }
+        let mut qualified = op.clone();
+        if let Some(error) = &op.updater_error {
+            qualified.phase = "failed".into();
+            qualified.detail.clone_from(error);
+        } else if interrupted {
+            qualified.phase = "interrupted".into();
+            qualified.detail =
+                "Updater outcome was interrupted. Deck verified the installed runner is ready.".into();
+        } else {
+            qualified.phase = "applied".into();
+            qualified.detail = "Runner update and Deck readiness check completed".into();
+        }
+        qualified.requires_qualification = false;
+        qualified.result_qualified = true;
+        store.save_update(&qualified)?;
+        Ok::<_, String>(qualified)
+    })();
+    let qualified = match result {
+        Ok(qualified) => qualified,
+        Err(error) => {
+            if tx.rollback().is_err() || !store.conn.is_autocommit() {
+                app.storage_failed();
+            }
+            return Err(error);
+        }
+    };
+    // rusqlite rolls back on drop if COMMIT fails. Treat any uncertainty
+    // as a storage failure before another worker can acquire the store.
+    if tx.commit().is_err() || !store.conn.is_autocommit() {
+        app.storage_failed();
+        return Err("Cannot commit runner qualification".into());
+    }
+    *op = qualified;
+    Ok(())
+}
+
+async fn verify_runner(app: &App, op: &mut Update) -> Result<Identity, String> {
     let actual = identify(app, &op.target).await?;
     if op.identity.path != actual.path {
         return Err("The selected runner path changed during maintenance".into());
     }
     op.result = Some(actual.clone());
     op.installed = Some(version(&actual).await?);
-    app.store.lock().unwrap().save_update(op)?;
+    app.store.lock().unwrap().save_update(op).inspect_err(|_| app.storage_failed())?;
     match op.target.as_str() {
         "codex" => {
             crate::native::invalidate_qualifications();
@@ -1320,29 +1408,7 @@ async fn qualify(app: &App, op: &mut Update) -> Result<(), String> {
     if identify(app, &op.target).await? != actual {
         return Err("Runner changed during qualification".into());
     }
-    let store = app.store.lock().unwrap();
-    store.conn.execute_batch("SAVEPOINT qualify_runner_update")
-        .map_err(|_| "Cannot begin runner qualification")?;
-    let result = (|| {
-        if op.target == "codex" {
-            crate::runner_management::publish_qualified_update(
-                &store, &op.identity.path, &op.identity.resolved, &op.identity.digest, &actual.digest,
-            )?;
-        }
-        op.phase = "applied".into();
-        op.detail = "Runner update and Deck readiness check completed".into();
-        op.requires_qualification = false;
-        op.result_qualified = true;
-        store.save_update(op)?;
-        store.conn.execute_batch("RELEASE qualify_runner_update")
-            .map_err(|_| "Cannot commit runner qualification".into())
-    })();
-    if result.is_err() {
-        let _ = store.conn.execute_batch("ROLLBACK TO qualify_runner_update; RELEASE qualify_runner_update");
-        op.requires_qualification = true;
-        op.result_qualified = false;
-    }
-    result
+    Ok(actual)
 }
 
 async fn update(app: &App, op: &mut Update) -> Result<(), String> {
@@ -1434,6 +1500,10 @@ async fn update(app: &App, op: &mut Update) -> Result<(), String> {
         },
     )
     .await;
+    if result.as_ref().is_err_and(|error| error == SPAWN_FAILED) {
+        op.requires_qualification = false;
+        return result;
+    }
     if result
         .as_ref()
         .err()
@@ -1442,21 +1512,7 @@ async fn update(app: &App, op: &mut Update) -> Result<(), String> {
         op.phase = "recovering".into();
         return result;
     }
-    op.pid = None;
-    op.process_settled = true;
-    if result.is_err() && identify(app, &op.target).await.as_ref() == Ok(&op.identity) {
-        // A launcher can retain its bytes while npm replaces its companion
-        // executable. Check actual runtime readiness before releasing Codex.
-        if op.target != "codex" {
-            op.requires_qualification = false;
-            return result;
-        }
-    }
-    op.phase = "qualifying".into();
-    op.detail = "Checking the updated runner before allowing dispatch".into();
-    app.store.lock().unwrap().save_update(op)?;
-    qualify(app, op).await?;
-    result
+    qualify(app, op, Some(result)).await
 }
 
 // Write the process group ID before exec. The inherited descriptor keeps
@@ -1537,16 +1593,7 @@ async fn recover(app: &App, op: &mut Update) -> Result<(), String> {
             }
         }
     }
-    op.pid = None;
-    op.process_settled = true;
-    op.phase = "qualifying".into();
-    op.detail = "Checking runner readiness after the interrupted update".into();
-    app.store.lock().unwrap().save_update(op)?;
-    qualify(app, op).await?;
-    op.phase = "interrupted".into();
-    op.detail =
-        "Updater outcome was interrupted. Deck verified the installed runner is ready.".into();
-    app.store.lock().unwrap().save_update(op)
+    qualify(app, op, None).await
 }
 
 async fn work(app: App, mut op: Update, recovering: bool) {
@@ -1560,8 +1607,18 @@ async fn work(app: App, mut op: Update, recovering: bool) {
     }
     if let Err(error) = result {
         op.phase = "failed".into();
-        op.detail = error;
-        if app.store.lock().unwrap().save_update(&op).is_err() {
+        op.detail = if op.requires_qualification && !op.process_settled {
+            format!("Updater settlement unconfirmed. {error}")
+        } else if let Some(failure) = &op.updater_error {
+            format!("{failure}. Readiness check failed: {error}")
+        } else {
+            error
+        };
+        let store = app.store.lock().unwrap();
+        if !app.persistence_available()
+            || !store.conn.is_autocommit()
+            || store.save_update(&op).is_err()
+        {
             app.storage_failed();
             return;
         }
@@ -1574,8 +1631,7 @@ async fn work(app: App, mut op: Update, recovering: bool) {
 pub fn recover_updates(app: &App) -> Result<(), String> {
     let pending = {
         let store = app.store.lock().unwrap();
-        let pending = store.updates()?.into_iter()
-            .filter(|op| op.holds() && (op.phase != "failed" || !op.process_settled));
+        let pending = store.held_updates()?;
         let mut claimed = Vec::new();
         for mut op in pending {
             // A startup check and Check now must not both claim a failed receipt.
