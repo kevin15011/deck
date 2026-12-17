@@ -867,6 +867,34 @@ async fn disabling_during_slow_preparation_prevents_inference() {
 }
 
 #[tokio::test]
+async fn reenabling_requires_a_fresh_matching_catalog_to_restore_verification() {
+    let (temp, app, _) = fixture().await;
+    let c = cookie(&app).await;
+    let verified = post(&app, &c, "test").await.1;
+    assert_eq!(verified["state"], "verified");
+    let probes = temp.path().join("probes");
+    std::fs::remove_file(&probes).unwrap();
+    let off = json!({"enabled":false,"selected":null});
+    let on = json!({"enabled":true,"selected":null});
+    let disabled = save(&app, &c, off.clone()).await.1;
+    assert_eq!(disabled["state"], "disabled");
+    assert!(disabled.get("lastRun").is_none());
+    assert_eq!(post(&app, &c, "refresh").await.1["state"], "disabled");
+    assert!(!probes.exists());
+
+    let restored = save(&app, &c, on.clone()).await.1;
+    assert!(probes.exists());
+    assert_eq!(restored["lastRun"], verified["lastRun"]);
+    assert_eq!(restored["state"], "verified");
+
+    assert_eq!(save(&app, &c, off).await.1["state"], "disabled");
+    std::fs::write(temp.path().join("catalog"), "[]").unwrap();
+    let changed = save(&app, &c, on).await.1;
+    assert_eq!(changed["state"], "no-models");
+    assert!(changed.get("lastRun").is_none());
+}
+
+#[tokio::test]
 async fn cancelled_probes_preserve_verified_observation() {
     let (temp, app, s) = fixture().await;
     let c = cookie(&app).await;

@@ -125,6 +125,8 @@ struct Observation {
     refreshed: bool,
     checked_at: u128,
     catalog_ok: bool,
+    platform: &'static str,
+    suspended: Option<(Vec<Model>, Value)>,
     graphical: bool,
     error: Option<&'static str>,
     last: Option<Value>,
@@ -528,29 +530,43 @@ impl Service {
             prefs,
             tool: tool.cloned(),
             refreshed: probe == Probe::Refresh,
+            platform: discovery::platform(),
             graphical,
             error,
             ..Default::default()
         };
         {
             let mut prev = self.info.lock().unwrap();
-            let same = prev.tool == next.tool
-                && prev.prefs == next.prefs
+            let same_inputs = prev.tool == next.tool
+                && prev.platform == next.platform
+                && prev.prefs.selected == next.prefs.selected
                 && prev.graphical == graphical
                 && (tool.is_some() || prev.error == error);
+            let same = same_inputs && prev.prefs.enabled == next.prefs.enabled;
             if same && prev.reusable(&probe) {
                 return Ok(None);
             }
             // The lease keeps the prior observation stable until a probe commits.
             // Publish changed inputs immediately so busy readers cannot see stale verification.
             if !same {
-                *prev = Observation {
+                // An enable toggle hides the run until a fresh catalog confirms it.
+                let mut pending = Observation {
+                    platform: next.platform,
                     prefs: next.prefs.clone(),
                     tool: next.tool.clone(),
                     graphical,
                     error,
                     ..Default::default()
                 };
+                if same_inputs {
+                    pending.version = prev.version.clone();
+                    pending.suspended = prev.suspended.take().or_else(|| {
+                        prev.last
+                            .take()
+                            .map(|run| (std::mem::take(&mut prev.models), run))
+                    });
+                }
+                *prev = pending;
             }
         }
         #[cfg(target_os = "macos")]
@@ -579,10 +595,6 @@ impl Service {
                 .and_then(|out| protocol::catalog(&out))
                 {
                     Ok(models) => {
-                        let previous = self.info.lock().unwrap();
-                        if previous.models == models {
-                            next.last = previous.last.clone();
-                        }
                         next.models = models;
                         next.catalog_ok = true;
                     }
@@ -590,6 +602,20 @@ impl Service {
                         return Err(code);
                     }
                     Err(code) => next.error = Some(code),
+                }
+            }
+        }
+        {
+            let previous = self.info.lock().unwrap();
+            if next.error.is_none() && previous.version == next.version {
+                if let Some((models, run)) = &previous.suspended {
+                    if !next.prefs.enabled && (!next.catalog_ok || next.models == *models) {
+                        next.suspended = previous.suspended.clone();
+                    } else if next.prefs.enabled && next.catalog_ok && next.models == *models {
+                        next.last = Some(run.clone());
+                    }
+                } else if next.catalog_ok && previous.models == next.models {
+                    next.last = previous.last.clone();
                 }
             }
         }
@@ -785,6 +811,7 @@ pub(crate) async fn settings(
         if validated {
             let mut info = s.info.lock().unwrap();
             info.prefs = prefs;
+            info.suspended = None;
             info.last = None;
         } else {
             let probe = if prefs.enabled && !current.enabled {
