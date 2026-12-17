@@ -244,6 +244,7 @@ enum ScratchScan {
     Inspect,
 }
 const REFRESH_ENTRY_LIMIT: usize = 256;
+const LEGACY_OUTPUTS: &[&str] = &["result.json", "full.json"];
 
 struct Lease {
     _file: crate::managed_tools::OwnedLock,
@@ -294,42 +295,73 @@ impl Service {
             let entry = entry.map_err(|_| UNSAFE)?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
-            let Some(suffix) = name.strip_prefix("handy-") else {
-                continue;
-            };
-            if !uuid::Uuid::try_parse(suffix).is_ok_and(|id| id.to_string() == suffix) {
+            let legacy = name.strip_prefix("clip-").is_some_and(|suffix| {
+                suffix.len() == 6 && suffix.bytes().all(|c| c.is_ascii_alphanumeric())
+            });
+            if !legacy
+                && !name.strip_prefix("handy-").is_some_and(|suffix| {
+                    uuid::Uuid::try_parse(suffix).is_ok_and(|id| id.to_string() == suffix)
+                })
+            {
                 continue;
             }
             let Ok(dir) = self.tmp.existing_dir(name) else {
-                unresolved |= inspect || !entry.file_type().is_ok_and(|kind| !kind.is_dir());
+                unresolved |=
+                    legacy || inspect || !entry.file_type().is_ok_and(|kind| !kind.is_dir());
                 continue;
             };
+            let outputs = if legacy { LEGACY_OUTPUTS } else { &[] };
+            let sensitive =
+                || audio_may_remain(&dir) || outputs.iter().any(|file| may_exist(&dir, file));
+            let trusted = || {
+                matches_private(&self.root, "tmp", &self.tmp.0)
+                    && matches_private(&self.tmp, name, &dir.0)
+            };
             if inspect {
-                if audio_may_remain(&dir) || !matches_private(&self.tmp, name, &dir.0) {
+                if sensitive() || !trusted() {
                     return Ok(true);
                 }
                 continue;
             }
             if let Ok(audio) = dir.file("audio.wav", false) {
+                // Legacy Deck created the WAV first. Pin all outputs before cleanup
+                // and remove the WAV last so interrupted recovery retains that evidence.
+                let mut files = Vec::new();
+                for &file in outputs {
+                    if may_exist(&dir, file) {
+                        files.push((file, dir.file(file, false)));
+                    }
+                }
                 #[cfg(test)]
                 tests::before_unlink();
-                if !matches_private(&self.tmp, name, &dir.0)
-                    || !matches_private(&dir, "audio.wav", &audio)
+                let owned = || trusted() && matches_private(&dir, "audio.wav", &audio);
+                let removed = files.into_iter().all(|(file, held)| {
+                    held.is_ok_and(|held| {
+                        owned()
+                            && matches_private(&dir, file, &held)
+                            && unlink_entry(&dir.0, file.as_ref(), false).is_ok()
+                    })
+                });
+                if !removed
+                    || !owned()
                     || unlink_entry(&dir.0, "audio.wav".as_ref(), false)
                         .is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
                 {
                     unresolved = true;
                     continue;
                 }
-            } else if audio_may_remain(&dir) {
-                unresolved = true;
+            } else if legacy || audio_may_remain(&dir) {
+                // An output name alone cannot establish ownership.
+                unresolved |= sensitive();
                 continue;
             }
-            // AT_REMOVEDIR preserves unknown contents. Never follow a renamed child.
-            if matches_private(&self.tmp, name, &dir.0) {
-                let _ = unlink_entry(&self.tmp.0, name.as_ref(), true);
-            } else {
+            // Unknown contents stay in place. A late recording also prevents rmdir.
+            if !trusted() {
                 unresolved = true;
+            } else if let Err(error) = unlink_entry(&self.tmp.0, name.as_ref(), true) {
+                unresolved |= !matches!(error.raw_os_error(), Some(libc::ENOTEMPTY | libc::EEXIST))
+                    || sensitive()
+                    || !trusted();
             }
         }
         if let Some(before) = before {
@@ -402,7 +434,11 @@ fn matches_private(parent: &Directory, name: &str, held: &std::fs::File) -> bool
 
 // Only ENOENT through the original directory proves absence.
 fn audio_may_remain(dir: &Directory) -> bool {
-    !probe_entry(&dir.0, "audio.wav".as_ref(), false)
+    may_exist(dir, "audio.wav")
+}
+
+fn may_exist(dir: &Directory, name: &str) -> bool {
+    !probe_entry(&dir.0, name.as_ref(), false)
         .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 

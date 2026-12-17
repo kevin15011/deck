@@ -757,6 +757,9 @@ pub(super) fn unlink_entry(
     name: &std::ffi::OsStr,
     directory: bool,
 ) -> std::io::Result<()> {
+    if directory && let Some(insert) = BEFORE_RMDIR.take() {
+        insert();
+    }
     if !directory && probe_entry(parent, "deny-unlink".as_ref(), false).is_ok() {
         return Err(std::io::ErrorKind::PermissionDenied.into());
     }
@@ -770,6 +773,7 @@ pub(super) fn before_unlink() {
 }
 
 thread_local! {
+    static BEFORE_RMDIR: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     static BEFORE_UNLINK: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
 }
 
@@ -797,6 +801,136 @@ async fn stranded_audio_recovery_skips_replacements() {
         let reopened = Service::open(&temp.path().join("dictation")).unwrap();
         assert_eq!(std::fs::read(audio).unwrap(), b"preserve");
         assert_eq!(reopened.snapshot(false).unwrap()["cleanupWarning"], UNSAFE);
+    }
+}
+
+#[tokio::test]
+async fn stranded_audio_recovers_legacy_clips_only_with_private_recording() {
+    let (temp, _, s) = fixture().await;
+    let root = temp.path().join("dictation");
+    let tmp = root.join("tmp");
+    let clip = s.tmp.directory("clip-aB3dE9", true).unwrap();
+    clip.write("audio.wav", &wav(4800)).unwrap();
+    clip.write("result.json", br#"{"transcription":[]}"#)
+        .unwrap();
+    clip.write("full.json", b"").unwrap();
+    let mixed = s.tmp.directory("clip-123456", true).unwrap();
+    mixed.write("audio.wav", &wav(4800)).unwrap();
+    mixed.write("notes.json", b"preserve").unwrap();
+    let malformed = ["clip-short", "clip-1234567", "clip-aB3d_9", "clip-abcdé"];
+    for name in malformed {
+        let other = s.tmp.directory(name, true).unwrap();
+        other.write("audio.wav", b"preserve").unwrap();
+        other.write("result.json", b"preserve").unwrap();
+    }
+    let reopened = Service::open(&root).unwrap();
+    assert!(!tmp.join("clip-aB3dE9").exists());
+    assert!(!tmp.join("clip-123456/audio.wav").exists());
+    assert_eq!(mixed.bytes("notes.json", 32).unwrap(), b"preserve");
+    assert!(!reopened.cleanup_pending());
+    for name in malformed {
+        for file in ["audio.wav", "result.json"] {
+            assert_eq!(
+                std::fs::read(tmp.join(name).join(file)).unwrap(),
+                b"preserve"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn stranded_audio_preserves_ambiguous_legacy_outputs_and_links() {
+    let (temp, app, s) = fixture().await;
+    let root = temp.path().join("dictation");
+    let tmp = root.join("tmp");
+    let orphan = s.tmp.directory("clip-orphan", true).unwrap();
+    orphan.write("result.json", b"preserve").unwrap();
+    let mut reopened = Service::open(&root).unwrap();
+    Arc::get_mut(&mut reopened).unwrap().engine_override = s.engine_override.clone();
+    assert_eq!(reopened.snapshot(false).unwrap()["cleanupWarning"], UNSAFE);
+    let (_sender, cancel) = watch::channel(false);
+    let refresh = || async {
+        reopened
+            .summary(&app, &mut cancel.clone(), Probe::Refresh)
+            .await
+            .unwrap()
+    };
+    assert_eq!(refresh().await["cleanupWarning"], UNSAFE);
+    assert_eq!(orphan.bytes("result.json", 32).unwrap(), b"preserve");
+    std::fs::remove_file(tmp.join("clip-orphan/result.json")).unwrap();
+    assert!(refresh().await.get("cleanupWarning").is_none());
+    assert!(tmp.join("clip-orphan").is_dir());
+
+    for name in ["clip-unsafe", "clip-linked", "clip-public"] {
+        let dir = s.tmp.directory(name, true).unwrap();
+        dir.write("audio.wav", &wav(4800)).unwrap();
+        dir.write("full.json", b"preserve").unwrap();
+    }
+    std::fs::set_permissions(
+        tmp.join("clip-unsafe"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        tmp.join("clip-public/audio.wav"),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    std::fs::hard_link(tmp.join("clip-linked/audio.wav"), tmp.join("alias")).unwrap();
+    std::os::unix::fs::symlink("clip-linked", tmp.join("clip-symdir")).unwrap();
+    let dir = s.tmp.directory("clip-output", true).unwrap();
+    dir.write("audio.wav", &wav(4800)).unwrap();
+    let link = tmp.join("clip-output/result.json");
+    std::os::unix::fs::symlink("../clip-linked/full.json", &link).unwrap();
+    assert!(Service::open(&root).unwrap().cleanup_pending());
+    assert!(link.is_symlink());
+    assert!(tmp.join("clip-symdir").is_symlink());
+    for name in ["clip-unsafe", "clip-linked", "clip-public"] {
+        assert!(tmp.join(name).join("audio.wav").is_file());
+        assert_eq!(
+            std::fs::read(tmp.join(name).join("full.json")).unwrap(),
+            b"preserve"
+        );
+    }
+}
+
+#[tokio::test]
+async fn stranded_audio_preserves_replaced_legacy_output() {
+    for replaced in ["full.json", "audio.wav"] {
+        let (temp, _, s) = fixture().await;
+        let dir = s.tmp.directory("clip-old123", true).unwrap();
+        dir.write("audio.wav", &wav(4800)).unwrap();
+        dir.write("full.json", b"owned").unwrap();
+        let path = dir.path().unwrap();
+        BEFORE_UNLINK.set(Some(Box::new(move || {
+            std::fs::rename(path.join(replaced), path.join("moved")).unwrap();
+            dir.write(replaced, b"preserve").unwrap();
+        })));
+        let reopened = Service::open(&temp.path().join("dictation")).unwrap();
+        assert!(reopened.cleanup_pending());
+        let path = s.tmp.path().unwrap().join("clip-old123");
+        assert_eq!(std::fs::read(path.join(replaced)).unwrap(), b"preserve");
+        assert!(path.join("full.json").is_file());
+    }
+}
+
+#[tokio::test]
+async fn stranded_audio_rechecks_failed_directory_removal() {
+    for (name, late) in [
+        (format!("handy-{}", uuid::Uuid::new_v4()), "audio.wav"),
+        ("clip-late42".into(), "full.json"),
+    ] {
+        let (temp, _, s) = fixture().await;
+        let dir = s.tmp.directory(&name, true).unwrap();
+        dir.write("audio.wav", &wav(4800)).unwrap();
+        BEFORE_RMDIR.set(Some(Box::new(move || dir.write(late, b"late").unwrap())));
+        let reopened = Service::open(&temp.path().join("dictation")).unwrap();
+        assert_eq!(reopened.snapshot(false).unwrap()["cleanupWarning"], UNSAFE);
+        assert_eq!(reopened.scan_scratch(ScratchScan::Inspect), Ok(true));
+        let path = s.tmp.path().unwrap().join(name).join(late);
+        assert_eq!(std::fs::read(&path).unwrap(), b"late");
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(reopened.scan_scratch(ScratchScan::Inspect), Ok(false));
     }
 }
 
