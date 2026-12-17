@@ -10,7 +10,10 @@ use serde_json::{Value, json};
 use std::{
     os::unix::fs::MetadataExt,
     path::{Path as FsPath, PathBuf},
-    sync::{Arc, Mutex, atomic::Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::{Mutex as AsyncMutex, watch};
@@ -22,6 +25,10 @@ mod runtime;
 pub(crate) mod setup;
 #[cfg(test)]
 mod tests;
+#[cfg(not(test))]
+use std::fs::{remove_dir_all, remove_file};
+#[cfg(test)]
+use tests::{remove_dir_all, remove_file};
 const MAX_BYTES: usize = 10 * 1024 * 1024;
 type Result<T> = std::result::Result<T, &'static str>;
 fn parse_wav(b: &[u8]) -> Result<u64> {
@@ -217,6 +224,8 @@ pub(crate) struct Service {
     tmp: Directory,
     engine_override: Option<PathBuf>,
     info: Mutex<Observation>,
+    // Only startup recovery can account for audio from earlier jobs.
+    unresolved_audio: AtomicBool,
     serial: Arc<AsyncMutex<()>>,
     #[cfg(test)]
     cleanup_gate: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
@@ -236,6 +245,7 @@ impl Service {
             root,
             tmp,
             info: Mutex::default(),
+            unresolved_audio: AtomicBool::new(false),
             serial: Arc::default(),
             engine_override: std::env::var_os("DECK_HANDY_CLI").map(PathBuf::from),
             #[cfg(test)]
@@ -261,10 +271,21 @@ impl Service {
                 continue;
             }
             let Ok(dir) = self.tmp.existing_dir(name) else {
+                if !entry.file_type().is_ok_and(|kind| !kind.is_dir()) {
+                    self.unresolved_audio.store(true, Ordering::Release);
+                }
                 continue;
             };
             if dir.file("audio.wav", false).is_ok() {
-                std::fs::remove_file(entry.path().join("audio.wav")).map_err(|_| UNSAFE)?;
+                if remove_file(entry.path().join("audio.wav"))
+                    .is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+                {
+                    self.unresolved_audio.store(true, Ordering::Release);
+                    continue;
+                }
+            } else if audio_may_remain(&dir) {
+                self.unresolved_audio.store(true, Ordering::Release);
+                continue;
             }
             // Never recursively remove unknown files encountered on restart.
             let _ = std::fs::remove_dir(entry.path());
@@ -320,10 +341,27 @@ impl Service {
         self.root.0.sync_all().map_err(|_| BAD_SETTINGS)
     }
 }
+// Check the original directory even if its path was replaced. Only ENOENT
+// proves absence. Never follow a link or open an untrusted replacement.
+fn audio_may_remain(dir: &Directory) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut stat = std::mem::MaybeUninit::uninit();
+    // SAFETY: the directory stays open and fstatat writes to a valid stat buffer.
+    let result = unsafe {
+        libc::fstatat(
+            dir.0.as_raw_fd(),
+            c"audio.wav".as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    result == 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::NotFound
+}
+
 // Keep the lease through bounded cleanup. Startup recovers abandoned recordings.
 async fn remove_owned(path: &FsPath) -> Result<()> {
     for _ in 0..5 {
-        match std::fs::remove_dir_all(path) {
+        match remove_dir_all(path) {
             Ok(()) => return Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
@@ -505,6 +543,9 @@ impl Service {
 
     fn snapshot(&self, active: bool) -> Result<Value> {
         let mut value = self.info.lock().unwrap().summary(active);
+        if self.unresolved_audio.load(Ordering::Acquire) {
+            value["cleanupWarning"] = json!(UNSAFE);
+        }
         if let Some(language) = legacy::language_in(&self.root) {
             value["legacyLanguage"] = json!(language);
         }
@@ -785,6 +826,9 @@ impl Service {
         }
         // Cleanup still owns the lease. Its failure must not invite a replay of valid audio.
         let cleanup_warning = remove_owned(&path).await.err();
+        if cleanup_warning.is_some() && audio_may_remain(&dir) {
+            self.unresolved_audio.store(true, Ordering::Release);
+        }
         let failure = |code| RequestError {
             code,
             cleanup_warning,

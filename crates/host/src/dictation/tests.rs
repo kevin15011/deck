@@ -65,6 +65,7 @@ if (root/'hold').exists():
  child=subprocess.Popen(['/bin/sleep','600']);(root/'descendant.tmp').write_text(str(child.pid));os.replace(root/'descendant.tmp',root/'descendant')
  while (root/'hold').exists():time.sleep(.01)
 
+if (root/'strand').exists(): (audio.parent/'deny-unlink').touch()
 if (root/'block-cleanup').exists():
  audio.unlink()
  audio.parent.rmdir()
@@ -747,6 +748,92 @@ fn ambiguous_protocol_is_rejected() {
         r#"{"model":"a","text":"ok"}{}"#,
     ] {
         assert!(protocol::transcript(body.as_bytes(), Some("a")).is_err());
+    }
+}
+
+// Inject EACCES at the filesystem boundary even when CI can bypass mode bits.
+pub(super) fn remove_file(path: PathBuf) -> std::io::Result<()> {
+    if path.with_file_name("deny-unlink").exists() {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    std::fs::remove_file(path)
+}
+
+pub(super) fn remove_dir_all(path: &FsPath) -> std::io::Result<()> {
+    if path.join("deny-unlink").exists() {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    std::fs::remove_dir_all(path)
+}
+
+#[tokio::test]
+async fn stranded_audio_does_not_block_restart_or_other_recovery() {
+    let (temp, _, s) = fixture().await;
+    let root = temp.path().join("dictation");
+    let abandoned = || {
+        let name = format!("handy-{}", uuid::Uuid::new_v4());
+        let dir = s.tmp.directory(&name, true).unwrap();
+        dir.write("audio.wav", b"owned").unwrap();
+        dir.path().unwrap()
+    };
+    let blocked = abandoned();
+    let other = abandoned();
+    std::fs::write(blocked.join("deny-unlink"), []).unwrap();
+    let reopened = Service::open(&root).unwrap();
+    assert_eq!(reopened.snapshot(false).unwrap()["cleanupWarning"], UNSAFE);
+    assert!(blocked.join("audio.wav").is_file());
+    assert!(!other.exists());
+}
+
+#[tokio::test]
+async fn stranded_audio_outlives_provider_state_and_clean_runs() {
+    for fail in [false, true] {
+        let (temp, app, s) = fixture().await;
+        let c = cookie(&app).await;
+        let strand = temp.path().join("strand");
+        let failure = temp.path().join("fail");
+        std::fs::write(&strand, []).unwrap();
+        if fail {
+            std::fs::write(&failure, []).unwrap();
+        }
+        let (status, body) = post(&app, &c, "test").await;
+        assert_eq!(status, if fail { 502 } else { 200 });
+        assert_eq!(body["cleanupWarning"], UNSAFE);
+        if fail {
+            assert_eq!(body["code"], "dictation-engine-failed");
+            std::fs::remove_file(failure).unwrap();
+        }
+        std::fs::remove_file(strand).unwrap();
+        let scratch = std::fs::read_dir(s.tmp.path().unwrap())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert!(scratch.join("audio.wav").is_file());
+        for enabled in [true, false, true] {
+            let (status, summary) =
+                save(&app, &c, json!({"enabled":enabled,"selected":"local"})).await;
+            assert_eq!(status, 200);
+            assert_eq!(summary["cleanupWarning"], UNSAFE);
+        }
+        assert_eq!(post(&app, &c, "refresh").await.1["cleanupWarning"], UNSAFE);
+        let clean = post(&app, &c, "test").await.1;
+        assert_eq!(clean["state"], "verified");
+        assert_eq!(clean["cleanupWarning"], UNSAFE);
+        let summary = call(&app, &c, "GET", "/api/dictation", "", vec![]).await.1;
+        assert_eq!(summary["cleanupWarning"], UNSAFE);
+        assert!(scratch.join("audio.wav").is_file());
+        std::fs::remove_file(scratch.join("deny-unlink")).unwrap();
+        let recovered = Service::open(&temp.path().join("dictation")).unwrap();
+        assert!(!scratch.exists());
+        assert!(
+            recovered
+                .snapshot(false)
+                .unwrap()
+                .get("cleanupWarning")
+                .is_none()
+        );
     }
 }
 
