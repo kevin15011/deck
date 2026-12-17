@@ -498,7 +498,9 @@ impl Service {
                 };
                 return Err("dictation-changed");
             }
-            if next.catalog_ok && next.tool.as_ref().is_some_and(|tool| tool.check().is_err()) {
+            if (next.catalog_ok || next.suspended.is_some())
+                && next.tool.as_ref().is_some_and(|tool| tool.check().is_err())
+            {
                 next = Observation {
                     prefs: current,
                     error: Some("dictation-changed"),
@@ -582,6 +584,7 @@ impl Service {
                 Err(code) => next.error = Some(code),
             }
         }
+        let mut catalog_inconclusive = false;
         if next.prefs.enabled || probe == Probe::Validate {
             if let Some(tool) = tool.filter(|_| next.error.is_none()) {
                 match runtime::run(
@@ -601,17 +604,22 @@ impl Service {
                     Err(code @ ("dictation-cancelled" | "daemon-stopping" | "device-required")) => {
                         return Err(code);
                     }
-                    Err(code) => next.error = Some(code),
+                    Err(code) => {
+                        catalog_inconclusive =
+                            !matches!(code, "dictation-changed" | "dictation-invalid");
+                        next.error = Some(code);
+                    }
                 }
             }
         }
         {
             let previous = self.info.lock().unwrap();
-            if next.error.is_none() && previous.version == next.version {
+            if (next.error.is_none() || catalog_inconclusive) && previous.version == next.version {
                 if let Some((models, run)) = &previous.suspended {
-                    if !next.prefs.enabled && (!next.catalog_ok || next.models == *models) {
+                    // A failed listing cannot confirm or disprove the suspended run.
+                    if !next.catalog_ok || (!next.prefs.enabled && next.models == *models) {
                         next.suspended = previous.suspended.clone();
-                    } else if next.prefs.enabled && next.catalog_ok && next.models == *models {
+                    } else if next.prefs.enabled && next.models == *models {
                         next.last = Some(run.clone());
                     }
                 } else if next.catalog_ok && previous.models == next.models {

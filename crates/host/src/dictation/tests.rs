@@ -887,11 +887,27 @@ async fn reenabling_requires_a_fresh_matching_catalog_to_restore_verification() 
     assert_eq!(restored["lastRun"], verified["lastRun"]);
     assert_eq!(restored["state"], "verified");
 
+    let catalog = temp.path().join("catalog");
+    assert_eq!(save(&app, &c, off.clone()).await.1["state"], "disabled");
+    std::fs::write(&catalog, "{").unwrap();
+    let failed = save(&app, &c, on.clone()).await.1;
+    assert_eq!(failed["state"], "incompatible");
+    assert!(failed.get("lastRun").is_none());
+    std::fs::remove_file(&catalog).unwrap();
+    let recovered = post(&app, &c, "refresh").await.1;
+    assert_eq!(recovered["lastRun"], verified["lastRun"]);
+    assert_eq!(recovered["state"], "verified");
+    assert_eq!(std::fs::read(temp.path().join("runs")).unwrap(), b"1");
+
     assert_eq!(save(&app, &c, off).await.1["state"], "disabled");
-    std::fs::write(temp.path().join("catalog"), "[]").unwrap();
+    std::fs::write(&catalog, "[]").unwrap();
     let changed = save(&app, &c, on).await.1;
     assert_eq!(changed["state"], "no-models");
     assert!(changed.get("lastRun").is_none());
+    std::fs::remove_file(&catalog).unwrap();
+    let reverted = post(&app, &c, "refresh").await.1;
+    assert_eq!(reverted["state"], "unverified");
+    assert!(reverted.get("lastRun").is_none());
 }
 
 #[tokio::test]
