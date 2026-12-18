@@ -1,6 +1,6 @@
 # Buscar skills
 
-[Índice](../README.md) · [Fuente](../../../crates/host/src/session_skills.rs#L100) · `deck_skill_search`
+[Índice](../README.md) · [Fuente](../../../crates/host/src/session_skills.rs#L107) · `deck_skill_search`
 
 **Destinatario** — Lead y especialistas, según el catálogo de herramientas que exponga el runner.
 
@@ -14,11 +14,13 @@ La búsqueda da prioridad al identificador exacto. Compara palabras completas e 
 
 ## Qué devuelve
 
-La [respuesta](../../../crates/host/src/session_skills.rs#L174) incluye el nombre, la descripción, la fuente y la huella del archivo principal de cada coincidencia. `truncated` indica si quedaron coincidencias fuera. El campo `authority` dice `candidate metadata only`, es decir, solo metadatos de posibles habilidades. Para consultar el texto hace falta [cargar la skill](deck_skill_load.md).
+La [respuesta](../../../crates/host/src/session_skills.rs#L181) incluye el nombre, la descripción, la fuente y la huella del archivo principal de cada coincidencia. `truncated` indica si quedaron coincidencias fuera. El campo `authority` dice `candidate metadata only`, es decir, solo metadatos de posibles habilidades. Para consultar el texto hace falta [cargar la skill](deck_skill_load.md).
 
 ## Registro de búsquedas
 
-Deck conserva localmente las primeras 32 listas distintas de resultados por intento, incluidos los resultados vacíos. Guarda los identificadores en el orden de la respuesta. Las búsquedas que producen la misma lista se agrupan. Este registro omite el texto de la consulta.
+Deck [guarda hasta 32 listas distintas por intento](../../../crates/host/src/session_skills.rs#L293), incluida la lista vacía. Conserva los identificadores en el orden de la respuesta y omite el texto de la consulta. Las búsquedas que producen la misma lista se agrupan.
+
+Si [falla la escritura del registro](../../../crates/host/src/session_mcp/coordination.rs#L47), Deck emite un aviso y devuelve los resultados al agente. Una búsqueda puede haberse realizado aunque no figure en el historial.
 
 Una coincidencia no figura como carga en `skillsLoaded`. Solo una entrega de contenido genera un comprobante de carga. Si una habilidad apareció en la búsqueda, no se puede deducir si el agente la descartó o si siguió sus instrucciones.
 

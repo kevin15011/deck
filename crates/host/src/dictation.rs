@@ -1,5 +1,9 @@
 //! Local dictation. Browser values never choose paths, URLs or engine flags.
-use crate::{managed_tools::Directory, server::App};
+use crate::{
+    managed_tools::Directory,
+    platform::fs::{probe_entry, read_dir_fd},
+    server::App,
+};
 use axum::{
     Json,
     extract::{Request, State},
@@ -10,7 +14,10 @@ use serde_json::{Value, json};
 use std::{
     os::unix::fs::MetadataExt,
     path::{Path as FsPath, PathBuf},
-    sync::{Arc, Mutex, atomic::Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::{Mutex as AsyncMutex, watch};
@@ -22,6 +29,12 @@ mod runtime;
 pub(crate) mod setup;
 #[cfg(test)]
 mod tests;
+#[cfg(not(test))]
+use crate::migration::fs::unlink_entry;
+#[cfg(not(test))]
+use std::fs::remove_dir_all;
+#[cfg(test)]
+use tests::{remove_dir_all, unlink_entry};
 const MAX_BYTES: usize = 10 * 1024 * 1024;
 type Result<T> = std::result::Result<T, &'static str>;
 fn parse_wav(b: &[u8]) -> Result<u64> {
@@ -113,6 +126,12 @@ const SETTINGS: &str = "handy.json";
 const UNSAFE: &str = "dictation-unsafe-path";
 const BAD_SETTINGS: &str = "dictation-settings-invalid";
 
+#[derive(Clone)]
+struct LastRun {
+    metadata: Value,
+    cleanup_warning: Option<&'static str>,
+}
+
 #[derive(Default)]
 struct Observation {
     prefs: Preferences,
@@ -125,9 +144,11 @@ struct Observation {
     refreshed: bool,
     checked_at: u128,
     catalog_ok: bool,
+    platform: &'static str,
+    suspended: Option<(Vec<Model>, LastRun)>,
     graphical: bool,
     error: Option<&'static str>,
-    last: Option<Value>,
+    last: Option<LastRun>,
 }
 
 impl Observation {
@@ -189,7 +210,10 @@ impl Observation {
             value["version"] = json!(version);
         }
         if let Some(last) = &self.last {
-            value["lastRun"] = last.clone()
+            value["lastRun"] = last.metadata.clone();
+            if let Some(code) = last.cleanup_warning {
+                value["cleanupWarning"] = json!(code);
+            }
         }
         if let Some(code) = code {
             value["code"] = json!(code)
@@ -206,12 +230,22 @@ pub(crate) struct Service {
     tmp: Directory,
     engine_override: Option<PathBuf>,
     info: Mutex<Observation>,
+    // Cleared only by a complete read-only refresh under the lease.
+    unresolved_audio: AtomicBool,
     serial: Arc<AsyncMutex<()>>,
     #[cfg(test)]
     cleanup_gate: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     #[cfg(test)]
     graphical: bool,
 }
+#[derive(Clone, Copy, PartialEq)]
+enum ScratchScan {
+    Recover,
+    Inspect,
+}
+const REFRESH_ENTRY_LIMIT: usize = 256;
+const LEGACY_OUTPUTS: &[&str] = &["result.json", "full.json"];
+
 struct Lease {
     _file: crate::managed_tools::OwnedLock,
     _serial: tokio::sync::OwnedMutexGuard<()>,
@@ -225,6 +259,7 @@ impl Service {
             root,
             tmp,
             info: Mutex::default(),
+            unresolved_audio: AtomicBool::new(false),
             serial: Arc::default(),
             engine_override: std::env::var_os("DECK_HANDY_CLI").map(PathBuf::from),
             #[cfg(test)]
@@ -233,32 +268,106 @@ impl Service {
             graphical: discovery::graphical(),
         });
         let _lease = service.lease()?;
-        service.recover()?;
+        service.unresolved_audio.store(
+            service.scan_scratch(ScratchScan::Recover)?,
+            Ordering::Release,
+        );
         service.info.lock().unwrap().prefs = service.read_settings()?;
         Ok(service)
     }
-    fn recover(&self) -> Result<()> {
-        let path = self.tmp.path().map_err(|_| UNSAFE)?;
-        for entry in std::fs::read_dir(path).map_err(|_| UNSAFE)? {
+    // Both callers hold the lease. Only startup may remove abandoned files.
+    fn scan_scratch(&self, mode: ScratchScan) -> Result<bool> {
+        let inspect = mode == ScratchScan::Inspect;
+        let stamp = || {
+            self.tmp
+                .0
+                .metadata()
+                .map(|m| Identity::of(&m))
+                .map_err(|_| UNSAFE)
+        };
+        let before = if inspect { Some(stamp()?) } else { None };
+        let entries = read_dir_fd(&self.tmp.0).map_err(|_| UNSAFE)?;
+        let mut unresolved = false;
+        for (index, entry) in entries.enumerate() {
+            if inspect && index >= REFRESH_ENTRY_LIMIT {
+                return Ok(true);
+            }
             let entry = entry.map_err(|_| UNSAFE)?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
-            let Some(suffix) = name.strip_prefix("handy-") else {
-                continue;
-            };
-            if !uuid::Uuid::try_parse(suffix).is_ok_and(|id| id.to_string() == suffix) {
+            let legacy = name.strip_prefix("clip-").is_some_and(|suffix| {
+                suffix.len() == 6 && suffix.bytes().all(|c| c.is_ascii_alphanumeric())
+            });
+            if !legacy
+                && !name.strip_prefix("handy-").is_some_and(|suffix| {
+                    uuid::Uuid::try_parse(suffix).is_ok_and(|id| id.to_string() == suffix)
+                })
+            {
                 continue;
             }
             let Ok(dir) = self.tmp.existing_dir(name) else {
+                unresolved |=
+                    legacy || inspect || !entry.file_type().is_ok_and(|kind| !kind.is_dir());
                 continue;
             };
-            if dir.file("audio.wav", false).is_ok() {
-                std::fs::remove_file(entry.path().join("audio.wav")).map_err(|_| UNSAFE)?;
+            let outputs = if legacy { LEGACY_OUTPUTS } else { &[] };
+            let sensitive =
+                || audio_may_remain(&dir) || outputs.iter().any(|file| may_exist(&dir, file));
+            let trusted = || {
+                matches_private(&self.root, "tmp", &self.tmp.0)
+                    && matches_private(&self.tmp, name, &dir.0)
+            };
+            if inspect {
+                if sensitive() || !trusted() {
+                    return Ok(true);
+                }
+                continue;
             }
-            // Never recursively remove unknown files encountered on restart.
-            let _ = std::fs::remove_dir(entry.path());
+            if let Ok(audio) = dir.file("audio.wav", false) {
+                // Legacy Deck created the WAV first. Pin all outputs before cleanup
+                // and remove the WAV last so interrupted recovery retains that evidence.
+                let mut files = Vec::new();
+                for &file in outputs {
+                    if may_exist(&dir, file) {
+                        files.push((file, dir.file(file, false)));
+                    }
+                }
+                #[cfg(test)]
+                tests::before_unlink();
+                let owned = || trusted() && matches_private(&dir, "audio.wav", &audio);
+                let removed = files.into_iter().all(|(file, held)| {
+                    held.is_ok_and(|held| {
+                        owned()
+                            && matches_private(&dir, file, &held)
+                            && unlink_entry(&dir.0, file.as_ref(), false).is_ok()
+                    })
+                });
+                if !removed
+                    || !owned()
+                    || unlink_entry(&dir.0, "audio.wav".as_ref(), false)
+                        .is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+                {
+                    unresolved = true;
+                    continue;
+                }
+            } else if legacy || audio_may_remain(&dir) {
+                // An output name alone cannot establish ownership.
+                unresolved |= sensitive();
+                continue;
+            }
+            // Unknown contents stay in place. A late recording also prevents rmdir.
+            if !trusted() {
+                unresolved = true;
+            } else if let Err(error) = unlink_entry(&self.tmp.0, name.as_ref(), true) {
+                unresolved |= !matches!(error.raw_os_error(), Some(libc::ENOTEMPTY | libc::EEXIST))
+                    || sensitive()
+                    || !trusted();
+            }
         }
-        Ok(())
+        if let Some(before) = before {
+            unresolved |= before != stamp()? || !matches_private(&self.root, "tmp", &self.tmp.0);
+        }
+        Ok(unresolved)
     }
     fn lease(&self) -> Result<Lease> {
         let serial = self
@@ -309,10 +418,34 @@ impl Service {
         self.root.0.sync_all().map_err(|_| BAD_SETTINGS)
     }
 }
+// Compare the no-follow entry with the still-open validated object immediately
+// before unlinkat. A rename must never redirect cleanup through a new parent.
+fn matches_private(parent: &Directory, name: &str, held: &std::fs::File) -> bool {
+    let Ok(meta) = held.metadata() else {
+        return false;
+    };
+    probe_entry(&parent.0, name.as_ref(), false).is_ok_and(|entry| {
+        (entry.dev, entry.ino) == (meta.dev(), meta.ino())
+            && entry.uid == unsafe { libc::geteuid() }
+            && entry.mode & 0o077 == 0
+            && (entry.is_dir() || (entry.is_file() && entry.links == 1))
+    })
+}
+
+// Only ENOENT through the original directory proves absence.
+fn audio_may_remain(dir: &Directory) -> bool {
+    may_exist(dir, "audio.wav")
+}
+
+fn may_exist(dir: &Directory, name: &str) -> bool {
+    !probe_entry(&dir.0, name.as_ref(), false)
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
 // Keep the lease through bounded cleanup. Startup recovers abandoned recordings.
 async fn remove_owned(path: &FsPath) -> Result<()> {
     for _ in 0..5 {
-        match std::fs::remove_dir_all(path) {
+        match remove_dir_all(path) {
             Ok(()) => return Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
@@ -342,10 +475,28 @@ async fn service(app: &App) -> Result<Arc<Service>> {
         .await
         .cloned()
 }
-fn response(r: Result<Value>) -> Response {
+struct RequestError {
+    code: &'static str,
+    cleanup_warning: Option<&'static str>,
+}
+
+impl From<&'static str> for RequestError {
+    fn from(code: &'static str) -> Self {
+        Self {
+            code,
+            cleanup_warning: None,
+        }
+    }
+}
+
+fn response(r: std::result::Result<Value, impl Into<RequestError>>) -> Response {
     match r {
         Ok(v) => Json(v).into_response(),
-        Err(code) => {
+        Err(error) => {
+            let RequestError {
+                code,
+                cleanup_warning,
+            } = error.into();
             let status = match code {
                 "device-required" => 403,
                 "dictation-busy" => 429,
@@ -366,11 +517,11 @@ fn response(r: Result<Value>) -> Response {
                 "dictation-cancelled" => 408,
                 _ => 409,
             };
-            (
-                StatusCode::from_u16(status).unwrap(),
-                Json(json!({"ok":false,"code":code})),
-            )
-                .into_response()
+            let mut body = json!({"ok":false,"code":code});
+            if let Some(warning) = cleanup_warning {
+                body["cleanupWarning"] = json!(warning);
+            }
+            (StatusCode::from_u16(status).unwrap(), Json(body)).into_response()
         }
     }
 }
@@ -381,15 +532,19 @@ impl Drop for CancelOnDrop {
     }
 }
 // The detached owner retains its lease and tempfiles through confirmed process cleanup.
-async fn owned<F, Fut>(app: App, f: F) -> Response
+async fn owned<F, Fut, E>(app: App, f: F) -> Response
 where
     F: FnOnce(App, watch::Receiver<bool>) -> Fut + Send + 'static,
-    Fut: Future<Output = Result<Value>> + Send + 'static,
+    Fut: Future<Output = std::result::Result<Value, E>> + Send + 'static,
+    E: Into<RequestError> + Send + 'static,
 {
     let (sender, receiver) = watch::channel(false);
     let _guard = CancelOnDrop(sender);
     let task = tokio::spawn(crate::web_identity::inherit(f(app, receiver)));
-    response(task.await.unwrap_or(Err("dictation-unavailable")))
+    match task.await {
+        Ok(result) => response(result),
+        Err(_) => response(Err("dictation-unavailable")),
+    }
 }
 pub(crate) async fn transcribe(State(app): State<App>, request: Request) -> Response {
     if !request
@@ -420,8 +575,8 @@ pub(crate) async fn transcribe(State(app): State<App>, request: Request) -> Resp
         let bytes = tokio::select! {
             result = tokio::time::timeout(Duration::from_secs(90), read) =>
                 result.map_err(|_| "dictation-audio-too-large")?.map_err(|_| "dictation-audio-too-large")?,
-            _ = cancel.changed() => return Err("dictation-cancelled"),
-            code = stopping(&app) => return Err(code),
+            _ = cancel.changed() => return Err("dictation-cancelled".into()),
+            code = stopping(&app) => return Err(code.into()),
         };
         s.perform(&app, &bytes, &mut cancel).await
     }).await
@@ -472,6 +627,9 @@ impl Service {
 
     fn snapshot(&self, active: bool) -> Result<Value> {
         let mut value = self.info.lock().unwrap().summary(active);
+        if self.unresolved_audio.load(Ordering::Acquire) {
+            value["cleanupWarning"] = json!(UNSAFE);
+        }
         if let Some(language) = legacy::language_in(&self.root) {
             value["legacyLanguage"] = json!(language);
         }
@@ -496,7 +654,9 @@ impl Service {
                 };
                 return Err("dictation-changed");
             }
-            if next.catalog_ok && next.tool.as_ref().is_some_and(|tool| tool.check().is_err()) {
+            if (next.catalog_ok || next.suspended.is_some())
+                && next.tool.as_ref().is_some_and(|tool| tool.check().is_err())
+            {
                 next = Observation {
                     prefs: current,
                     error: Some("dictation-changed"),
@@ -528,29 +688,43 @@ impl Service {
             prefs,
             tool: tool.cloned(),
             refreshed: probe == Probe::Refresh,
+            platform: discovery::platform(),
             graphical,
             error,
             ..Default::default()
         };
         {
             let mut prev = self.info.lock().unwrap();
-            let same = prev.tool == next.tool
-                && prev.prefs == next.prefs
+            let same_inputs = prev.tool == next.tool
+                && prev.platform == next.platform
+                && prev.prefs.selected == next.prefs.selected
                 && prev.graphical == graphical
                 && (tool.is_some() || prev.error == error);
+            let same = same_inputs && prev.prefs.enabled == next.prefs.enabled;
             if same && prev.reusable(&probe) {
                 return Ok(None);
             }
             // The lease keeps the prior observation stable until a probe commits.
             // Publish changed inputs immediately so busy readers cannot see stale verification.
             if !same {
-                *prev = Observation {
+                // An enable toggle hides the run until a fresh catalog confirms it.
+                let mut pending = Observation {
+                    platform: next.platform,
                     prefs: next.prefs.clone(),
                     tool: next.tool.clone(),
                     graphical,
                     error,
                     ..Default::default()
                 };
+                if same_inputs {
+                    pending.version = prev.version.clone();
+                    pending.suspended = prev.suspended.take().or_else(|| {
+                        prev.last
+                            .take()
+                            .map(|run| (std::mem::take(&mut prev.models), run))
+                    });
+                }
+                *prev = pending;
             }
         }
         #[cfg(target_os = "macos")]
@@ -566,6 +740,7 @@ impl Service {
                 Err(code) => next.error = Some(code),
             }
         }
+        let mut catalog_inconclusive = false;
         if next.prefs.enabled || probe == Probe::Validate {
             if let Some(tool) = tool.filter(|_| next.error.is_none()) {
                 match runtime::run(
@@ -579,17 +754,37 @@ impl Service {
                 .and_then(|out| protocol::catalog(&out))
                 {
                     Ok(models) => {
-                        let previous = self.info.lock().unwrap();
-                        if previous.models == models {
-                            next.last = previous.last.clone();
-                        }
                         next.models = models;
                         next.catalog_ok = true;
                     }
                     Err(code @ ("dictation-cancelled" | "daemon-stopping" | "device-required")) => {
                         return Err(code);
                     }
-                    Err(code) => next.error = Some(code),
+                    Err(code) => {
+                        catalog_inconclusive = !matches!(
+                            code,
+                            "dictation-changed"
+                                | "dictation-invalid"
+                                | "dictation-incompatible"
+                                | "dictation-dependencies"
+                        );
+                        next.error = Some(code);
+                    }
+                }
+            }
+        }
+        {
+            let previous = self.info.lock().unwrap();
+            if (next.error.is_none() || catalog_inconclusive) && previous.version == next.version {
+                if let Some((models, run)) = &previous.suspended {
+                    // An inconclusive listing cannot confirm or disprove the suspended run.
+                    if !next.catalog_ok || (!next.prefs.enabled && next.models == *models) {
+                        next.suspended = previous.suspended.clone();
+                    } else if next.prefs.enabled && next.models == *models {
+                        next.last = Some(run.clone());
+                    }
+                } else if next.catalog_ok && previous.models == next.models {
+                    next.last = previous.last.clone();
                 }
             }
         }
@@ -599,6 +794,19 @@ impl Service {
             .unwrap_or_default()
             .as_millis();
         Ok(Some(next))
+    }
+
+    fn cleanup_pending(&self) -> bool {
+        let info = self.info.lock().unwrap();
+        self.unresolved_audio.load(Ordering::Acquire)
+            || info
+                .last
+                .as_ref()
+                .is_some_and(|run| run.cleanup_warning.is_some())
+            || info
+                .suspended
+                .as_ref()
+                .is_some_and(|(_, run)| run.cleanup_warning.is_some())
     }
 
     async fn summary(
@@ -611,8 +819,20 @@ impl Service {
         let Ok(_lease) = self.lease() else {
             return self.snapshot(true);
         };
+        let refresh = probe == Probe::Refresh;
         self.reconcile(app, self.read_settings()?, probe, cancel)
             .await?;
+        if refresh && self.cleanup_pending() && self.scan_scratch(ScratchScan::Inspect) == Ok(false)
+        {
+            let mut info = self.info.lock().unwrap();
+            if let Some(last) = &mut info.last {
+                last.cleanup_warning = None;
+            }
+            if let Some((_, run)) = &mut info.suspended {
+                run.cleanup_warning = None;
+            }
+            self.unresolved_audio.store(false, Ordering::Release);
+        }
         self.snapshot(false)
     }
 
@@ -621,7 +841,7 @@ impl Service {
         app: &App,
         bytes: &[u8],
         cancel: &mut watch::Receiver<bool>,
-    ) -> Result<Value> {
+    ) -> std::result::Result<Value, RequestError> {
         let audio_ms = parse_wav(bytes)?;
         let prefs = self.read_settings()?;
         let cached = self
@@ -635,7 +855,7 @@ impl Service {
         let tool = {
             let info = self.info.lock().unwrap();
             if let Some(code) = info.unavailable() {
-                return Err(code);
+                return Err(code.into());
             }
             info.tool.clone().ok_or("dictation-missing")?
         };
@@ -673,7 +893,7 @@ impl Service {
                 self.reconcile(app, prefs.clone(), Probe::Recheck, cancel)
                     .await?;
             }
-            let mut info = self.info.lock().unwrap();
+            let info = self.info.lock().unwrap();
             if info.tool.as_ref() != Some(&tool) {
                 return Err("dictation-changed");
             }
@@ -691,10 +911,10 @@ impl Service {
             if let Some(backend) = result.bound_backend {
                 run["backend"] = json!(backend);
             }
-            info.last = Some(run.clone());
+            let metadata = run.clone();
             run["text"] = json!(result.text);
             run["ok"] = json!(true);
-            Ok(run)
+            Ok((metadata, run))
         }
         .await;
         if let Err(code) = result {
@@ -713,8 +933,28 @@ impl Service {
                 info.checked = None;
             }
         }
-        remove_owned(&path).await?;
-        result
+        // Cleanup still owns the lease. Its failure must not invite a replay of valid audio.
+        let cleanup_warning = remove_owned(&path).await.err();
+        if cleanup_warning.is_some() && audio_may_remain(&dir) {
+            self.unresolved_audio.store(true, Ordering::Release);
+        }
+        let failure = |code| RequestError {
+            code,
+            cleanup_warning,
+        };
+        let (metadata, mut run) = result.map_err(failure)?;
+        self.info.lock().unwrap().last = Some(LastRun {
+            metadata,
+            cleanup_warning,
+        });
+        if let Some(code) = cleanup_warning {
+            run["code"] = json!(code);
+        }
+        admitted(app).map_err(failure)?;
+        if *cancel.borrow() {
+            return Err(failure("dictation-cancelled"));
+        }
+        Ok(run)
     }
 }
 
@@ -741,7 +981,7 @@ pub(crate) async fn test(State(app): State<App>) -> Response {
         let s = service(&app).await?;
         let _lease = s.lease()?;
         s.perform(&app, &protocol::wav(16000), &mut cancel).await?;
-        s.snapshot(false)
+        s.snapshot(false).map_err(RequestError::from)
     })
     .await
 }
@@ -785,6 +1025,7 @@ pub(crate) async fn settings(
         if validated {
             let mut info = s.info.lock().unwrap();
             info.prefs = prefs;
+            info.suspended = None;
             info.last = None;
         } else {
             let probe = if prefs.enabled && !current.enabled {

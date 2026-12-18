@@ -2,7 +2,9 @@
 
 [Volver al índice](../README.md) · [src/agy_member.rs](../../../crates/host/src/agy_member.rs) · `NO_SHELL_GUIDANCE`
 
-El miembro sin acceso a la terminal recibe este prefijo en la entrega, incluso al reanudar. Estas instrucciones orientan al modelo. Los permisos efectivos dependen del entorno de ejecución.
+El miembro sin acceso a la terminal recibe este prefijo en la entrega, incluso al reanudar. Deck solo [permite solicitar comandos de terminal](../../../crates/host/src/agy_member.rs#L276) a `apply-fast` y `apply-deep` en proyectos de confianza. Cada solicitud sigue sujeta a la política de permisos.
+
+El aviso anticipa que el turno terminará. En la práctica, [Deck deniega la solicitud y sigue procesando eventos](../../../crates/host/src/agy_member.rs#L533-L540). Antigravity puede terminar el turno sin entregar un informe.
 
 ## Traducción
 

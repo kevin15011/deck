@@ -33,6 +33,30 @@ pub fn child_path(dir: &File, entry: impl AsRef<OsStr>) -> io::Result<PathBuf> {
     Ok(current_path(dir)?.join(entry))
 }
 
+/// Atomically swap two existing siblings. Never degrade to a clobbering rename.
+pub(crate) fn exchange(dir: &File, a: &std::ffi::CStr, b: &std::ffi::CStr) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let fd = dir.as_raw_fd();
+    #[cfg(target_os = "linux")]
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            fd,
+            a.as_ptr(),
+            fd,
+            b.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    let result = unsafe { libc::renameatx_np(fd, a.as_ptr(), fd, b.as_ptr(), libc::RENAME_SWAP) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 pub fn rename_noreplace(
     old_dir: &File,
     old_name: &std::ffi::CStr,

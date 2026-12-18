@@ -8,13 +8,14 @@ type Preferences = {enabled:boolean; selected:string|null};
 export type DictationSummary = Preferences & {
  available:boolean; active:boolean; state:DictationState; models:DictationModel[];
  platform:'macos'|'linux'|'wsl'; arch:string; path?:string; source?:string; version?:string;
- checkedAt?:number; code?:string; legacyLanguage?:string; lastRun?:Run;
+ checkedAt?:number; code?:string; legacyLanguage?:string; lastRun?:Run; cleanupWarning?:'dictation-unsafe-path';
 };
-export type DictationResult = Run & {ok:true; text:string};
+export type DictationResult = Run & {ok:true; text:string; code?:'dictation-unsafe-path'};
 export type SetupOptions = {canInstall:boolean;canOpen:boolean};
 export type LegacyPreview = {bytes:number; items:{name:string;bytes:number}[]; token:string};
 
 export class HostBusy extends Error {}
+export class CleanupFailure extends Error {}
 
 async function request<T>(path:string,signal:AbortSignal|null,method='POST',body?:Preferences|{confirm:true}|{token:string}|Uint8Array):Promise<T>{
  const wav=body instanceof Uint8Array;
@@ -26,6 +27,7 @@ async function request<T>(path:string,signal:AbortSignal|null,method='POST',body
  });
  const data=await response.json().catch(()=>null);
  if(!data)throw Error(response.status===413?'dictation-audio-too-large':'dictation-response');
+ if(data.ok===false&&data.cleanupWarning==='dictation-unsafe-path')throw new CleanupFailure(data.code??'dictation-failed');
  if(response.status===429&&data.ok===false&&data.code==='dictation-busy')throw new HostBusy(data.code);
  if(!response.ok||data?.ok===false)throw Error(data?.code??'dictation-failed');
  if(path==='/setup'&&(typeof data.canInstall!=='boolean'||typeof data.canOpen!=='boolean'))throw Error('dictation-setup-invalid');
@@ -95,7 +97,7 @@ const messages:Record<string,string>={
  'dictation-engine-unavailable':'Check Handy and its permissions on the host, then refresh.',
  'dictation-legacy-changed':'Legacy files changed. Preview again before deleting.',
  'dictation-legacy-token-invalid':'This preview is no longer valid. Preview again before deleting.',
- 'dictation-unsafe-path':'Check the permissions of the managed dictation directory on the host.',
+ 'dictation-unsafe-path':'Temporary audio may remain on the host. Check dictation directory permissions and restart Deck.',
  'dictation-settings-invalid':'Check the host dictation settings, then refresh.',
  'dictation-timeout':'Handy took too long. Try a shorter recording.',
  'dictation-cancelled':'Dictation cancelled.',

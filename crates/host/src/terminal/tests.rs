@@ -355,6 +355,45 @@ async fn json_body(response: axum::response::Response) -> Value {
 }
 
 #[tokio::test]
+async fn local_settings_can_replace_a_dangling_terminal_preference_with_disabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("missing");
+    std::os::unix::fs::symlink(&target, dir.path().join(CONFIG_FILE)).unwrap();
+    let addr: SocketAddr = "127.0.0.1:3333".parse().unwrap();
+    let router = crate::server::router(app(addr, dir.path(), Policy::default()));
+    let request = |method, uri, body| {
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", addr.to_string())
+            .header("cookie", cookie(addr))
+            .header("origin", format!("http://{addr}"))
+            .header("content-type", "application/json")
+            .extension(ConnectInfo(addr))
+            .body(Body::from(body))
+            .unwrap();
+        router.clone().oneshot(request)
+    };
+    let config = "/api/terminals/config";
+    let response = request(Method::GET, config, "").await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(json_body(response).await["code"], "terminal-config");
+    let response = request(Method::GET, "/api/terminals", "").await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(json_body(response).await["code"], "terminals-disabled");
+
+    let response = request(Method::PUT, config, r#"{"enabled":false}"#)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = request(Method::GET, config, "").await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_body(response).await["enabled"], false);
+    assert!(!Config::load(dir.path()).unwrap().enabled);
+    assert!(!target.try_exists().unwrap());
+}
+
+#[tokio::test]
 async fn config_and_transport_are_guarded_through_the_production_router() {
     let dir = tempfile::tempdir().unwrap();
     let addr: SocketAddr = "127.0.0.1:3333".parse().unwrap();

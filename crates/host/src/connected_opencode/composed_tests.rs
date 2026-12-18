@@ -181,7 +181,7 @@ async fn ordinary_catalog_execution_and_restart_with_codex_absent() {
             .filter(|v| v.get("mcp").is_some())
             .all(|v| v["mcp"]["result"]["isError"] != true)
     );
-    let sibling = tempfile::tempdir().unwrap();
+    let sibling = crate::external_path::external_tempdir();
     std::fs::write(sibling.path().join("readme"), "fixture").unwrap();
     std::fs::write(
         dir.join("external-file"),

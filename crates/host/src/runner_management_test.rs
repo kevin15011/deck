@@ -261,22 +261,30 @@ async fn login_completion_cancellation_deadline_and_secrets() {
             .save_runner_operation(&op)
             .unwrap();
         let (tx, mut rx) = tokio::sync::watch::channel(false);
-        let cancel_task = if ["cancel", "race"].contains(&case) {
-            let app = app.clone();
-            Some(tokio::spawn(async move {
-                for _ in 0..100 {
-                    if !app.runner_runtime.lock().unwrap().material.is_empty() {
-                        tx.send(true).unwrap();
-                        return;
+        // Keep tx alive through login: a closed watch also wakes cancel.changed().
+        let id = op.id.clone();
+        let cancel_after_handoff = async {
+            if ["cancel", "race"].contains(&case) {
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    while !app
+                        .runner_runtime
+                        .lock()
+                        .unwrap()
+                        .material
+                        .contains_key(&id)
+                    {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
                     }
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-                panic!("handoff not reached")
-            }))
-        } else {
-            None
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{case}: handoff not reached"));
+                tx.send(true).unwrap();
+            }
         };
-        let result = login_inner(&app, &mut op, &mut rx, Duration::from_millis(150)).await;
+        let (result, ()) = tokio::join!(
+            login_inner(&app, &mut op, &mut rx, Duration::from_millis(150)),
+            cancel_after_handoff
+        );
         if case == "malicious" {
             assert!(result.is_err());
         } else {
@@ -288,9 +296,6 @@ async fn login_completion_cancellation_deadline_and_secrets() {
             if case == "deadline" {
                 assert_eq!(state, "deadline");
             }
-        }
-        if let Some(t) = cancel_task {
-            t.await.unwrap();
         }
         let stored =
             serde_json::to_string(&app.store.lock().unwrap().runner_operations().unwrap()).unwrap();

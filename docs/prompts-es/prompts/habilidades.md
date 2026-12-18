@@ -18,6 +18,23 @@ Deck owns task scheduling and task authority. Never use runner-native spawn_agen
 </details>
 
 
+## Si falla el índice
+
+Si Deck no puede generar el índice, [registra la causa una vez por proceso](../../../crates/host/src/session_skills.rs#L72) y conserva las instrucciones del rol. En lugar de la lista, el agente recibe este aviso.
+
+> El índice de habilidades del paquete no está disponible. Intentá descubrir los identificadores con `deck_skill_search` y después usá `deck_skill_load` con el identificador exacto. Si la búsqueda falla, continuá con las tareas que no dependan de ella.
+
+<details>
+<summary>Comparar con el aviso original</summary>
+
+```text
+Packaged skill index unavailable. Try deck_skill_search to discover IDs, then deck_skill_load by exact ID. Continue unrelated work if discovery fails.
+```
+
+</details>
+
+La búsqueda y la carga [usan el mismo paquete](../../../crates/host/src/session_skills.rs#L123). Si el problema está en el paquete, ambas pueden fallar aunque el registro local funcione.
+
 ## Índice común de habilidades
 
 Deck genera esta lista a partir del [catálogo de sesión](../../../crates/host/assets/session-skills.json) al componer las instrucciones. Cada enlace abre la traducción del manual. El original desplegable muestra únicamente los metadatos que se incluyen al inicio.
