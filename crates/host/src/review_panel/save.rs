@@ -57,6 +57,10 @@ pub(crate) struct Edit {
 enum Saved {
     Written(String),
     Conflict(String),
+    Recovery {
+        message: String,
+        digest: Option<String>,
+    },
 }
 
 pub(crate) async fn save(
@@ -79,6 +83,13 @@ pub(crate) async fn save(
                     "message":"The file changed on disk",
                     "currentDigest":digest,
                 })),
+            )
+                .into_response(),
+            // Ordinary conflicts open the digest-based conflict dialog. Recovery
+            // needs the editor's error alert so the retained path stays visible.
+            Ok(Saved::Recovery { message, digest }) => (
+                StatusCode::CONFLICT,
+                Json(json!({"code":"review_recovery", "message":message, "currentDigest":digest})),
             )
                 .into_response(),
             Err(error) => error.into_response(),
@@ -277,9 +288,13 @@ fn same_inode(a: fs::EntryMetadata, b: fs::EntryMetadata) -> bool {
 }
 
 fn same_revision(a: fs::EntryMetadata, b: fs::EntryMetadata) -> bool {
+    a.changed == b.changed && same_after_rename(a, b)
+}
+
+fn same_after_rename(a: fs::EntryMetadata, b: fs::EntryMetadata) -> bool {
     same_inode(a, b)
-        && (a.mode, a.uid, a.links, a.len, a.modified, a.changed)
-            == (b.mode, b.uid, b.links, b.len, b.modified, b.changed)
+        && (a.mode, a.uid, a.links, a.len, a.modified)
+            == (b.mode, b.uid, b.links, b.len, b.modified)
 }
 
 fn replace(
@@ -311,7 +326,8 @@ fn replace(
         return Ok(Saved::Conflict(current));
     }
 
-    let (temp, mut file) = Temp::create(&dir)?;
+    let mut temp = Temp::create(&dir)?;
+    let file = &mut temp.file;
     file.write_all(edit.content.as_bytes()).map_err(|_| WRITE)?;
     if file.metadata().map_err(|_| WRITE)?.gid() != group
         && unsafe { libc::fchown(file.as_raw_fd(), !0, group) } != 0
@@ -322,13 +338,13 @@ fn replace(
         .map_err(|_| WRITE)?;
     file.sync_all().map_err(|_| WRITE)?;
 
-    if !plain_metadata(&file)? {
+    if !plain_metadata(file)? {
         return Err(TARGET);
     }
     #[cfg(target_os = "macos")]
-    if let Some(value) = provenance(&original)?
-        && provenance(&file)?.as_ref() != Some(&value)
-    {
+    let original_stamp = provenance(&original)?;
+    #[cfg(target_os = "macos")]
+    if original_stamp.is_some() && provenance(file)? != original_stamp {
         return Err(TARGET);
     }
     let staged = fs::EntryMetadata::from(&file.metadata().map_err(|_| WRITE)?);
@@ -349,8 +365,8 @@ fn replace(
     if !same_inode(dir_metadata(&dir)?, dir_metadata(&checked_dir)?) {
         return Err(STALE);
     }
-    let (current, checked, _) = read(&checked_dir, &filename)?;
-    let current = document::digest(&current);
+    let (base, checked, _) = read(&checked_dir, &filename)?;
+    let current = document::digest(&base);
     if current != edit.base_digest {
         return Ok(Saved::Conflict(current));
     }
@@ -362,7 +378,52 @@ fn replace(
     {
         return Err(STALE);
     }
-    temp.publish(&filename)?;
+    let exchange = || {
+        #[cfg(test)]
+        Runtime::review_fault(&dir, "exchange", &temp.name)?;
+        fs::exchange(&dir, &temp.name, &filename)
+    };
+    exchange().map_err(|_| WRITE)?;
+    // The temporary name now belongs to the displaced entry. In particular,
+    // no error or early return may let Drop unlink it.
+    temp.unpublished = false;
+    let matches = |name: &CStr, expected: fs::EntryMetadata, text: &str| {
+        // Exchange can change ctime. Both original and staged inodes remain
+        // pinned, and read checks a stable revision and protected metadata.
+        let (actual, entry, file) = read(&dir, name).ok()?;
+        if !same_after_rename(expected, entry)
+            || file.metadata().ok()?.gid() != group
+            || actual != text
+        {
+            return None;
+        }
+        #[cfg(target_os = "macos")]
+        if same_inode(expected, checked) && provenance(&file).ok()? != original_stamp {
+            return None;
+        }
+        Some(entry)
+    };
+    let displaced = matches(&temp.name, checked, &base);
+    #[cfg(test)]
+    Runtime::review_fault(&dir, "published", &temp.name).unwrap();
+    let published = matches(&filename, staged, &edit.content);
+    #[cfg(test)]
+    Runtime::review_fault(&dir, "verified", &temp.name).unwrap();
+    // Only a verified base is obsolete, even when another writer has
+    // already replaced the draft. Otherwise attempt at most one rollback.
+    let obsolete = if let Some(old) = displaced {
+        Some(old)
+    } else if let Some(draft) = published
+        && fs::probe_entry(&dir, name, true).is_ok_and(|entry| same_revision(draft, entry))
+        && exchange().is_ok()
+    {
+        // A writer can win between the probe and exchange. Never unlink
+        // the result of rollback unless it really was our draft.
+        matches(&temp.name, staged, &edit.content)
+    } else {
+        None
+    };
+    let retained = !obsolete.is_some_and(|entry| temp.cleanup_verified(entry));
     drop(store);
     // A failed post-rename sync cannot undo the write. Report it in the host
     // log while returning the actual publication result to the editor.
@@ -370,17 +431,39 @@ fn replace(
         eprintln!("Review save could not sync the containing directory: {error}");
     }
     app.review_panel.invalidate(project);
-    Ok(Saved::Written(document::digest(&edit.content)))
+    if retained {
+        let sibling = parent_path.join(OsStr::from_bytes(temp.name.as_bytes()));
+        let current = read(&dir, &filename).ok().map(|(text, _, _)| text);
+        let state = match current.as_deref() {
+            Some(text) if text == edit.content => "The target matched your draft.",
+            Some(_) => "The target differed from your draft.",
+            None => "Deck could not verify the target.",
+        };
+        return Ok(Saved::Recovery {
+            message: format!(
+                "Deck could not confirm a clean save. {state} Check the recovery file at {} before saving again.",
+                sibling.display()
+            ),
+            digest: current.as_deref().map(document::digest),
+        });
+    }
+    if displaced.is_some() && published.is_some() {
+        Ok(Saved::Written(document::digest(&edit.content)))
+    } else {
+        let (current, _, _) = read(&dir, &filename)?;
+        Ok(Saved::Conflict(document::digest(&current)))
+    }
 }
 
 struct Temp<'a> {
     dir: &'a File,
     name: CString,
-    published: std::cell::Cell<bool>,
+    file: File,
+    unpublished: bool,
 }
 
 impl<'a> Temp<'a> {
-    fn create(dir: &'a File) -> Result<(Self, File)> {
+    fn create(dir: &'a File) -> Result<Self> {
         let name = CString::new(format!(".deck-review-{}", uuid::Uuid::new_v4())).unwrap();
         let fd = unsafe {
             libc::openat(
@@ -393,30 +476,44 @@ impl<'a> Temp<'a> {
         if fd < 0 {
             return Err(WRITE);
         }
-        Ok((
-            Self {
-                dir,
-                name,
-                published: false.into(),
-            },
-            unsafe { File::from_raw_fd(fd) },
-        ))
+        Ok(Self {
+            dir,
+            name,
+            file: unsafe { File::from_raw_fd(fd) },
+            unpublished: true,
+        })
     }
 
-    fn publish(&self, name: &CString) -> Result<()> {
-        let fd = self.dir.as_raw_fd();
-        if unsafe { libc::renameat(fd, self.name.as_ptr(), fd, name.as_ptr()) } != 0 {
-            return Err(WRITE);
+    // Return whether the entry was verified obsolete. An unlink error
+    // alone cannot change the outcome of a completed publication.
+    fn cleanup_verified(&self, expected: fs::EntryMetadata) -> bool {
+        let name = OsStr::from_bytes(self.name.as_bytes());
+        if !fs::probe_entry(self.dir, name, true).is_ok_and(|entry| same_revision(expected, entry))
+        {
+            return false;
         }
-        self.published.set(true);
+        if let Err(error) = self.unlink() {
+            eprintln!("Review save could not remove {:?}: {error}", self.name);
+        }
+        true
+    }
+
+    fn unlink(&self) -> std::io::Result<()> {
+        #[cfg(test)]
+        Runtime::review_fault(self.dir, "cleanup", &self.name)?;
+        if unsafe { libc::unlinkat(self.dir.as_raw_fd(), self.name.as_ptr(), 0) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
         Ok(())
     }
 }
 
 impl Drop for Temp<'_> {
     fn drop(&mut self) {
-        if !self.published.get() {
-            unsafe { libc::unlinkat(self.dir.as_raw_fd(), self.name.as_ptr(), 0) };
+        if self.unpublished
+            && let Ok(meta) = self.file.metadata()
+        {
+            self.cleanup_verified(fs::EntryMetadata::from(&meta));
         }
     }
 }
