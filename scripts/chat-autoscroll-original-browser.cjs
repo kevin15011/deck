@@ -1,3 +1,4 @@
+const hostEnv = require('./fixtures/host-env.cjs');
 // Original/imported session: history pages above the live transcript. Disposable fixture only.
 const fs=require('fs'),path=require('path'),os=require('os'),assert=require('assert/strict'),crypto=require('crypto'),{spawn}=require('child_process'),{chromium}=require('playwright');
 const binary=path.resolve(process.argv[2]||'dist/deck');
@@ -29,7 +30,7 @@ let host,browser;
    continue
   if text=='Stream fixture answer':`));
  const env={...process.env,HOME:path.join(root,'home'),CODEX_HOME:native};dir(env.HOME);
- host=spawn(binary,['serve','--foreground','--project',project,'--state-dir',state,'--history-root',source,'--artifact-store',path.join(root,'tools'),'--no-open','--codex',fake],{stdio:['ignore','ignore','inherit'],env});
+ host=spawn(binary,['serve','--foreground','--project',project,'--state-dir',state,'--history-root',source,'--artifact-store',path.join(root,'tools'),'--no-open','--codex',fake],{stdio:['ignore','ignore','inherit'],env: hostEnv(env)});
  let launch;for(let i=0;i<400&&!launch;i++){const f=path.join(state,'launcher.json');if(fs.existsSync(f)){const l=JSON.parse(fs.readFileSync(f));try{const r=await fetch('http://'+l.host+'/launch',{method:'POST',body:l.admin});if(r.ok)launch={base:'http://'+l.host,link:await r.json()};}catch{}}await wait(25);}
  assert(launch,'host start');
  browser=await chromium.launch({executablePath:process.env.DECK2_CHROMIUM,headless:true,args:['--no-sandbox']});

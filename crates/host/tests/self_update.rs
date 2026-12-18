@@ -143,6 +143,18 @@ impl Fixture {
     }
 
     async fn start_with_codex(key: &[u8], feed: &str, mode: Option<&str>) -> Self {
+        Self::launch(mode, |command| {
+            command.env("DECK_UPDATE_FEED_URL", feed).env(
+                "DECK_UPDATE_PUBLIC_KEY",
+                key.iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>(),
+            );
+        })
+        .await
+    }
+
+    async fn launch(mode: Option<&str>, configure: impl FnOnce(&mut Command)) -> Self {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let root = tempfile::tempdir().unwrap();
         let executable = root.path().join("deck");
@@ -157,7 +169,8 @@ impl Fixture {
             fs::write(root.path().join("mode"), mode).unwrap();
         }
         let mut command = Command::new(&executable);
-        command.args(["serve", "--foreground", "--no-open", "--state-dir"])
+        command
+            .args(["serve", "--foreground", "--no-open", "--state-dir"])
             .arg(&state)
             .arg("--codex")
             .arg(codex);
@@ -166,17 +179,17 @@ impl Fixture {
             fs::create_dir(&project).unwrap();
             command.arg("--project").arg(project);
         }
+        command
+            .env_remove("DECK_UPDATE_DISABLED")
+            .env_remove("DECK_UPDATE_PUBLIC_KEY")
+            .env_remove("DECK_UPDATE_FEED_URL")
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env_remove("no_proxy");
+        configure(&mut command);
         let mut host = spawn_retrying_etxtbsy(
             command
                 .env("HOME", root.path())
                 .env("XDG_DATA_HOME", root.path())
-                .env("DECK_UPDATE_FEED_URL", feed)
-                .env(
-                    "DECK_UPDATE_PUBLIC_KEY",
-                    key.iter()
-                        .map(|byte| format!("{byte:02x}"))
-                        .collect::<String>(),
-                )
                 .stdout(Stdio::null()),
         );
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -315,6 +328,55 @@ impl Fixture {
         );
         self.wait(|value| value["boot_id"] != *prior_boot).await;
     }
+}
+
+#[tokio::test]
+async fn standalone_source_build_checks_official_feed_at_startup() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    if option_env!("DECK_UPDATE_PUBLIC_KEY").is_some()
+        || option_env!("DECK_UPDATE_FEED_URL").is_some()
+    {
+        return; // This build has explicit configuration.
+    }
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", proxy.local_addr().unwrap());
+    let deck = Fixture::launch(None, |command| {
+        command.env("HTTPS_PROXY", &url).env("https_proxy", &url);
+    })
+    .await;
+    let status = deck.wait(|_| true).await;
+    assert_eq!(status["configured"], true);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (socket, _) = proxy.accept().await.unwrap();
+        let mut line = String::new();
+        BufReader::new(socket).read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("CONNECT github.com:443 "));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn disabled_host_never_contacts_feed_on_startup_or_manual_check() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let feed = format!("http://{}/manifest", listener.local_addr().unwrap());
+    let deck = Fixture::launch(None, |command| {
+        command
+            .env("DECK_UPDATE_DISABLED", "1")
+            .env("DECK_UPDATE_PUBLIC_KEY", "ab".repeat(32))
+            .env("DECK_UPDATE_FEED_URL", feed);
+    })
+    .await;
+    assert_eq!(deck.wait(|_| true).await["configured"], false);
+    assert_eq!(
+        deck.request(Some("check"), true).await.unwrap().status(),
+        409
+    );
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }
 
 async fn release_server() -> (String, Arc<Mutex<Artifacts>>) {

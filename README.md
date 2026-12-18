@@ -43,6 +43,8 @@ cd deck
 
 The build script compiles the web workspace, embeds it in the release binary, and verifies the binary before replacing `dist/deck2`. Use `./dist/deck2` from the checkout or put that binary on your `PATH` as `deck`.
 
+Standalone source builds check GitHub for signed stable releases at startup and every six hours. Download and activation are manual. Activating an update replaces your local executable. Start the host with `DECK_UPDATE_DISABLED=1` to disable automatic and manual checks. See [update configuration](docs/releasing.md#update-discovery).
+
 ## Quick start
 
 ```sh

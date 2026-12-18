@@ -1,3 +1,4 @@
+const hostEnv = require('./fixtures/host-env.cjs');
 // Oracle: same-origin appearance copies once, keeps Deck 2 choices, and survives reload.
 // Exercises embedded production assets, disposable browser storage and a fake native edge.
 const fs=require('fs'),path=require('path'),os=require('os'),crypto=require('crypto'),assert=require('assert/strict'),{spawn}=require('child_process'),{chromium}=require('playwright');
@@ -5,7 +6,7 @@ const binary=path.resolve(process.argv[2]||'dist/deck'),out=path.resolve(process
 const root=fs.mkdtempSync(path.join(os.tmpdir(),'deck2-appearance-')),state=path.join(root,'state');
 for(const name of ['project','home'])fs.mkdirSync(path.join(root,name),{mode:0o700});
 const fake=path.join(root,'codex');fs.copyFileSync(path.join(__dirname,'../crates/host/tests/fake_native.py'),fake);fs.chmodSync(fake,0o700);
-const host=spawn(binary,['serve','--foreground','--project',path.join(root,'project'),'--state-dir',state,'--artifact-store',path.join(root,'tools'),'--codex',fake,'--no-open'],{env:{...process.env,HOME:path.join(root,'home'),CODEX_HOME:path.join(root,'native')},stdio:['ignore','pipe','pipe']});
+const host=spawn(binary,['serve','--foreground','--project',path.join(root,'project'),'--state-dir',state,'--artifact-store',path.join(root,'tools'),'--codex',fake,'--no-open'],{env: hostEnv({...process.env,HOME:path.join(root,'home'),CODEX_HOME:path.join(root,'native')}),stdio:['ignore','pipe','pipe']});
 let log='',browser;host.stdout.on('data',b=>log+=b);host.stderr.on('data',b=>log+=b);
 const wait=ms=>new Promise(r=>setTimeout(r,ms)),started=performance.now(),result={binary:crypto.createHash('sha256').update(fs.readFileSync(binary)).digest('hex'),checks:[],passed:false};
 const unrelated={'deck2.draft':'keep draft','deck2.pending-command':'keep identity','deck2.host.fixture.git-layout':'split','deck-notification-preferences':'keep notifications'};

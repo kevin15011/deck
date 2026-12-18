@@ -1,3 +1,4 @@
+const hostEnv = require('./fixtures/host-env.cjs');
 // TEMPORARY live harness (untracked): real signed-in Claude (SDK + CLI) against an isolated loopback
 // Deck host, disposable project and private state. Usage:
 //   node scripts/live-claude-subscription-acceptance.cjs [binary] [s1|s2|s3a|s3b ...]
@@ -36,7 +37,7 @@ class Host {
         for (const d of ['data', 'config', 'xstate', 'runtime', 'tmp']) fs.mkdirSync(path.join(this.root, d), {recursive: true, mode: 0o700});
         this.log = fs.openSync(path.join(this.root, 'host.log'), 'a');
         this.proc = spawn(binary, ['serve', '--foreground', '--project', this.project, '--state-dir', this.state, '--no-open', '--no-history',
-            '--artifact-store', path.join(this.root, 'artifacts')], {stdio: ['ignore', this.log, this.log], env: makeEnv(this.root)});
+            '--artifact-store', path.join(this.root, 'artifacts')], {stdio: ['ignore', this.log, this.log], env: hostEnv(makeEnv(this.root))});
         const l = await until(async () => { try { const v = JSON.parse(fs.readFileSync(path.join(this.state, 'launcher.json'))); const r = await fetch('http://' + v.host + '/launch', {method: 'POST', body: v.admin}); if (r.ok) return {host: v.host, url: (await r.json()).url}; } catch {} }, 'host launch', 300, 100);
         assert(/^(127\.0\.0\.1|\[::1\]|localhost)/.test(l.host), 'host must be loopback: ' + l.host);
         this.base = 'http://' + l.host; this.launchUrl = l.url; return l;

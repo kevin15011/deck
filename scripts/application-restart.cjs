@@ -1,3 +1,4 @@
+const hostEnv = require('./fixtures/host-env.cjs');
 // Restart a disposable host after replacing its installed binary and verify browser continuity.
 const assert = require('node:assert/strict');
 const {execFileSync, spawn} = require('node:child_process');
@@ -12,7 +13,7 @@ async function main() {
  const state = path.join(root, 'state');
  fs.copyFileSync(path.resolve(process.argv[2] || 'dist/deck'), installed);
  const host = spawn(installed, ['serve', '--foreground', '--state-dir', state, '--no-open', '--no-history', '--codex', '/bin/false'], {
-  env:{...process.env, HOME:root, XDG_STATE_HOME:root, XDG_DATA_HOME:root, CODEX_HOME:path.join(root,'codex')}, stdio:'ignore'
+  env: hostEnv({...process.env, HOME:root, XDG_STATE_HOME:root, XDG_DATA_HOME:root, CODEX_HOME:path.join(root,'codex')}), stdio:'ignore'
  });
  let browser;
  try {

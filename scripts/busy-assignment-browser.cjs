@@ -1,3 +1,4 @@
+const hostEnv = require('./fixtures/host-env.cjs');
 // Exercise authenticated assignment writes while real browser input and native attempts are pending.
 const assert = require('node:assert/strict');
 const {execFileSync, spawn} = require('node:child_process');
@@ -31,9 +32,9 @@ fs.writeFileSync(file('codex'), codex, {mode: 0o700});
 fs.writeFileSync(file('waiting-fixture'), '');
 const host = spawn(binary, ['serve', '--foreground', '--project', project, '--state-dir', state, '--codex', file('codex'), '--no-open', '--no-history'], {
     stdio: 'inherit',
-    env: {PATH: root + ':' + process.env.PATH, HOME: root, CODEX_HOME: file('codex-home'),
+    env: hostEnv({PATH: root + ':' + process.env.PATH, HOME: root, CODEX_HOME: file('codex-home'),
         CLAUDE_CONFIG_DIR: file('claude-config'), XDG_DATA_HOME: file('data'),
-        XDG_CONFIG_HOME: file('config'), XDG_RUNTIME_DIR: file('runtime')},
+        XDG_CONFIG_HOME: file('config'), XDG_RUNTIME_DIR: file('runtime')}),
 });
 const stopped = new Promise(resolve => host.once('exit', resolve));
 

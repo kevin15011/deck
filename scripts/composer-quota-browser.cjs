@@ -1,3 +1,4 @@
+const hostEnv = require('./fixtures/host-env.cjs');
 // Exercises the packaged UI, authenticated quota routes and real SDK with fake native providers.
 const assert = require('node:assert/strict');
 const {spawn} = require('node:child_process');
@@ -48,7 +49,7 @@ if '--settings' in sys.argv:
 fs.writeFileSync(file('agy'), agy, {mode:0o700});
 const host = spawn(binary, ['serve','--foreground','--project',project,'--state-dir',state,'--codex',file('codex'),'--no-open','--no-history'], {
     stdio:'ignore',
-    env:{...process.env, HOME:root, CLAUDE_CONFIG_DIR:file('claude-config'), CODEX_HOME:file('codex-auth'), PATH:root+':'+process.env.PATH},
+    env: hostEnv({...process.env, HOME:root, CLAUDE_CONFIG_DIR:file('claude-config'), CODEX_HOME:file('codex-auth'), PATH:root+':'+process.env.PATH}),
 });
 const stopped = new Promise(resolve => host.once('exit', resolve));
 let browser;

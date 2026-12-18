@@ -1,3 +1,4 @@
+const hostEnv = require('./fixtures/host-env.cjs');
 // Public packaged S8a journey. Oracle: appearance/layout acceptance and existing draft/IME contracts.
 // Fails if preferences lose their namespace/defaults, controls are inaccessible, draft/stream identity changes,
 // composer covers messages, or hidden navigation reinserts during connected editing. No real provider.
@@ -7,7 +8,7 @@ const repo=path.resolve(__dirname,'..'),out=path.resolve(process.env.DECK2_EVIDE
 const root=fs.mkdtempSync(path.join(os.tmpdir(),'deck2-s8a-'));fs.mkdirSync(out,{recursive:true});fs.mkdirSync(path.join(root,'project'));
 fs.copyFileSync(path.join(repo,'crates/host/tests/fake_native.py'),path.join(root,'codex'));fs.chmodSync(path.join(root,'codex'),0o700);
 fs.writeFileSync(path.join(root,'mode'),'stream');fs.writeFileSync(path.join(root,'allow-prepare'),'ready');
-const host=spawn(binary,['serve','--foreground','--project',path.join(root,'project'),'--state-dir',path.join(root,'state'),'--codex',path.join(root,'codex'),'--no-open'],{stdio:'ignore'});
+const host=spawn(binary,['serve','--foreground','--project',path.join(root,'project'),'--state-dir',path.join(root,'state'),'--codex',path.join(root,'codex'),'--no-open'],{env: hostEnv(), stdio:'ignore'});
 const wait=ms=>new Promise(r=>setTimeout(r,ms));let browser;
 const result={binarySha256:crypto.createHash('sha256').update(fs.readFileSync(binary)).digest('hex'),checks:[],captures:[],passed:false};
 (async()=>{try{

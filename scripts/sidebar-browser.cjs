@@ -1,3 +1,4 @@
+const hostEnv = require('./fixtures/host-env.cjs');
 // Real embedded host, disposable projects/history and the existing native transport fake.
 const {chromium}=require('playwright'),fs=require('fs'),path=require('path'),os=require('os'),assert=require('assert/strict'),crypto=require('crypto'),{spawn,execFileSync}=require('child_process');
 process.env.PW_TEST_SCREENSHOT_NO_FONTS_READY='1';
@@ -42,7 +43,7 @@ if(attentionOnly){
 fs.writeFileSync(fake,transport,{mode:0o700});
 let host,browser,page;let log='';
 const hostArgs=['serve','--foreground','--project',project,'--state-dir',state,'--history-root',original,'--artifact-store',path.join(root,'tools'),'--codex',fake,'--no-open'];
-async function startHost(){host=spawn(binary,hostArgs,{stdio:['ignore','pipe','pipe']});host.stdout.on('data',b=>log+=b);host.stderr.on('data',b=>log+=b);for(let i=0;i<1200;i++){if(host.exitCode!==null)throw Error(log);if(fs.existsSync(path.join(state,'launcher.json'))){try{const launcher=JSON.parse(fs.readFileSync(path.join(state,'launcher.json')));const response=await fetch('http://'+launcher.host+'/launch',{method:'POST',body:launcher.admin});if(response.ok)return {launcher,link:await response.json()};}catch{}}await wait(50);}throw Error('Host readiness timed out; see sanitized host.log');}
+async function startHost(){host=spawn(binary,hostArgs,{env: hostEnv(), stdio:['ignore','pipe','pipe']});host.stdout.on('data',b=>log+=b);host.stderr.on('data',b=>log+=b);for(let i=0;i<1200;i++){if(host.exitCode!==null)throw Error(log);if(fs.existsSync(path.join(state,'launcher.json'))){try{const launcher=JSON.parse(fs.readFileSync(path.join(state,'launcher.json')));const response=await fetch('http://'+launcher.host+'/launch',{method:'POST',body:launcher.admin});if(response.ok)return {launcher,link:await response.json()};}catch{}}await wait(50);}throw Error('Host readiness timed out; see sanitized host.log');}
 async function stopHost(){const child=host;await new Promise((resolve,reject)=>{child.once('exit',resolve);child.kill('SIGTERM');setTimeout(()=>{if(child.exitCode===null){child.kill('SIGKILL');reject(Error('Host shutdown timed out'));}},3000).unref();});}
 const errors=[],checks=[],report={binary:hash(fs.readFileSync(binary)),root,checks};
 (async()=>{try{

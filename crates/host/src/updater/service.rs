@@ -57,21 +57,55 @@ struct Feed {
     client: Client,
 }
 
+const OFFICIAL_PUBLIC_KEY: &str =
+    "b574741f44902ff319d3fcb76ba83a664064e3f24eb9d0e57bed41f77bbe93f8";
+
+fn setting(
+    runtime: Option<std::ffi::OsString>,
+    build: Option<&str>,
+) -> Result<Option<String>, String> {
+    match runtime {
+        Some(value) => value
+            .into_string()
+            .map(Some)
+            .map_err(|_| "Invalid update configuration encoding.".into()),
+        None => Ok(build.map(str::to_owned)),
+    }
+}
+
 impl Feed {
-    fn configured() -> Result<Option<Self>, String> {
-        let key = std::env::var("DECK_UPDATE_PUBLIC_KEY").ok();
-        let Some(key) = key.as_deref().or(option_env!("DECK_UPDATE_PUBLIC_KEY")) else {
-            return Ok(None);
+    fn configured(standalone: bool) -> Result<Option<Self>, String> {
+        match std::env::var("DECK_UPDATE_DISABLED").as_deref() {
+            Ok("1") => return Ok(None),
+            Ok("0") | Err(std::env::VarError::NotPresent) => (),
+            _ => return Err("DECK_UPDATE_DISABLED must be 0 or 1.".into()),
+        }
+        let key = setting(
+            std::env::var_os("DECK_UPDATE_PUBLIC_KEY"),
+            option_env!("DECK_UPDATE_PUBLIC_KEY"),
+        )?;
+        let url = setting(
+            std::env::var_os("DECK_UPDATE_FEED_URL"),
+            option_env!("DECK_UPDATE_FEED_URL"),
+        )?;
+        Self::resolve(standalone, key.as_deref(), url.as_deref())
+    }
+
+    fn resolve(
+        standalone: bool,
+        key: Option<&str>,
+        url: Option<&str>,
+    ) -> Result<Option<Self>, String> {
+        let key = match key {
+            Some(key) => key,
+            None if standalone && url.is_none() => OFFICIAL_PUBLIC_KEY,
+            None => return Ok(None),
         };
-        let url = std::env::var("DECK_UPDATE_FEED_URL").ok();
         let official_feed = format!(
             "https://github.com/kevin15011/deck/releases/latest/download/deck-update-{}.json",
             crate::platform::release_target()
         );
-        let url = url
-            .as_deref()
-            .or(option_env!("DECK_UPDATE_FEED_URL"))
-            .unwrap_or(&official_feed);
+        let url = url.unwrap_or(&official_feed);
         let bytes = key.as_bytes();
         if bytes.len() != 64 || !bytes.iter().all(u8::is_ascii_hexdigit) {
             return Err(
@@ -86,7 +120,15 @@ impl Feed {
     }
 
     fn new(url: &str, key: [u8; 32]) -> Result<Self, String> {
-        let manifest = Url::parse(url).map_err(|_| "Invalid update feed URL.")?;
+        // A configured endpoint must not be silently repaired by the URL parser.
+        let malformed = std::cell::Cell::new(false);
+        let manifest = Url::options()
+            .syntax_violation_callback(Some(&|_| malformed.set(true)))
+            .parse(url)
+            .map_err(|_| "Invalid update feed URL.")?;
+        if malformed.get() {
+            return Err("Invalid update feed URL.".into());
+        }
         if !safe_url(&manifest) {
             return Err("The update feed requires HTTPS or a local loopback URL.".into());
         }
@@ -310,6 +352,19 @@ pub struct Update {
 
 impl Update {
     pub fn open(state: &Path, boot_id: uuid::Uuid) -> Result<Arc<Self>, String> {
+        Self::open_with_feed(state, boot_id, Feed::configured(false))
+    }
+
+    /// Enable the official publisher default only for the standalone CLI.
+    pub fn open_standalone(state: &Path, boot_id: uuid::Uuid) -> Result<Arc<Self>, String> {
+        Self::open_with_feed(state, boot_id, Feed::configured(true))
+    }
+
+    fn open_with_feed(
+        state: &Path,
+        boot_id: uuid::Uuid,
+        feed: Result<Option<Feed>, String>,
+    ) -> Result<Arc<Self>, String> {
         let directory = state.join("update");
         match fs::create_dir(&directory) {
             Ok(()) => File::open(state)
@@ -341,7 +396,7 @@ impl Update {
         Ok(Arc::new(Self {
             directory,
             boot_id,
-            feed: Feed::configured(),
+            feed,
             runtime: Mutex::new(Runtime {
                 operation: None,
                 saved,
@@ -747,4 +802,60 @@ fn blocked(sessions: Vec<String>) -> Response {
         })),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::ffi::OsStringExt;
+
+    #[test]
+    fn only_standalone_without_overrides_gets_official_trust() {
+        assert!(Feed::resolve(false, None, None).unwrap().is_none());
+        let feed = Feed::resolve(true, None, None).unwrap().unwrap();
+        assert_eq!(
+            feed.manifest.as_str(),
+            format!(
+                "https://github.com/kevin15011/deck/releases/latest/download/deck-update-{}.json",
+                crate::platform::release_target()
+            )
+        );
+        let url = "https://example.org/manifest";
+        assert!(Feed::resolve(true, None, Some(url)).unwrap().is_none());
+        let key = "ab".repeat(32);
+        let custom = Feed::resolve(false, Some(&key), Some(url))
+            .unwrap()
+            .unwrap();
+        assert_eq!(custom.manifest.as_str(), url);
+        assert_eq!(custom.key, [0xab; 32]);
+        let override_key = Feed::resolve(true, Some(&key), None).unwrap().unwrap();
+        assert_eq!(override_key.manifest, feed.manifest);
+        assert_eq!(override_key.key, custom.key);
+        assert_ne!(feed.key, custom.key);
+    }
+
+    #[test]
+    fn runtime_settings_override_build_settings_and_invalid_values_fail_closed() {
+        let build = Some("build");
+        assert_eq!(setting(None, build).unwrap().as_deref(), build);
+        for value in ["runtime", ""] {
+            assert_eq!(
+                setting(Some(value.into()), build).unwrap().as_deref(),
+                Some(value)
+            );
+        }
+        assert!(setting(Some(std::ffi::OsString::from_vec(vec![255])), build).is_err());
+        for key in ["", "bad", &"xx".repeat(32)] {
+            assert!(Feed::resolve(true, Some(key), None).is_err());
+        }
+        for url in [
+            "",
+            "bad",
+            "http://example.org",
+            "https://example.org/\n",
+            "https:////example.org/manifest",
+        ] {
+            assert!(Feed::resolve(true, Some(OFFICIAL_PUBLIC_KEY), Some(url)).is_err());
+        }
+    }
 }

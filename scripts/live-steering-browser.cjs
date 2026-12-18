@@ -1,3 +1,4 @@
+const hostEnv = require('./fixtures/host-env.cjs');
 // Drive the real browser and host with a controllable Codex app-server edge.
 const {chromium} = require('playwright');
 const fs = require('node:fs');
@@ -75,7 +76,7 @@ async function stopHost() {
     return await exited;
 }
 async function startHost() {
-    host = spawn(binary, ['serve','--foreground','--project',project,'--state-dir',state,'--codex',runner,'--no-open'], {stdio: 'inherit', env});
+    host = spawn(binary, ['serve','--foreground','--project',project,'--state-dir',state,'--codex',runner,'--no-open'], {stdio: 'inherit', env: hostEnv(env)});
     return await until(async () => {
         try {
             const launcher = JSON.parse(fs.readFileSync(path.join(state,'launcher.json')));

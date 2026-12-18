@@ -655,7 +655,7 @@ async fn run(cli: Cli, deferred: &mut Option<DeferredRestart>) -> Result<(), Str
             deck2::web_push::start(app.clone(),p.clone());
             #[cfg(target_os = "linux")]
             deck2::native::start_zombie_reaper(app.clone());
-            if let Ok(update) = app.update.get_or_init(|| deck2::updater::Update::open(&p, boot_id)) {
+            if let Ok(update) = app.update.get_or_init(|| deck2::updater::Update::open_standalone(&p, boot_id)) {
                 update.start_background();
             }
             let cloned = app.clone();

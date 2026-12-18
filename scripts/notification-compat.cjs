@@ -1,3 +1,4 @@
+const hostEnv = require('./fixtures/host-env.cjs');
 // Oracle: original browser credential, worker, cache, appearance and session URL
 // survive a same-origin packaged host replacement. All effects are disposable.
 const fs=require('fs'),path=require('path'),os=require('os'),crypto=require('crypto'),http=require('http'),assert=require('assert/strict'),{spawn,spawnSync}=require('child_process'),{chromium}=require('playwright');
@@ -41,7 +42,7 @@ let host,browser,originalServer,base,logs='';const result={binary:digest(fs.read
   out({'method':'item/completed','params':{'threadId':thread,'turnId':'normal-turn','item':{'type':'agentMessage','id':'final','phase':'final_answer','text':'Connected reply'}}})`);fs.writeFileSync(fake,nativeSource);fs.chmodSync(fake,0o700);
  write(path.join(state,'launcher.json'),{host:new URL(base).host,admin:'discarded-fixture-launcher',project});
  const env={...process.env,HOME:home,XDG_CONFIG_HOME:path.join(root,'config'),XDG_STATE_HOME:path.join(root,'xdg-state'),CODEX_HOME:path.join(root,'native')};
- async function start(expected=200){host=spawn(binary,['serve','--foreground','--project',project,'--state-dir',state,'--history-root',source,'--no-open','--codex',fake],{env,stdio:['ignore','pipe','pipe']});host.stdout.on('data',b=>logs+=b);host.stderr.on('data',b=>logs+=b);for(let i=0;i<500;i++){try{const response=await fetch(base+'/api/workspace',{headers:{Cookie:'deck_device='+token}});if(response.status===expected)return;}catch{}if(host.exitCode!==null)throw Error('Fixture host exited');await wait(20);}throw Error('Original device credential was not accepted by packaged replacement');}
+ async function start(expected=200){host=spawn(binary,['serve','--foreground','--project',project,'--state-dir',state,'--history-root',source,'--no-open','--codex',fake],{env: hostEnv(env),stdio:['ignore','pipe','pipe']});host.stdout.on('data',b=>logs+=b);host.stderr.on('data',b=>logs+=b);for(let i=0;i<500;i++){try{const response=await fetch(base+'/api/workspace',{headers:{Cookie:'deck_device='+token}});if(response.status===expected)return;}catch{}if(host.exitCode!==null)throw Error('Fixture host exited');await wait(20);}throw Error('Original device credential was not accepted by packaged replacement');}
  async function stop(){host.kill('SIGINT');await Promise.race([new Promise(r=>host.once('exit',r)),wait(4000)]);assert.notEqual(host.exitCode,null);host=undefined;}
  await context.grantPermissions(['notifications']);
  await context.addInitScript(({subscription,key})=>{

@@ -60,6 +60,7 @@ async fn serve_is_standalone_for_all_deck1_root_states() {
         }
 
         let mut command = Command::new(env!("CARGO_BIN_EXE_deck"));
+        command.env("DECK_UPDATE_DISABLED", "1");
         command
             .args(["serve", "--foreground", "--no-open", "--project"])
             .arg(&project)
@@ -267,6 +268,7 @@ fn activation_holds_queued_dispatch_until_the_current_boot_commits() {
             .set_read_timeout(Some(Duration::from_secs(15)))
             .unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_deck"));
+        command.env("DECK_UPDATE_DISABLED", "1");
         if supervised {
             command.args(["serve", "--activation-stdio", "--update-activation"]);
         } else {

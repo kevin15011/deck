@@ -1,3 +1,4 @@
+const hostEnv = require('./fixtures/host-env.cjs');
 /* Protects opt-in, browser/host restart continuity and server-side revocation at
  * the production HTTP boundary. All profiles, state and runner effects are disposable. */
 const assert=require('node:assert/strict');
@@ -21,7 +22,7 @@ let host,base,profile;
 fs.mkdirSync(project);
 
 async function start(){
- host=spawn(binary,['serve','--foreground','--no-open','--no-history','--project',project,'--state-dir',state,'--codex',fake],{env,stdio:'ignore'});
+ host=spawn(binary,['serve','--foreground','--no-open','--no-history','--project',project,'--state-dir',state,'--codex',fake],{env: hostEnv(env),stdio:'ignore'});
  for(let i=0;i<250;i++){
   try{
    const record=JSON.parse(fs.readFileSync(path.join(state,'launcher.json')));
