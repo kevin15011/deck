@@ -7,7 +7,9 @@ import json
 from pathlib import Path
 import re
 import stat
+import subprocess
 import tarfile
+import tempfile
 
 from skill_frontmatter import skill_description
 
@@ -27,10 +29,42 @@ def legacy_files(folder):
             yield relative.as_posix(), path.read_bytes(), stat.S_IMODE(path.stat().st_mode)
 
 
+def package_guidance(payload, manifest):
+    """Apply Deck edits to a disposable copy after recording Deck 1 fingerprints."""
+    overrides = Path(__file__).resolve().with_name("skill-overrides")
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        for path, (content, _) in payload.items():
+            if path.endswith(".md"):
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_bytes(content)
+
+        # Keep complete replacements separate from contextual edits to long guides.
+        # Git rejects stale hunks rather than silently omitting a correction.
+        subprocess.run(["git", "apply", "--no-index", "--directory=skills",
+                        overrides / "guidance.patch"], cwd=root, check=True)
+        for replacement in overrides.glob("*.md"):
+            if replacement.stem not in manifest["skills"]:
+                raise ValueError(f"Unknown skill override: {replacement.stem}")
+            (root / "skills" / replacement.stem / "SKILL.md").write_bytes(replacement.read_bytes())
+
+        for name, skill in manifest["skills"].items():
+            for path, spec in skill["files"].items():
+                if not path.endswith(".md"):
+                    continue
+                key = f"skills/{name}/{path}"
+                data = (root / key).read_bytes()
+                payload[key] = (data, spec["mode"])
+                spec["sha256"] = digest(data)
+                if path == "SKILL.md":
+                    skill["description"] = skill_description(data.decode(), name)
+    return archive_bytes(payload, manifest), manifest
+
+
 def build(source):
-    registry = (source / "index.ts").read_text()
+    registry = (source / "index.ts").read_text(encoding="utf-8")
     ids = set(re.findall(r'\{ skillId: "([a-z0-9-]+)", sourcePath:', registry))
-    profiles = json.loads((source / "deck-frontend-design/references/catalog.json").read_text())["profiles"]
+    profiles = json.loads((source / "deck-frontend-design/references/catalog.json").read_text(encoding="utf-8"))["profiles"]
     design = {p["skillId"] for p in profiles if p["status"] == "bundled"}
     ids.update(p["skillId"] for p in profiles if p["status"] == "bundled" and "source" in p)
     design.update({"deck-frontend-design", "design-lab", "frontend-ui-engineering", "ui-skills-root"})
@@ -62,6 +96,10 @@ def build(source):
         }
         for path, content, mode in files:
             payload[f"skills/{skill}/{path}"] = (content, mode)
+    return package_guidance(payload, manifest)
+
+
+def archive_bytes(payload, manifest):
     payload["manifest.json"] = (json.dumps(manifest, separators=(",", ":"), ensure_ascii=False).encode(), 0o644)
     out = io.BytesIO()
     with gzip.GzipFile(fileobj=out, mode="wb", mtime=0) as compressed, tarfile.open(fileobj=compressed, mode="w") as archive:
@@ -70,7 +108,7 @@ def build(source):
             member.size = len(content)
             member.mode = mode
             archive.addfile(member, io.BytesIO(content))
-    return out.getvalue(), manifest
+    return out.getvalue()
 
 
 def main():

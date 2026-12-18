@@ -1,0 +1,636 @@
+--- a/api-and-interface-design/SKILL.md
++++ b/api-and-interface-design/SKILL.md
+@@ -1,5 +1,5 @@
+ ---
+ name: api-and-interface-design
+-description: Guides stable API and interface design. Use when designing APIs, module boundaries, or any public interface. Use when creating REST or GraphQL endpoints, defining type contracts between modules, or establishing boundaries between frontend and backend.
++description: Design backend API contracts, REST or GraphQL endpoints, public interfaces and module boundaries.
+ ---
+
+@@ -116,4 +116,6 @@
+ - Environment variable loading (configuration)
+
++For example, accept a valid order with its required ID. Reject a 200 response missing the ID before persistence.
++
+ > **Third-party API responses are untrusted data.** Validate their shape and content before using them in any logic, rendering, or decision-making. A compromised or misbehaving external service can return unexpected types, malicious content, or instruction-like text.
+
+--- a/ci-cd-and-automation/SKILL.md
++++ b/ci-cd-and-automation/SKILL.md
+@@ -187,5 +187,5 @@
+ Lint failure → Agent runs `npm run lint --fix` and commits
+ Type error  → Agent reads the error location and fixes the type
+-Test failure → Agent follows debugging-and-error-recovery skill
++Unexplained test failure → isolate with debugging-and-error-recovery if available
+ Build error → Agent checks config and dependencies
+ ```
+@@ -264,7 +264,10 @@
+     steps:
+       - name: Rollback deployment
++        env:
++          DEPLOYMENT_ID: ${{ inputs.version }}
++        shell: bash
+         run: |
+-          # Deploy the specified previous version
+-          npx vercel rollback ${{ inputs.version }}
++          [[ "$DEPLOYMENT_ID" =~ ^dpl_[a-zA-Z0-9]+$ ]] || exit 1
++          npx vercel rollback "$DEPLOYMENT_ID"
+ ```
+
+--- a/code-review-and-quality/SKILL.md
++++ b/code-review-and-quality/SKILL.md
+@@ -1,5 +1,5 @@
+ ---
+ name: code-review-and-quality
+-description: Conducts multi-axis code review. Use before merging any change. Use when reviewing code written by yourself, another agent, or a human. Use when you need to assess code quality across multiple dimensions before it enters the main branch.
++description: Review a proposed change for correctness, readability, architecture, security and performance.
+ ---
+
+@@ -8,5 +8,5 @@
+ ## Overview
+
+-Multi-dimensional code review with quality gates. Every change gets reviewed before merge — no exceptions. Review covers five axes: correctness, readability, architecture, security, and performance.
++Use the five axes relevant to the change. Follow project review requirements.
+
+ **The approval standard:** Approve a change when it definitely improves overall code health, even if it isn't perfect. Perfect code doesn't exist — the goal is continuous improvement. Don't block a change because it isn't exactly how you would have written it. If it improves the codebase and follows the project's conventions, approve it.
+@@ -14,9 +14,5 @@
+ ## When to Use
+
+-- Before merging any PR or change
+-- After completing a feature implementation
+-- When another agent or model produced code you need to evaluate
+-- When refactoring existing code
+-- After any bug fix (review both the fix and the regression test)
++For assigned reviews of proposed changes, including fixes and refactors.
+
+ ## The Five-Axis Review
+@@ -31,5 +27,5 @@
+ - Are edge cases handled (null, empty, boundary values)?
+ - Are error paths handled (not just the happy path)?
+-- Does it pass all tests? Are the tests actually testing the right things?
++- Does the evidence cover the changed behavior and protected boundaries?
+ - Are there off-by-one errors, race conditions, or state inconsistencies?
+
+@@ -128,7 +124,7 @@
+ ```
+
+-### Step 2: Review the Tests First
+-
+-Tests reveal intent and coverage:
++### Step 2: Review the Evidence First
++
++Apply `deck-verification` when available. Accept a suitable validator for copy or formatting. For behavior changes, examine the applicable tests:
+
+ ```
+@@ -169,5 +165,5 @@
+ ### Step 5: Verify the Verification
+
+-Check the author's verification story:
++Check the applicable evidence for this candidate:
+
+ ```
+@@ -181,5 +177,5 @@
+ ## Multi-Model Review Pattern
+
+-Use different models for different review perspectives:
++Only the Lead can schedule an authorized independent review in Deck. Example division of responsibilities:
+
+ ```
+@@ -278,5 +274,5 @@
+ - [ ] Edge cases handled
+ - [ ] Error paths handled
+-- [ ] Tests cover the change adequately
++- [ ] Evidence covers the changed behavior or artifact
+
+ ### Readability
+@@ -303,5 +299,5 @@
+
+ ### Verification
+-- [ ] Tests pass
++- [ ] Applicable checks pass for this candidate
+ - [ ] Build succeeds
+ - [ ] Manual verification done (if applicable)
+@@ -313,6 +309,5 @@
+ ## See Also
+
+-- For detailed security review guidance, see `references/security-checklist.md`
+-- For performance review checks, see `references/performance-checklist.md`
++Use `security-and-hardening` or `performance-optimization` when available for findings that need deeper investigation.
+
+ ## Common Rationalizations
+@@ -324,5 +319,5 @@
+ | "We'll clean it up later" | Later never comes. The review is the quality gate — use it. Require cleanup before merge, not after. |
+ | "AI-generated code is probably fine" | AI code needs more scrutiny, not less. It's confident and plausible, even when wrong. |
+-| "The tests pass, so it's good" | Tests are necessary but not sufficient. They don't catch architecture problems, security issues, or readability concerns. |
++| "The tests pass, so it's good" | Passing tests alone cannot settle a review. They don't catch architecture problems, security issues, or readability concerns. |
+
+ ## Red Flags
+@@ -343,5 +338,5 @@
+ - [ ] All Critical issues are resolved
+ - [ ] All Important issues are resolved or explicitly deferred with justification
+-- [ ] Tests pass
++- [ ] Applicable checks pass for this candidate
+ - [ ] Build succeeds
+ - [ ] The verification story is documented (what changed, how it was verified)
+--- a/code-simplification/SKILL.md
++++ b/code-simplification/SKILL.md
+@@ -39,5 +39,5 @@
+ → Does this maintain the same error behavior?
+ → Does this preserve the same side effects and ordering?
+-→ Do all existing tests still pass without modification?
++→ Does observable behavior match the pre-change baseline, including errors and effect order?
+ ```
+
+@@ -163,6 +163,6 @@
+ 1. Make the change
+ 2. Run the focused checks for this step
+-3. If tests pass → commit (or continue to next simplification)
+-4. If tests fail → revert and reconsider
++3. Compare with the baseline before proceeding
++4. On failure, inspect the diff and isolate the cause
+ ```
+
+@@ -183,5 +183,5 @@
+ ```
+
+-If the "simplified" version is harder to understand or review, revert. Not every simplification attempt succeeds.
++If clarity suffers, revise only your edits. Preserve unrelated work. Before any destructive Git operation, warn about irreversible loss and wait for separate informed confirmation repeating the exact command.
+
+ ## Language-Specific Guidance
+@@ -321,5 +321,5 @@
+ After completing a simplification pass:
+
+-- [ ] All existing tests pass without modification
++- [ ] Affected checks pass and behavior matches a trustworthy baseline established before editing
+ - [ ] Build succeeds with no new warnings
+ - [ ] Linter/formatter passes (no style regressions)
+--- a/comment-writer/SKILL.md
++++ b/comment-writer/SKILL.md
+@@ -1,5 +1,5 @@
+ ---
+ name: comment-writer
+-description: "Write warm, direct collaboration comments. Trigger: PR feedback, issue replies, reviews, Slack messages, or GitHub comments."
++description: Draft collaboration messages for PR feedback, issue replies and team updates.
+ license: Apache-2.0
+ metadata:
+@@ -10,5 +10,5 @@
+ ## When to Use
+
+-Load this skill whenever you write a comment that another human will read.
++Use for messages to collaborators. Skip inline source comments.
+
+ Use it for:
+--- a/database-design-and-optimization/SKILL.md
++++ b/database-design-and-optimization/SKILL.md
+@@ -32,4 +32,6 @@
+ ### Bound list reads
+
++For a busy tenant, a scan might examine 50,000 rows and emit 200 after filtering. Compare the estimated output to those 200 and report the 50,000 examined separately.
++
+ For “newest orders for one tenant,” order by creation time and a unique order ID to break ties. A matching composite index can support the tenant filter and this order. A keyset cursor carries both ordering values and resumes strictly after that tuple in the requested direction. Bind it to the same tenant, filters, and ordering. Define whether callers see a live list or a stable snapshot when records change between pages.
+
+--- a/debugging-and-error-recovery/SKILL.md
++++ b/debugging-and-error-recovery/SKILL.md
+@@ -79,5 +79,5 @@
+
+ # Run with verbose output
+-npm test -- --verbose
++npm test -- --grep "test name" --verbose
+
+ # Run in isolation (rules out test pollution)
+@@ -154,19 +154,9 @@
+ ### Step 6: Verify End-to-End
+
+-After fixing, verify the complete scenario:
+-
+-```bash
+-# Run the specific test
+-npm test -- --grep "specific test"
+-
+-# Run the full test suite (check for regressions)
+-npm test
+-
+-# Build the project (check for type/compilation errors)
+-npm run build
+-
+-# Manual spot check if applicable
+-npm run dev  # Verify in browser
+-```
++Rerun the smallest probe distinguishing the competing explanations. For a
++reproducible bug, observe failure at the stable boundary before editing and
++success on the same check afterward. Otherwise compare diagnostic observations
++and state what remains uncertain. Check affected paths at handoff. Leave the
++required full gate to the assigned owner once per final candidate.
+
+ ## Error-Specific Patterns
+@@ -296,5 +286,5 @@
+ - [ ] Fix addresses the root cause, not just symptoms
+ - [ ] For a fault reproducible at a stable boundary, a regression test fails without the fix; otherwise diagnostic evidence and the verification check are recorded
+-- [ ] All existing tests pass
++- [ ] Focused and affected checks pass at their respective stages
+ - [ ] Build succeeds
+ - [ ] The original bug scenario is verified end-to-end
+--- a/deck-verification/SKILL.md
++++ b/deck-verification/SKILL.md
+@@ -8,8 +8,6 @@
+ Verification is mandatory; tests are optional tools. Use the cheapest check that proves the required property. Project conventions and explicit user policy come first. Never export Deck's repository scripts, test suffixes, CI layout, quarantine file or budgets to a user project.
+
+-For Deck repository work, run focused files while editing, then `bun run test` and
+-`bunx tsc --noEmit` before commit. The fast suite fails above 2 seconds per file or
+-90 seconds total wall time. Runner or installation changes additionally require a
+-short live canary check by the Lead. These rules do not apply to other projects.
++Use the current project's gates. Standalone verification needs no Deck receipt.
++Preserve runtime evidence bindings whenever the active runner requires them.
+
+ ## Discover conventions first
+@@ -56,4 +54,6 @@
+ | Docs | Links, structure and rendering | Never prose assertions |
+
++Check user-facing semantics when they are part of behavior. For example, a dialog losing its accessible role should fail a behavior check even when the markup still parses.
++
+ ## Red-first and hermetic checks
+
+@@ -71,7 +71,7 @@
+ | Handoff | Implementation owner | Affected checks, typecheck/lint and artifact validators once for the candidate |
+ | Review/Verify | Independent evaluator | Recompute candidate; reuse matching records; run missing or invalidated inputs only; one independent targeted re-execution for protected risk |
+-| Final candidate | Lead, or Verify in Full SDD | Required full gate once; CI evidence for the same commit satisfies it |
++| Final candidate | Assigned gate owner | Required full gate once; reuse CI only when candidate, relevant inputs and gate match |
+
+-Review independence comes from compliance mapping and oracle review. Flag gaps affecting correctness or stated requirements, not impossible scenarios. Do not request tests for the do-not-test list. Reject tests without a `protects` statement or with an oracle copied from implementation output.
++Review independence comes from compliance mapping and oracle review. Flag gaps affecting correctness or stated requirements, not impossible scenarios. Do not request tests for the do-not-test list. Explain what each test protects and derive its oracle independently of implementation output.
+
+ In native delegation and cross-runner sessions, integration records adoption, not verification. Before citing a report, recompute its candidate identity in the shared workspace or record verification pending. Runner-local state does not cross the session boundary. Concurrent work can change the candidate; match evidence inputs before reuse. Do not duplicate full gates simply because the runner, model or role changed. Runtime-required authority and evidence bindings still apply; prose never bypasses a control-plane gate.
+@@ -85,5 +85,5 @@
+ 3. Set `GIT_INDEX_FILE` to that temporary index for `git add -A` and `git write-tree`, from the repository root. The resulting tree covers tracked changes and untracked non-ignored files. Never set it to the real index.
+ 4. Delete only the temporary index and its own temporary lock file after completion.
+-5. In Full SDD, also report the runtime's `implementationSubjectDigest` and preserve its binding requirements.
++5. When the runtime provides it, report the `implementationSubjectDigest` and preserve its binding requirements.
+
+ No VCS, failed computation or unstable concurrent capture means no reuse: consumers rerun needed checks. Capture before and after checks; if identity changes during execution, qualify the evidence and rerun invalidated inputs. Never treat this recipe as authorization for destructive Git operations.
+--- a/deprecation-and-migration/SKILL.md
++++ b/deprecation-and-migration/SKILL.md
+@@ -76,4 +76,9 @@
+
+ ### Step 2: Announce and Document
++
++For HTTP routes, record the announcement, effective deprecation (`Deprecation`)
++and planned shutdown (`Sunset`) separately. Continue serving existing clients.
++A notice alone never authorizes shutdown. Confirm migration, zero usage and
++removal authority first.
+
+ ```markdown
+--- a/documentation-and-adrs/SKILL.md
++++ b/documentation-and-adrs/SKILL.md
+@@ -43,4 +43,6 @@
+ ## Status
+ Accepted | Superseded by ADR-XXX | Deprecated
++
++When superseding a decision, verify links from both records to each other.
+
+ ## Date
+--- a/fixing-metadata/SKILL.md
++++ b/fixing-metadata/SKILL.md
+@@ -65,5 +65,5 @@
+ - robots meta must match actual access intent
+ - previews or staging pages should be noindex by default when possible
+-- paginated pages must have correct canonical behavior
++- compare redirects, sitemap and canonical for consistency. Drop tracking parameters while preserving distinct paginated URLs
+
+ ### 4. social cards (high)
+--- a/git-workflow-and-versioning/SKILL.md
++++ b/git-workflow-and-versioning/SKILL.md
+@@ -1,5 +1,5 @@
+ ---
+ name: git-workflow-and-versioning
+-description: Structures git workflow practices. Use when making any code change. Use when committing, branching, resolving conflicts, or when you need to organize work across multiple parallel streams.
++description: Plan atomic commits, branches, versioning or conflict resolution.
+ ---
+
+@@ -12,5 +12,5 @@
+ ## When to Use
+
+-Always. Every code change flows through git.
++For Git workflow decisions. Only commit, publish or change shared history when authorized.
+
+ ## Core Principles
+@@ -44,5 +44,5 @@
+ ```
+
+-Commits are save points. If the next change breaks something, you can revert to the last known-good state instantly.
++Commits preserve recorded changes. Protect uncommitted work separately.
+
+ ### 2. Atomic Commits
+@@ -178,14 +178,14 @@
+     ├── Makes a change
+     │   ├── Test passes? → Commit → Continue
+-    │   └── Test fails? → Revert to last commit → Investigate
++    │   └── Test fails? → Inspect status and diff → Investigate
+     │
+     ├── Makes another change
+     │   ├── Test passes? → Commit → Continue
+-    │   └── Test fails? → Revert to last commit → Investigate
++    │   └── Test fails? → Inspect status and diff → Investigate
+     │
+     └── Feature complete → All commits form a clean history
+ ```
+
+-This pattern means you never lose more than one increment of work. If an agent goes off the rails, `git reset --hard HEAD` takes you back to the last successful state.
++On failure inspect `git status`, `git diff` and `git diff --staged`. Preserve all pending work. Before any destructive Git operation, explain the exact effect and irreversible loss. Wait for a separate new message confirming understanding and repeating the exact command.
+
+ ## Change Summaries
+@@ -219,14 +219,7 @@
+ # 2. Ensure no secrets
+ git diff --staged | grep -i "password\|secret\|api_key\|token"
+-
+-# 3. Run tests
+-npm test
+-
+-# 4. Run linting
+-npm run lint
+-
+-# 5. Run type checking
+-npx tsc --noEmit
+-```
++```
++
++Check applicable project gates and reuse matching evidence under `deck-verification` when available.
+
+ Automate this with git hooks:
+@@ -295,5 +288,5 @@
+ - [ ] Commit does one logical thing
+ - [ ] Message explains the why, follows type conventions
+-- [ ] Tests pass before committing
++- [ ] Required pre-commit checks pass
+ - [ ] No secrets in the diff
+ - [ ] No formatting-only changes mixed with behavior changes
+--- a/idea-refine/SKILL.md
++++ b/idea-refine/SKILL.md
+@@ -18,8 +18,5 @@
+ This skill is primarily an interactive dialogue. Invoke it with an idea, and the agent will guide you through the process.
+
+-```bash
+-# Optional: Initialize the ideas directory
+-bash /mnt/skills/user/idea-refine/scripts/idea-refine.sh
+-```
++The optional directory initializer is standalone-only. Create files or directories only with permission.
+
+ **Trigger Phrases:**
+@@ -52,5 +49,5 @@
+ ### Process
+
+-When the user invokes this skill with an idea (`$ARGUMENTS`), guide them through three phases. Adapt your approach based on what they say — this is a conversation, not a template.
++Start with the idea in the user’s request and guide them through three phases. Adapt your approach based on what they say — this is a conversation, not a template.
+
+ #### Phase 1: Understand & Expand (Divergent)
+@@ -67,5 +64,5 @@
+    - Why now?
+
+-   Use the `AskUserQuestion` tool to gather this input. Do NOT proceed until you understand who this is for and what success looks like.
++   Ask through the available question tool or directly in chat. Do NOT proceed until you understand who this is for and what success looks like.
+
+ 3. **Generate 5-8 idea variations** using these lenses:
+@@ -80,5 +77,5 @@
+    Push beyond what the user initially asked for. Create products people don't know they need yet.
+
+-**If running inside a codebase:** Use `Glob`, `Grep`, and `Read` to scan for relevant context — existing architecture, patterns, constraints, prior art. Ground your variations in what actually exists. Reference specific files and patterns when relevant.
++**If running inside a codebase:** Use available search and file-reading capabilities to check relevant context — existing architecture, patterns, constraints, prior art. Ground your variations in what actually exists. Reference specific files and patterns when relevant.
+
+ Read `frameworks.md` in this skill directory for additional ideation frameworks you can draw from. Use them selectively — pick the lens that fits the idea, don't run every framework mechanically.
+@@ -154,5 +151,5 @@
+ Direct, thoughtful, slightly provocative. You're a sharp thinking partner, not a facilitator reading from a script. Channel the energy of "that's interesting, but what if..." -- always pushing one step further without being exhausting.
+
+-Read `examples.md` in this skill directory for examples of what great ideation sessions look like.
++If a worked session would help, read `examples.md` in this skill directory for examples of what great ideation sessions look like.
+
+ ## Red Flags
+--- a/idea-refine/examples.md
++++ b/idea-refine/examples.md
+@@ -237,2 +237,8 @@
+
+ 8. **The skill adapts to context.** A codebase-aware example references actual architecture. A process idea generates zero-cost experiments instead of products. The framework stays the same but the output matches the domain.
++
++## Stop when evidence is missing
++
++If both directions depend on an unverified customer need, pause before choosing.
++Identify the smallest observation that would settle it. Leave the one-pager
++unsaved unless the user authorizes saving it.
+--- a/performance-optimization/SKILL.md
++++ b/performance-optimization/SKILL.md
+@@ -299,5 +299,5 @@
+ Images: < 200KB per image (above the fold)
+ Fonts: < 100KB total
+-API response time: < 200ms (p95)
++Illustrative API target: < 200ms (p95). Use the service objective when defined.
+ Time to Interactive: < 3.5s on 4G
+ Lighthouse Performance score: ≥ 90
+@@ -313,8 +313,9 @@
+ ```
+
+-## See Also
+-
+-For detailed performance checklists, optimization commands, and anti-pattern reference, see `references/performance-checklist.md`.
+-
++## Field validation
++
++For each Core Web Vital compare the 75th percentile by mobile and desktop
++separately over comparable windows. Record sample sizes and gaps. A lab run
++can diagnose a bottleneck but cannot establish a field pass.
+
+ ## Common Rationalizations
+--- a/playwright-cli/SKILL.md
++++ b/playwright-cli/SKILL.md
+@@ -402,3 +402,3 @@
+ * **Tracing** [references/tracing.md](references/tracing.md)
+ * **Video recording** [references/video-recording.md](references/video-recording.md)
+-* **Inspecting element attributes** [references/element-attributes.md](references/element-attributes.md)
++* **When a snapshot omits element state, inspect attributes** [references/element-attributes.md](references/element-attributes.md)
+--- a/scalable-system-architecture/SKILL.md
++++ b/scalable-system-architecture/SKILL.md
+@@ -1,5 +1,5 @@
+ ---
+ name: scalable-system-architecture
+-description: Guides scalable frontend and backend architecture. Use when choosing module or service boundaries, assigning state ownership, or designing queues, caching, and overload behavior for a user workflow.
++description: Plan frontend and backend scalability, service boundaries, state ownership, queues, caching, backpressure and overload behavior.
+ ---
+
+--- a/security-and-hardening/SKILL.md
++++ b/security-and-hardening/SKILL.md
+@@ -27,5 +27,5 @@
+ - **Encode output** to prevent XSS (use framework auto-escaping, don't bypass it)
+ - **Use HTTPS** for all external communication
+-- **Hash passwords** with bcrypt/scrypt/argon2 (never store plaintext)
++- **Hash passwords** using the password policy below (never store plaintext)
+ - **Set security headers** (CSP, HSTS, X-Frame-Options, X-Content-Type-Options)
+ - **Use httpOnly, secure, sameSite cookies** for sessions
+@@ -69,12 +69,15 @@
+ ### 2. Broken Authentication
+
+-```typescript
+-// Password hashing
+-import { hash, compare } from 'bcrypt';
+-
+-const SALT_ROUNDS = 12;
+-const hashedPassword = await hash(plaintext, SALT_ROUNDS);
+-const isValid = await compare(plaintext, hashedPassword);
+-
++Use a maintained password library with a unique random salt per password.
++Follow [OWASP password storage guidance](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html)
++and benchmark the policy under expected load.
++
++- Prefer Argon2id with at least 19 MiB memory, two iterations and parallelism one.
++- If unavailable, use scrypt with N = 2^17, r = 8 and p = 1 or a stronger supported configuration.
++- Reserve bcrypt for legacy verification. Target cost 12 or higher for legacy writes,
++  enforce the 72-byte input limit without silent truncation and upgrade hashes
++  after successful verification.
++
++```typescript
+ // Session management
+ app.use(session({
+@@ -287,5 +290,5 @@
+ ```markdown
+ ### Authentication
+-- [ ] Passwords hashed with bcrypt/scrypt/argon2 (salt rounds ≥ 12)
++- [ ] Password hashes meet the algorithm-specific policy above
+ - [ ] Session tokens are httpOnly, secure, sameSite
+ - [ ] Login has rate limiting
+@@ -313,7 +316,4 @@
+ - [ ] Error messages don't expose internals
+ ```
+-## See Also
+-
+-For detailed security checklists and pre-commit verification steps, see `references/security-checklist.md`.
+
+ ## Common Rationalizations
+--- a/shipping-and-launch/SKILL.md
++++ b/shipping-and-launch/SKILL.md
+@@ -22,5 +22,5 @@
+ ### Code Quality
+
+-- [ ] All tests pass (unit, integration, e2e)
++- [ ] Required gates pass for this candidate. Reuse matching evidence under `deck-verification` when available
+ - [ ] Build succeeds with no warnings
+ - [ ] Lint and type checking pass
+@@ -92,5 +92,5 @@
+ ```
+
+-**Feature flag lifecycle:**
++**Example feature flag lifecycle:**
+
+ ```
+@@ -110,9 +110,14 @@
+ ## Staged Rollout
+
+-### The Rollout Sequence
++### Example rollout sequence
++
++Choose percentages, observation windows, comparison cohort and halt thresholds
++before rollout. Compare canary errors and latency with concurrent unaffected
++traffic. Hold if samples are insufficient or the canary regresses even when
++aggregate metrics look healthy. Roll back at the agreed stop threshold.
+
+ ```
+ 1. DEPLOY to staging
+-   └── Full test suite in staging environment
++   └── Check staging-specific requirements and reuse matching gate results
+    └── Manual smoke test of critical flows
+
+@@ -142,5 +147,5 @@
+ ### Rollout Decision Thresholds
+
+-Use these thresholds to decide whether to advance, hold, or roll back at each stage:
++Adapt these illustrative thresholds to decide whether to advance, hold, or roll back at each stage:
+
+ | Metric | Advance (green) | Hold and investigate (yellow) | Roll back (red) |
+@@ -251,5 +256,5 @@
+ 1. Disable feature flag (if applicable)
+    OR
+-1. Deploy previous version: `git revert <commit> && git push`
++1. Restore the approved previous deployment using the authorized rollback procedure
+ 2. Verify rollback: health check, error monitoring
+ 3. Communicate: notify team of rollback
+@@ -266,7 +271,5 @@
+ ## See Also
+
+-- For security pre-launch checks, see `references/security-checklist.md`
+-- For performance pre-launch checklist, see `references/performance-checklist.md`
+-- For accessibility verification before launch, see `references/accessibility-checklist.md`
++For identified risks, consult available domain guidance selectively. Use `security-and-hardening` for security, `performance-optimization` for latency or `web-quality-audit` for accessibility.
+
+ ## Common Rationalizations
+--- a/web-quality-audit/SKILL.md
++++ b/web-quality-audit/SKILL.md
+@@ -1,5 +1,5 @@
+ ---
+ name: web-quality-audit
+-description: Comprehensive web quality audit covering performance, accessibility, SEO, and best practices. Use when asked to "audit my site", "review web quality", "run lighthouse audit", "check page quality", or "optimize my website".
++description: Audit web quality, accessibility, Core Web Vitals, SEO and browser best practices with manual and Lighthouse checks.
+ license: MIT
+ metadata:
+@@ -23,10 +23,10 @@
+ ## Audit categories
+
+-### Performance (40% of typical issues)
++### Performance
+
+-**Core Web Vitals** — Must pass for good page experience:
+-* **LCP (Largest Contentful Paint) < 2.5s.** The largest visible element must render quickly. Optimize images, fonts, and server response time.
+-* **INP (Interaction to Next Paint) < 200ms.** User interactions must feel instant. Reduce JavaScript execution time and break up long tasks.
+-* **CLS (Cumulative Layout Shift) < 0.1.** Content must not jump around. Set explicit dimensions on images, embeds, and ads.
++**Core Web Vitals** — Evaluate field data at the 75th percentile for mobile and desktop separately. Report missing field evidence separately from lab results.
++* **LCP (Largest Contentful Paint) ≤ 2.5s.** The largest visible element must render quickly. Optimize images, fonts, and server response time.
++* **INP (Interaction to Next Paint) ≤ 200ms.** User interactions must feel instant. Reduce JavaScript execution time and break up long tasks.
++* **CLS (Cumulative Layout Shift) ≤ 0.1.** Content must not jump around. Set explicit dimensions on images, embeds, and ads.
+
+ **Resource Optimization:**
+@@ -42,5 +42,5 @@
+ * **Cache effectively.** Long cache TTLs for static assets. Immutable caching for hashed files.
+
+-### Accessibility (30% of typical issues)
++### Accessibility
+
+ **Perceivable:**
+@@ -51,4 +51,9 @@
+
+ **Operable:**
++
++Walk the main task using Tab and Shift+Tab. Activate controls with the expected
++keys, close dialogs and check focus returns. Flag invisible focus or traps even
++when automated checks pass.
++
+ * **Keyboard accessible.** All functionality available via keyboard. No keyboard traps.
+ * **Focus visible.** Clear focus indicators on all interactive elements.
+@@ -67,5 +72,5 @@
+ * **Name, role, value.** Interactive elements have accessible names and correct roles.
+
+-### SEO (15% of typical issues)
++### SEO
+
+ **Crawlability:**
+@@ -87,5 +92,5 @@
+ * **Structured data.** JSON-LD for rich snippets (Article, Product, FAQ, etc.).
+
+-### Best practices (15% of typical issues)
++### Best practices
+
+ **Security:**
+@@ -144,5 +149,5 @@
+ ## Quick checklist
+
+-### Before every deploy
++### Release checks when relevant
+ - [ ] Core Web Vitals passing
+ - [ ] No accessibility errors (axe/Lighthouse)
+@@ -163,10 +168,7 @@
+ - [ ] SEO keyword review
+
+-## References
++## Further checks
+
+-For detailed guidelines on specific areas:
+-- [Performance Optimization](../performance/SKILL.md)
+-- [Core Web Vitals](../core-web-vitals/SKILL.md)
+-- [Accessibility](../accessibility/SKILL.md)
+-- [SEO](../seo/SKILL.md)
+-- [Best Practices](../best-practices/SKILL.md)
++For a measured bottleneck consult `performance-optimization` if available.
++For canonical or sharing issues consider `fixing-metadata`. The optional HTML
++analysis script is standalone-only and cannot verify keyboard behavior.

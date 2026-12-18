@@ -44,7 +44,22 @@ pub(super) fn call_store_tool(
         return Err("Attempt revoked".into());
     }
     match (name, s.member_task.as_deref()) {
-        ("deck_skill_search", _) => crate::session_skills::call(name, args),
+        ("deck_skill_search", member) => {
+            let result = crate::session_skills::call(name, args)?;
+            if crate::session_skills::record_search(
+                &store.conn,
+                &s.session,
+                member.unwrap_or(&s.root),
+                &s.attempt,
+                &result,
+            )
+            .is_err()
+            {
+                use std::io::Write as _;
+                let _ = writeln!(std::io::stderr(), "Skill search evidence unavailable");
+            }
+            Ok(result)
+        }
         ("deck_skill_load", _) => load_skill(s, app, &store, args),
         ("deck_session_history", _) => history(&store, &s.session, args),
         ("deck_task_result", Some(task)) => {

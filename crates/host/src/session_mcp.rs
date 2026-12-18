@@ -511,6 +511,16 @@ async fn call_tool(
 
 fn load_skill(s: &Scope, app: &App, store: &crate::Store, args: &Value) -> Result<Value, String> {
     let value = crate::session_skills::call("deck_skill_load", args)?;
+    record_skill_delivery(s, app, store, &value)?;
+    Ok(value)
+}
+
+fn record_skill_delivery(
+    s: &Scope,
+    app: &App,
+    store: &crate::Store,
+    value: &Value,
+) -> Result<(), String> {
     let task = s.member_task.as_ref().unwrap_or(&s.root);
     let kind = crate::session_skills::delivery_key(
         value["skill"].as_str().unwrap(),
@@ -525,7 +535,7 @@ fn load_skill(s: &Scope, app: &App, store: &crate::Store, args: &Value) -> Resul
     if inserted != 0 {
         app.workspace_updates.notify();
     }
-    Ok(value)
+    Ok(())
 }
 
 pub async fn close_codebase() {

@@ -163,7 +163,8 @@ fn single_operation_preserves_edits_and_has_durable_idempotency() {
 #[test]
 fn deck1_uninstall_uses_full_payload_or_receipt_and_preserves_external_skills() {
     let (_temp, layout) = fixture();
-    let id = "idea-refine";
+    // Use a multi-file skill whose packaged bytes still match the Deck 1 payload.
+    let id = "cognitive-doc-design";
     let bundle = bundle::get().unwrap();
     let shared = layout.destination(Destination::Shared).path;
     let opencode_root = &layout.opencode[0];
@@ -302,4 +303,40 @@ fn overlapping_operations_replay_the_same_durable_result() {
     assert_eq!(first.results[0].outcome, Outcome::Installed);
     assert_eq!(second.results[0].outcome, Outcome::Installed);
     assert_eq!(first.results[0].path, second.results[0].path);
+}
+
+// Session tools must expose exactly the installable catalog, even after repackaging.
+#[test]
+fn session_catalog_matches_visible_skills_and_excludes_retired_ids() {
+    use crate::session_skills::call;
+    use serde_json::json;
+
+    let manifest = &bundle::get().unwrap().manifest;
+    assert_eq!(crate::session_skills::catalog_size(), manifest.skills.len());
+    for id in manifest.retired_design_skills.keys() {
+        let result = call("deck_skill_search", &json!({"query":id})).unwrap();
+        assert!(
+            result["candidates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|s| s["name"] != *id),
+            "{id}"
+        );
+        assert!(
+            call("deck_skill_load", &json!({"skill":id})).is_err(),
+            "{id}"
+        );
+    }
+    for (id, skill) in &manifest.skills {
+        let result = call("deck_skill_search", &json!({"query":id,"limit":1})).unwrap();
+        assert_eq!(result["candidates"][0]["name"], *id);
+        for (path, file) in &skill.files {
+            if !path.ends_with(".md") && !path.ends_with(".json") && !path.ends_with(".txt") {
+                continue;
+            }
+            let loaded = call("deck_skill_load", &json!({"skill":id,"resource":path})).unwrap();
+            assert_eq!(loaded["sha256"], file.sha256);
+        }
+    }
 }

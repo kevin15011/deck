@@ -71,6 +71,7 @@ async fn lead_roster_and_delegate_inventory_follow_admitted_assignments() {
                 NativeRunner::Agy => crate::agy::lead_instructions(contract).unwrap(),
                 _ => unreachable!(),
             };
+            crate::session_skills::assert_single_index(&instructions);
             for &role in specialists {
                 let prefix = format!("- {role} (");
                 let row = instructions.lines().find(|line| line.starts_with(&prefix));
@@ -919,6 +920,75 @@ async fn intrinsic_result_recording_preserves_exact_once_report_contract() {
             .is_empty()
     );
 }
+
+// Distinct historical results stay bounded and validate without a current catalog match.
+#[tokio::test]
+async fn skill_search_history_is_bounded_and_checks_ownership() {
+    let (_dir, app, bridge) = fixture().await;
+    let store = app.store.lock().unwrap();
+    let scope = &bridge.scope;
+    for malformed in [Value::Null, json!({"candidates":[{}]})] {
+        assert!(crate::session_skills::record_search(
+            &store.conn,
+            &scope.session,
+            &scope.root,
+            &scope.attempt,
+            &malformed,
+        )
+        .is_err());
+    }
+    for i in 0..40 {
+        crate::session_skills::record_search(
+            &store.conn,
+            &scope.session,
+            &scope.root,
+            &scope.attempt,
+            &json!({"candidates":[{"name":format!("retired-{i}")}]}),
+        )
+        .unwrap();
+    }
+    let rows: i64 = store
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM session_events WHERE kind LIKE 'instruction:search:%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 32);
+    crate::session_tasks::inspect_events(&store.conn).unwrap();
+    store
+        .conn
+        .execute(
+            "UPDATE session_events SET attempt='wrong' WHERE kind LIKE 'instruction:search:%'",
+            [],
+        )
+        .unwrap();
+    assert!(crate::session_tasks::inspect_events(&store.conn).is_err());
+}
+
+// Protects optional search evidence and mandatory delivery receipts under the same write failure.
+#[tokio::test]
+async fn skill_receipt_failure_only_blocks_delivery() {
+    let (_dir, app, bridge) = fixture().await;
+    app.store
+        .lock()
+        .unwrap()
+        .conn
+        .execute_batch(
+            "CREATE TEMP TRIGGER reject_receipt BEFORE INSERT ON session_events
+             WHEN NEW.kind LIKE 'instruction:%' BEGIN SELECT RAISE(ABORT, 'synthetic'); END;",
+        )
+        .unwrap();
+    let invoke = |name, args: &Value| {
+        coordination::call_store_tool(&bridge.scope, &app, name, args, &Value::Null)
+    };
+    let query = json!({"query":"verification"});
+    let expected = crate::session_skills::call("deck_skill_search", &query).unwrap();
+    assert_eq!(invoke("deck_skill_search", &query).unwrap(), expected);
+    assert!(invoke("deck_skill_load", &json!({"skill":"deck-verification"})).is_err());
+}
+
 // protects: authenticated attempt delivery and revocation, including ledger validation.
 // Oracle: selected resources are returned only to the live authenticated
 // attempt, with exact delivery evidence; revocation ends even read access.
@@ -932,6 +1002,58 @@ async fn selected_skill_delivery_is_attempt_scoped_and_revoked_live() {
     )
     .await;
     assert!(found.get("error").is_none(), "{found}");
+    let response: Value =
+        serde_json::from_str(found["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let names: Vec<_> = response["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| &v["name"])
+        .collect();
+    assert!(!names.is_empty());
+    let empty = call(
+        bridge.config.clone(),
+        "deck_skill_search",
+        json!({"query":"privatezzz"}),
+    )
+    .await;
+    assert_eq!(empty["result"]["isError"], false);
+    {
+        let store = app.store.lock().unwrap();
+        let mut stmt = store
+            .conn
+            .prepare(
+                "SELECT body FROM session_events WHERE session=?1 AND task=?2 AND attempt=?3
+             AND kind LIKE 'instruction:search:%' ORDER BY seq",
+            )
+            .unwrap();
+        let bodies: Vec<Value> = stmt
+            .query_map(
+                rusqlite::params![
+                    bridge.scope.session,
+                    bridge.scope.root,
+                    bridge.scope.attempt
+                ],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap()
+            .map(|s| serde_json::from_str(&s.unwrap()).unwrap())
+            .collect();
+        assert_eq!(
+            bodies,
+            [json!({"candidates":names}), json!({"candidates":[]})]
+        );
+        let mut view = json!({});
+        crate::session_skills::DeliveryProjection::read(&store.conn)
+            .unwrap()
+            .attach(
+                &bridge.scope.session,
+                &bridge.scope.root,
+                &bridge.scope.attempt,
+                &mut view,
+            );
+        assert!(view.get("skillsLoaded").is_none());
+    }
     let loaded = call(
         bridge.config.clone(),
         "deck_skill_load",
@@ -991,6 +1113,26 @@ async fn selected_skill_delivery_is_attempt_scoped_and_revoked_live() {
         .unwrap()
         .revoke_session_grants("coordination-session")
         .unwrap();
+    let revoked = call(
+        bridge.config.clone(),
+        "deck_skill_search",
+        json!({"query":"security"}),
+    )
+    .await;
+    assert!(revoked.get("error").is_some(), "{revoked}");
+    assert_eq!(
+        app.store
+            .lock()
+            .unwrap()
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM session_events WHERE kind LIKE 'instruction:search:%'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        2
+    );
     let after = call(
         bridge.config.clone(),
         "deck_skill_load",
@@ -1009,24 +1151,19 @@ async fn same_content_resource_deliveries_survive_reopen_with_legacy_ledger() {
         "examples/event-stream.dataflow.json",
         "test/fixtures/v1-baseline/event-stream.dataflow.json",
     ];
-    let mut values = Vec::new();
-    for resource in paths {
-        let response = call(
-            bridge.config.clone(),
-            "deck_skill_load",
-            json!({"skill":"archify","resource":resource}),
-        )
-        .await;
-        let value: Value =
-            serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
-                .unwrap();
-        assert_eq!(value["resource"], resource);
-        values.push(value);
-    }
-    assert_eq!(
-        values[0]["sha256"], values[1]["sha256"],
-        "real packaged resources share bytes"
-    );
+    // Replay historical delivery metadata only. The retired skill cannot load today.
+    let hash = crate::tasks::digest(b"same bytes");
+    let deliveries = paths.map(|resource| json!({
+        "skill":"archify", "resource":resource, "source":format!("deck/skills/external/archify/{resource}"),
+        "sha256":hash, "bytes":10, "version":1
+    }));
+    let denied = call(
+        bridge.config.clone(),
+        "deck_skill_load",
+        json!({"skill":"archify","resource":paths[0]}),
+    )
+    .await;
+    assert_eq!(denied["result"]["isError"], true);
     // Seed a genuine pre-correction record, retaining its body and key.
     let historical =
         crate::session_skills::call("deck_skill_load", &json!({"skill":"deck-verification"}))
@@ -1037,8 +1174,8 @@ async fn same_content_resource_deliveries_survive_reopen_with_legacy_ledger() {
     );
     let legacy_body=json!({"skill":historical["skill"],"resource":historical["resource"],"source":historical["source"],"sha256":historical["sha256"],"bytes":historical["bytes"],"version":historical["version"],"delivery":"live scoped tool result; compliance unproven"}).to_string();
     let db = dir.path().join("reopen.sqlite");
+    let attempt = app.receipt("coordination-root").unwrap().attempt;
     {
-        let attempt = app.receipt("coordination-root").unwrap().attempt;
         let store = app.store.lock().unwrap();
         store
             .conn
@@ -1055,14 +1192,8 @@ async fn same_content_resource_deliveries_survive_reopen_with_legacy_ledger() {
             .unwrap();
     }
     // Repeating either exact resource must remain idempotent.
-    for resource in paths {
-        let r = call(
-            bridge.config.clone(),
-            "deck_skill_load",
-            json!({"skill":"archify","resource":resource}),
-        )
-        .await;
-        assert!(r.get("error").is_none());
+    for delivery in deliveries.iter().chain(&deliveries) {
+        record_skill_delivery(&bridge.scope, &app, &app.store.lock().unwrap(), delivery).unwrap();
     }
     app.store
         .lock()
@@ -1073,6 +1204,19 @@ async fn same_content_resource_deliveries_survive_reopen_with_legacy_ledger() {
     drop(bridge);
     drop(app);
     let store = Store::open(&db, dir.path().to_str().unwrap()).unwrap();
+    let mut receipt = json!({});
+    crate::session_skills::DeliveryProjection::read(&store.conn)
+        .unwrap()
+        .attach(
+            "coordination-session",
+            "coordination-root",
+            &attempt,
+            &mut receipt,
+        );
+    assert_eq!(
+        receipt["skillsLoaded"],
+        json!([{"name":"archify","references":paths},{"name":"deck-verification","references":[]}])
+    );
     let mut query=store.conn.prepare("SELECT body FROM session_events WHERE kind LIKE 'instruction:delivery:%' AND json_extract(body,'$.skill')='archify' ORDER BY json_extract(body,'$.resource')").unwrap();
     let recorded = query
         .query_map([], |r| r.get::<_, String>(0))
@@ -1086,7 +1230,7 @@ async fn same_content_resource_deliveries_survive_reopen_with_legacy_ledger() {
     );
     for (record, resource) in recorded.iter().zip(paths) {
         assert_eq!(record["resource"], resource);
-        assert_eq!(record["sha256"], values[0]["sha256"]);
+        assert_eq!(record["sha256"], hash);
     }
     assert_eq!(
         store
@@ -1138,6 +1282,20 @@ async fn packaged_skill_projection_keeps_receipts_and_retries_distinct() {
         (task, first)
     };
     let member = Bridge::start_member(&app, &task, &first).await.unwrap();
+    for _ in 0..2 {
+        let search = call(
+            member.config.clone(),
+            "deck_skill_search",
+            json!({"query":"security"}),
+        )
+        .await;
+        assert_eq!(search["result"]["isError"], false);
+    }
+    let searches = app.store.lock().unwrap().conn.query_row(
+        "SELECT COUNT(*) FROM session_events WHERE task=?1 AND attempt=?2 AND kind LIKE 'instruction:search:%'",
+        rusqlite::params![task, first], |row| row.get::<_, i64>(0)
+    ).unwrap();
+    assert_eq!(searches, 1);
     let initial = crate::server::project_workspace(&app).ok().unwrap();
     assert!(initial["receipts"][0]["skillsLoaded"].is_null());
     assert!(initial["tasks"][0]["attempts"][0]["skillsLoaded"].is_null());
@@ -1165,22 +1323,22 @@ async fn packaged_skill_projection_keeps_receipts_and_retries_distinct() {
         .unwrap()
         .into_body();
     let lead_skills = json!([{"name":"deck-verification","references":[]}]);
-    let reference = "examples/event-stream.dataflow.json";
-    let second_reference = "test/fixtures/v1-baseline/event-stream.dataflow.json";
-    let member_skills = json!([{"name":"archify","references":[reference, second_reference]}]);
+    let reference = "examples.md";
+    let second_reference = "frameworks.md";
+    let member_skills = json!([{"name":"idea-refine","references":[reference, second_reference]}]);
     for (config, args) in [
         (&lead.config, json!({"skill":"deck-verification"})),
         (
             &member.config,
-            json!({"skill":"archify","resource":reference}),
+            json!({"skill":"idea-refine","resource":reference}),
         ),
         (
             &member.config,
-            json!({"skill":"archify","resource":second_reference}),
+            json!({"skill":"idea-refine","resource":second_reference}),
         ),
         (
             &member.config,
-            json!({"skill":"archify","resource":reference}),
+            json!({"skill":"idea-refine","resource":reference}),
         ),
     ] {
         let result = call(config.clone(), "deck_skill_load", args).await;

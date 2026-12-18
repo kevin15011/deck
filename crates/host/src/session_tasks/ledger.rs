@@ -132,8 +132,8 @@ pub fn inspect_events(conn: &rusqlite::Connection) -> Result<(), String> {
 
 fn inspect_event(ctx: &mut EventInspectCtx<'_>, row: EventRow) -> Result<(), String> {
     let kind = row.kind.as_str();
-    if kind.starts_with("instruction:delivery:") {
-        return crate::session_skills::inspect_delivery(
+    if kind.starts_with("instruction:delivery:") || kind.starts_with("instruction:search:") {
+        return crate::session_skills::inspect_skill_event(
             ctx.receipts.get(&row.task),
             ctx.tasks.get(&row.task),
             row.seq,
