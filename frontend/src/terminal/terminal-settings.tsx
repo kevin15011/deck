@@ -1,9 +1,13 @@
 import React, {useEffect, useState} from 'react';
 import {getTerminalConfig, HttpError, setTerminalConfig, terminalBusyCount} from '../api';
 
+function isTerminalConfigError(error:unknown){
+ return error instanceof HttpError && error.status===503 && (error.problem as {code?:unknown}|null)?.code==='terminal-config';
+}
+
 export function TerminalSettings(){
  const [enabled,setEnabled]=useState(false);
- const [access,setAccess]=useState<'loading'|'local'|'remote'|'unavailable'>('loading');
+ const [access,setAccess]=useState<'loading'|'local'|'remote'|'repair'|'unavailable'>('loading');
  const [saving,setSaving]=useState(false);
  const [error,setError]=useState('');
  useEffect(()=>{
@@ -13,6 +17,10 @@ export function TerminalSettings(){
    setAccess('local');
   }).catch(error=>{
    if(abort.signal.aborted)return;
+   if(isTerminalConfigError(error)){
+    setAccess('repair');
+    return;
+   }
    setAccess(error instanceof HttpError && error.status===403?'remote':'unavailable');
   });
   return ()=>abort.abort();
@@ -31,7 +39,12 @@ export function TerminalSettings(){
     await setTerminalConfig(false,true);
    }
    setEnabled(next);
-  }catch(e){setError((e as Error).message);}
+   setAccess('local');
+  }catch(e){
+   setError(access==='repair' && isTerminalConfigError(e)
+    ?'Could not save. On the Deck host, check terminal-config.json in the state directory. Fix any directory or permission issues, then retry.'
+    :(e as Error).message);
+  }
   finally{setSaving(false);}
  }
  return <div className="settings-card" data-setting-id="web-terminals"><div className="settings-row">
@@ -40,6 +53,10 @@ export function TerminalSettings(){
    {access==='remote'&&<p>Open Settings on the Deck host to change terminal access.</p>}
    {access==='loading'&&<p role="status">Checking terminal settings…</p>}
    {access==='unavailable'&&<p role="status">Terminal settings are unavailable.</p>}
+   {access==='repair'&&<>
+    <p role="status">Deck could not read the terminal preference. Saving Off replaces the preference, including any symbolic link.</p>
+    <button type="button" disabled={saving} onClick={()=>void change(false)}>Replace preference and save Off</button>
+   </>}
    {error&&<p role="alert" className="error">{error}</p>}
   </div>
   <label><input type="checkbox" checked={enabled} disabled={access!=='local'||saving}

@@ -89,7 +89,7 @@ fn shell_environment_is_an_allow_list() {
 }
 
 #[test]
-fn scrollback_keeps_only_the_latest_bytes_and_config_defaults_off() {
+fn scrollback_keeps_only_the_latest_bytes() {
     let mut ring = VecDeque::new();
     retain(&mut ring, &vec![1; SCROLLBACK]);
     retain(&mut ring, &[2, 3]);
@@ -98,22 +98,57 @@ fn scrollback_keeps_only_the_latest_bytes_and_config_defaults_off() {
         ring.into_iter().skip(SCROLLBACK - 2).collect::<Vec<_>>(),
         [2, 3]
     );
+}
 
+#[test]
+fn terminal_preference_defaults_on_without_writing_and_preserves_choices() {
     let dir = tempfile::tempdir().unwrap();
     let manager = Manager::default();
-    manager.load(Some(dir.path()));
     assert!(matches!(manager.list(), Err(Error::Disabled)));
-    manager
-        .configure(dir.path(), Config { enabled: true }, false)
-        .unwrap();
-    let restarted = Manager::default();
-    restarted.load(Some(dir.path()));
-    assert!(
-        restarted
-            .list()
-            .unwrap_or_else(|_| panic!("expected enabled"))
-            .is_empty()
-    );
+    manager.load(Some(dir.path()));
+    assert!(manager.list().is_ok_and(|list| list.is_empty()));
+    assert!(!dir.path().join(CONFIG_FILE).try_exists().unwrap());
+
+    for enabled in [false, true] {
+        manager
+            .configure(dir.path(), Config { enabled }, false)
+            .unwrap();
+        let restarted = Manager::default();
+        restarted.load(Some(dir.path()));
+        if enabled {
+            assert!(restarted.list().is_ok_and(|list| list.is_empty()));
+        } else {
+            assert!(matches!(restarted.list(), Err(Error::Disabled)));
+        }
+    }
+}
+
+#[test]
+fn terminal_preference_fails_closed_on_unavailable_or_invalid_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = Manager::default();
+    let check = |path: Option<&Path>| {
+        manager.load(path);
+        assert!(matches!(manager.list(), Err(Error::Disabled)));
+    };
+    check(None);
+    check(Some(&dir.path().join("missing")));
+    let path = dir.path().join(CONFIG_FILE);
+    std::os::unix::fs::symlink("missing", &path).unwrap();
+    check(Some(dir.path()));
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    check(Some(dir.path()));
+    std::fs::remove_dir(&path).unwrap();
+    for invalid in ["{", "{}", "[true]"] {
+        std::fs::write(&path, invalid).unwrap();
+        check(Some(dir.path()));
+    }
+    let mut truncated = br#"{"enabled":true}"#.to_vec();
+    truncated.resize(4096, b' ');
+    truncated.push(b'!');
+    std::fs::write(&path, truncated).unwrap();
+    check(Some(dir.path()));
 }
 
 #[tokio::test]
@@ -320,6 +355,45 @@ async fn json_body(response: axum::response::Response) -> Value {
 }
 
 #[tokio::test]
+async fn local_settings_can_replace_a_dangling_terminal_preference_with_disabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("missing");
+    std::os::unix::fs::symlink(&target, dir.path().join(CONFIG_FILE)).unwrap();
+    let addr: SocketAddr = "127.0.0.1:3333".parse().unwrap();
+    let router = crate::server::router(app(addr, dir.path(), Policy::default()));
+    let request = |method, uri, body| {
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", addr.to_string())
+            .header("cookie", cookie(addr))
+            .header("origin", format!("http://{addr}"))
+            .header("content-type", "application/json")
+            .extension(ConnectInfo(addr))
+            .body(Body::from(body))
+            .unwrap();
+        router.clone().oneshot(request)
+    };
+    let config = "/api/terminals/config";
+    let response = request(Method::GET, config, "").await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(json_body(response).await["code"], "terminal-config");
+    let response = request(Method::GET, "/api/terminals", "").await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(json_body(response).await["code"], "terminals-disabled");
+
+    let response = request(Method::PUT, config, r#"{"enabled":false}"#)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = request(Method::GET, config, "").await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_body(response).await["enabled"], false);
+    assert!(!Config::load(dir.path()).unwrap().enabled);
+    assert!(!target.try_exists().unwrap());
+}
+
+#[tokio::test]
 async fn config_and_transport_are_guarded_through_the_production_router() {
     let dir = tempfile::tempdir().unwrap();
     let addr: SocketAddr = "127.0.0.1:3333".parse().unwrap();
@@ -371,31 +445,11 @@ async fn config_and_transport_are_guarded_through_the_production_router() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(json_body(response).await["enabled"], false);
+    assert_eq!(json_body(response).await["enabled"], true);
     let response = request(Method::GET, "/api/terminals", local, false, "")
         .await
         .unwrap();
-    assert_eq!(json_body(response).await["code"], "terminals-disabled");
-    let response = request(
-        Method::PUT,
-        "/api/terminals/config",
-        remote,
-        false,
-        r#"{"enabled":true}"#,
-    )
-    .await
-    .unwrap();
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    let response = request(
-        Method::PUT,
-        "/api/terminals/config",
-        local,
-        false,
-        r#"{"enabled":true}"#,
-    )
-    .await
-    .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_body(response).await["terminals"], serde_json::json!([]));
     for (ip, funnel) in [(local, true), (remote, false)] {
         let response = request(Method::GET, "/api/terminals", ip, funnel, "")
             .await
@@ -406,6 +460,30 @@ async fn config_and_transport_are_guarded_through_the_production_router() {
             "terminal-access-required"
         );
     }
+    let response = request(
+        Method::PUT,
+        "/api/terminals/config",
+        remote,
+        false,
+        r#"{"enabled":false}"#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let response = request(
+        Method::PUT,
+        "/api/terminals/config",
+        local,
+        false,
+        r#"{"enabled":false}"#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = request(Method::GET, "/api/terminals", local, false, "")
+        .await
+        .unwrap();
+    assert_eq!(json_body(response).await["code"], "terminals-disabled");
 }
 
 type Socket = WebSocketStream<TcpStream>;
@@ -552,9 +630,6 @@ async fn production_websocket_resizes_replays_takes_over_clears_and_reports_exit
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let app = app(addr, dir.path(), Policy::default());
-        app.terminals
-            .configure(dir.path(), Config { enabled: true }, false)
-            .unwrap();
         let server = tokio::spawn(
             axum::serve(
                 listener,
