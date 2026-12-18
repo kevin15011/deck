@@ -780,7 +780,7 @@ mod location_tests {
     #[tokio::test]
     async fn external_path_opencode_role_and_rules() {
         let (_dir, app, _bridge) = crate::session_mcp::tests::fixture().await;
-        let other = tempfile::tempdir().unwrap();
+        let other = crate::external_path::external_tempdir();
         let dir = other.path().canonicalize().unwrap();
         let file = dir.join("file");
         std::fs::write(&file, "test").unwrap();

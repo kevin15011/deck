@@ -23,6 +23,7 @@ pub(super) enum Error {
     Transport,
     Protocol,
     Authentication,
+    SessionNotFound,
     Rejected,
     Timeout,
 }
@@ -386,6 +387,7 @@ pub(super) fn response(message: &Value, id: u64) -> Result<Value, Error> {
     }
     if let Some(error) = message.get("error") {
         let code = error["code"].as_i64();
+        let has_result = message.get("result").is_some();
         let message = error["message"].as_str().unwrap_or("").to_ascii_lowercase();
         return Err(
             if code == Some(-32000)
@@ -395,6 +397,9 @@ pub(super) fn response(message: &Value, id: u64) -> Result<Value, Error> {
             {
                 // ACP reserves -32000 for authentication required.
                 Error::Authentication
+            } else if !has_result && code == Some(-32602) && message == "session not found" {
+                // Invalid params alone says nothing about the saved session.
+                Error::SessionNotFound
             } else {
                 Error::Rejected
             },

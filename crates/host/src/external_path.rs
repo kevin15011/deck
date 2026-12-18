@@ -368,6 +368,21 @@ impl Target {
 }
 
 #[cfg(test)]
+pub(crate) fn external_tempdir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Cargo defaults to /dev/shm on Linux, but external targets under /dev are protected.
+    #[cfg(target_os = "linux")]
+    let parent = Path::new("/tmp");
+    #[cfg(not(target_os = "linux"))]
+    let parent = std::env::temp_dir();
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(parent)
+        .unwrap()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
@@ -375,7 +390,7 @@ mod tests {
 
     #[test]
     fn external_path_protects_private_files() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = external_tempdir();
         let base = tmp.path().canonicalize().unwrap();
         let project = ProjectBinding {
             root: base.join("project").to_str().unwrap().into(),
@@ -434,7 +449,7 @@ mod tests {
     #[tokio::test]
     async fn external_path_excludes_configured_artifacts() {
         let (_dir, app, _bridge) = crate::session_mcp::tests::fixture().await;
-        let root = tempfile::tempdir().unwrap();
+        let root = external_tempdir();
         let root = root.path().canonicalize().unwrap();
         let artifact = root.join("managed");
         fs::create_dir(&artifact).unwrap();
@@ -492,8 +507,9 @@ mod tests {
 
     #[test]
     fn external_path_is_exact_and_rechecks_identity() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = external_tempdir();
         let base = tmp.path().canonicalize().unwrap();
+        assert_eq!(base.metadata().unwrap().mode() & 0o077, 0);
         let project = ProjectBinding {
             root: base.join("project").to_str().unwrap().into(),
             id: "fixture".into(),
@@ -514,6 +530,12 @@ mod tests {
         let read = |path: &Path| resolve(path, Access::Read, Kind::File);
         let file = read(&path).unwrap();
         let dir = resolve(&folder, Access::Read, Kind::Directory).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            // Check a prospective child without creating anything under /dev/shm.
+            let protected = Path::new("/dev/shm").join(base.file_name().unwrap());
+            assert!(resolve(&protected, Access::Write, Kind::Create).is_none());
+        }
         assert_eq!(
             resolve(Path::new("../folder/"), Access::Read, Kind::Directory),
             Some(dir.clone())
@@ -551,7 +573,7 @@ mod tests {
 
     #[test]
     fn agy_external_path_requires_consistent_evidence() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = external_tempdir();
         let base = tmp.path().canonicalize().unwrap();
         let project = ProjectBinding {
             root: base.join("project").to_str().unwrap().into(),

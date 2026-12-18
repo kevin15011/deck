@@ -1261,7 +1261,7 @@ mod tests {
         let mut s = app.store.lock().unwrap();
         s.set_trust(&app.project, true).unwrap();
         let r = s.get("coordination-root").unwrap().unwrap();
-        let other = tempfile::tempdir().unwrap();
+        let other = crate::external_path::external_tempdir();
         let path = other.path().canonicalize().unwrap().join("change.rs");
         std::fs::write(&path, "before").unwrap();
         let d = file_request(&s, &r, None, 880, &path, "update", None);
@@ -1298,7 +1298,7 @@ mod tests {
         let mut s = app.store.lock().unwrap();
         s.set_trust(&app.project, true).unwrap();
         let r = s.get("coordination-root").unwrap().unwrap();
-        let other = tempfile::tempdir().unwrap();
+        let other = crate::external_path::external_tempdir();
         let base = other.path().canonicalize().unwrap();
         let path = base.join("file");
         let blocked = base.join(".gitconfig");
@@ -1336,7 +1336,7 @@ mod tests {
         let mut s = app.store.lock().unwrap();
         s.set_trust(&app.project, true).unwrap();
         let r = s.get("coordination-root").unwrap().unwrap();
-        let other = tempfile::tempdir().unwrap();
+        let other = crate::external_path::external_tempdir();
         let path = other.path().canonicalize().unwrap().join("target.txt");
         std::fs::write(&path, "before").unwrap();
         let params = json!({"itemId":"files","environmentId":"local","cwd":dir.path(),"permissions":{"fileSystem":{"entries":[{"access":"read","path":{"type":"path","path":path}}]}}});

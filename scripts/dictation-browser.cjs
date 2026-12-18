@@ -374,7 +374,8 @@ run('browser', ({serve, result, out}) => serve(async ({url, base}) => {
   result.checks.push('Session isolation, mobile hide, late permission and upload, visible desktop inspector and breakpoint cancellation');
 
   await page.setViewportSize(desktop);
-  await button('Open Review').waitFor();
+  await page.getByRole('button',{name:'Open Review',exact:true,expanded:true}).click();
+  await page.locator('#session-inspector').waitFor({state:'hidden'});
   await record();
   n = await stops();
   await button('New session in project').press('Enter');
@@ -382,8 +383,6 @@ run('browser', ({serve, result, out}) => serve(async ({url, base}) => {
   await stopped(n);
   await page.keyboard.press('Escape');
   await sessionName.waitFor({state:'hidden'});
-  await button('Open Review').click();
-  await page.locator('#session-inspector').waitFor({state:'hidden'});
   await draft('navigation draft');
   summary.enabled=false;
   summary.available=false;

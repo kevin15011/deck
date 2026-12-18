@@ -981,7 +981,7 @@ const SDK_ENTRYPOINT_TEST: &str =
     "claude::tests::claude_sdk_normal_entrypoint_streams_stops_and_resumes_once";
 
 fn sdk_fixture() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::external_path::external_tempdir();
     let node = node_runtime().expect("SDK contract test requires Node.js");
     symlink(node.canonicalize().unwrap(), dir.path().join("node")).unwrap();
     let executable = dir.path().join(RUNNER);
@@ -2702,7 +2702,7 @@ async fn resume_fixture_step(
 }
 
 async fn run_member_fixture(runner: &str, stage: &str) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::external_path::external_tempdir();
     let node = node_runtime().unwrap().canonicalize().unwrap();
     let fixture_node = dir.path().join("node");
     if let Some(scenario) = stage.strip_prefix("protocol-") {

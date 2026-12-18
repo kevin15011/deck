@@ -2065,7 +2065,7 @@ mod tests {
                 thread: "lead-thread".into(),
                 turn: "lead-turn".into(),
             };
-            let sibling = tempfile::tempdir().unwrap();
+            let sibling = crate::external_path::external_tempdir();
             let external = sibling.path().canonicalize().unwrap().join("readme");
             std::fs::write(&external, "assigned sibling source").unwrap();
             std::fs::write(external.with_file_name("foreign"), "PRIVATE-FOREIGN-SOURCE").unwrap();

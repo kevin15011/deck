@@ -2272,7 +2272,7 @@ if '--version' in sys.argv:"#), true);
     #[tokio::test]
     async fn external_path_codex_connected_patch() {
         let (dir, app) = fixture();
-        let sibling = tempfile::tempdir().unwrap();
+        let sibling = crate::external_path::external_tempdir();
         let file = sibling.path().canonicalize().unwrap().join("file");
         std::fs::write(&file, "before").unwrap();
         std::fs::write(dir.path().join("external-target"), file.to_str().unwrap()).unwrap();

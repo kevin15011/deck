@@ -195,7 +195,8 @@ for line in sys.stdin:
                 resumed = False
                 if forget_member:
                     session = "replacement-agy-fixture"
-                send(id=request_id, error={"code": -32602, "message": "session not found"})
+                reason = "invalid parameters" if (root / "ambiguous-resume").exists() else "session not found"
+                send(id=request_id, error={"code": -32602, "message": reason})
                 continue
             if resumed:
                 assert params["sessionId"] == session and "_meta" not in params

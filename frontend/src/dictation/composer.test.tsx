@@ -9,19 +9,24 @@ beforeAll(async()=>{
   files:{'./mic.tsx':`
    import React,{useState,useMemo} from 'react';
    import {createRoot} from 'react-dom/client';
+   import {DictationSettings} from './frontend/src/dictation/settings';
    import {DictationControl} from './frontend/src/dictation/composer';
    import {startCapture} from './frontend/src/dictation/capture';
    Object.assign(window,{startCapture});
    function Fixture(){
     const [draft,setDraft]=useState('left right');
     const [key,navigate]=useState(0);
-    const drafts=useMemo(()=>({get:()=>document.querySelector('textarea').value,set:(_,text)=>setDraft(text)}),[]);
+    const [disabled,setDisabled]=useState(false);
+    const [session,setSession]=useState('one');
+    const drafts=useMemo(()=>({get:()=>document.querySelector('textarea').value,set:(_,text)=>setDraft(text)}),[key]);
     return <><textarea id="prompt" value={draft} onChange={e=>setDraft(e.target.value)}/>
      <button onClick={()=>navigate(key+1)}>Navigate</button>
-     <DictationControl sessionId="one" navigationKey={key} drafts={drafts} disabled={false} onSettings={()=>{}}/>
+     <button onClick={()=>setDisabled(!disabled)}>Toggle sending</button>
+     <button onClick={()=>setSession('two')}>Switch session</button>
+     <DictationControl sessionId={session} navigationKey={key} drafts={drafts} disabled={disabled} onSettings={()=>{}}/>
     </>;
    }
-   createRoot(document.getElementById('root')).render(<Fixture/>);
+   createRoot(document.getElementById('root')).render(location.pathname==='/settings'?<DictationSettings/>:<Fixture/>);
   `},
  });
  const script=await fixture.outputs[0].text();
@@ -103,6 +108,86 @@ test('with preview off only Stop sends one flushed WAV, preserving repetition, s
  }finally{await page.close();}
 });
 
+test('Settings shows a cleanup warning only for the affected successful Test',async()=>{
+ const page=await browser.newPage();
+ try{
+  page.setDefaultTimeout(2000);
+  let warned=true;
+  await page.route('**/dictation/test',route=>route.fulfill({json:{
+   enabled:true,available:true,state:'verified',models:[],
+   cleanupWarning:warned?'dictation-unsafe-path':undefined,
+  }}));
+  await page.goto(new URL('/settings',server.url).href);
+  const check=page.getByRole('button',{name:'Test',exact:true});
+  await check.click();
+  await page.getByText('Verified',{exact:true}).waitFor();
+  const warning=page.getByText(/temporary audio/i);
+  await warning.waitFor();
+  warned=false;
+  await check.click();
+  await warning.waitFor({state:'detached'});
+ }finally{await page.close();}
+});
+
+test('Settings keeps the test failure and cleanup warning after refreshing',async()=>{
+ const page=await browser.newPage();
+ try{
+  page.setDefaultTimeout(2000);
+  await page.route('**/dictation/test',route=>route.fulfill({
+   status:502,json:{ok:false,code:'dictation-engine-failed',cleanupWarning:'dictation-unsafe-path'},
+  }));
+  await page.goto(new URL('/settings',server.url).href);
+  const check=page.getByRole('button',{name:'Test',exact:true});
+  await check.click();
+  await check.click({trial:true});
+  await page.getByText(/Handy can load the model/i).waitFor();
+  await page.getByText(/temporary audio/i).waitFor();
+ }finally{await page.close();}
+});
+
+for(const mode of ['off','successful preview','failed preview','both failed','provider preview','provider final','provider both'])test('cleanup warning with '+mode,async()=>{
+ const preview=mode!=='off'&&mode!=='provider final';
+ const finalFailed=mode==='both failed'||mode==='provider final'||mode==='provider both';
+ const page=await browser.newPage();
+ let uploads=0;
+ try{
+  if(!preview)await page.addInitScript(()=>localStorage.setItem('deck.handy.livePreview','off'));
+  await page.route('**/transcriptions',route=>{
+   uploads++;
+   if(mode==='provider both'||mode==='provider final'||(mode==='provider preview'&&uploads===1)){
+    return route.fulfill({status:502,json:{ok:false,code:'dictation-engine-failed',cleanupWarning:'dictation-unsafe-path'}});
+   }
+   if(mode==='both failed'||(mode==='failed preview'&&uploads===1)){
+    return route.fulfill({status:409,json:{ok:false,code:'dictation-unsafe-path'}});
+   }
+   return route.fulfill({json:{ok:true,text:preview&&uploads===1?'partial':spoken,code:uploads===1?'dictation-unsafe-path':undefined}});
+  });
+  await record(page);
+  const warning=page.getByText(/temporary audio/i);
+  if(preview){
+   await warning.waitFor();
+   expect(await page.locator('#prompt').inputValue()).toBe('left right');
+   await feed(page,8);
+  }
+  await page.getByLabel('Stop dictation').click();
+  await page.getByLabel('Start dictation').click({trial:true});
+  if(!finalFailed)await page.waitForFunction(()=>document.activeElement?.id==='prompt');
+  expect(await page.locator('#prompt').inputValue()).toBe(finalFailed?'left right':'left '+spoken+' right');
+  expect(uploads).toBe(preview?2:1);
+  await warning.waitFor();
+  expect(await page.getByText(/Handy can load the model/i).count()).toBe(finalFailed&&mode!=='both failed'?1:0);
+  if(mode==='off'||mode==='provider final'){
+   for(const name of ['Toggle sending','Toggle sending','Navigate']){
+    await page.getByRole('button',{name}).click();
+    expect(await warning.isVisible()).toBe(true);
+   }
+   if(mode==='off')await page.getByRole('button',{name:'Switch session'}).click();
+   else await page.getByLabel('Start dictation').click();
+   await warning.waitFor({state:'detached'});
+  }
+ }finally{await page.close();}
+});
+
 for(const action of ['Cancel','Navigate'])test(action+' discards a late response without replay',async()=>{
  const page=await browser.newPage();
  try{
@@ -112,7 +197,7 @@ for(const action of ['Cancel','Navigate'])test(action+' discards a late response
    Object.assign(window,{uploads:0,fetch:(url:string,init:RequestInit)=>{
     if(!url.endsWith('/transcriptions'))return real(url,init);
     (window as any).uploads++;
-    return new Promise(resolve=>Object.assign(window,{finish:()=>resolve(Response.json({ok:true,text:'late'}))}));
+    return new Promise(resolve=>Object.assign(window,{finish:()=>resolve(Response.json({ok:true,text:'late',code:'dictation-unsafe-path'}))}));
    }});
   });
   await record(page);
@@ -123,6 +208,7 @@ for(const action of ['Cancel','Navigate'])test(action+' discards a late response
   await page.evaluate(()=>(window as any).finish());
   await page.waitForFunction(()=>!(document.querySelector('[aria-label="Start dictation"]') as HTMLButtonElement).disabled);
   expect(await page.locator('#prompt').inputValue()).toBe('new edit');
+  expect(await page.getByText(/temporary audio/i).count()).toBe(0);
   expect(await page.evaluate(()=>(window as any).uploads)).toBe(1);
  }finally{await page.close();}
 });
@@ -186,18 +272,24 @@ async function holdPreview(page:Page){
 }
 test('Stop aborts pending preview and drains explicit host busy without replaying accepted audio',async()=>{
  const page=await browser.newPage();
- const sizes:number[]=[];
  try{
-  await page.route('**/transcriptions',route=>{
-   sizes.push(route.request().postDataBuffer()!.length);
-   return sizes.length<5?route.fulfill({status:429,json:{ok:false,code:'dictation-busy'}}):route.fulfill({json:{ok:true,text:spoken}});
-  });
   await holdPreview(page);
   await feed(page,12);
+  // Keep Playwright's WAV transfer time out of the host drain deadline.
+  await page.evaluate(text=>{
+   const real=window.fetch;
+   const sizes:number[]=[];
+   const fetch=async(url:RequestInfo|URL,init?:RequestInit):Promise<Response>=>{
+    if(!String(url).endsWith('/transcriptions')||!(window as any).signal.aborted)return real(url,init);
+    sizes.push((await new Request(url,init).arrayBuffer()).byteLength);
+    return sizes.length<5?Response.json({ok:false,code:'dictation-busy'},{status:429}):Response.json({ok:true,text});
+   };
+   Object.assign(window,{sizes,fetch});
+  },spoken);
   await page.getByLabel('Stop dictation').click();
   await page.waitForFunction(()=>document.activeElement?.id==='prompt');
   expect(await page.evaluate(()=>{const w=window as any;w.release();return [w.previews,w.signal.aborted];})).toEqual([1,true]);
-  expect(sizes).toEqual(Array(5).fill(44+15*32000+256));
+  expect(await page.evaluate(()=>(window as any).sizes)).toEqual(Array(5).fill(44+15*32000+256));
   expect(await page.locator('#prompt').inputValue()).toBe('left '+spoken+' right');
  }finally{await page.close();}
 });
