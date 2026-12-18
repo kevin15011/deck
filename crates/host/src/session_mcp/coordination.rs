@@ -46,13 +46,18 @@ pub(super) fn call_store_tool(
     match (name, s.member_task.as_deref()) {
         ("deck_skill_search", member) => {
             let result = crate::session_skills::call(name, args)?;
-            crate::session_skills::record_search(
+            if crate::session_skills::record_search(
                 &store.conn,
                 &s.session,
                 member.unwrap_or(&s.root),
                 &s.attempt,
                 &result,
-            )?;
+            )
+            .is_err()
+            {
+                use std::io::Write as _;
+                let _ = writeln!(std::io::stderr(), "Skill search evidence unavailable");
+            }
             Ok(result)
         }
         ("deck_skill_load", _) => load_skill(s, app, &store, args),

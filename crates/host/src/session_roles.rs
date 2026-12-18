@@ -208,9 +208,7 @@ impl Role {
             .to_owned();
         instructions.push_str("\n\n");
         instructions.push_str(crate::session_skills::GUIDANCE);
-        instructions.push_str(
-            crate::session_skills::index().unwrap_or("\n\nPackaged skill index unavailable."),
-        );
+        instructions.push_str(crate::session_skills::index());
         Ok(instructions)
     }
 

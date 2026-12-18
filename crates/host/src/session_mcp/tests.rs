@@ -927,6 +927,16 @@ async fn skill_search_history_is_bounded_and_checks_ownership() {
     let (_dir, app, bridge) = fixture().await;
     let store = app.store.lock().unwrap();
     let scope = &bridge.scope;
+    for malformed in [Value::Null, json!({"candidates":[{}]})] {
+        assert!(crate::session_skills::record_search(
+            &store.conn,
+            &scope.session,
+            &scope.root,
+            &scope.attempt,
+            &malformed,
+        )
+        .is_err());
+    }
     for i in 0..40 {
         crate::session_skills::record_search(
             &store.conn,
@@ -955,6 +965,28 @@ async fn skill_search_history_is_bounded_and_checks_ownership() {
         )
         .unwrap();
     assert!(crate::session_tasks::inspect_events(&store.conn).is_err());
+}
+
+// Protects optional search evidence and mandatory delivery receipts under the same write failure.
+#[tokio::test]
+async fn skill_receipt_failure_only_blocks_delivery() {
+    let (_dir, app, bridge) = fixture().await;
+    app.store
+        .lock()
+        .unwrap()
+        .conn
+        .execute_batch(
+            "CREATE TEMP TRIGGER reject_receipt BEFORE INSERT ON session_events
+             WHEN NEW.kind LIKE 'instruction:%' BEGIN SELECT RAISE(ABORT, 'synthetic'); END;",
+        )
+        .unwrap();
+    let invoke = |name, args: &Value| {
+        coordination::call_store_tool(&bridge.scope, &app, name, args, &Value::Null)
+    };
+    let query = json!({"query":"verification"});
+    let expected = crate::session_skills::call("deck_skill_search", &query).unwrap();
+    assert_eq!(invoke("deck_skill_search", &query).unwrap(), expected);
+    assert!(invoke("deck_skill_load", &json!({"skill":"deck-verification"})).is_err());
 }
 
 // protects: authenticated attempt delivery and revocation, including ledger validation.

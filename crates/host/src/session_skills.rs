@@ -69,30 +69,37 @@ fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
 }
 
-pub(crate) fn index() -> Result<&'static str, String> {
-    static INDEX: OnceLock<Result<String, String>> = OnceLock::new();
-    INDEX
-        .get_or_init(|| {
-            use std::fmt::Write as _;
-            let mut text = String::from("\n\n## Packaged skills\n");
-            let mut ids = BTreeSet::new();
-            for skill in &package()?.skills {
-                if !valid_id(&skill.name)
-                    || !ids.insert(&skill.name)
-                    || skill.description.trim().is_empty()
-                    || skill.description.chars().any(char::is_control)
-                {
-                    return Err("Invalid packaged skill metadata".into());
-                }
-                writeln!(text, "{} — {}", skill.name, skill.description).unwrap();
-                if text.len() > 8192 {
-                    return Err("Packaged skill index exceeds prompt budget".into());
-                }
-            }
-            Ok(text)
-        })
-        .as_deref()
-        .map_err(Clone::clone)
+pub(crate) fn index() -> &'static str {
+    static INDEX: OnceLock<String> = OnceLock::new();
+    INDEX.get_or_init(|| {
+        package()
+            .and_then(|p| build_index(&p.skills))
+            .unwrap_or_else(|reason| {
+                use std::io::Write as _;
+                let _ = writeln!(std::io::stderr(), "Skill index unavailable: {reason}");
+                "\n\nPackaged skill index unavailable. Try deck_skill_search to discover IDs, then deck_skill_load by exact ID. Continue unrelated work if discovery fails.".into()
+            })
+    })
+}
+
+fn build_index(skills: &[Skill]) -> Result<String, String> {
+    use std::fmt::Write as _;
+    let mut text = String::from("\n\n## Packaged skills\n");
+    let mut ids = BTreeSet::new();
+    for skill in skills {
+        if !valid_id(&skill.name)
+            || !ids.insert(&skill.name)
+            || skill.description.trim().is_empty()
+            || skill.description.chars().any(char::is_control)
+        {
+            return Err("Invalid packaged skill metadata".into());
+        }
+        writeln!(text, "{} — {}", skill.name, skill.description).unwrap();
+        if text.len() > 8192 {
+            return Err("Packaged skill index exceeds prompt budget".into());
+        }
+    }
+    Ok(text)
 }
 
 pub(crate) fn tools() -> Vec<Value> {
@@ -292,10 +299,12 @@ pub(crate) fn record_search(
 ) -> Result<(), String> {
     let ids: Vec<_> = result["candidates"]
         .as_array()
-        .unwrap()
+        .filter(|items| items.len() <= 8)
+        .ok_or("Invalid skill search result")?
         .iter()
-        .map(|v| &v["name"])
-        .collect();
+        .map(|v| v["name"].as_str().filter(|id| valid_id(id)))
+        .collect::<Option<_>>()
+        .ok_or("Invalid skill search candidate")?;
     let body = json!({"candidates": ids}).to_string();
     conn.execute(
         "INSERT INTO session_events(session,task,attempt,kind,body)
@@ -391,6 +400,24 @@ fn delivery_identity(seq: i64, kind: &str, body: &str) -> Result<(String, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Protects metadata validation and the inclusive byte budget without changing the global cache.
+    #[test]
+    fn skill_index_rejects_invalid_metadata_and_overflow() {
+        let mut skills = [Skill {
+            name: "test".into(),
+            description: "invalid\nmetadata".into(),
+            source: String::new(),
+            resources: BTreeMap::new(),
+        }];
+        assert!(build_index(&skills).is_err());
+        skills[0].description = "x".into();
+        let remaining = 8192 - build_index(&skills).unwrap().len();
+        skills[0].description.push_str(&"x".repeat(remaining));
+        assert_eq!(build_index(&skills).unwrap().len(), 8192);
+        skills[0].description.push('x');
+        assert!(build_index(&skills).is_err());
+    }
 
     // Protects topic discovery and keeps YAML syntax out of catalog metadata.
     #[test]
