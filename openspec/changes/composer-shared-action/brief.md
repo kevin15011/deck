@@ -15,3 +15,9 @@ Debug Chromium passed queue-first sends, per-row promotion, concurrency, rejecti
 Published combined binary cc11b70e1f08913b777ad061a7bd59ab70ae612af92b3df35d03abe74adc0454 (tree 3ec04f058c9ff22b16b06e867d146e326ac51df1). Final checks: 551 Rust tests passed and 13 ignored, 112 frontend tests passed, TypeScript passed. Chromium release-host journeys passed queue promotion, both restart boundaries and Claude Lead selection with installed CLI. Stationary Subagents panel fixture passed. No live model calls or production daemon restart.
 
 Installed release da1776f28124, pending operator restart. Within each session, queued user inputs retain FIFO and precede undispatched synthetic outcomes. Explicit live steering remains exactly once. Packaged Chromium verified wire order and user-authored delivery, with unchanged drafts. Typecheck and 118 frontend tests passed. One runner reselection test failed under suite load and passed on isolated recheck.
+
+## Mobile send acknowledgment
+
+When the matching command is admitted, including queued admissions, dismiss a focused touch composer only if its owning session is still active and the acknowledged draft left no new text. Apply the same rule to receipt recovery. Avoid restoring focus to an empty touch composer as the submit button becomes disabled. Keep desktop focus behavior, multiline touch Enter, newer drafts and other controls intact.
+
+At 0edc8613, submitting the focused form left focus in the touch composer. Desktop focus was correct. The regression test in app-navigation.test.tsx passes in both modes after the change. A temporary Playwright variant also checked tap, form submission and typing during delayed acknowledgment in Chromium and WebKit. These checks cover focus, not a physical software keyboard.

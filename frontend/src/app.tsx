@@ -31,6 +31,7 @@ import {useProjectTerminalState,useTerminalBridge,HostTerminals,SessionTerminalD
 import {useLayoutMotion,useTranscriptTransition,useLayoutPreferences} from './app-layout';
 import {useTranscriptState,useTranscriptPresence,ConversationPane,SessionTranscript,ConversationFeedback,MobileConversationStatus} from './app-transcript';
 import {useInspector,WorkspaceTabs,SessionSettings,SessionInspector} from './app-inspector';
+import {dismissComposerKeyboard} from './composer-keyboard';
 import {useComposerActions} from './app-composer-actions';
 import {useAppSidebar,SettingsButton,SessionSidebar} from './app-sidebar';
 import {SessionHeader} from './app-header';
@@ -97,6 +98,7 @@ function App({authError,offerRemember,pairingFailed}:Awaited<ReturnType<typeof b
  const {refreshPending,clearPending,acknowledge}=pendingInputCallbacks({
  selectionRef, submissionSelection, selectDecision, setDraft, setPending, scope, selectedRef, images,
  volatileDrafts, draftRef, pendingRef,
+ onDraftCleared:()=>dismissComposerKeyboard(composerInput.current),
 });
  useLayoutPreferences({font, split, theme, contentMode});
  useWorkspaceFeed({

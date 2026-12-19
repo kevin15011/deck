@@ -371,6 +371,7 @@ export function SessionComposer({
         label={composerLabel}
         title={composerTitle}
         onStop={() => void stopLead()}
+        restoreEmptyFocus={!touchEnter}
        />
       </div>
      </div>

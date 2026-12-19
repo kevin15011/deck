@@ -18,6 +18,19 @@ export function composerEnterSubmits(event: { key: string; shiftKey: boolean; is
     return event.key === 'Enter' && !touch && !event.shiftKey && !event.isComposing && !event.defaultPrevented;
 }
 
+/** Dismiss the mobile software keyboard only when the composer itself still holds focus. */
+export function dismissComposerKeyboard(
+    input: HTMLTextAreaElement | null | undefined,
+    options?: { touch?: boolean; activeElement?: Element | null },
+): boolean {
+    const touch = options?.touch ?? (typeof window !== 'undefined' && window.matchMedia(TOUCH_COMPOSER_QUERY).matches);
+    if (!touch || !input) return false;
+    const active = options?.activeElement !== undefined ? options.activeElement : document.activeElement;
+    if (active !== input) return false;
+    input.blur();
+    return true;
+}
+
 /** Capture eligibility before dismissal; act only after all Escape consumers ran. */
 export function listenForDoubleEscape(target: EventTarget, options: {
     turn(): string | undefined;

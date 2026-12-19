@@ -363,6 +363,43 @@ test('original history owns the screen while loading and a notification can reop
  }
 }, 40000);
 
+// Protects focus through admission. Tapping Send exercises button focus
+// restoration. A direct form submission rules out incidental blur from a tap.
+for (const gesture of ['touch form', 'touch tap', 'desktop']) {
+ test(`confirmed submission dismisses only a touch keyboard (${gesture})`, async () => {
+  const touch = gesture !== 'desktop';
+  const page = await browser.newPage({viewport: {width: touch ? 390 : 1440, height: 844}, hasTouch: touch});
+  page.setDefaultTimeout(5000);
+  const admission = Promise.withResolvers<void>();
+  try {
+   await page.route(url => url.pathname === '/api/commands', async route => {
+    await admission.promise;
+    await route.fulfill({json: {
+     ...route.request().postDataJSON(), phase: 'queued', text: '', detail: 'Waiting', native_pid: null,
+     model: null, local_tool_calls: 0, thread: null, turn: null, accepted_ms: 1, handshake_ms: null,
+     dispatch_ms: null, first_output_ms: null, revision: 1, policy: 'fixture', runner: 'codex', delivery: 'Not dispatched',
+    }});
+   });
+   await page.goto(server.url.href, {waitUntil: 'commit'});
+   const prompt = page.locator('#prompt');
+   await prompt.fill('Save this input');
+   const focused = () => prompt.evaluate(node => node === document.activeElement);
+   expect(await focused()).toBe(true);
+   const sending = page.waitForRequest(request => new URL(request.url()).pathname === '/api/commands');
+   if (gesture === 'touch tap') await page.locator('.composer button[type=submit]').tap();
+   else await prompt.evaluate(node => (node as HTMLTextAreaElement).form!.requestSubmit());
+   await sending;
+   if (gesture !== 'touch tap') expect(await focused()).toBe(true);
+   admission.resolve();
+   await page.waitForFunction(() => document.querySelector<HTMLTextAreaElement>('#prompt')?.value === '');
+   expect(await focused()).toBe(!touch);
+  } finally {
+   admission.resolve();
+   await page.close();
+  }
+ }, 15000);
+}
+
 for (const width of [390, 1440]) {
  test(`long pasted drafts survive reload and submit intact at the UTF-8 limit (${width}px)`, async () => {
   const page = await browser.newPage({viewport: {width, height: 844}, hasTouch: width === 390,
