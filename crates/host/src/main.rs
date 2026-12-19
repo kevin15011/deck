@@ -279,6 +279,28 @@ struct DeferredRestart {
     _host_lock: std::fs::File,
 }
 
+// exec keeps the host PID but closes the previous lifeline socket. Its
+// keeper exits asynchronously. Only at this point, before child::init and
+// the runtime, do we have no child handles whose wait status could be stolen.
+#[cfg(target_os = "macos")]
+fn reap_pre_restart_children() {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
+    loop {
+        let pid = unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) };
+        if pid > 0 {
+            continue;
+        }
+        if pid < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            return;
+        }
+        // A still-running child must never block a restart indefinitely.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
 fn main() {
     #[cfg(target_os = "macos")]
     if let Err(error) = deck2::platform::process::pin_startup_exe() {
@@ -286,6 +308,10 @@ fn main() {
         std::process::exit(1);
     }
     let cli = Cli::parse();
+    #[cfg(target_os = "macos")]
+    if matches!(&cli.command, Cmd::Serve { restart_child: true, .. }) {
+        reap_pre_restart_children();
+    }
     if matches!(&cli.command, Cmd::Serve { history_root: Some(_), background_child: false, restart_child: false, .. }) {
         eprintln!("--history-root is no longer used by serve. Use explicit Deck 1 migration to import history when available.");
     }

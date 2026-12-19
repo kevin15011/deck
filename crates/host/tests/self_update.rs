@@ -330,6 +330,25 @@ impl Fixture {
     }
 }
 
+// Protects in-place exec restarts. An old lifeline must not accumulate as
+// a zombie under the surviving host PID once the next boot is serving.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn restart_reaps_previous_lifeline() {
+    let deck = Fixture::launch(None, |_| {}).await;
+    let parent = deck.host.id().to_string();
+    for _ in 0..2 {
+        let before = deck.wait(|_| true).await;
+        deck.ordinary_restart(&before["boot_id"]).await;
+        let output = Command::new("/bin/ps").args(["-A", "-o", "ppid=,state="]).output().unwrap();
+        assert!(output.status.success());
+        assert!(!String::from_utf8(output.stdout).unwrap().lines().any(|line| {
+            let mut fields = line.split_whitespace();
+            fields.next() == Some(parent.as_str()) && fields.next().is_some_and(|s| s.starts_with('Z'))
+        }), "the restarted fixture host retained a dead child");
+    }
+}
+
 #[tokio::test]
 async fn standalone_source_build_checks_official_feed_at_startup() {
     use tokio::io::{AsyncBufReadExt, BufReader};
