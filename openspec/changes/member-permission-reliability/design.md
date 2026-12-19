@@ -48,3 +48,7 @@ OpenCode v1.19.1 uses [metadata.command](https://github.com/anomalyco/opencode/b
 ## Private shell authorization in YOLO
 
 Decide one-time execution after checking admission, live ownership, provider options, agreement of command copies, scope, canonical working directory, internal bearer exclusion and protected Git. Keep opaque argument and display text heuristics on the path that sends arguments to review. A native one-time reply must contain no arguments and create no stored grant. A denied command must not be retried automatically. Roll back by restoring the prior ordering. No changes to storage, provider settings or task selection.
+
+## Explicit ACP execution options
+
+Normalize boolean IsDaemon and BypassSandbox in both command envelopes. Omitted fields do not conflict with explicit values. Reject contradictory copies and malformed types. The runner owns enforcement and process lifetime. Only the trusted live member path may use its existing YOLO one-shot decision, including for flagged requests. Other modes must expose the flags with exact command and directory in one-time review. No reuse of command grants for changed execution options. Keep bearer protection, protected Git review, cancellation and identity checks. Avoid recording private commands in diagnostics. Rollback restores the previous flag policy without a migration.

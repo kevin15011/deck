@@ -19,3 +19,7 @@ A live trusted YOLO session asked for approval for pwd and wc on macOS. Honor th
 ## Private shell authorization in YOLO
 
 A live trusted YOLO investigation ended with one ShellSensitive refusal and no report. Separate native authorization from approval presentation. The record does not identify the rejected argument.
+
+## ACP member shell options
+
+A trusted Apply Fast attempt ended without a report after a grouped ShellScope refusal. The recorded counter cannot distinguish the requested flags. Route supported boolean sandbox and daemon options through existing session consent. Do not rewrite the command, change runner startup or retry a request.

@@ -85,3 +85,10 @@ Deck SHALL recognize equivalent project file spellings and preserve the approval
 - **THEN** the host grants only that invocation without publishing command arguments or creating a prompt
 - **AND** conflicting commands, revoked authority, internal bearer references, scope overrides and protected Git retain their safeguards
 - **AND** review mode still withholds sensitive arguments
+
+### Requirement: ACP command options SHALL follow session consent
+
+- **WHEN** a trusted, live member requests an otherwise authorized command with IsDaemon or BypassSandbox
+- **THEN** YOLO may authorize this invocation once, and Ask first presents the options for one-shot consent
+- **AND** neither option creates a reusable grant, changes global settings, suppresses protected Git review or overrides a runner denial
+- **AND** contradictory copies and invalid types remain invalid. Unflagged commands retain their existing behavior.

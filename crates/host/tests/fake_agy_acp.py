@@ -535,6 +535,11 @@ for line in sys.stdin:
                 investigate = "Check quota lines." in prompt
                 if investigate:
                     if auto:
+                        # Only request permission for a harmless command. The fixture
+                        # never disables a sandbox or launches a background process.
+                        for flag in ("IsDaemon", "BypassSandbox"):
+                            allow("host-context-option-" + flag, {"name": "run_command", "kind": "execute",
+                                  "rawInput": {"CommandLine": "pwd", "Cwd": str(cwd), flag: True}}, True)
                         # A long Rust identifier is valid search text, even if it looks opaque.
                         search = "grep -n automatic_predecessor_issue fixture.rs"
                         allow("host-context-long-symbol", {"name": "run_command", "kind": "execute",

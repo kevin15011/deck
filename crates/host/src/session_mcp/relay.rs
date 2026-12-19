@@ -298,6 +298,12 @@ fn bash_reusable(
     if caller.phase != Phase::Running {
         return Err("Claude Bash attempt inactive".into());
     }
+    if ["BypassSandbox", "IsDaemon"]
+        .iter()
+        .any(|flag| input.get(*flag).is_some())
+    {
+        return Ok(false);
+    }
     Ok(input["command"].as_str().is_some_and(|command| {
         !crate::permission_bounds::claude_bash_requires_fresh_review(command, root)
             && crate::permission_bounds::bash_reusable(command, root, root)
@@ -479,11 +485,33 @@ pub(crate) fn action_view(parameters: &str) -> Option<(&'static str, Value)> {
             return None;
         }
         let timeout = input["timeout"].as_u64();
-        let mut display = crate::execution_view::bash_display(command);
+        let mut lines = Vec::new();
         if let Some(cwd) = input["cwd"].as_str() {
-            if crate::execution_view::sensitive_bash(cwd) { return None; }
-            display = format!("Working directory {cwd:?}\nCommand {display}");
+            if crate::execution_view::sensitive_bash(cwd) {
+                return None;
+            }
+            lines.push(format!("Working directory {cwd:?}"));
         }
+        let mut options = Vec::new();
+        for flag in ["BypassSandbox", "IsDaemon"] {
+            match input.get(flag) {
+                None | Some(Value::Bool(false)) => {}
+                Some(Value::Bool(true)) => options.push(flag),
+                Some(_) => return None,
+            }
+        }
+        if !options.is_empty() {
+            lines.push(format!("Execution options: {}", options.join(", ")));
+        }
+        let display = if lines.is_empty() {
+            crate::execution_view::bash_display(command)
+        } else {
+            format!(
+                "{}\nCommand {}",
+                lines.join("\n"),
+                crate::execution_view::bash_display(command)
+            )
+        };
         return Some((
             "bash",
             json!({"tool":"Bash","command":display,"timeout":timeout}),
@@ -514,4 +542,58 @@ fn native_bash_tool_id_limit_is_scoped_to_the_adapter() {
     assert!(validate_relay_request(&request("other", 128), &ClaudeRelay::General).is_ok());
     assert!(validate_relay_request(&request("other", 129), &ClaudeRelay::General).is_err());
     assert!(validate_relay_request(&request("Bash", 128), &ClaudeRelay::General).is_err());
+}
+
+// Protects one-shot review visibility for ACP execution scope options without
+// altering unflagged Bash display or accepting malformed option types.
+#[test]
+fn bash_action_view_displays_acp_scope_options() {
+    let view = |input: Value| {
+        let params = json!({"toolName":"Bash","_meta":{"tool_params":input}});
+        action_view(&params.to_string())
+    };
+    assert_eq!(
+        view(json!({"command":"pwd","timeout":1000})),
+        Some(("bash", json!({"tool":"Bash","command":"\"pwd\"","timeout":1000})))
+    );
+    assert_eq!(
+        view(json!({"command":"pwd","BypassSandbox":false,"IsDaemon":false})),
+        Some(("bash", json!({"tool":"Bash","command":"\"pwd\"","timeout":Value::Null})))
+    );
+    assert_eq!(
+        view(json!({"command":"pwd","cwd":"/project/src"})),
+        Some((
+            "bash",
+            json!({"tool":"Bash","command":"Working directory \"/project/src\"\nCommand \"pwd\"","timeout":Value::Null})
+        ))
+    );
+    assert_eq!(
+        view(json!({"command":"pwd","BypassSandbox":true})),
+        Some((
+            "bash",
+            json!({"tool":"Bash","command":"Execution options: BypassSandbox\nCommand \"pwd\"","timeout":Value::Null})
+        ))
+    );
+    assert_eq!(
+        view(json!({"command":"pwd","IsDaemon":true})),
+        Some((
+            "bash",
+            json!({"tool":"Bash","command":"Execution options: IsDaemon\nCommand \"pwd\"","timeout":Value::Null})
+        ))
+    );
+    assert_eq!(
+        view(json!({"command":"pwd","cwd":"/project/src","BypassSandbox":true,"IsDaemon":true})),
+        Some((
+            "bash",
+            json!({"tool":"Bash","command":"Working directory \"/project/src\"\nExecution options: BypassSandbox, IsDaemon\nCommand \"pwd\"","timeout":Value::Null})
+        ))
+    );
+    for bad in [json!("true"), json!(1), Value::Null] {
+        for flag in ["BypassSandbox", "IsDaemon"] {
+            let mut input = json!({"command":"pwd"});
+            input[flag] = bad.clone();
+            assert!(view(input).is_none());
+        }
+    }
+    assert!(view(json!({"command":"echo secret=value","BypassSandbox":true})).is_none());
 }

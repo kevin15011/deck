@@ -514,13 +514,16 @@ impl Member<'_> {
                                 continue;
                             }
                         };
-                        let nested = args["input"]["cwd"].is_string();
+                        let once = review_once
+                            || args["input"]["cwd"].is_string()
+                            || args["input"]["BypassSandbox"] == true
+                            || args["input"]["IsDaemon"] == true;
                         let (abort, registration) = AbortHandle::new_pair();
                         pending.insert(wire.into(), ShellReview { item: item.into(), options: options.clone(), abort });
                         let wire = wire.to_owned();
                         replies.push(Box::pin(async move {
                             let review = async {
-                                if review_once || nested {
+                                if once {
                                     bridge.approve_bash_once(self.app, self.project, &args).await
                                 } else {
                                     bridge.approve_claude_bash(self.app, self.project, &args).await

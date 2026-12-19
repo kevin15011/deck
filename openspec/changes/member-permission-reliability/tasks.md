@@ -32,3 +32,5 @@
 ## Private shell authorization in YOLO
 
 - [x] Exercise a long identifier in a native invocation, verify no approval is recorded and retain protected and Ask first regression coverage.
+
+- [x] Reproduce the premature scope denial, verify both execution flags and review visibility, and run regression and release checks.
