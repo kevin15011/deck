@@ -348,10 +348,8 @@ type SessionActionsOptions = {
  trustBusy: boolean;
  setTrustBusy: React.Dispatch<React.SetStateAction<boolean>>;
  setGlobalTerminals: React.Dispatch<React.SetStateAction<boolean>>;
- setTab: React.Dispatch<React.SetStateAction<string>>;
  setNav: React.Dispatch<React.SetStateAction<boolean>>;
  refreshWorkspace: () => Promise<Workspace>;
- store: (key: string, value: string) => void;
  choose: (next: Workspace, id: string, preserveHistory?: boolean) => boolean;
  selectedProject: Workspace['sessions'][number]['project'];
  projectTrusted: boolean;
@@ -371,10 +369,8 @@ export function createSessionActions({
  trustBusy,
  setTrustBusy,
  setGlobalTerminals,
- setTab,
  setNav,
  refreshWorkspace,
- store,
  choose,
  selectedProject,
  projectTrusted,
@@ -448,14 +444,6 @@ export function createSessionActions({
    setError(String(e));
   }
  }
- function changeTab(value: string) {
-  setTab(value);
-  try {
-   store('panel', value);
-  } catch (e) {
-   setError(String(e));
-  }
- }
  return {
   trust,
   openSessionDialog,
@@ -464,7 +452,6 @@ export function createSessionActions({
   sessionSaved,
   sessionAction,
   queueControl,
-  changeTab,
  };
 }
 
@@ -480,6 +467,7 @@ type HistoryNavigationOptions = {
  setSettingsOpen: React.Dispatch<React.SetStateAction<boolean>>;
  nav: boolean;
  setNav: React.Dispatch<React.SetStateAction<boolean>>;
+ composerVisible: boolean;
  revealComposer: () => void;
  refreshWorkspace: () => Promise<Workspace>;
  sending: React.RefObject<boolean>;
@@ -500,6 +488,7 @@ export function useHistoryNavigation({
  setSettingsOpen,
  nav,
  setNav,
+ composerVisible,
  revealComposer,
  refreshWorkspace,
  sending,
@@ -539,7 +528,7 @@ export function useHistoryNavigation({
  }
  const clearPendingNavigation = useSessionLinks({
   connected, w, original, selected, selectionEpoch, sending, sessionDialog, settingsOpen, nav,
-  choose, selectHistory, setError, setGlobalTerminals, setSettingsOpen, setNav, revealComposer,
+  choose, selectHistory, setError, setGlobalTerminals, setSettingsOpen, setNav, composerVisible, revealComposer,
  });
  return {
   selectHistory,

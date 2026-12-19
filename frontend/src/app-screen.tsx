@@ -10,62 +10,68 @@ import { PaneDivider } from './pane-divider';
 import { PreviewControl } from './previews';
 import { SecondaryInfoProvider } from './secondary-info';
 import { SessionLoading } from './session-loading';
-import { readPreference, resolveTerminalPosition, savePreference, type ChatWidth, type TerminalPosition } from './preferences';
+import { readPreference, resolveTerminalPosition, type ChatWidth, type TerminalPosition } from './preferences';
+import { storedFlag, useLayoutPreference } from './session-layout';
 
 type OpeningSession = { id: string; name: string; error?: string };
 
-export function useWorkspaceScreen({ selected, originalSelection, openingSession, sessionDialog }: {
- selected: string;
+export function useWorkspaceScreen({ scope, hasProject, originalSelection, openingSession, sessionDialog }: {
+ scope: string;
+ hasProject: boolean;
  originalSelection: HistorySelection | undefined;
  sessionDialog: string | null;
  openingSession: OpeningSession | undefined;
 }) {
- const layout = useAppLayout();
+ const layout = useAppLayout(scope);
  const { narrow, sidebarDocked, toggleSidebarPin } = useSidebarLayout(layout);
  const [globalTerminals, setGlobalTerminals] = useState(
   () => new URL(location.href).searchParams.get('terminals') === '1',
  );
- const [terminalPosition, setTerminalPosition] = useState<TerminalPosition>(
-  () => resolveTerminalPosition(readPreference('terminal-position')),
- );
- const [terminalDock, setTerminalDock] = useState(false);
- const [desktopInspectorOpen, setDesktopInspectorOpen] = useState(false);
- const [mobileChoice, setMobileChoice] = useState<{ session: string; view: MobileView }>();
- const lastInspectorTab = useRef('activity');
- const previousInspectorOpen = useRef(false);
+ const [terminalPosition, setTerminalPosition] = useLayoutPreference(scope, 'terminal-position',
+  value => resolveTerminalPosition(value || readPreference('terminal-position')));
+ const [terminalDock, setTerminalDock] = useLayoutPreference(scope, 'terminal-open', storedFlag);
+ const [inspectorOpen, setDesktopInspectorOpen] = useLayoutPreference(scope, 'inspector-open', storedFlag);
+ const [terminalFront, setTerminalFront] = useLayoutPreference(scope, 'terminal-front', storedFlag);
+ const [mobileChoice, setMobileChoice] = useLayoutPreference<MobileView>(scope, 'mobile-view', value =>
+  value === 'terminals' || value === 'previews' || value === 'files' || value === 'team' || value === 'activity'
+   ? value : 'chat');
  const wasNarrow = useRef(narrow);
 
- const mobileView = mobileChoice?.session === selected ? mobileChoice.view : 'chat';
+ // The right-hand terminal overlays the session's last inspector tab. Moving
+ // it away restores that tab and its visibility without sharing mutable refs.
+ const rightActive = terminalFront && terminalPosition === 'right' && terminalDock && hasProject;
+ const tab = rightActive ? 'terminal' : layout.tab;
+ const desktopInspectorOpen = rightActive || inspectorOpen;
+ const mobileView = (mobileChoice === 'terminals' && (!terminalDock || !hasProject))
+  || (mobileChoice === 'previews' && !hasProject) ? 'chat' : mobileChoice;
  const inspectorTab = mobileInspectorTab(mobileView);
  const mobile = narrow ? { view: mobileView, select: selectMobileView } : undefined;
- const activeTab = mobile ? inspectorTab ?? (mobileView === 'chat' ? 'conversation' : mobileView) : layout.tab;
+ const activeTab = mobile ? inspectorTab ?? (mobileView === 'chat' ? 'conversation' : mobileView) : tab;
  const sessionBodyVisible = !globalTerminals && (!originalSelection || !!openingSession);
- const { contentMode, setContentMode, tab, setTab, setSettingsOpen, nav, settingsOpen } = layout;
+ const { contentMode, setContentMode, setSettingsOpen, nav, settingsOpen } = layout;
 
- useLayoutEffect(() => {
-  if (tab !== 'terminal') {
-   lastInspectorTab.current = tab;
-   previousInspectorOpen.current = desktopInspectorOpen;
+ function setTab(value: string) {
+  setTerminalFront(value === 'terminal');
+  if (value === 'terminal') setTerminalDock(true);
+  else {
+   layout.setTab(value);
+   if (rightActive) setDesktopInspectorOpen(true);
   }
- }, [tab, desktopInspectorOpen]);
+ }
 
  useEffect(() => {
   const becameDesktop = wasNarrow.current && !narrow;
   wasNarrow.current = narrow;
-  if (becameDesktop && terminalPosition === 'right' && mobileView === 'terminals' && terminalDock) {
-   setTab('terminal');
-   setDesktopInspectorOpen(true);
-  }
- }, [narrow, terminalPosition, mobileView, terminalDock, setTab]);
+  if (becameDesktop && terminalPosition === 'right' && mobileView === 'terminals') setTerminalFront(true);
+ }, [narrow, terminalPosition, mobileView, setTerminalFront]);
 
- // Preserve the desktop tab when returning from a narrow screen unless the action reveals the composer.
  const revealComposer = useCallback(() => {
-  if (narrow) setTab('conversation');
+  if (narrow) setMobileChoice('chat');
   else if (contentMode === 'workspace') setContentMode('both');
- }, [narrow, contentMode, setTab, setContentMode]);
+ }, [narrow, contentMode, setMobileChoice, setContentMode]);
 
  function selectMobileView(view: MobileView) {
-  setMobileChoice({ session: selected, view });
+  setMobileChoice(view);
   if (view === 'terminals') setTerminalDock(true);
  }
 
@@ -75,24 +81,13 @@ export function useWorkspaceScreen({ selected, originalSelection, openingSession
    return;
   }
   setTerminalDock(true);
-  if (terminalPosition === 'right') {
-   setTab('terminal');
-   setDesktopInspectorOpen(true);
-  }
+  if (terminalPosition === 'right') setTerminalFront(true);
  }
 
  function changeTerminalPosition(next: TerminalPosition) {
-  savePreference('terminal-position', next);
   if (next === terminalPosition) return;
-  const previous = terminalPosition;
   setTerminalPosition(next);
-  if (next === 'right' && terminalDock && !mobile) {
-   setTab('terminal');
-   setDesktopInspectorOpen(true);
-  } else if (previous === 'right' && next !== 'right' && tab === 'terminal') {
-   setTab(lastInspectorTab.current);
-   setDesktopInspectorOpen(previousInspectorOpen.current);
-  }
+  setTerminalFront(next === 'right' && terminalDock);
  }
 
  function returnToMobileChat() {
@@ -100,7 +95,7 @@ export function useWorkspaceScreen({ selected, originalSelection, openingSession
  }
 
  return {
-  ...layout, narrow, sidebarDocked, toggleSidebarPin, globalTerminals, setGlobalTerminals,
+  ...layout, tab, setTab, narrow, sidebarDocked, toggleSidebarPin, globalTerminals, setGlobalTerminals,
   sessionBodyVisible, showTerminalDock: terminalDock && sessionBodyVisible,
   showLiveAttention: !originalSelection, overlaysClosed: !settingsOpen && !nav && !sessionDialog,
   openPreviewSettings: () => setSettingsOpen(true),

@@ -200,7 +200,6 @@ export function AppDialogs({
      );
      const current = column?.getBoundingClientRect().width;
      gsap.killTweensOf(node, '--chat-column-width');
-     savePreference('chat-width', value);
      setChatWidth(value);
      if (current !== undefined) {
       // Start at the current visual width; the effect retargets after layout commits.

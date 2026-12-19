@@ -28,7 +28,7 @@ type SessionHeaderProps = {
  openProjectTerminal: () => void;
  setSettingsOpen: React.Dispatch<React.SetStateAction<boolean>>;
  tab: string;
- setTab: React.Dispatch<React.SetStateAction<string>>;
+ setTab: (value: string) => void;
  refreshWorkspace: () => Promise<Workspace>;
  activeSubagents: number;
  inspectorOpen: boolean;

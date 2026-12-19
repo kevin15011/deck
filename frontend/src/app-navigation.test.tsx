@@ -1,5 +1,5 @@
 import {afterAll, beforeAll, expect, test} from 'bun:test';
-import {chromium, type Browser, type Locator} from 'playwright';
+import {chromium, type Browser, type Locator, type Page} from 'playwright';
 import {API, type Workspace} from './api';
 
 const project = {id: 'project', root: '/fixture/project', identity: null};
@@ -12,6 +12,21 @@ const workspace: Workspace = {
 };
 let browser: Browser;
 let server: ReturnType<typeof Bun.serve>;
+
+function openNotification(page: Page, id: string) {
+ return page.evaluate(sessionId => {
+  const channel = new MessageChannel();
+  return new Promise<boolean>(resolve => {
+   channel.port1.onmessage = event => {
+    channel.port1.close();
+    resolve(event.data?.opened === true);
+   };
+   navigator.serviceWorker.dispatchEvent(new MessageEvent('message', {
+    data: {type: 'deck.open-session', sessionId}, ports: [channel.port2],
+   }));
+  });
+ }, id);
+}
 
 beforeAll(async () => {
  const bundle = await Bun.build({
@@ -108,6 +123,7 @@ test('a selected mobile session keeps its unread reply while terminals hide the 
  }
 }, 20000);
 
+// Protects session drafts and view choices, including targeted notification navigation.
 test('mobile view choice survives resizing and drafts follow the selected conversation', async () => {
  const page = await browser.newPage({viewport: {width: 390, height: 844}, reducedMotion: 'reduce'});
  page.setDefaultTimeout(15000);
@@ -143,8 +159,17 @@ test('mobile view choice survives resizing and drafts follow the selected conver
   await activate(openProjects);
   await activate(page.getByRole('button', {name: session.title, exact: true}));
   await workspaceNav.getByRole('button', {name: /^Terminals/}).and(currentView).waitFor();
-  await activate(workspaceNav.getByRole('button', {name: 'Chat', exact: true}));
+  await activate(openProjects);
+  await activate(page.getByRole('button', {name: otherSession.title, exact: true}));
+  const team = workspaceNav.getByRole('button', {name: /^Team/});
+  await activate(team);
+  await team.and(currentView).waitFor();
+  expect(await openNotification(page, session.id)).toBe(true);
+  expect(await conversation.isVisible()).toBe(true);
   expect(await draft.inputValue()).toBe('Keep this draft in the selected session');
+  await activate(openProjects);
+  await activate(page.getByRole('button', {name: otherSession.title, exact: true}));
+  await team.and(currentView).waitFor();
  } finally {
   await page.close();
  }
@@ -221,6 +246,10 @@ test('terminal position switches between bottom, right inspector tab and indepen
  page.setDefaultTimeout(8000);
  const createdTerminals: string[] = [];
  try {
+  await page.route(url => url.pathname === '/api/workspace', route => route.fulfill({
+   json: {...workspace, sessions: [session, otherSession]},
+   headers: {'x-deck-workspace-cursor': '0'.repeat(32) + ':1'},
+  }));
   await page.route('**/api/terminals', route => {
    if (route.request().method() === 'POST') createdTerminals.push(route.request().url());
    return route.fulfill({json: {terminals: []}});
@@ -295,6 +324,29 @@ test('terminal position switches between bottom, right inspector tab and indepen
   expect(await page.locator('.session-panes > .terminal-dock #session-terminal-dock .terminal-view').evaluate(
    el => (el as HTMLElement & {__deckTerminalNode?: string}).__deckTerminalNode,
   )).toBe('stable');
+  // The right-hand terminal hides Review in A. Neither its placement nor its
+  // underlying tab should be replaced when B switches to a different layout.
+  await selectPosition('Right');
+  const choose = async (title: string) => {
+   await activate(page.getByRole('button', {name: title, exact: true}));
+   await page.getByRole('heading', {name: title, exact: true}).waitFor();
+  };
+  await choose(otherSession.title);
+  await selectPosition('Left');
+  await activate(page.getByRole('button', {name: /^Project terminals · .* open/}));
+  await page.getByRole('separator', {name: 'Terminal width'}).waitFor();
+  await activate(page.getByRole('button', {name: 'Settings', exact: true}));
+  await activate(page.getByRole('button', {name: 'Chat', exact: true}));
+  await page.getByRole('radio', {name: 'Full width'}).check();
+  await activate(page.getByRole('button', {name: 'Close settings', exact: true}));
+  await choose(session.title);
+  await terminalTab.waitFor();
+  expect(await terminalTab.getAttribute('aria-selected')).toBe('true');
+  await selectPosition('Bottom');
+  await inspector.getByRole('tab', {name: 'Review', selected: true}).waitFor();
+  await activate(page.getByRole('button', {name: 'Settings', exact: true}));
+  await activate(page.getByRole('button', {name: 'Chat', exact: true}));
+  expect(await page.getByRole('radio', {name: 'Compact', exact: true}).isChecked()).toBe(true);
   expect(createdTerminals).toEqual([]);
  } finally {
   await page.close();
@@ -342,19 +394,7 @@ test('original history owns the screen while loading and a notification can reop
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   expect((await lease).postDataJSON()).toMatchObject({sessionId: historical.sessionId});
 
-  const opened = await page.evaluate(sessionId => {
-   const channel = new MessageChannel();
-   return new Promise<boolean>(resolve => {
-    channel.port1.onmessage = event => {
-     channel.port1.close();
-     resolve(event.data?.opened === true);
-    };
-    navigator.serviceWorker.dispatchEvent(new MessageEvent('message', {
-     data: {type: 'deck.open-session', sessionId}, ports: [channel.port2],
-    }));
-   });
-  }, session.id);
-  expect(opened).toBe(true);
+  expect(await openNotification(page, session.id)).toBe(true);
   await live.waitFor();
   expect(await draft.inputValue()).toBe('Retain live input when history opens');
  } finally {
@@ -441,3 +481,114 @@ for (const width of [390, 1440]) {
   }
  }, 20000);
 }
+
+// Protects independent terminal and inspector choices when switching sessions in one project.
+test('per-session layout keeps terminal and inspector state independent across switches and reload', async () => {
+ const page = await browser.newPage({viewport: {width: 1440, height: 900}, reducedMotion: 'reduce'});
+ page.setDefaultTimeout(8000);
+ try {
+  await page.route(url => url.pathname === '/api/workspace', route => route.fulfill({
+   json: {...workspace, sessions: [session, otherSession]},
+   headers: {'x-deck-workspace-cursor': '0'.repeat(32) + ':1'},
+  }));
+  await page.goto(server.url.href, {waitUntil: 'commit'});
+  await page.getByRole('heading', {name: session.title, exact: true}).waitFor();
+
+  const sessionA = page.getByRole('button', {name: session.title, exact: true});
+  const sessionB = page.getByRole('button', {name: otherSession.title, exact: true});
+  const terminalToggle = page.getByRole('button', {name: /^Project terminals · .* open/});
+  const terminalDock = page.locator('#session-terminal-dock');
+  const terminalHeight = page.getByRole('separator', {name: 'Terminal height'});
+  const inspector = page.locator('#session-inspector');
+  const inspectorWidth = page.getByRole('separator', {name: 'Inspector width'});
+  const openReview = page.getByRole('button', {name: 'Open Review', exact: true});
+  const openSubagents = page.getByRole('button', {name: 'Open Subagents', exact: true});
+  const reviewTab = inspector.getByRole('tab', {name: 'Review', exact: true});
+  const subagentsTab = inspector.getByRole('tab', {name: 'Subagents', exact: true});
+
+  const stepSeparator = async (label: string, key: 'ArrowUp' | 'ArrowDown' | 'ArrowLeft' | 'ArrowRight') => {
+   const divider = page.getByRole('separator', {name: label});
+   const before = Number(await divider.getAttribute('aria-valuenow'));
+   await divider.focus();
+   await divider.press(key);
+   await page.waitForFunction(
+    ({name, prev}) => {
+     const node = document.querySelector(`[role="separator"][aria-label="${name}"]`);
+     return node !== null && Number(node.getAttribute('aria-valuenow')) !== prev;
+    },
+    {name: label, prev: before},
+   );
+   return Number(await divider.getAttribute('aria-valuenow'));
+  };
+
+  // Both panes start closed in session A.
+  expect(await terminalToggle.getAttribute('aria-expanded')).toBe('false');
+  expect(await terminalDock.count()).toBe(0);
+  expect(await inspector.isVisible()).toBe(false);
+
+  // Customize session A: open terminal and increase height, open inspector on Review and widen it.
+  await activate(terminalToggle);
+  await terminalDock.waitFor();
+  const initialTerminalHeight = Number(await terminalHeight.getAttribute('aria-valuenow'));
+  const heightA = await stepSeparator('Terminal height', 'ArrowUp');
+  expect(heightA).toBeGreaterThan(initialTerminalHeight);
+
+  await activate(openReview);
+  await inspector.waitFor();
+  await reviewTab.and(inspector.locator('[aria-selected="true"]')).waitFor();
+  const initialInspectorWidth = Number(await inspectorWidth.getAttribute('aria-valuenow'));
+  const widthA = await stepSeparator('Inspector width', 'ArrowLeft');
+  expect(widthA).toBeGreaterThan(initialInspectorWidth);
+
+  // Switching to session B in the same project starts with both panes closed.
+  await activate(sessionB);
+  await page.getByRole('heading', {name: otherSession.title, exact: true}).waitFor();
+  expect(await terminalToggle.getAttribute('aria-expanded')).toBe('false');
+  expect(await terminalDock.count()).toBe(0);
+  expect(await inspector.isVisible()).toBe(false);
+  expect(await openReview.getAttribute('aria-expanded')).toBe('false');
+
+  // Give session B a distinct terminal height, inspector tab, and inspector width.
+  await activate(terminalToggle);
+  await terminalDock.waitFor();
+  const heightB = await stepSeparator('Terminal height', 'ArrowDown');
+  expect(heightB).not.toBe(heightA);
+
+  await activate(openSubagents);
+  await inspector.waitFor();
+  await subagentsTab.and(inspector.locator('[aria-selected="true"]')).waitFor();
+  const widthB = await stepSeparator('Inspector width', 'ArrowRight');
+  expect(widthB).not.toBe(widthA);
+
+  // Returning to session A restores A's layout.
+  await activate(sessionA);
+  await page.getByRole('heading', {name: session.title, exact: true}).waitFor();
+  expect(await terminalToggle.getAttribute('aria-expanded')).toBe('true');
+  await terminalDock.waitFor();
+  expect(Number(await terminalHeight.getAttribute('aria-valuenow'))).toBe(heightA);
+  await inspector.waitFor();
+  await reviewTab.and(inspector.locator('[aria-selected="true"]')).waitFor();
+  expect(Number(await inspectorWidth.getAttribute('aria-valuenow'))).toBe(widthA);
+
+  // Reloading preserves both sessions' layouts.
+  await page.reload({waitUntil: 'commit'});
+  await page.getByRole('heading', {name: session.title, exact: true}).waitFor();
+  expect(await terminalToggle.getAttribute('aria-expanded')).toBe('true');
+  await terminalDock.waitFor();
+  expect(Number(await terminalHeight.getAttribute('aria-valuenow'))).toBe(heightA);
+  await inspector.waitFor();
+  await reviewTab.and(inspector.locator('[aria-selected="true"]')).waitFor();
+  expect(Number(await inspectorWidth.getAttribute('aria-valuenow'))).toBe(widthA);
+
+  await activate(sessionB);
+  await page.getByRole('heading', {name: otherSession.title, exact: true}).waitFor();
+  expect(await terminalToggle.getAttribute('aria-expanded')).toBe('true');
+  await terminalDock.waitFor();
+  expect(Number(await terminalHeight.getAttribute('aria-valuenow'))).toBe(heightB);
+  await inspector.waitFor();
+  await subagentsTab.and(inspector.locator('[aria-selected="true"]')).waitFor();
+  expect(Number(await inspectorWidth.getAttribute('aria-valuenow'))).toBe(widthB);
+ } finally {
+  await page.close();
+ }
+}, 30000);

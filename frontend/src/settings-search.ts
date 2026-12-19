@@ -25,8 +25,8 @@ const index = [
   ['interface-font', 'Interface font', 'Choose the typeface for the interface.', 'typography text lettering system'],
  ]),
  ...settings('Chat', [
-  ['conversation-width', 'Conversation width', 'Choose how much space your conversation and message box use.', 'layout full width compact composer'],
-  ['terminal-position', 'Terminal position', 'Choose where project terminals open.', 'terminal dock panel layout bottom right left side inspector'],
+  ['conversation-width', 'Conversation width', 'Choose the width of the chat and message box in this session.', 'layout full width compact composer'],
+  ['terminal-position', 'Terminal position', 'Choose where project terminals open in this session.', 'terminal dock panel layout bottom right left side inspector'],
   ['subscription-usage', 'Subscription usage', 'Choose which subscription usage quotas to display.', 'quota usage runners claude codex antigravity agy hide show visible display'],
  ]),
  ...settings('Agents & tools', [

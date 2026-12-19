@@ -551,7 +551,7 @@ export function SessionInspector({
   aria-label="Session inspector" hidden={!inspectorOpen}>
   {panels}
  </section>;
- return <Inspector key={selected} session={selected} open={inspectorOpen} narrow={narrow} returnFocus={inspectorTrigger}>
+ return <Inspector key={scope.current} scope={scope.current} session={selected} open={inspectorOpen} narrow={narrow} returnFocus={inspectorTrigger}>
   {tabs}
   {panels}
  </Inspector>;

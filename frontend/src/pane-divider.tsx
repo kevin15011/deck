@@ -1,7 +1,13 @@
 import React,{useRef} from 'react';
 
-export const defaultTerminalHeight=38;
-export const defaultTerminalWidth=34;
+function sizeRange(min:number,max:number,resetValue:number) {
+ const clamp=(value:number)=>Math.max(min,Math.min(max,value));
+ const read=(raw:string)=>raw.trim() && Number.isFinite(Number(raw)) ? clamp(Number(raw)) : resetValue;
+ return {min,max,resetValue,clamp,read};
+}
+
+export const terminalSizes={bottom:sizeRange(30,55,38),left:sizeRange(20,60,34)};
+const conversationSize=sizeRange(25,75,50);
 
 export type PaneDividerVariant='terminal-bottom'|'terminal-left'|'conversation';
 
@@ -13,9 +19,7 @@ export function PaneDivider({value,onChange,hidden,horizontal=false,variant}:{va
  const isTerminal=kind!=='conversation';
  const isLeftTerminal=kind==='terminal-left';
  const decrease=isHorizontal?'ArrowDown':'ArrowLeft',increase=isHorizontal?'ArrowUp':'ArrowRight';
- const min=isHorizontal?30:isLeftTerminal?20:25,max=isHorizontal?55:isLeftTerminal?60:75;
- const resetValue=isHorizontal?defaultTerminalHeight:isLeftTerminal?defaultTerminalWidth:50;
- const clamp=(next:number)=>Math.max(min,Math.min(max,next));
+ const {min,max,resetValue,clamp}=isHorizontal?terminalSizes.bottom:isLeftTerminal?terminalSizes.left:conversationSize;
  const className='pane-divider'+(isTerminal?' terminal-divider':'')+(isLeftTerminal?' terminal-divider-left':'');
  const label=isHorizontal?'Terminal height':isLeftTerminal?'Terminal width':'Conversation width';
  const controls=isTerminal?'session-terminal-dock':'panel-conversation panel-activity';

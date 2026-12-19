@@ -20,7 +20,7 @@ import {useConversationScroll} from './use-conversation-scroll';
 import {useAutoCompact} from './auto-compact';
 import {useQuota} from './quota';
 import {useInstallDeck} from './install-settings';
-import {readPreference,resolveChatWidth,resolveQuotaRunners} from './preferences';
+import {readPreference,resolveQuotaRunners} from './preferences';
 import React,{useRef,useState} from 'react';
 import {createRoot} from 'react-dom/client';
 import {PermissionDock} from './permission-dock';
@@ -68,19 +68,18 @@ function App({authError,offerRemember,pairingFailed}:Awaited<ReturnType<typeof b
  const [trustBusy,setTrustBusy]=useState(false);
  const {mode, setMode}=useComposerMode();
  const {notificationsOpen,setNotificationsOpen,dictationSettings,setDictationSettings,updateSettings,setUpdateSettings,updates}=useAppDialogSettings();
- const [chatWidth,setChatWidth]=useState(()=>resolveChatWidth(readPreference('chat-width')));
- const terminalState=useProjectTerminalState();
+ const terminalState=useProjectTerminalState(scope.current);
  const {setTerminalPaste,terminalPasteId}=terminalState;
  const [rightTerminalSlot,setRightTerminalSlot]=useState<HTMLElement|null>(null);
  const {
   settingsOpen, setSettingsOpen, font, setFont, split, theme, setTheme, tab, setTab, nav, setNav,
   contentMode, reveal, narrow, sidebarDocked, toggleSidebarPin, globalTerminals, setGlobalTerminals,
-  terminalPosition, changeTerminalPosition,
+  chatWidth, setChatWidth, terminalPosition, changeTerminalPosition,
   terminalDock, setTerminalDock, desktopInspectorOpen, setDesktopInspectorOpen,
   mobile, activeTab, chatPaneVisible, mobileInspectorOpen, mobileHeader,
   openProjectTerminal, returnToMobileChat, revealComposer, sessionBodyVisible, showTerminalDock, mobileTerminal,
   showLiveAttention, overlaysClosed, openPreviewSettings,
- }=useWorkspaceScreen({selected, originalSelection:original.selection, openingSession, sessionDialog});
+ }=useWorkspaceScreen({scope:scope.current, hasProject:!!selectedProject, originalSelection:original.selection, openingSession, sessionDialog});
  const {composerDock, permissionDock, conversationFloat, composerWrap, composerInput, bindComposerInput}=useComposerElements();
  const {root, tabsRef}=useLayoutMotion({chatWidth, tab:activeTab});
  const feed=useWorkspaceFeedState();
@@ -100,7 +99,7 @@ function App({authError,offerRemember,pairingFailed}:Awaited<ReturnType<typeof b
  volatileDrafts, draftRef, pendingRef,
  onDraftCleared:()=>dismissComposerKeyboard(composerInput.current),
 });
- useLayoutPreferences({font, split, theme, contentMode});
+ useLayoutPreferences({font, theme});
  useWorkspaceFeed({
  authError, offerRemember, setPairingRequired, setW, setError, setConnected, scope, selectedRef, retry,
  ...feed, sendFlight, sendError, denied, choose,
@@ -144,16 +143,15 @@ function App({authError,offerRemember,pairingFailed}:Awaited<ReturnType<typeof b
 });
  const {
  trust, openSessionDialog, sidebarChanged, createConversation, sessionSaved, sessionAction, queueControl,
- changeTab,
  }=createSessionActions({
  w, setW, setError, busy, selected, selectedRef, setCreationProject, setSessionDialog, trustBusy,
- setTrustBusy, setGlobalTerminals, setTab, setNav, refreshWorkspace, store, choose,
+ setTrustBusy, setGlobalTerminals, setNav, refreshWorkspace, choose,
  selectedProject, projectTrusted, selectionEpoch, clearPendingNavigation:()=>clearPendingNavigation(),
 });
  const showTerminalTab=!!selectedProject&&!mobile&&terminalPosition==='right';
  const tabs=<WorkspaceTabs {...{
  connected, tab, tabsRef, subagentErrors, activeSubagents, showTerminalTab,
- changeTab:(value)=>{if(value==='terminal')setTerminalDock(true);changeTab(value);},
+ changeTab:setTab,
  }}/>;
  const settingsButton=<SettingsButton {...{settingsOpen,setSettingsOpen,setNav}}/>;
  const {
@@ -161,6 +159,7 @@ function App({authError,offerRemember,pairingFailed}:Awaited<ReturnType<typeof b
  }=useHistoryNavigation({
  w, setError, connected, original, selected, sessionDialog, setGlobalTerminals,
  settingsOpen, setSettingsOpen, nav, setNav, revealComposer, refreshWorkspace,
+ composerVisible: mobile ? chatPaneVisible : contentMode !== 'workspace',
  sending, cancelSessionSwitch, choose, selectionEpoch,
 });
  const sessionSettings=<SessionSettings {...{
