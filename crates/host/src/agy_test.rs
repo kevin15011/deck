@@ -1074,6 +1074,7 @@ async fn exercise_host_context(
     let prompt = if investigate {
         std::fs::create_dir_all(dir.join("project/frontend/src")).unwrap();
         std::fs::write(dir.join("project/frontend/src/quota.tsx"), "one\ntwo\n").unwrap();
+        std::fs::write(dir.join("project/fixture.rs"), "fn automatic_predecessor_issue() {}").unwrap();
         if yolo { "host-context-investigate-yolo" } else { "host-context-investigate" }
     } else if yolo {
         "host-context-delegate-yolo"

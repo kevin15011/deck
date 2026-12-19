@@ -533,6 +533,14 @@ for line in sys.stdin:
                 cwd = root / "project"
                 investigate = "Check quota lines." in prompt
                 if investigate:
+                    if auto:
+                        # A long Rust identifier is valid search text, even if it looks opaque.
+                        search = "grep -n automatic_predecessor_issue fixture.rs"
+                        allow("host-context-long-symbol", {"name": "run_command", "kind": "execute",
+                              "rawInput": {"CommandLine": search, "Cwd": str(cwd)}}, True)
+                        match = subprocess.check_output(["/bin/bash", "--noprofile", "--norc", "-c", search],
+                                                        cwd=cwd, env={}, timeout=3, text=True)
+                        assert match.strip() == "1:fn automatic_predecessor_issue() {}"
                     script = "pwd && wc -l frontend/src/quota.tsx"
                     args = {"CommandLine": script, "WaitMsBeforeAsync": 0,
                             "toolSummary": "Check quota lines", "IsDaemon": False,

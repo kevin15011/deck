@@ -75,3 +75,13 @@ Deck SHALL recognize equivalent project file spellings and preserve the approval
 - **WHEN** a live trusted member requests an ordinary authorized Bash command under YOLO
 - **THEN** Deck applies the admission decision without a second prompt or reusable grant, including on macOS
 - **AND** Ask first, revoked authority, explicit provider denials and protected Git operations retain their existing boundaries
+
+## Private shell authorization in YOLO
+
+### Requirement: Private YOLO authorization SHALL be separate from display
+
+#### Scenario: An investigation searches for a long source identifier
+- **WHEN** an authorized trusted YOLO member uses a command with a token-shaped search term
+- **THEN** the host grants only that invocation without publishing command arguments or creating a prompt
+- **AND** conflicting commands, revoked authority, internal bearer references, scope overrides and protected Git retain their safeguards
+- **AND** review mode still withholds sensitive arguments

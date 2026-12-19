@@ -15,3 +15,7 @@ A real investigation ended without a report after one rejected execute request. 
 ## Session YOLO follow-up
 
 A live trusted YOLO session asked for approval for pwd and wc on macOS. Honor the explicit session setting for ordinary member Bash requests on every platform and role, including investigation. Preserve Ask first, explicit native denials, trust, live assignment and Git discard protection.
+
+## Private shell authorization in YOLO
+
+A live trusted YOLO investigation ended with one ShellSensitive refusal and no report. Separate native authorization from approval presentation. The record does not identify the rejected argument.

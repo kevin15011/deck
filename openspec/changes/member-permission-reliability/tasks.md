@@ -28,3 +28,7 @@
 ## Session YOLO follow-up
 
 - [x] Reproduce the live prompt for an investigation and implementation in trusted YOLO. Check Ask first, untrusted projects and protected Git separately.
+
+## Private shell authorization in YOLO
+
+- [x] Exercise a long identifier in a native invocation, verify no approval is recorded and retain protected and Ask first regression coverage.

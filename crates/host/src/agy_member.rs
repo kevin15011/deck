@@ -497,12 +497,17 @@ impl Member<'_> {
                         && let Some((wire, item)) = wire.zip(item)
                     {
                         let parsed = if approval::outcome(options, true)["outcome"]["outcome"] == "selected" {
-                            approval::member_shell_args(tool, self.project, item, bearer)
+                            approval::member_shell(tool, self.project, item, bearer, yolo)
                         } else {
                             Err(Denial::AllowOnce)
                         };
                         let args = match parsed {
-                            Ok(args) => args,
+                            Ok(approval::MemberShell::AllowOnce) => {
+                                self.check_live()?;
+                                client.reply(id.clone(), approval::outcome(options, true)).await?;
+                                continue;
+                            }
+                            Ok(approval::MemberShell::Review(args)) => args,
                             Err(reason) => {
                                 diagnostics.denied(reason);
                                 client.reply(id.clone(), approval::outcome(options, false)).await?;
@@ -510,13 +515,6 @@ impl Member<'_> {
                             }
                         };
                         let nested = args["input"]["cwd"].is_string();
-                        let root = Path::new(&self.project.root);
-                        let cwd = args["input"]["cwd"].as_str().map(Path::new).unwrap_or(root);
-                        if yolo && crate::permission_bounds::yolo_shell(&args["input"]["command"], root, cwd) {
-                            self.check_live()?;
-                            client.reply(id.clone(), approval::outcome(options, true)).await?;
-                            continue;
-                        }
                         let (abort, registration) = AbortHandle::new_pair();
                         pending.insert(wire.into(), ShellReview { item: item.into(), options: options.clone(), abort });
                         let wire = wire.to_owned();

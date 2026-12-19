@@ -568,13 +568,16 @@ fn review_tool_name(name: &str) -> bool {
 }
 
 fn safe_review_text(text: &str, multiline: bool) -> bool {
+    valid_text(text, multiline) && !crate::execution_view::sensitive_bash(text)
+}
+
+fn valid_text(text: &str, multiline: bool) -> bool {
     !text.is_empty()
         && text.len() <= REVIEW_INPUT_LIMIT
         && !text.chars().any(|ch| {
             ch.is_control() && !(multiline && matches!(ch, '\t' | '\n' | '\r'))
                 || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
         })
-        && !crate::execution_view::sensitive_bash(text)
 }
 
 fn displayable_path(text: &str, root: Option<&Path>) -> Option<PathBuf> {
@@ -713,6 +716,10 @@ fn fetch_origin(url: &reqwest::Url) -> Option<String> {
 }
 
 fn review_fields(kind: &str, input: &Value) -> Option<serde_json::Map<String, Value>> {
+    parse_fields(kind, input, false)
+}
+
+fn parse_fields(kind: &str, input: &Value, private_shell: bool) -> Option<serde_json::Map<String, Value>> {
     let mut fields = serde_json::Map::new();
     let read_search = matches!(kind, "read" | "search");
     for (key, value) in input.as_object()? {
@@ -746,6 +753,7 @@ fn review_fields(kind: &str, input: &Value) -> Option<serde_json::Map<String, Va
         };
         let safe_text = |text: &str| read_search || safe_review_text(text, field == "CommandLine");
         let allowed = match field {
+            "CommandLine" if private_shell => value.as_str().is_some_and(|text| valid_text(text, true)),
             "Url" => value.as_str().is_some_and(|text| {
                 safe_text(text)
                     && (text.starts_with("https://") || text.starts_with("http://"))
@@ -767,7 +775,7 @@ fn review_fields(kind: &str, input: &Value) -> Option<serde_json::Map<String, Va
     Some(fields)
 }
 
-fn shell_fields(tool: &Value, project: &ProjectBinding) -> Result<Value, Denial> {
+fn shell_fields(tool: &Value, project: &ProjectBinding, private_shell: bool) -> Result<Value, Denial> {
     if !matches!(tool["name"].as_str(), Some("run_command" | "run_shell_command")) {
         return Err(Denial::ShellTool);
     }
@@ -777,7 +785,7 @@ fn shell_fields(tool: &Value, project: &ProjectBinding) -> Result<Value, Denial>
             if value["BypassSandbox"] == true || value["IsDaemon"] == true {
                 return Err(Denial::ShellScope);
             }
-            review_fields("execute", value).ok_or(Denial::ShellInput)
+            parse_fields("execute", value, private_shell).ok_or(Denial::ShellInput)
         });
     let first = copies.next().ok_or(Denial::ShellMissing)??;
     let input = Value::Object(first);
@@ -809,7 +817,7 @@ fn review_input(tool: &Value, project: &ProjectBinding, bearer: Option<&str>) ->
         .filter(|name| review_tool_name(name))?;
     let kind = tool["kind"].as_str()?;
     if kind == "execute" {
-        let input = shell_fields(tool, project).ok()?;
+        let input = shell_fields(tool, project, false).ok()?;
         if bearer.is_some_and(|token| input.as_object().unwrap().values()
             .filter_map(Value::as_str).any(|text| text.contains(token))) {
             return None;
@@ -855,12 +863,19 @@ fn review_input(tool: &Value, project: &ProjectBinding, bearer: Option<&str>) ->
     Some(json!({"tool":name,"input":input,"kind":kind}))
 }
 
-pub(super) fn member_shell_args(
+#[derive(Debug, PartialEq)]
+pub(super) enum MemberShell {
+    AllowOnce,
+    Review(Value),
+}
+
+pub(super) fn member_shell(
     tool: &Value,
     project: &ProjectBinding,
     item: &str,
     bearer: &str,
-) -> Result<Value, Denial> {
+    yolo: bool,
+) -> Result<MemberShell, Denial> {
     if tool["kind"] != "execute" {
         return Err(Denial::ShellInput);
     }
@@ -869,12 +884,12 @@ pub(super) fn member_shell_args(
     for input in [raw, args].into_iter().flatten() {
         for key in ["CommandLine", "command", "command_line", "cwd", "Cwd", "working_directory"] {
             if input[key].as_str().is_some_and(|text| text.contains(bearer)
-                || crate::execution_view::sensitive_bash(text)) {
+                || (!yolo && crate::execution_view::sensitive_bash(text))) {
                 return Err(Denial::ShellSensitive);
             }
         }
     }
-    let reviewed = shell_fields(tool, project)?;
+    let reviewed = shell_fields(tool, project, yolo)?;
     let input = &reviewed;
     let root = Path::new(&project.root);
     let cwd = input["Cwd"].as_str().unwrap_or(".");
@@ -884,6 +899,14 @@ pub(super) fn member_shell_args(
         return Err(Denial::ShellDirectory);
     }
     let command = shell_command(input).ok_or(Denial::ShellInput)?;
+    // A one-shot ACP reply contains no command. Display heuristics such as
+    // token length must never reject a private search for a long symbol.
+    if yolo && crate::permission_bounds::yolo_shell(&input["CommandLine"], root, &directory) {
+        return Ok(MemberShell::AllowOnce);
+    }
+    if crate::execution_view::sensitive_bash(command) {
+        return Err(Denial::ShellSensitive);
+    }
     // A slash is a base64 character. Exclude only complete verified project
     // path arguments from this heuristic. Review still receives the original.
     let opaque = |word: &str| {
@@ -924,7 +947,15 @@ pub(super) fn member_shell_args(
     if directory != root {
         input["cwd"] = json!(directory);
     }
-    Ok(json!({"tool_name":"Bash","input":input,"tool_use_id":item}))
+    Ok(MemberShell::Review(json!({"tool_name":"Bash","input":input,"tool_use_id":item})))
+}
+
+#[cfg(test)]
+fn member_shell_args(tool: &Value, project: &ProjectBinding, item: &str, bearer: &str) -> Result<Value, Denial> {
+    match member_shell(tool, project, item, bearer, false)? {
+        MemberShell::Review(args) => Ok(args),
+        MemberShell::AllowOnce => panic!("Ask first must never auto-approve a command"),
+    }
 }
 
 fn current(store: &Store, receipt: &Receipt, project: &ProjectBinding) -> Result<bool, String> {
@@ -1279,6 +1310,36 @@ mod tests {
             invalid[key] = val;
             assert_eq!(review(&invalid, &invalid), Err(Denial::ShellInput));
         }
+    }
+
+    // Protects private YOLO searches from display-only refusals while retaining
+    // Ask first, internal bearer, scope, command agreement and Git safeguards.
+    #[test]
+    fn yolo_shell_keeps_arguments_private_without_skipping_authority_checks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = ProjectBinding {
+            root: tmp.path().canonicalize().unwrap().display().to_string(),
+            id: "test".into(),
+            identity: None,
+        };
+        let request = |command: &str| json!({"kind":"execute","name":"run_command",
+            "rawInput":{"CommandLine":command,"Cwd":"."}});
+        let decide = |tool: &Value| member_shell(tool, &project, "item", "private-sentinel", true);
+        for command in ["grep automatic_predecessor_issue src", "rg 'authorization' src"] {
+            let tool = request(command);
+            assert_eq!(decide(&tool), Ok(MemberShell::AllowOnce));
+            assert_eq!(member_shell_args(&tool, &project, "item", "private-sentinel"), Err(Denial::ShellSensitive));
+        }
+        assert_eq!(decide(&request("echo private-sentinel")), Err(Denial::ShellSensitive));
+        let mut tool = request("pwd");
+        tool["args"] = json!({"command":"echo private-sentinel"});
+        assert_eq!(decide(&tool), Err(Denial::ShellSensitive));
+        tool["args"] = json!({"command":"whoami"});
+        assert_eq!(decide(&tool), Err(Denial::ShellConflict));
+        tool["args"] = json!({"BypassSandbox":true});
+        assert_eq!(decide(&tool), Err(Denial::ShellScope));
+        assert!(matches!(decide(&request("git clean -fd")), Ok(MemberShell::Review(_))));
+        assert_eq!(decide(&request("git clean -fd && rg authorization src")), Err(Denial::ShellSensitive));
     }
 
     // Shell review must preserve exact paths and reject opaque arguments.
