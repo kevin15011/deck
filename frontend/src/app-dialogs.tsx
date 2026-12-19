@@ -31,6 +31,8 @@ type AppDialogsProps = {
  updates: ReturnType<typeof useUpdates>;
  chatWidth: import('./preferences').ChatWidth;
  setChatWidth: React.Dispatch<React.SetStateAction<import('./preferences').ChatWidth>>;
+ terminalPosition: import('./preferences').TerminalPosition;
+ onTerminalPosition: (value: import('./preferences').TerminalPosition) => void;
  quotaRunners: readonly import('./quota-types').QuotaRunner[];
  setQuotaRunners: React.Dispatch<React.SetStateAction<readonly import('./quota-types').QuotaRunner[]>>;
  settingsOpen: boolean;
@@ -139,6 +141,8 @@ export function AppDialogs({
  updates,
  chatWidth,
  setChatWidth,
+ terminalPosition,
+ onTerminalPosition,
  quotaRunners,
  setQuotaRunners,
  settingsOpen,
@@ -204,6 +208,8 @@ export function AppDialogs({
      }
     }}
     quotaRunners={quotaRunners}
+    terminalPosition={terminalPosition}
+    onTerminalPosition={onTerminalPosition}
     onQuotaRunners={(value) => {
      savePreference('quota-runners', JSON.stringify(value));
      setQuotaRunners(value);

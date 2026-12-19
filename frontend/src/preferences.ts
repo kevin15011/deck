@@ -80,6 +80,16 @@ export function resolveContentMode(value:unknown,legacyCollapsed:unknown=''):Con
 export type ChatWidth='full'|'compact';
 export function resolveChatWidth(value:unknown):ChatWidth { return value==='full'?'full':'compact'; }
 
+export const TERMINAL_POSITIONS = [
+    { id: 'bottom', label: 'Bottom' },
+    { id: 'right', label: 'Right' },
+    { id: 'left', label: 'Left' },
+] as const;
+export type TerminalPosition = typeof TERMINAL_POSITIONS[number]['id'];
+export function resolveTerminalPosition(value: unknown): TerminalPosition {
+    return value === 'right' || value === 'left' ? value : 'bottom';
+}
+
 export const QUOTA_RUNNERS = [
     { id: 'claude', label: 'Claude' },
     { id: 'codex', label: 'Codex' },

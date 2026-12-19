@@ -30,6 +30,8 @@
 .terminal-emulator > .xterm { box-sizing:content-box; line-height:normal; letter-spacing:normal; }
 .terminal-emulator .xterm-helper-textarea:focus-visible { outline:none; }
 .terminal-keys { display:none; }
+.terminal-dock-host, .terminal-dock-inner { display:flex; flex:1; flex-direction:column; min-width:0; min-height:0; }
+.workspace-stack > .terminal-inspector-panel:not([hidden]) { display:flex; flex-direction:column; overflow:hidden; }
 .session-panes > .terminal-dock {
   --dock-max-height:min(55%, max(30%, calc(100% - 260px)));
   display:flex; flex-direction:column; flex:none; min-width:0;
@@ -40,6 +42,23 @@
 .session-panes > .terminal-divider { position:relative; inset:auto; width:100%; height:10px; flex:none; z-index:2; transform:none; cursor:row-resize; touch-action:none; }
 .session-panes > .terminal-divider::after { content:''; position:absolute; inset:4px 0; width:auto; height:2px; background:var(--border); }
 .session-panes > .terminal-divider:is(:hover,:focus-visible)::after { background:var(--accent); }
+@media (min-width: 1001px) {
+ .session-panes[data-terminal-position="left"] { flex-direction:row; }
+ .session-panes[data-terminal-position="left"] > .panes { min-width:0; min-height:0; flex:1; }
+ .session-panes > .terminal-side-panel {
+  display:flex; flex:none; flex-direction:column;
+  min-width:min(260px, 32%);
+  max-width:min(60%, max(260px, calc(100% - 360px)));
+  min-height:0;
+  border-right:1px solid var(--border);
+  background:var(--surface);
+ }
+ .session-panes:has(> .inspector-docked) > .terminal-side-panel {
+  max-width:min(60%, max(240px, calc(100% - 650px)));
+ }
+ .session-panes > .terminal-divider-left { width:10px; height:auto; cursor:col-resize; }
+ .session-panes > .terminal-divider-left::after { inset:0 4px; width:2px; height:auto; }
+}
 @media (max-width: 760px), (pointer: coarse) {
  .terminal-view { padding:8px; gap:6px; }
  .terminal-screen { min-height:168px; }

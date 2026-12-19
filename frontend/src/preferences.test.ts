@@ -1,5 +1,5 @@
 import {test,expect} from 'bun:test';
-import {readPreference,savePreference,resolveFont,resolveTheme,resolveSplit,resolveContentMode,resolveChatWidth,resolveQuotaRunners,QUOTA_RUNNERS,resolveSidebarPinned } from './preferences';
+import {readPreference,savePreference,resolveFont,resolveTheme,resolveSplit,resolveContentMode,resolveChatWidth,resolveTerminalPosition,TERMINAL_POSITIONS,resolveQuotaRunners,QUOTA_RUNNERS,resolveSidebarPinned } from './preferences';
 // Protects optional browser preferences: untrusted storage cannot prevent editing.
 // Oracle: original defaults/25–75 bounds and legacy panel fallback; fails on unsafe reads/writes or invalid output.
 test('appearance values validate and optional storage failure stays usable',()=>{
@@ -26,6 +26,29 @@ test('chat width defaults safely and persists independently',()=>{
  expect(readPreference('theme',storage)).toBe('');
  const broken=()=>{throw Error('Storage unavailable');};expect(resolveChatWidth(readPreference('chat-width',broken))).toBe('compact');
  expect(()=>savePreference('chat-width','compact',broken)).not.toThrow();
+});
+
+test('terminal position defaults safely to bottom and persists independently',()=>{
+ expect(TERMINAL_POSITIONS).toEqual([
+  {id:'bottom',label:'Bottom'},
+  {id:'right',label:'Right'},
+  {id:'left',label:'Left'},
+ ]);
+ for(const value of [undefined,null,{},true,1,'','top','center','invalid'])expect(resolveTerminalPosition(value)).toBe('bottom');
+ expect(resolveTerminalPosition('bottom')).toBe('bottom');
+ expect(resolveTerminalPosition('right')).toBe('right');
+ expect(resolveTerminalPosition('left')).toBe('left');
+ const values=new Map([['deck2.chat-width','compact']]);
+ const storage=()=>({getItem:(k:string)=>values.get(k)??null,setItem:(k:string,v:string)=>{values.set(k,v);}});
+ savePreference('terminal-position','right',storage);
+ expect(values.get('deck2.terminal-position')).toBe('right');
+ expect(resolveTerminalPosition(readPreference('terminal-position',storage))).toBe('right');
+ savePreference('terminal-position','left',storage);
+ expect(resolveTerminalPosition(readPreference('terminal-position',storage))).toBe('left');
+ expect(values.get('deck2.chat-width')).toBe('compact');
+ const broken=()=>{throw Error('Storage unavailable');};
+ expect(resolveTerminalPosition(readPreference('terminal-position',broken))).toBe('bottom');
+ expect(()=>savePreference('terminal-position','right',broken)).not.toThrow();
 });
 
 test('sidebar pin preference takes precedence over legacy saved layout',()=>{

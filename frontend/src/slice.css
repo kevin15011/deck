@@ -320,7 +320,10 @@
 .slice-panes>.inspector {right:auto;bottom:auto}
 .inspector-docked>.chat-pane {overflow:hidden}
 .slice-panes>.inspector[data-mode=docked] {border-radius:0;box-shadow:none;max-width:none}
-.inspector>.workspace-tabs {padding-right:82px;padding-left:32px}
+.inspector>.workspace-tabs {padding-right:82px;padding-left:32px;overflow-x:auto;scrollbar-width:none}
+.inspector>.workspace-tabs::-webkit-scrollbar {display:none}
+.inspector>.workspace-tabs:has(#tab-terminal) {gap:0}
+.inspector>.workspace-tabs:has(#tab-terminal) button {padding-inline:.5rem}
 .inspector[data-mode=docked]>.workspace-tabs {padding-left:8px;border-radius:0}
 .inspector-dock,.inspector-move {position:absolute;top:6px;z-index:3;width:34px;height:34px;display:grid;place-items:center;padding:6px}
 .inspector-dock {right:44px}

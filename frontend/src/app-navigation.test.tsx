@@ -216,6 +216,91 @@ test('desktop project terminals coexist with chat until host terminals replace t
  }
 }, 20000);
 
+test('terminal position switches between bottom, right inspector tab and independent left panel without remounting or creating a shell', async () => {
+ const page = await browser.newPage({viewport: {width: 1440, height: 900}, reducedMotion: 'reduce'});
+ page.setDefaultTimeout(8000);
+ const createdTerminals: string[] = [];
+ try {
+  await page.route('**/api/terminals', route => {
+   if (route.request().method() === 'POST') createdTerminals.push(route.request().url());
+   return route.fulfill({json: {terminals: []}});
+  });
+  await page.goto(server.url.href, {waitUntil: 'commit'});
+  const conversation = page.getByRole('main', {name: 'Conversation'});
+  await conversation.waitFor();
+
+  const selectPosition = async (label: 'Bottom' | 'Right' | 'Left') => {
+   await activate(page.getByRole('button', {name: 'Settings', exact: true}));
+   await activate(page.getByRole('button', {name: 'Chat', exact: true}));
+   await page.getByRole('group', {name: 'Terminal position'}).getByRole('radio', {name: label}).check();
+   await activate(page.getByRole('button', {name: 'Close settings', exact: true}));
+  };
+
+  // Changing preference alone never opens a terminal or creates a shell.
+  await selectPosition('Right');
+  expect(await page.locator('#session-terminal-dock').count()).toBe(0);
+  await selectPosition('Left');
+  expect(await page.locator('#session-terminal-dock').count()).toBe(0);
+  await selectPosition('Bottom');
+  expect(await page.locator('#session-terminal-dock').count()).toBe(0);
+  expect(createdTerminals).toEqual([]);
+
+  // Open at bottom and stamp the mounted TerminalView node to prove moves preserve identity.
+  await activate(page.getByRole('button', {name: /^Project terminals · .* open/}));
+  await page.locator('#session-terminal-dock .terminal-view').waitFor();
+  await page.evaluate(() => {
+   const view = document.querySelector('#session-terminal-dock .terminal-view');
+   if (!view) throw new Error('Missing terminal view');
+   (view as HTMLElement & {__deckTerminalNode?: string}).__deckTerminalNode = 'stable';
+  });
+
+  // Move to right: shares the workspace inspector via the Terminal tab next to Review.
+  await selectPosition('Right');
+  const inspector = page.locator('#session-inspector');
+  const terminalTab = inspector.getByRole('tab', {name: 'Terminal', exact: true});
+  await terminalTab.waitFor();
+  expect(await terminalTab.getAttribute('aria-selected')).toBe('true');
+  expect(await page.locator('#panel-terminal #session-terminal-dock .terminal-view').evaluate(
+   el => (el as HTMLElement & {__deckTerminalNode?: string}).__deckTerminalNode,
+  )).toBe('stable');
+
+  // Keyboard navigation moves between Terminal and Review tabs inside the inspector.
+  await terminalTab.focus();
+  await terminalTab.press('ArrowLeft');
+  expect(await inspector.getByRole('tab', {name: 'Review', exact: true}).getAttribute('aria-selected')).toBe('true');
+  await inspector.getByRole('tab', {name: 'Review', exact: true}).press('ArrowRight');
+  expect(await terminalTab.getAttribute('aria-selected')).toBe('true');
+
+  // Move to left: independent side panel lets terminal, chat and Review stay open simultaneously.
+  await selectPosition('Left');
+  await page.locator('#session-terminal-left #session-terminal-dock .terminal-view').waitFor();
+  expect(await page.locator('#session-terminal-left #session-terminal-dock .terminal-view').evaluate(
+   el => (el as HTMLElement & {__deckTerminalNode?: string}).__deckTerminalNode,
+  )).toBe('stable');
+  // Leaving the right terminal restores Review, which was open before switching tabs.
+  await inspector.getByRole('tab', {name: 'Review', exact: true, selected: true}).waitFor();
+  expect(await page.getByRole('button', {name: 'Open Review', exact: true}).getAttribute('aria-expanded')).toBe('true');
+  expect(await page.locator('#session-terminal-left').isVisible()).toBe(true);
+  expect(await conversation.isVisible()).toBe(true);
+  expect(await inspector.isVisible()).toBe(true);
+
+  const widthDivider = page.getByRole('separator', {name: 'Terminal width'});
+  const before = Number(await widthDivider.getAttribute('aria-valuenow'));
+  await widthDivider.focus();
+  await widthDivider.press('ArrowRight');
+  expect(Number(await widthDivider.getAttribute('aria-valuenow'))).toBeGreaterThan(before);
+
+  // Move back to bottom: still the same mounted node and zero shells created.
+  await selectPosition('Bottom');
+  expect(await page.locator('.session-panes > .terminal-dock #session-terminal-dock .terminal-view').evaluate(
+   el => (el as HTMLElement & {__deckTerminalNode?: string}).__deckTerminalNode,
+  )).toBe('stable');
+  expect(createdTerminals).toEqual([]);
+ } finally {
+  await page.close();
+ }
+}, 30000);
+
 test('original history owns the screen while loading and a notification can reopen the live session', async () => {
  const page = await browser.newPage({viewport: {width: 1440, height: 900}, reducedMotion: 'reduce'});
  page.setDefaultTimeout(15000);

@@ -13,7 +13,10 @@ export function Inspector({session,open,narrow,returnFocus,children}:{session:st
  const drag=useRef<{id:number;x:number;y:number;kind:'width'|'move'|'size';box:InspectorRect;target:HTMLElement}|null>(null);
  const isDocked=docked&&!narrow,available=area.width;
  const floating=clampInspectorRect({...position,width},area);
- const actual=expanded?Math.max(0,available-(isDocked?0:24)):clampInspectorWidth(width,available);
+ // A docked inspector shares the space left after the terminal and sidebar.
+ const dockedLimit=Math.max(Math.min(300,available),available-320);
+ const actual=expanded?Math.max(0,available-(isDocked?0:24)):
+  Math.min(clampInspectorWidth(width,available),isDocked?dockedLimit:available);
  const rect=narrow?{x:available-actual-12,y:12,width:actual,height:Math.max(0,area.height-24)}:isDocked?{x:available-actual,y:0,width:actual,height:area.height}:expanded?{x:12,y:12,width:actual,height:Math.max(0,area.height-24)}:floating;
  useLayoutEffect(()=>{const node=panel.current;if(!node)return;const parent=node.parentElement!;const update=()=>setArea({width:parent.clientWidth,height:parent.clientHeight});update();const observer=new ResizeObserver(update);observer.observe(parent);return()=>observer.disconnect();},[]);
  useLayoutEffect(()=>{savePreference('inspector-width',String(width));},[width]);

@@ -16,7 +16,7 @@ beforeAll(async () => {
    import {RtkSettings} from './frontend/src/configuration';
    import {useAutoCompact} from './frontend/src/auto-compact';
    import {useInstallDeck} from './frontend/src/install-settings';
-   import {readPreference, resolveQuotaRunners, savePreference} from './frontend/src/preferences';
+   import {readPreference, resolveQuotaRunners, resolveTerminalPosition, savePreference} from './frontend/src/preferences';
    if(location.hash==='#early-install'){
     const event=new Event('beforeinstallprompt',{cancelable:true});
     Object.assign(event,{prompt:async()=>{
@@ -27,11 +27,13 @@ beforeAll(async () => {
    }
    function Fixture() {
     const [open, setOpen] = useState(true);
+    const [terminalPosition, setTerminalPosition] = useState(() => resolveTerminalPosition(readPreference('terminal-position')));
     const [quotaRunners, setQuotaRunners] = useState(() => resolveQuotaRunners(readPreference('quota-runners')));
     return <Appearance open={open} narrow={innerWidth < 1000} installDeck={useInstallDeck()}
      resources={<AgentSettings autoCompact={useAutoCompact(false,'test')} w={{host_id:'test'}} connected={false}/>}
      notifications={{statusLabel:'Off'}} dictation={location.hash==="#handy"}
      theme="dark" font="system" chatWidth="full" onChatWidth={()=>{}}
+     terminalPosition={terminalPosition} onTerminalPosition={value=>{savePreference('terminal-position', value);setTerminalPosition(value);}}
      quotaRunners={quotaRunners} onQuotaRunners={value=>{savePreference('quota-runners', JSON.stringify(value));setQuotaRunners(value);}}
      onTheme={()=>{}} onFont={()=>{}} onBack={()=>setOpen(false)}/>;
    }
@@ -87,6 +89,7 @@ test('searches settings across sections and filters the sidebar by matching sett
    ['approvals', 'Answer approvals', 'Notifications'],
    ['font', 'Interface font', 'Appearance'],
    ['message box', 'Conversation width', 'Chat'],
+   ['terminal position', 'Terminal position', 'Chat'],
    ['subscription usage', 'Subscription usage', 'Chat'],
   ]) {
    await searchBox(page).fill(query!);
@@ -568,6 +571,29 @@ test('active runner settings submit the checked installation and project revisio
   await card.getByText(/pi update --self/).waitFor();
   expect(handoff).toEqual({api:API,target:'pi',expected_revision:7});
  } finally {await page.close();}
+});
+
+test('searches and persists terminal position radio options in Chat', async () => {
+ const page = await mount();
+ try {
+  await searchBox(page).fill('terminal position');
+  await result(page, 'Terminal position').click();
+  await page.getByRole('heading', {name:'Chat', exact:true}).waitFor();
+  const row = page.locator('[data-setting-id="terminal-position"].settings-search-highlight');
+  await row.waitFor();
+  const group = row.getByRole('group', {name:'Terminal position'});
+  expect(await group.getByRole('radio', {name:'Bottom'}).isChecked()).toBe(true);
+  expect(await group.getByRole('radio', {name:'Right'}).isChecked()).toBe(false);
+  expect(await group.getByRole('radio', {name:'Left'}).isChecked()).toBe(false);
+  await group.getByRole('radio', {name:'Right'}).check();
+  expect(await page.evaluate(() => localStorage.getItem('deck2.terminal-position'))).toBe('right');
+  await page.reload();
+  await page.getByRole('button', {name:'Chat', exact:true}).click();
+  const reloaded = page.getByRole('group', {name:'Terminal position'});
+  expect(await reloaded.getByRole('radio', {name:'Right'}).isChecked()).toBe(true);
+  await reloaded.getByRole('radio', {name:'Left'}).check();
+  expect(await page.evaluate(() => localStorage.getItem('deck2.terminal-position'))).toBe('left');
+ } finally { await page.close(); }
 });
 
 test('searches and persists subscription usage checkboxes in Chat including empty selection', async () => {

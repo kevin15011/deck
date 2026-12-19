@@ -8,6 +8,7 @@ import { SessionBranch } from './session-branch';
 import React, { useState } from 'react';
 import { MobileSheet } from './app-mobile';
 import { type Workspace, type Mode, type Receipt } from './api';
+import type { TerminalPosition } from './preferences';
 
 type SessionHeaderProps = {
  receipts: Receipt[];
@@ -23,6 +24,8 @@ type SessionHeaderProps = {
  setTerminalPaste: React.Dispatch<React.SetStateAction<(PasteRequest & { session: string }) | undefined>>;
  terminalDock: boolean;
  setTerminalDock: React.Dispatch<React.SetStateAction<boolean>>;
+ terminalPosition: TerminalPosition;
+ openProjectTerminal: () => void;
  setSettingsOpen: React.Dispatch<React.SetStateAction<boolean>>;
  tab: string;
  setTab: React.Dispatch<React.SetStateAction<string>>;
@@ -81,10 +84,11 @@ function SessionIdentity({ receipts, conversation, selected, compact, title, pro
  );
 }
 
-function ProjectTools({ w, connected, selectedProject, terminalSummary, terminalDock, setTerminalDock, setTerminalPaste, setSettingsOpen }:
- Pick<SessionHeaderProps, 'w' | 'connected' | 'selectedProject' | 'terminalSummary' | 'terminalDock' | 'setTerminalDock' | 'setTerminalPaste' | 'setSettingsOpen'>) {
+function ProjectTools({ w, connected, selectedProject, terminalSummary, terminalDock, setTerminalDock, terminalPosition, openProjectTerminal, tab, inspectorOpen, setInspectorOpen, inspectorTrigger, setTerminalPaste, setSettingsOpen }:
+ Pick<SessionHeaderProps, 'w' | 'connected' | 'selectedProject' | 'terminalSummary' | 'terminalDock' | 'setTerminalDock' | 'terminalPosition' | 'openProjectTerminal' | 'tab' | 'inspectorOpen' | 'setInspectorOpen' | 'inspectorTrigger' | 'setTerminalPaste' | 'setSettingsOpen'>) {
  if (!selectedProject) return null;
  const { terminalCount, projectTerminalStatus, projectTerminalStatuses } = terminalSummary;
+ const expanded = terminalPosition === 'right' ? inspectorOpen && tab === 'terminal' : terminalDock;
  return (
     <div className="session-local-tools">
      <button
@@ -92,9 +96,20 @@ function ProjectTools({ w, connected, selectedProject, terminalSummary, terminal
       className="quiet session-terminal-toggle"
       aria-label={`Project terminals · ${terminalCount} open ${terminalCount === 1 ? 'terminal' : 'terminals'}${projectTerminalStatus ? ' · ' + projectTerminalStatus : ''}`}
       title={projectTerminalStatus}
-      aria-expanded={terminalDock}
+      aria-expanded={expanded}
       aria-controls="session-terminal-dock"
-      onClick={() => {
+      onClick={(event) => {
+       if (terminalPosition === 'right') {
+        if (expanded) {
+         setTerminalPaste(undefined);
+         setInspectorOpen(false);
+         setTerminalDock(false);
+        } else {
+         inspectorTrigger.current = event.currentTarget;
+         openProjectTerminal();
+        }
+        return;
+       }
        if (terminalDock) setTerminalPaste(undefined);
        setTerminalDock((open) => !open);
       }}
@@ -168,6 +183,8 @@ export function SessionHeader({
  setTerminalPaste,
  terminalDock,
  setTerminalDock,
+ terminalPosition,
+ openProjectTerminal,
  setSettingsOpen,
  tab,
  setTab,
@@ -249,7 +266,7 @@ export function SessionHeader({
   <header className="app-header">
    {opener}
    {identity}
-   <ProjectTools {...{w,connected,selectedProject,terminalSummary,terminalDock,setTerminalDock,setTerminalPaste,setSettingsOpen}}/>
+   <ProjectTools {...{w,connected,selectedProject,terminalSummary,terminalDock,setTerminalDock,terminalPosition,openProjectTerminal,tab,inspectorOpen,setInspectorOpen,inspectorTrigger,setTerminalPaste,setSettingsOpen}}/>
    <UpdateIndicator status={updates.status} onOpen={openUpdates} />
    <InspectorButtons {...{tab,setTab,activeSubagents,inspectorOpen,setInspectorOpen,inspectorTrigger,changedFiles}}
     approvalCount={permissionRows.length}/>
