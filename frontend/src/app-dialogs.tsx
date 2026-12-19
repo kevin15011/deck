@@ -31,6 +31,8 @@ type AppDialogsProps = {
  updates: ReturnType<typeof useUpdates>;
  chatWidth: import('./preferences').ChatWidth;
  setChatWidth: React.Dispatch<React.SetStateAction<import('./preferences').ChatWidth>>;
+ quotaRunners: readonly import('./quota-types').QuotaRunner[];
+ setQuotaRunners: React.Dispatch<React.SetStateAction<readonly import('./quota-types').QuotaRunner[]>>;
  settingsOpen: boolean;
  setSettingsOpen: React.Dispatch<React.SetStateAction<boolean>>;
  font:
@@ -137,6 +139,8 @@ export function AppDialogs({
  updates,
  chatWidth,
  setChatWidth,
+ quotaRunners,
+ setQuotaRunners,
  settingsOpen,
  setSettingsOpen,
  font,
@@ -198,6 +202,11 @@ export function AppDialogs({
       // Start at the current visual width; the effect retargets after layout commits.
       node.style.setProperty('--chat-column-width', current + 'px');
      }
+    }}
+    quotaRunners={quotaRunners}
+    onQuotaRunners={(value) => {
+     savePreference('quota-runners', JSON.stringify(value));
+     setQuotaRunners(value);
     }}
     onTheme={(value, bounds) => {
      reveal.current?.select(value, bounds);

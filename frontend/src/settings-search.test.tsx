@@ -16,6 +16,7 @@ beforeAll(async () => {
    import {RtkSettings} from './frontend/src/configuration';
    import {useAutoCompact} from './frontend/src/auto-compact';
    import {useInstallDeck} from './frontend/src/install-settings';
+   import {readPreference, resolveQuotaRunners, savePreference} from './frontend/src/preferences';
    if(location.hash==='#early-install'){
     const event=new Event('beforeinstallprompt',{cancelable:true});
     Object.assign(event,{prompt:async()=>{
@@ -26,11 +27,13 @@ beforeAll(async () => {
    }
    function Fixture() {
     const [open, setOpen] = useState(true);
+    const [quotaRunners, setQuotaRunners] = useState(() => resolveQuotaRunners(readPreference('quota-runners')));
     return <Appearance open={open} narrow={innerWidth < 1000} installDeck={useInstallDeck()}
      resources={<AgentSettings autoCompact={useAutoCompact(false,'test')} w={{host_id:'test'}} connected={false}/>}
      notifications={{statusLabel:'Off'}} dictation={location.hash==="#handy"}
-     theme="dark" font="system" chatWidth="full" onChatWidth={()=>{}} onTheme={()=>{}}
-     onFont={()=>{}} onBack={()=>setOpen(false)}/>;
+     theme="dark" font="system" chatWidth="full" onChatWidth={()=>{}}
+     quotaRunners={quotaRunners} onQuotaRunners={value=>{savePreference('quota-runners', JSON.stringify(value));setQuotaRunners(value);}}
+     onTheme={()=>{}} onFont={()=>{}} onBack={()=>setOpen(false)}/>;
    }
    const folder={id:'new',root:'/work/new',identity:'1:2'};
    createRoot(document.getElementById('root')).render(location.search==='?new'
@@ -84,6 +87,7 @@ test('searches settings across sections and filters the sidebar by matching sett
    ['approvals', 'Answer approvals', 'Notifications'],
    ['font', 'Interface font', 'Appearance'],
    ['message box', 'Conversation width', 'Chat'],
+   ['subscription usage', 'Subscription usage', 'Chat'],
   ]) {
    await searchBox(page).fill(query!);
    await result(page, title!).waitFor();
@@ -564,4 +568,35 @@ test('active runner settings submit the checked installation and project revisio
   await card.getByText(/pi update --self/).waitFor();
   expect(handoff).toEqual({api:API,target:'pi',expected_revision:7});
  } finally {await page.close();}
+});
+
+test('searches and persists subscription usage checkboxes in Chat including empty selection', async () => {
+ const page = await mount();
+ try {
+  await searchBox(page).fill('antigravity quota');
+  await result(page, 'Subscription usage').click();
+  await page.getByRole('heading', {name:'Chat', exact:true}).waitFor();
+  const row = page.locator('[data-setting-id="subscription-usage"].settings-search-highlight');
+  await row.waitFor();
+  const group = row.getByRole('group', {name:'Subscription usage'});
+  const claude = group.getByRole('checkbox', {name:'Claude'});
+  const codex = group.getByRole('checkbox', {name:'Codex'});
+  const agy = group.getByRole('checkbox', {name:'Antigravity'});
+  expect(await claude.isChecked()).toBe(true);
+  expect(await codex.isChecked()).toBe(true);
+  expect(await agy.isChecked()).toBe(true);
+  await codex.uncheck();
+  expect(await page.evaluate(() => localStorage.getItem('deck2.quota-runners'))).toBe('["claude","agy"]');
+  await claude.uncheck();
+  await agy.uncheck();
+  expect(await page.evaluate(() => localStorage.getItem('deck2.quota-runners'))).toBe('[]');
+  await page.reload();
+  await page.getByRole('button', {name:'Chat', exact:true}).click();
+  const reloaded = page.getByRole('group', {name:'Subscription usage'});
+  expect(await reloaded.getByRole('checkbox', {name:'Claude'}).isChecked()).toBe(false);
+  expect(await reloaded.getByRole('checkbox', {name:'Codex'}).isChecked()).toBe(false);
+  expect(await reloaded.getByRole('checkbox', {name:'Antigravity'}).isChecked()).toBe(false);
+  await reloaded.getByRole('checkbox', {name:'Codex'}).check();
+  expect(await page.evaluate(() => localStorage.getItem('deck2.quota-runners'))).toBe('["codex"]');
+ } finally { await page.close(); }
 });

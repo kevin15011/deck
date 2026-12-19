@@ -26,6 +26,7 @@ const index = [
  ]),
  ...settings('Chat', [
   ['conversation-width', 'Conversation width', 'Choose how much space your conversation and message box use.', 'layout full width compact composer'],
+  ['subscription-usage', 'Subscription usage', 'Choose which subscription usage quotas to display.', 'quota usage runners claude codex antigravity agy hide show visible display'],
  ]),
  ...settings('Agents & tools', [
   ['runner-updates', 'Runner updates', 'Check installed versions and update supported runners.', 'codex claude code antigravity agy pi opencode native upgrade maintenance'],

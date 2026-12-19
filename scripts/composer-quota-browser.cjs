@@ -241,7 +241,9 @@ async function main() {
     await trigger.click();
     const stale = panel.getByRole('region',{name:'Claude quota'});
     await stale.getByText('Scheduled reset time passed',{exact:true}).waitFor();
-    assert.equal(await stale.getByRole('progressbar',{name:'Claude 5-hour subscription quota'}).getAttribute('aria-valuenow'),'10');
+    // Preserve the last balance in the details without presenting it as a live meter.
+    await stale.getByText('Historical · 10% remaining',{exact:true}).waitFor();
+    assert.equal(await stale.getByRole('progressbar',{name:'Claude 5-hour subscription quota'}).count(),0);
     const finalWire = nativeWire('wire').map(record => record.message);
     assert.equal(finalWire.filter(message => message.request?.subtype === 'get_usage').length,1,'Opening or resizing Usage does not refresh Claude');
     assert(!finalWire.some(message => message.type === 'user'));

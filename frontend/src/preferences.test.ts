@@ -1,5 +1,5 @@
 import {test,expect} from 'bun:test';
-import {readPreference,savePreference,resolveFont,resolveTheme,resolveSplit,resolveContentMode,resolveChatWidth, resolveSidebarPinned } from './preferences';
+import {readPreference,savePreference,resolveFont,resolveTheme,resolveSplit,resolveContentMode,resolveChatWidth,resolveQuotaRunners,QUOTA_RUNNERS,resolveSidebarPinned } from './preferences';
 // Protects optional browser preferences: untrusted storage cannot prevent editing.
 // Oracle: original defaults/25–75 bounds and legacy panel fallback; fails on unsafe reads/writes or invalid output.
 test('appearance values validate and optional storage failure stays usable',()=>{
@@ -52,4 +52,42 @@ test('the six legacy appearance values copy once and Deck 2 values win', () => {
     expect(readPreference('font', storage)).toBe('');
     savePreference('font', 'inter', storage);
     expect(values.get('deck.font')).toBe('source changed');
+});
+
+// Protects subscription usage display filter persistence: invalid/corrupt data defaults to all three while empty array stays valid.
+test('quota runners preference defaults safely, allows empty selection and persists as JSON array', () => {
+    expect(QUOTA_RUNNERS).toEqual([
+        { id: 'claude', label: 'Claude' },
+        { id: 'codex', label: 'Codex' },
+        { id: 'agy', label: 'Antigravity' },
+    ]);
+    for (const bad of [
+        undefined, null, {}, true, 42, '', '   ', '{invalid', 'null', '{}', '"claude"',
+        '["unknown"]', '["antigravity"]', '["claude","unknown"]', '[123]',
+    ]) {
+        expect(resolveQuotaRunners(bad)).toEqual(['claude', 'codex', 'agy']);
+    }
+    expect(resolveQuotaRunners('[]')).toEqual([]);
+    expect(resolveQuotaRunners('["codex"]')).toEqual(['codex']);
+    expect(resolveQuotaRunners('["agy","claude"]')).toEqual(['claude', 'agy']);
+    expect(resolveQuotaRunners('["claude","claude","agy"]')).toEqual(['claude', 'agy']);
+    expect(resolveQuotaRunners('["claude","codex","agy"]')).toEqual(['claude', 'codex', 'agy']);
+    const values = new Map([['unrelated', 'retained']]);
+    const storage = () => ({
+        getItem: (key: string) => values.get(key) ?? null,
+        setItem: (key: string, value: string) => { values.set(key, value); },
+    });
+    savePreference('quota-runners', JSON.stringify(['codex', 'agy']), storage);
+    expect(values.get('deck2.quota-runners')).toBe('["codex","agy"]');
+    expect(resolveQuotaRunners(readPreference('quota-runners', storage))).toEqual(['codex', 'agy']);
+    savePreference('quota-runners', JSON.stringify([]), storage);
+    expect(values.get('deck2.quota-runners')).toBe('[]');
+    expect(resolveQuotaRunners(readPreference('quota-runners', storage))).toEqual([]);
+    expect(values.get('unrelated')).toBe('retained');
+    const broken = () => { throw new Error('Storage unavailable'); };
+    expect(resolveQuotaRunners(readPreference('quota-runners', broken))).toEqual(['claude', 'codex', 'agy']);
+    expect(() => savePreference('quota-runners', '[]', broken)).not.toThrow();
+    const first = resolveQuotaRunners(undefined) as string[];
+    first.pop();
+    expect(resolveQuotaRunners(undefined)).toEqual(['claude', 'codex', 'agy']);
 });

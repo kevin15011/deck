@@ -150,6 +150,50 @@ test('mobile view choice survives resizing and drafts follow the selected conver
  }
 }, 40000);
 
+test('quota summaries report failed reads and refreshes until the next observation', async () => {
+ const page = await browser.newPage({viewport: {width: 1440, height: 900}, reducedMotion: 'reduce'});
+ page.setDefaultTimeout(2000);
+ try {
+  let fail = false;
+  const updatedAt = Date.now();
+  const state = { runners: Object.fromEntries(['codex','claude','agy'].map(runnerId => [runnerId, {
+   refreshing: false, refreshAfter: 0, snapshot: {runnerId, updatedAt, windows: [
+    {id: 'seven-day', usedPercent: 15, resetsAt: updatedAt + 600000},
+   ]},
+  }])) };
+  await page.route('**/api/quota', route => fail ? route.abort() : route.fulfill({json: state}));
+  await page.route('**/api/quota/codex/refresh', route => route.abort());
+  await page.goto(server.url.href, {waitUntil:'commit'});
+  const summary = page.getByRole('button', {name:/Subscription usage, remaining quota/});
+  const stale = page.getByRole('button', {name:/Subscription usage.*last reported quota/i});
+  await summary.getByText('85%', {exact:true}).first().waitFor();
+  expect(await stale.count()).toBe(0);
+  await summary.click();
+  await page.getByRole('button', {name:'Refresh Codex quota'}).click();
+  await stale.waitFor();
+  await page.keyboard.press('Escape');
+  const poll = () => page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  const cached = page.waitForResponse('**/api/quota');
+  await poll();
+  await (await cached).finished();
+  await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  expect(await stale.count()).toBe(1);
+  state.runners.codex!.snapshot.updatedAt++;
+  await poll();
+  await stale.waitFor({state:'hidden'});
+  fail = true;
+  await poll();
+  await stale.waitFor();
+  await page.setViewportSize({width:390, height:844});
+  await page.getByRole('button', {name:/Context.*Last reported/}).waitFor();
+  fail = false;
+  await poll();
+  await page.getByRole('button', {name:/Context.*Quotas ✓/}).waitFor();
+ } finally {
+  await page.close();
+ }
+}, 15000);
+
 test('desktop project terminals coexist with chat until host terminals replace the session body', async () => {
  const page = await browser.newPage({viewport: {width: 1440, height: 900}, reducedMotion: 'reduce'});
  page.setDefaultTimeout(8000);

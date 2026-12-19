@@ -20,3 +20,17 @@ Composer follow-up: show Codex weekly quota and Claude five-hour and weekly quot
 Accepted footer and hover follow-up from attempt 2. Chromium with candidate assets verified mouse entry and re-entry across three viewports plus quota labels and action clearance down to 320px. Installed executable predates these assets. Publish together with pending Claude permissions and delegation changes after verification.
 
 Removed the sidebar Usage control and its persisted collapse preference reader. ComposerQuota is the workspace entry point for per-runner quota and manual refresh. Typecheck passed. The Chromium composer quota scenario with current web assets and the installed host passed authenticated refresh, cooldown and four viewport widths (32.5 s). Web assets built; joint executable release pending.
+
+## Chat visibility and quota freshness, 2026-12-19
+
+The user requested per-runner usage checkboxes under Settings → Chat and validation of all usage sources. Follow existing browser-local preferences. Default to all supported quota sources. Preserve an explicit empty selection and mobile context controls. Hidden providers should contribute neither visible details nor warnings. The preference does not change provider access, subscriptions or execution. Distinguish remaining from used, a fresh exhausted window from a past reset, and missing data from zero.
+
+Investigation and architecture review cover runner sources. Settings and presentation have separate owners with a single visible runner list passed to useQuota. Independent review and verification of the assembled changes are pending. No installation requested for this change.
+
+An account-only Codex request matched the current weekly snapshot. The reported zero was an exhausted balance. The Antigravity observation changed after settlement and the Claude account bridge produced current windows. No project prompts were needed to query either account. No subscription quota route exists for OpenCode. Empty or unrelated quota windows, elapsed resets, transport errors and subprecision positive remaining values receive distinct handling. The settings and quota subset passed 30 tests in 9.87 s. A new browser regression first failed on refresh transport error and then passed in 3.01 s across desktop, mobile and recovery. Full gate pending.
+
+## Final UI and account checks
+
+The second review found a stale-state regression. A failed provider refresh followed by a successful GET of the same snapshot removed the warning. The browser check observed zero stale indicators where one was required (3.72 s). It passed in 3.98 s after recording the failed observation per runner. Only a successful refresh or a newer observation clears the local failure. The test also covers failed reads and mobile recovery.
+
+On the working tree based on 7971c2b5, `bun run typecheck && bun run build` passed in 5.07 s. `bun test frontend/src` passed all 278 tests in 36.59 s. `bun test crates/host/bridge/claude-usage.test.ts` passed 15 in 19.67 s. The default headless shell crashed binding BadgeService for the service worker. Using the corresponding Chrome for Testing binary via DECK2_CHROMIUM, `node scripts/composer-quota-browser.cjs target/debug/deck` passed with the embedded UI in 13.20 s. This exercised authenticated refresh, independent cooldowns, four viewport sizes, historical readings and fake native providers. Live account readings are point-in-time evidence.

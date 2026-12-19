@@ -20,7 +20,7 @@ import {useConversationScroll} from './use-conversation-scroll';
 import {useAutoCompact} from './auto-compact';
 import {useQuota} from './quota';
 import {useInstallDeck} from './install-settings';
-import {readPreference,resolveChatWidth} from './preferences';
+import {readPreference,resolveChatWidth,resolveQuotaRunners} from './preferences';
 import React,{useRef,useState} from 'react';
 import {createRoot} from 'react-dom/client';
 import {PermissionDock} from './permission-dock';
@@ -52,7 +52,8 @@ function App({authError,offerRemember,pairingFailed}:Awaited<ReturnType<typeof b
  const {w, setW, error, setError, connected, setConnected, busy, setBusy}=useWorkspaceState({authError});
  const autoCompact=useAutoCompact(connected,w?.host_id??'');
  const {openingSession, setOpeningSession, selectionEpoch, sessionSwitch, latestWorkspace}=useSessionSwitchState({w});
- const quota=useQuota(quotaApi,connected);
+ const [quotaRunners,setQuotaRunners]=useState(()=>resolveQuotaRunners(readPreference('quota-runners')));
+ const quota=useQuota(quotaApi,connected,quotaRunners);
  const notifications=usePushNotifications(quotaApi);
  const original=useOriginalHistory(connected,setError);
  const {
@@ -236,7 +237,7 @@ function App({authError,offerRemember,pairingFailed}:Awaited<ReturnType<typeof b
   <AppDialogs {...{
    installDeck, w, connected, autoCompact, notifications, notificationsOpen, setNotificationsOpen, selected,
    preview, setPreview, creationProject, sessionDialog, setSessionDialog, dictationSettings, setDictationSettings,
-   updateSettings, setUpdateSettings, updates, chatWidth, setChatWidth, settingsOpen, setSettingsOpen, font, setFont,
+   updateSettings, setUpdateSettings, updates, chatWidth, setChatWidth, quotaRunners, setQuotaRunners, settingsOpen, setSettingsOpen, font, setFont,
    theme, setTheme, reveal, root, narrow, conversation, selectedProject, sessionSaved,
   }}/>
  </WorkspaceFrame>;
