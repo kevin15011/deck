@@ -153,6 +153,9 @@ export function AppDialogs({
  React.useEffect(() => {
   if (!settingsOpen) setDictationSettings(false);
  }, [settingsOpen, setDictationSettings]);
+ const target = sessionDialog === 'transition' ? conversation?.project
+  : w?.projects?.find(project => project.id === creationProject);
+ const trusted = target && (w?.project_trust?.[target.id] ?? (target.root === w?.project && w.trusted));
  return (
   <>
    <Appearance
@@ -212,6 +215,7 @@ export function AppDialogs({
     )}
    </>
    <WorkspaceDialog
+    project={target} trusted={trusted}
     transitionSource={sessionDialog === 'transition' ? conversation : undefined}
     projectId={
      sessionDialog === 'assignments' || sessionDialog === 'transition' ? selectedProject?.id : creationProject

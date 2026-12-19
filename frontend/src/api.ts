@@ -410,9 +410,6 @@ export async function updateStatus(signal?:AbortSignal):Promise<UpdateStatus>{
 
 export const requestUpdate=(action:UpdateAction,force=false)=>hostRequest('POST','/api/update/'+action+(action==='activate'&&force?'?force=true':''),{});
 
-const terminalConfigPath='/api/terminals/config';
-export const getTerminalConfig=(signal?:AbortSignal)=>hostRequest('GET',terminalConfigPath,undefined,signal);
-export const setTerminalConfig=(enabled:boolean,force?:boolean)=>hostRequest('PUT',terminalConfigPath,{enabled,force});
 
 export function terminalBusyCount(error:unknown){
  const p=error instanceof HttpError&&error.status===409?error.problem:undefined;

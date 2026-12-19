@@ -12,6 +12,7 @@ beforeAll(async () => {
    import React, {useState} from 'react';
    import {createRoot} from 'react-dom/client';
    import {Appearance, AgentSettings} from './frontend/src/appearance';
+   import {WorkspaceDialog} from './frontend/src/workspace-dialogs';
    import {RtkSettings} from './frontend/src/configuration';
    import {useAutoCompact} from './frontend/src/auto-compact';
    import {useInstallDeck} from './frontend/src/install-settings';
@@ -31,7 +32,11 @@ beforeAll(async () => {
      theme="dark" font="system" chatWidth="full" onChatWidth={()=>{}} onTheme={()=>{}}
      onFont={()=>{}} onBack={()=>setOpen(false)}/>;
    }
-   createRoot(document.getElementById('root')).render(location.search
+   const folder={id:'new',root:'/work/new',identity:'1:2'};
+   createRoot(document.getElementById('root')).render(location.search==='?new'
+    ? <WorkspaceDialog open projectId="new" project={folder} trusted={location.hash==='#trusted'} onClose={()=>{}} onSaved={()=>{}}/>
+    : location.search==='?agents' ? <AgentSettings autoCompact={{}} w={{host_id:'test'}} connected/>
+    : location.search
     ? <RtkSettings w={{host_id:'test'}} connected /> : <Fixture/>);
   `},
   target: 'browser',
@@ -454,4 +459,109 @@ test('Handy install timeout rechecks eligibility without replaying installation'
   await card.locator('summary').first().click();
   await card.getByRole('link').waitFor();
  }finally{await page.close();}
+});
+
+
+test('new session binds consent to the target folder and retains the draft after a failed save', async()=>{
+ const page=await browser.newPage();
+ page.setDefaultTimeout(1600);
+ const calls:unknown[]=[];
+ await page.route('**/api/models*',route=>route.fulfill({json:{runners:[{runnerId:'codex',label:'Codex',available:true,models:[{modelId:'model',label:'Model',thinkingLevels:[]}]}]}}));
+ await page.route('**/api/project/trust',route=>{
+  calls.push(route.request().postDataJSON());
+  if(calls.length===2)return route.abort('failed');
+  if(calls.length>2)return route.fulfill({json:{trusted:true}});
+  return route.fulfill({status:409,json:{message:'Folder changed'}});
+ });
+ await page.route('**/api/sessions',route=>{
+  calls.push(route.request().postDataJSON().project_id);
+  return route.fulfill({status:409,json:{message:'Stopped at creation'}});
+ });
+ try {
+  await page.goto(new URL('?new',server.url).toString());
+  const title=page.getByLabel('Session name');
+  await title.fill('Retain me');
+  const grant=page.getByRole('radio',{name:'Trust this folder'});
+  await grant.check();
+  expect(calls).toEqual([]);
+  await page.getByRole('button',{name:'Create session'}).click();
+  await page.getByText(/Folder changed/).waitFor();
+  expect(await title.inputValue()).toBe('Retain me');
+  expect(calls).toEqual([{api:API,project:'/work/new',binding:{id:'new',root:'/work/new',identity:'1:2'},trusted:true}]);
+  // Lost trust replies must never silently repeat a possibly revoked grant.
+  await grant.check();
+  await page.getByRole('button',{name:'Create session'}).click();
+  await page.getByText(/Connection lost/).waitFor();
+  expect(await grant.isChecked()).toBe(false);
+  await page.getByRole('radio',{name:'Continue without trust'}).check();
+  await page.getByRole('button',{name:'Create session'}).click();
+  await page.getByText(/Stopped at creation/).waitFor();
+  expect(calls.slice(2)).toEqual(['new']);
+  // A confirmed grant belongs to the creation target and precedes creation
+  // exactly once, even when creation fails and is retried with the same draft.
+  await grant.check();
+  const submit=page.getByRole('button',{name:'Create session'});
+  await submit.click();
+  await page.getByText(/Stopped at creation/).waitFor();
+  expect(await grant.count()).toBe(0);
+  await submit.click();
+  await page.getByText(/Stopped at creation/).waitFor();
+  expect(calls.slice(3)).toEqual([calls[0],'new','new']);
+  await page.goto(new URL('?new#trusted',server.url).toString());
+  await page.reload();
+  await title.waitFor();
+  expect(await grant.count()).toBe(0);
+ } finally {await page.close();}
+});
+
+test('standalone Context Mode installs separately from runner plugins', async()=>{
+ const page=await browser.newPage();
+ page.setDefaultTimeout(1800);
+ const tools=['codebase-memory','rtk','context7','playwright-cli'].map(id=>({id,enabled:false,installed:false,version:null,update:{state:'not_installed'}}));
+ const cli={id:'context-mode-cli',enabled:false,installed:false,version:null,update:{state:'not_installed'}};
+ await page.route('**/api/tools',route=>route.fulfill({json:{api:API,tools:[...tools,cli]}}));
+ let body:unknown;
+ await page.route('**/api/tools/context-mode-cli',route=>{
+  body=route.request().postDataJSON();
+  return route.fulfill({json:{api:API,tools:[...tools,{...cli,managed:true,installed:true,version:'2.0.1',binary_path:'/home/fixture/.local/bin/context-mode',update:{state:'up_to_date',latest:'2.0.1'}}]}});
+ });
+ try {
+  await page.goto(new URL('?tools',server.url).toString());
+  const row=page.locator('[data-setting-id="context-mode-cli"]');
+  await row.getByRole('button',{name:'Install',exact:true}).click();
+  await row.getByText('/home/fixture/.local/bin/context-mode').waitFor();
+  expect(body).toEqual({api:API,action:'install'});
+ } finally {await page.close();}
+});
+
+test('active runner settings submit the checked installation and project revision',async()=>{
+ const page=await browser.newPage();
+ page.setDefaultTimeout(1800);
+ const rows=[{target:'agy',id:'native',revision:'sha',installed:'1.0',method:'native',state:'unknown'},
+             {target:'codex',method:'chatgpt',state:'unknown'},
+             {target:'pi',id:'pi-install',method:'terminal',state:'unknown'}];
+ let body:unknown;
+ let handoff:unknown;
+ await page.route('**/api/runners/maintenance',route=>{
+  handoff=route.request().postDataJSON();
+  return route.fulfill({json:{api:API,target:'pi',revision:7,executable:'/bin/pi',phase:'terminal_handoff',
+   updated:false,command:'/bin/pi update --self',detail:'Manual'}})
+ });
+ await page.route('**/api/runners',route=>route.fulfill({json:{revision:7,api:API,open_code:{assignment:null}}}));
+ await page.route('**/api/runners/maintenance/*',route=>{
+  if(route.request().url().endsWith('/updates')&&route.request().method()==='POST')body=route.request().postDataJSON();
+  return route.fulfill({json:rows});
+ });
+ try {
+  await page.goto(new URL('?agents',server.url).toString());
+  const card=page.locator('[data-setting-id="runner-updates"]');
+  await card.getByText(/Update in ChatGPT/).waitFor();
+  expect(body).toBeUndefined();
+  await card.getByRole('button',{name:'Update Antigravity',exact:true}).click();
+  await page.waitForLoadState('networkidle');
+  expect(body).toMatchObject({api:API,installation_id:'native',identity:'sha',expected_revision:7});
+  await card.getByRole('button',{name:'Prepare native update'}).click();
+  await card.getByText(/pi update --self/).waitFor();
+  expect(handoff).toEqual({api:API,target:'pi',expected_revision:7});
+ } finally {await page.close();}
 });

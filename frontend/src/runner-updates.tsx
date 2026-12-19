@@ -62,50 +62,55 @@ const labels: Record<ReturnType<typeof updatePresentation>['status'], string> = 
 };
 
 export function RunnerUpdates({target, connected, revision, prepare, inspect}: {
- target: string;
+ target?: string;
  connected: boolean;
- revision: number;
- prepare: () => void;
- inspect: () => void;
+ revision?: number;
+ prepare?: () => void;
+ inspect?: () => void;
 }) {
+ const [manual,setManual]=useState<{target:string;revision:number;text:string}>();
  const [rows, setRows] = useState<Installation[]>([]);
  const [error, setError] = useState('');
+ const [pollError, setPollError] = useState('');
+ const busy = rows.some(row => row.stale || ['checking','waiting','updating'].includes(row.state));
  const [pending, setPending] = useState(false);
  const [intent, setIntent] = useState<{id: string; identity: string; revision: number; key: string}>();
  useEffect(() => {
   if (!connected) return;
   let live = true;
+  void request('POST', root + '/check', {force: false}).then(response => {
+   if (live) { setRows(decode(response)); setPollError(''); }
+  }).catch(e => { if (live) setPollError(String(e)); });
+  return () => { live = false; };
+ }, [connected]);
+ useEffect(() => {
+  if (!connected || pending) return;
+  let live = true;
   let timer: ReturnType<typeof setTimeout>;
-  async function poll(first: boolean) {
+  async function poll() {
    try {
-    const result = first
-     ? await request('POST', root + '/check', {force: false})
-     : await request('GET', root + '/updates');
-    if (live) {
-     const rows = decode(result);
-     if (rows.some(row => row.stale)) {
-      const refreshed = decode(await request('POST', root + '/check', {force: false}));
-      if (live) setRows(refreshed);
-     } else setRows(rows);
+    let next = decode(await request('GET', root + '/updates'));
+    if (live && next.some(row => row.stale)) {
+     next = decode(await request('POST', root + '/check', {force: false}));
     }
+    if (live) { setRows(next); setPollError(''); }
    } catch (e) {
-    if (live && first) setError(String(e));
+    if (live) setPollError(String(e));
    } finally {
-    if (live) timer = setTimeout(() => void poll(false), 1000);
+    if (live) schedule();
    }
   }
-  void poll(true);
+  function schedule() { timer = setTimeout(() => void poll(), busy ? 1000 : 15000); }
+  schedule();
   return () => { live = false; clearTimeout(timer); };
- }, [connected]);
- const row = rows.find(row => row.target === target);
- const presentation = row && updatePresentation(row);
+ }, [connected, pending, busy]);
  async function perform(action: () => Promise<void>) {
   setPending(true);
   setError('');
-  try { await action(); } catch (e) { setError(String(e)); } finally { setPending(false); }
+  try { await action(); setPollError(''); } catch (e) { setError(String(e)); } finally { setPending(false); }
  }
- async function update() {
-  if (!row?.id || !row.revision) return;
+ async function update(row: Installation) {
+  if (!row.id || !row.revision || revision===undefined) return;
   const saved = intent?.id === row.id && intent.identity === row.revision && intent.revision === revision
    ? intent : {id: row.id, identity: row.revision, revision, key: crypto.randomUUID()};
   setIntent(saved);
@@ -115,27 +120,57 @@ export function RunnerUpdates({target, connected, revision, prepare, inspect}: {
   setRows(decode(await request('GET', root + '/updates')));
   setIntent(undefined);
  }
- const status = presentation?.status ?? 'unknown';
- const installed = row?.installed ?? (row?.blocked ? row.operation?.installed : undefined);
- return <>
-  <p role="status">
-   <strong>{installed || 'Installed version unavailable'}</strong>
-   {' · '}{labels[status]}{status === 'available' && ` ${row?.installed} → ${row?.available}`}
-   {row?.offline && ' · Check unavailable'}
-   {row?.checked_ms != null && ` · Last checked ${new Date(row.checked_ms).toLocaleString()}`}
-   {presentation?.action && <>{' '}<button className="quiet" disabled={!connected || pending} onClick={() => void perform(update)}>Update</button></>}
-  </p>
-  {row?.method === 'native' && status === 'unknown' && <p className="activity-meta">Version comparison unavailable for this installation.</p>}
-  {status === 'qualification' && <p className="activity-meta">Deck requires OpenCode 1.19.1.</p>}
-  {row?.operation?.detail && <p className="activity-meta">{row.operation.detail}</p>}
-  {row?.operation?.output && <pre aria-label="Updater output" tabIndex={0}>{row.operation.output}</pre>}
-  <button className="quiet" disabled={!connected || pending || status === 'checking'} onClick={() => void perform(async () => {
-   setRows(decode(await request('POST', root + '/check', {force: true})));
-  })}>Check now</button>
-  {row?.method === 'terminal' && <>
-   <button className="quiet" disabled={!connected || pending} onClick={prepare}>Prepare native update</button>
-   <button className="quiet" disabled={!connected || pending} onClick={inspect}>Inspect installed version</button>
-  </>}
-  {error && <p role="alert" className="error">{error}</p>}
- </>;
+ async function handoff(name:string, observe:boolean) {
+  if(revision===undefined)return;
+  setManual(undefined);
+  const result=await request('POST',root+(observe?'/inspect':''),{api:API,target:name,expected_revision:revision});
+  if(!object(result)||typeof result.executable!=='string'||result.revision!==revision
+     ||(result.target!==name&&!(name==='codex'&&!observe&&result.target===undefined)))throw Error('Invalid runner maintenance response');
+  if(observe && typeof result.version==='string' && typeof result.state==='string'){
+   setManual({target:name,revision,text:[result.executable,result.version,result.state].join(' · ')});
+  } else if(!observe && result.api===API && result.updated===false && result.phase==='terminal_handoff'
+     && typeof result.command==='string' && typeof result.detail==='string'){
+   setManual({target:name,revision,text:result.command+' — '+result.detail});
+  } else throw Error('Invalid runner maintenance response');
+ }
+ const names:Record<string,string>={codex:'Codex',claude:'Claude Code',agy:'Antigravity',pi:'Pi',opencode:'OpenCode'};
+ const disabled=!connected||pending;
+ const check=<button type="button" className="quiet" disabled={disabled||rows.some(r=>r.state==='checking')} onClick={()=>void perform(async()=>{
+  setManual(undefined);
+  setRows(decode(await request('POST',root+'/check',{force:true})));
+ })}>Check now</button>;
+ const items=(target?[target]:Object.keys(names)).map(id=>{
+  const row=rows.find(item=>item.target===id);
+  const presentation=row && updatePresentation(row);
+  const status=presentation?.status??'unknown';
+  const installed=row?.installed??(row?.blocked?row.operation?.installed:undefined);
+  const label=names[id]??id;
+  const terminal=row?.id && !row.stale && !row.blocked && row.state!=='checking' && (row.method==='terminal'||(id==='codex'&&row.method==='unknown'&&row.id));
+  return <div className="settings-row settings-tool-row" key={id}><div>
+   {!target&&<h4>{label}</h4>}
+   <p role="status">{!connected?'Waiting for connection':!row?'Checking…':<>
+    {installed&&<strong>{installed} · </strong>}{labels[status]}{status==='available'&&' · '+row.available}
+    {row.offline&&' · Check unavailable'}
+    {row.checked_ms!=null&&' · Last checked '+new Date(row.checked_ms).toLocaleString()}
+   </>}</p>
+   {row&&(!row.id||row.method==='unknown')&&status==='unknown'&&!row.blocked&&<p>{row.id?'Use the installer that manages this copy.':'No installation detected.'}</p>}
+   {status==='qualification'&&<p>Deck requires OpenCode 1.19.1.</p>}
+   {row?.operation?.detail&&<p>{row.operation.detail}</p>}
+   {row?.operation?.output&&<pre aria-label="Updater output" tabIndex={0}>{row.operation.output}</pre>}
+   {manual?.target===id&&manual.revision===revision&&<p className="settings-path" role="status">{manual.text}</p>}
+  </div><div className="settings-row-actions">
+   {row&&!row.stale&&presentation?.action&&<button type="button" aria-label={target?undefined:'Update '+label} className="quiet settings-primary"
+    disabled={disabled||!!pollError||revision===undefined||!row.id||!row.revision} onClick={()=>void perform(()=>update(row))}>Update</button>}
+   {terminal&&<>
+    <button type="button" className="quiet" disabled={disabled||!!pollError||revision===undefined} onClick={prepare??(()=>void perform(()=>handoff(id,false)))}>Prepare native update</button>
+    <button type="button" className="quiet" disabled={disabled||!!pollError||revision===undefined} onClick={inspect??(()=>void perform(()=>handoff(id,true)))}>Inspect installed version</button>
+   </>}
+  </div></div>;
+ });
+ return <section className={target?undefined:'settings-card'} data-setting-id={target?undefined:'runner-updates'}>
+  <div className="settings-row">{!target&&<h3>Runner updates</h3>}{check}</div>
+  {(error||pollError)&&<p role="alert" className="error">{error||pollError}</p>}
+  {connected&&revision===undefined&&<p>Waiting for the runner configuration. Refresh readiness if this persists.</p>}
+  {items}
+ </section>;
 }

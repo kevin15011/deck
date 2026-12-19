@@ -59,22 +59,10 @@ impl Config {
         if bytes.len() > LIMIT || !bytes.trim_ascii_start().starts_with(b"{") {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        serde_json::from_slice(&bytes).map_err(io::Error::other)
+        // Validate old state without letting a retired preference disable the service.
+        serde_json::from_slice::<Self>(&bytes).map_err(io::Error::other)?;
+        Ok(Self { enabled: true })
     }
-
-    fn save(self, dir: &Path) -> io::Result<()> {
-        let file = tempfile::NamedTempFile::new_in(dir)?;
-        serde_json::to_writer(file.as_file(), &self)?;
-        file.as_file().sync_all()?;
-        file.persist(dir.join(CONFIG_FILE))?;
-        Ok(())
-    }
-}
-
-#[derive(Debug)]
-enum ConfigureError {
-    Busy(usize),
-    Save,
 }
 
 #[derive(Clone, Serialize)]
@@ -129,7 +117,6 @@ pub(crate) struct TerminalNotice {
 pub(crate) struct Inner {
     state: Mutex<State>,
     drained: Notify,
-    disabled: watch::Sender<()>,
     connections: Arc<Semaphore>,
 }
 
@@ -141,7 +128,6 @@ impl Default for Manager {
         Self(Arc::new(Inner {
             state: Mutex::new(State::default()),
             drained: Notify::new(),
-            disabled: watch::channel(()).0,
             connections: Arc::new(Semaphore::new(MAX_LIVE * 2)),
         }))
     }
@@ -168,34 +154,25 @@ impl Manager {
         state.config = loaded.unwrap_or_default();
     }
 
-    fn configure(
-        &self,
-        dir: &Path,
-        config: Config,
-        force: bool,
-    ) -> Result<Vec<Arc<Terminal>>, ConfigureError> {
+    // Recovery is available only for unreadable legacy state. Never replace
+    // a repaired file or follow a dangling link to its target.
+    fn repair_config(&self, dir: &Path) -> io::Result<()> {
         let mut state = self.0.state.lock().unwrap();
-        if !config.enabled && !force {
-            let busy = state.busy_count();
-            if busy > 0 {
-                return Err(ConfigureError::Busy(busy));
-            }
+        if !state.config_error {
+            return Ok(());
         }
-        config.save(dir).map_err(|_| ConfigureError::Save)?;
-        state.config = config;
+        if state.stopping || !state.terminals.is_empty() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        if Config::load(dir).is_err() {
+            let file = tempfile::NamedTempFile::new_in(dir)?;
+            serde_json::to_writer(file.as_file(), &Config { enabled: true })?;
+            file.as_file().sync_all()?;
+            file.persist(dir.join(CONFIG_FILE))?;
+        }
+        state.config = Config::load(dir)?;
         state.config_error = false;
-        if config.enabled {
-            return Ok(Vec::new());
-        }
-
-        state.exited.clear();
-        state.notices.clear();
-        self.0.disabled.send_replace(());
-        let closing: Vec<_> = state.terminals.values().cloned().collect();
-        for terminal in &closing {
-            terminal.close(Disconnect::Silent);
-        }
-        Ok(closing)
+        Ok(())
     }
 
     fn available(state: &State) -> Result<(), Error> {
