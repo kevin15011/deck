@@ -213,6 +213,9 @@ for line in sys.stdin:
      if (root/('release-'+key)).exists():break
      time.sleep(.025)
     else:raise RuntimeError('Waiting policy fixture release deadline')
+    if key=='blank-report':
+     out({'method':'turn/completed','params':{'threadId':thread,'turn':{'id':turn,'status':'completed'}}})
+     continue
   if 'Fresh graph' in text:
    selected=overrides['codebase-memory'];assert selected['args']==['codebase-bridge'],selected
    pattern=re.search(r'Fresh graph ([A-Za-z0-9_.*]+)',text)[1]

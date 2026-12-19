@@ -107,7 +107,7 @@ class Handler(BaseHTTPRequestHandler):
      emit({'type':'message.part.updated','properties':{'part':{'sessionID':sid,'messageID':aid,'id':'part_read','type':'tool','tool':'read','callID':'call_current','state':{'status':'running','input':{'filePath':str(target)}}}}})
      pattern=str(target.parent/'*')
      emit({'type':'permission.asked','properties':{'id':pid,'sessionID':sid,'tool':{'messageID':aid,'callID':'call_current'},'permission':'external_directory','patterns':[pattern],'always':[pattern],'metadata':{'filepath':str(target),'parentDir':str(target.parent)}}})
-    else:emit({'type':'permission.asked','properties':{'id':pid,'sessionID':sid,'tool':{'messageID':aid,'callID':'call_current'},'permission':'bash','patterns':['protected-file' if 'NATIVE_DENY' in text else 'fixture-command'],'always':['fixture-command']}})
+    else:emit({'type':'permission.asked','properties':{'id':pid,'sessionID':sid,'tool':{'messageID':aid,'callID':'call_current'},'permission':'bash','metadata':{'command':'protected-file' if 'NATIVE_DENY' in text else 'fixture-command'},'patterns':['protected-file' if 'NATIVE_DENY' in text else 'fixture-command'],'always':['fixture-command']}})
     with changed:
      assert changed.wait_for(lambda:pid in answers,timeout=20),'permission did not settle'
     log({'delivered':answers[pid]})

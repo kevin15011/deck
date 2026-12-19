@@ -359,7 +359,15 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
     update(app, task, attempt, |a| {
         let mut state: Value =
             serde_json::from_str(a.structured.as_deref().unwrap_or("{}")).unwrap();
-        if phase == Phase::Completed && !a.context.compacted && state["requestInput"].is_object() {
+        let awaiting_input = !a.context.compacted && state["requestInput"].is_object();
+        if phase == Phase::Completed && !awaiting_input && report.trim().is_empty() {
+            a.phase = Phase::Failed;
+            a.settled_ms = Some(crate::now());
+            a.report = None;
+            a.detail = "Codex ended without a member report".into();
+            return;
+        }
+        if phase == Phase::Completed && awaiting_input {
             state["requestInput"]["final"] = json!(true);
         } else {
             state["requestInput"] = Value::Null;

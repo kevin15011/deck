@@ -81,8 +81,7 @@ pub(super) async fn inspect_git(s: &Arc<Scope>, app: &App, args: &Value) -> Resu
     if !args.as_object().is_some_and(|v| v.is_empty()) {
         return Err("Git inspection takes no arguments and uses the assigned worktree".into());
     }
-    let project = s.git_project.clone().ok_or("Git inspection unavailable")?;
-    let task = s.member_task.clone().ok_or("Member authority required")?;
+    let project = s.member_project.clone().ok_or("Git inspection unavailable")?;
     app.check_original_context(&s.session)?;
     let permit = app
         .git_review
@@ -93,26 +92,7 @@ pub(super) async fn inspect_git(s: &Arc<Scope>, app: &App, args: &Value) -> Resu
     let scope = s.clone();
     let app = app.clone();
     tokio::task::spawn_blocking(move || {
-        let authority = || {
-            let store = app.store.lock().map_err(|_| "State lock failed")?;
-            if !app.persistence_available()
-                || app
-                    .shutdown_requested
-                    .load(std::sync::atomic::Ordering::SeqCst)
-                || !live(&scope, &store)
-                || store.execution_project(&scope.session)? != project
-                || !store.trusted_project(&project.root)?
-            {
-                return Err("Git inspection authority revoked".into());
-            }
-            let t = store.task(&task)?;
-            let a = t
-                .attempts
-                .iter()
-                .find(|a| a.id == scope.attempt)
-                .ok_or("Member attempt missing")?;
-            crate::session_tasks::validate_authority(&store, &t, a)
-        };
+        let authority = || inspection_authority(&scope, &app, &project);
         crate::git_review::member_inspection(&project, Arc::new(permit), &authority)
     })
     .await
@@ -198,4 +178,20 @@ fn preview_summary(record: crate::previews::Record) -> Value {
         "id": record.id, "url": record.url, "status": record.status,
         "label": record.label, "targetPort": record.target_port, "rewriteHost": record.rewrite_host
     })
+}
+
+pub(super) fn inspection_authority(scope: &Scope, app: &App, project: &deck2_shared::ProjectBinding) -> Result<(), String> {
+    let task = scope.member_task.as_ref().ok_or("Member authority required")?;
+    let store = app.store.lock().map_err(|_| "State lock failed")?;
+    if !app.persistence_available()
+        || app.shutdown_requested.load(std::sync::atomic::Ordering::SeqCst)
+        || !live(scope, &store)
+        || store.execution_project(&scope.session)? != *project
+        || !store.trusted_project(&project.root)?
+    {
+        return Err("Project inspection authority revoked".into());
+    }
+    let t = store.task(task)?;
+    let a = t.attempts.iter().find(|a| a.id == scope.attempt).ok_or("Member attempt missing")?;
+    crate::session_tasks::validate_authority(&store, &t, a)
 }

@@ -260,9 +260,10 @@ impl Process {
         &mut self,
         config: &Value,
         agent: &str,
+        trusted: bool,
         yolo: bool,
         context: &source::context_mode::Launch,
-    ) -> Result<bool, String> {
+    ) -> Result<(), String> {
         let actual = self
             .client
             .request(reqwest::Method::GET, "/config", None)
@@ -290,14 +291,8 @@ impl Process {
                 return Err("Native global skills unavailable".into());
             }
         }
-        let status = self
-            .client
-            .request(reqwest::Method::GET, "/mcp", None)
-            .await
-            .map_err(fail)?;
-        if status["deck"]["status"] != "connected" {
-            return Err("OpenCode Deck MCP is not connected".into());
-        }
+        // The effective endpoint is part of launch policy. Server health and
+        // experimental tool discovery are not required to send a prompt.
         let mut declarations = source::context_mode::ContextModeDeclarations::default();
         declarations.observe(&actual);
         if declarations.conflict()
@@ -305,13 +300,6 @@ impl Process {
         {
             return Err("OpenCode could not isolate conflicting or excluded Context Mode registrations".into());
         }
-        let context_tools = if context.expected && declarations.plugins.len() == 1 {
-            self.client.request(reqwest::Method::GET, "/experimental/tool/ids", None)
-                .await
-                .is_ok_and(|ids| source::context_mode::context_tools_verified(&ids))
-        } else {
-            false
-        };
         let agents = self
             .client
             .request(reqwest::Method::GET, "/agent", None)
@@ -336,45 +324,8 @@ impl Process {
         {
             return Err("Native permission inventory invalid".into());
         }
-        self.permissions =
-            vec![json!({"permission":"*","pattern":"*","action":if yolo{"allow"}else{"ask"}})];
-        self.permissions.extend(rules.iter().map(|r| {
-            let mut r = r.clone();
-            if !yolo && r["action"] == "allow" {
-                r["action"] = json!("ask");
-            }
-            r
-        }));
-        if matches!(agent, "investigate" | "quality") {
-            let mut allowed = vec![
-                "external_directory".to_string(),
-                "read".to_string(),
-                "glob".into(),
-                "grep".into(),
-                "list".into(),
-            ];
-            allowed.extend(
-                crate::session_mcp::tools(true)
-                    .as_array()
-                    .ok_or("Member tools missing")?
-                    .iter()
-                    .filter_map(|t| t["name"].as_str().map(|name| format!("deck_{name}"))),
-            );
-            let native = std::mem::take(&mut self.permissions);
-            self.permissions = vec![json!({"permission":"*","pattern":"*","action":"deny"})];
-            for tool in allowed {
-                for r in &native {
-                    if super::execution::glob(r["permission"].as_str().unwrap_or(""), &tool) {
-                        let mut r = r.clone();
-                        r["permission"] = json!(tool);
-                        self.permissions.push(r);
-                    }
-                }
-            }
-        }
-        self.permissions
-            .push(json!({"permission":"task","pattern":"*","action":"deny"}));
-        Ok(context_tools)
+        self.permissions = session_permissions(rules, agent, trusted, yolo);
+        Ok(())
     }
     pub async fn session(&self, resume: Option<&str>, project: &str) -> Result<String, String> {
         if let Some(id) = resume {
@@ -431,6 +382,119 @@ impl Process {
         .await;
     }
 }
+
+// Exact operations served by the authenticated Deck bridge.
+const MEMBER_READS: [&str; 6] = [
+    "deck_deck_session_history",
+    "deck_deck_task_result",
+    "deck_deck_project_inspect",
+    "deck_deck_git_inspect",
+    "deck_deck_skill_search",
+    "deck_deck_skill_load",
+];
+
+// Compose the policy only after OpenCode has loaded its files and plugins.
+// The same policy is sent on both session creation and native resume.
+fn session_permissions(rules: &[Value], agent: &str, trusted: bool, yolo: bool) -> Vec<Value> {
+    let readonly = matches!(agent, "investigate" | "quality");
+    let mut permissions =
+        vec![json!({"permission":"*","pattern":"*","action":if yolo{"allow"}else{"ask"}})];
+    permissions.extend(rules.iter().map(|r| {
+        let mut r = r.clone();
+        if !yolo && r["action"] == "allow" {
+            r["action"] = json!("ask");
+        }
+        r
+    }));
+    if readonly || (trusted && yolo && agent != "lead") {
+        // Preserve native rule order. Even wildcard Bash allows must reach
+        // Deck so protected Git operations can get a fresh decision.
+        let native = std::mem::take(&mut permissions);
+        let tools: &[&str] = if readonly {
+            permissions.push(json!({"permission":"*","pattern":"*","action":"deny"}));
+            &["external_directory", "read", "glob", "grep", "list", "bash"]
+        } else {
+            permissions.extend_from_slice(&native);
+            &["bash"]
+        };
+        for &tool in tools {
+            if tool == "bash" && !trusted {
+                continue;
+            }
+            for rule in &native {
+                if super::execution::glob(rule["permission"].as_str().unwrap_or(""), tool) {
+                    let mut selected = rule.clone();
+                    selected["permission"] = json!(tool);
+                    if tool == "bash" && selected["action"] == "allow" {
+                        selected["action"] = json!("ask");
+                    }
+                    permissions.push(selected);
+                }
+            }
+        }
+    }
+    if trusted && agent != "lead" {
+        for key in MEMBER_READS {
+            // Never append a general allow over a narrower native deny or ask.
+            // Restrict the entire tool if the provider scopes a denial by input.
+            let mut action = "allow";
+            for rule in rules {
+                if !super::execution::glob(rule["permission"].as_str().unwrap_or(""), key) {
+                    continue;
+                }
+                if rule["action"] == "deny" {
+                    action = "deny";
+                    break;
+                }
+                if rule["action"] == "ask" {
+                    action = "ask";
+                }
+            }
+            permissions.push(json!({"permission":key,"pattern":"*","action":action}));
+        }
+    }
+    permissions.push(json!({"permission":"task","pattern":"*","action":"deny"}));
+    permissions
+}
+
+fn role_permissions(config: &Value, member: &str, trusted: bool) -> Value {
+    let readonly = matches!(member, "investigate" | "quality");
+    let mut permissions = json!({"task":"deny"});
+    if readonly {
+        // The session allowlist above denies all other operations. Keep native
+        // wildcards visible for attestation instead of replacing them here.
+        permissions = if trusted {
+            json!({"task":"deny","edit":"deny"})
+        } else {
+            json!({"*":"deny","read":"allow","glob":"allow","grep":"allow","list":"allow"})
+        };
+    }
+    // OpenCode asks for location independently of the tool. Never install
+    // a wildcard allow or replace an explicit native directory policy.
+    if trusted
+        && readonly
+        && config["permission"] != "deny"
+        && config["permission"]["*"] != "deny"
+        && config["agent"][member]["permission"] != "deny"
+        && config["agent"][member]["permission"]["*"] != "deny"
+        && config["permission"].get("external_directory").is_none()
+        && config["agent"][member]["permission"]
+            .get("external_directory")
+            .is_none()
+    {
+        permissions["external_directory"] = json!("ask");
+    }
+    permissions
+}
+
+// The object merge for Deck's per-tool rules must not replace a scalar
+// native policy such as "deny". Retain it as a wildcard for attestation.
+fn preserve_default(policy: &mut Value) {
+    if policy.is_string() {
+        *policy = json!({"*":policy});
+    }
+}
+
 pub fn launch_config(
     role: &crate::session_roles::Role,
     member: &str,
@@ -448,28 +512,15 @@ pub fn launch_config(
     }
     source::remove_legacy_registrations(&mut config);
     let remote = json!({"type":"remote","url":bridge["url"],"headers":bridge["http_headers"],"oauth":false,"enabled":true});
-    let readonly = matches!(member, "investigate" | "quality");
-    let mut permissions = json!({"task":"deny"});
+    if let Some(policy) = config.get_mut("permission") {
+        preserve_default(policy);
+    }
+    if let Some(policy) = config.get_mut("agent").and_then(|a| a.get_mut(member))
+        .and_then(|a| a.get_mut("permission")) {
+        preserve_default(policy);
+    }
+    let permissions = role_permissions(&config, member, trusted);
     let _ = yolo;
-    if readonly {
-        permissions =
-            json!({"*":"deny","read":"allow","glob":"allow","grep":"allow","list":"allow"});
-    }
-    // OpenCode asks for location independently of the tool. Never install
-    // a wildcard allow or replace an explicit native directory policy.
-    if trusted
-        && readonly
-        && config["permission"] != "deny"
-        && config["permission"]["*"] != "deny"
-        && config["agent"][member]["permission"] != "deny"
-        && config["agent"][member]["permission"]["*"] != "deny"
-        && config["permission"].get("external_directory").is_none()
-        && config["agent"][member]["permission"]
-            .get("external_directory")
-            .is_none()
-    {
-        permissions["external_directory"] = json!("ask");
-    }
     if !role.hooks.is_empty() {
         let mut plugins = config["plugin"].as_array().cloned().unwrap_or_default();
         for (_, path) in &role.hooks {
@@ -527,5 +578,75 @@ mod cleanup_tests {
         let result=Process::start(&fixture.path().join("missing"),fixture.path().to_str().unwrap(),json!({}),false,&source::context_mode::Launch::default(),"unused",runtime,|_|Ok(())).await;
         assert!(result.is_err());
         assert!(!path.exists(),"pre-spawn refusal leaked {}",path.display());
+    }
+}
+
+#[cfg(test)]
+mod member_permissions {
+    use super::*;
+
+    #[test]
+    fn yolo_member_shell_routes_through_host_without_overriding_denials() {
+        let rules = [
+            json!({"permission":"*","pattern":"*","action":"allow"}),
+            json!({"permission":"bash","pattern":"protected*","action":"deny"}),
+        ];
+        for role in ["investigate", "quality", "apply-fast", "apply-deep", "architect"] {
+            let policy = session_permissions(&rules, role, true, true);
+            let action = |command| policy.iter().rev().find(|r| {
+                super::super::execution::glob(r["permission"].as_str().unwrap(), "bash")
+                    && super::super::execution::glob(r["pattern"].as_str().unwrap(), command)
+            }).unwrap()["action"].as_str().unwrap();
+            assert_eq!(action("protected-file"), "deny");
+            assert_eq!(action("git clean -fd"), "ask", "{role}");
+        }
+    }
+
+    // Evaluate the same last-match policy as a resumed or new session.
+    #[test]
+    fn effective_inspection_respects_native_file_policy() {
+        let key = "deck_deck_project_inspect";
+        for role in ["quality", "investigate", "apply-deep"] {
+            let defaults = role_permissions(&json!({}), role, true);
+            for (pattern, action) in [("deck_*", "deny"), (key, "ask"), ("*", "deny"), ("other", "deny")] {
+                let mut rules = vec![json!({"permission":pattern,"pattern":"*","action":action})];
+                for (name, action) in defaults.as_object().unwrap() {
+                    rules.push(json!({"permission":name,"pattern":"*","action":action}));
+                }
+                let session = session_permissions(&rules, role, true, false);
+                let effective = |name| session.iter().rev().find(|rule|
+                    super::super::execution::glob(rule["permission"].as_str().unwrap(), name)
+                ).unwrap()["action"].as_str().unwrap();
+                assert_eq!(effective(key), if pattern == "other" { "allow" } else { action }, "{role} {pattern}");
+                if role != "apply-deep" {
+                    assert_eq!(effective("bash"), if pattern == "*" { "deny" } else { "ask" });
+                    assert_eq!(effective("edit"), "deny");
+                }
+            }
+        }
+    }
+
+    // Deck must not prompt for trusted inspection or relax a native restriction.
+    #[test]
+    fn trusted_inspection_survives_readonly_default_but_respects_native_limits() {
+        let key = "deck_deck_project_inspect";
+        for role in ["investigate", "quality", "apply-fast"] {
+            let mut policy = json!("deny");
+            preserve_default(&mut policy);
+            source::merge(&mut policy, role_permissions(&json!({}), role, true));
+            assert_eq!(policy["*"], "deny");
+            for trusted in [true, false] {
+                let policy = session_permissions(&[], role, trusted, false);
+                let allowed = |tool: &str| policy.iter().any(|r| r["permission"] == tool && r["action"] == "allow");
+                assert_eq!(allowed(key), trusted);
+                assert_eq!(allowed("deck_deck_git_inspect"), trusted);
+                assert!(!allowed("bash"));
+                if role != "apply-fast" {
+                    let bash = policy.iter().rev().find(|r| matches!(r["permission"].as_str(), Some("*" | "bash"))).unwrap();
+                    assert_eq!(bash["action"], if trusted { "ask" } else { "deny" });
+                }
+                assert!(!allowed("deck_deck_preview_expose"));
+            }
+        }
     }
 }

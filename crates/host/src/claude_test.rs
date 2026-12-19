@@ -2387,6 +2387,20 @@ async fn claude_sdk_member_assignments_and_outcomes() {
     }
     if stage == "normal" {
         verify_user_mcp_permission(&host, &browser, id, true).await;
+        let review = wait_for_mcp_decisions(&host, id, 4).await;
+        let bash = review.decisions.iter().find(|d| d.state == DecisionState::Pending).unwrap();
+        let native = bash.native.as_ref().unwrap();
+        assert!(bash.task.is_some() && native.identity.is_none() && native.permission.is_none());
+        let params: Value = serde_json::from_str(&native.parameters).unwrap();
+        assert_eq!(params["_meta"]["tool_params"]["command"], "touch read-only-bash");
+        browser.request("POST", &format!("/api/decisions/{}/responses", bash.id), json!({
+            "api":API, "command_id":Uuid::new_v4().to_string(), "expected_revision":bash.revision,
+            "response":{"type":"deny"},
+        })).await;
+        if recover_usage {
+            assert_eq!(usage_reads(), 2);
+            assert_eq!(wire_rows(&dir).len(), 1);
+        }
     }
     let running = member_state(&browser, SESSION, |t| {
         t["attempts"][0]["phase"] == "running"

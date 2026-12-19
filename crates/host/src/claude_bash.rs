@@ -93,6 +93,7 @@ impl<'a> Decisions<'a> {
         app: &'a App,
         bridge: &'a Bridge,
         bash_project: Option<&'a ProjectBinding>,
+        review_once: bool,
     ) -> Result<(), String> {
         let request = event["request"]
             .as_str()
@@ -118,7 +119,11 @@ impl<'a> Decisions<'a> {
                         bridge.approve_claude_mcp(app, &args, bash_project).await
                     } else {
                         let project = bash_project.ok_or("Bash permission requires a trusted project")?;
-                        bridge.approve_claude_bash(app, project, &args).await
+                        if review_once {
+                            bridge.approve_bash_once(app, project, &args).await
+                        } else {
+                            bridge.approve_claude_bash(app, project, &args).await
+                        }
                     }
                 },
                 registration,

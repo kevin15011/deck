@@ -118,21 +118,27 @@ fn validate_relay_request<'a>(
         ClaudeRelay::Bash(project) | ClaudeRelay::BashOnce(project) => Some(*project),
         _ => None,
     };
-    validate_relay_input(args)?;
+    // ACP tool IDs must survive the native Bash relay intact for replay checks.
+    let item_limit = if bash_project.is_some() && args["tool_name"] == "Bash" {
+        crate::agy::TOOL_CALL_ID_LIMIT
+    } else {
+        128
+    };
+    validate_relay_input(args, item_limit)?;
     if args["tool_name"] == "Bash" && bash_project.is_none() {
         return Err("Bash requires the native Claude permission adapter".into());
     }
     Ok(bash_project)
 }
 
-fn validate_relay_input(args: &Value) -> Result<(), String> {
+fn validate_relay_input(args: &Value, item_limit: usize) -> Result<(), String> {
     if !crate::session_decisions::keys(args, &["tool_name", "input", "tool_use_id"])
         || !crate::session_decisions::text(&args["tool_name"], 128)
         || !args["input"].is_object()
         || args["input"].to_string().len() > 16384
         || args
             .get("tool_use_id")
-            .is_some_and(|v| !crate::session_decisions::text(v, 128))
+            .is_some_and(|v| !crate::session_decisions::text(v, item_limit))
     {
         return Err("Invalid permission relay request".into());
     }
@@ -473,13 +479,39 @@ pub(crate) fn action_view(parameters: &str) -> Option<(&'static str, Value)> {
             return None;
         }
         let timeout = input["timeout"].as_u64();
+        let mut display = crate::execution_view::bash_display(command);
+        if let Some(cwd) = input["cwd"].as_str() {
+            if crate::execution_view::sensitive_bash(cwd) { return None; }
+            display = format!("Working directory {cwd:?}\nCommand {display}");
+        }
         return Some((
             "bash",
-            json!({"tool":"Bash","command":crate::execution_view::bash_display(command),"timeout":timeout}),
+            json!({"tool":"Bash","command":display,"timeout":timeout}),
         ));
     }
     Some((
         "tool",
         json!({"tool":crate::codex_protocol::native_tool_name(&p),"input":p["_meta"]["tool_params"]}),
     ))
+}
+
+// Protects native Bash identities without widening the public permission relay.
+#[test]
+fn native_bash_tool_id_limit_is_scoped_to_the_adapter() {
+    let project = deck2_shared::ProjectBinding {
+        root: "/fixture".into(),
+        id: "fixture".into(),
+        identity: None,
+    };
+    let request = |tool: &str, len: usize| {
+        json!({"tool_name":tool,"input":{"command":"pwd"},"tool_use_id":"t".repeat(len)})
+    };
+    for adapter in [ClaudeRelay::Bash(&project), ClaudeRelay::BashOnce(&project)] {
+        assert!(validate_relay_request(&request("Bash", 200), &adapter).is_ok());
+        assert!(validate_relay_request(&request("Bash", 201), &adapter).is_err());
+        assert!(validate_relay_request(&request("other", 129), &adapter).is_err());
+    }
+    assert!(validate_relay_request(&request("other", 128), &ClaudeRelay::General).is_ok());
+    assert!(validate_relay_request(&request("other", 129), &ClaudeRelay::General).is_err());
+    assert!(validate_relay_request(&request("Bash", 128), &ClaudeRelay::General).is_err());
 }

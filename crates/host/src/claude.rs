@@ -504,7 +504,9 @@ fn bootstrap_with_server(
     } else { vec!["Read", "Glob", "Grep"] };
     if allow_bash {
         workspace_tools.push("Bash");
-        if lead_yolo {
+        if !can_write {
+            instructions.push_str("\n\nUse Bash for foreground inspection in this project. Each command requires its own review. Do not modify files.");
+        } else if lead_yolo {
             instructions.push_str("\n\nThis turn uses YOLO. Deck allows native tool permission requests without user review while the current project and turn remain authorized.");
         } else {
             instructions.push_str("\n\nUse Bash for project builds and tests. Keep the command in the foreground. Protected Git operations still require separate informed confirmation of the exact command before requesting execution.");
@@ -1672,7 +1674,7 @@ async fn stream(
             }
             Some("workspace_bash" | "mcp_permission") if initialized => {
                 if stop.is_none() && !*cancel.borrow() {
-                    relay_decisions.request(&event, app, bridge, project)?;
+                    relay_decisions.request(&event, app, bridge, project, false)?;
                 }
             }
             Some("workspace_bash_closed" | "mcp_permission_closed") if initialized => relay_decisions.withdraw(&event),

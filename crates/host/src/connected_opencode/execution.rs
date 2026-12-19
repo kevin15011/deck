@@ -20,6 +20,19 @@ struct Owner {
     snapshot: AdmissionSnapshot,
 }
 impl Owner {
+    fn member_shell(&self, properties: &Value) -> bool {
+        self.task.is_some()
+            && matches!(properties["permission"].as_str(), Some("bash" | "external_directory"))
+    }
+
+    fn requires_shell_review(&self, properties: &Value, project: &Path) -> bool {
+        // OpenCode sends the full command in metadata. Patterns are only
+        // permission selectors and cannot establish what will be executed.
+        self.member_shell(properties) && !crate::permission_bounds::yolo_shell(
+            &properties["metadata"]["command"], project, project,
+        )
+    }
+
     fn change(
         &self,
         app: &App,
@@ -262,12 +275,11 @@ async fn execute(
     }
     bridge.set_role(role.clone());
     let trusted = app.store.lock().unwrap().trusted_project(&app.project)?;
-    let yolo = owner
+    let yolo = trusted && owner
         .snapshot
         .session_contract
         .as_ref()
         .is_some_and(|c| c.approvals == "yolo");
-    let generation = lifecycle::fingerprint("opencode", &source::root()?);
     let eligible = !matches!(owner.member.as_str(), "investigate" | "quality");
     let context = source::context_mode::launch(Path::new(&app.project), trusted, eligible)?;
     let models = source::inventory_with_context(&app.project, trusted, &context).await?;
@@ -321,16 +333,9 @@ async fn execute(
         },
     )
     .await?;
-    let mut _context_observation = None;
     let mut context_reservation = None;
     let result:Result<(Phase,String),String>=async{
-        let context_tools = process.attest(&config, &owner.member, yolo, &context).await?;
-        if context.expected && owner.task.is_none()
-            && generation == lifecycle::fingerprint("opencode", &source::root()?)
-            && source::configuration(&app.project, trusted)? == native.configuration
-        {
-            _context_observation = Some(app.context_mode.record("opencode", &app.project, &generation, None, context_tools));
-        }
+        process.attest(&config, &owner.member, trusted, yolo, &context).await?;
         let thread=match process.session(resume.as_deref(),&app.project).await{
             Err(e)if e=="native-session-not-found"&&owner.task.is_none()=>{
                 {let mut store=app.store.lock().unwrap();
@@ -413,7 +418,8 @@ async fn execute(
                                     location_allowed(&store,&owner.snapshot.project,&owner.member,p,&tool,&path,&process.permissions)
                                 })
                         } else {denied};
-                        if denied || location || (yolo&&event["type"]=="permission.asked") {
+                        let review_shell = owner.requires_shell_review(p, Path::new(&app.project));
+                        if denied || location || (yolo && !review_shell && event["type"]=="permission.asked") {
                             d.resolution=Some(deck2_shared::Resolve{api:deck2_shared::API,command_id:uuid::Uuid::new_v4().to_string(),expected_revision:1,response:if denied{DecisionResponse::Deny}else{DecisionResponse::AllowOnce}});d.state=DecisionState::Responded;
                             if location {
                                 send_reply(&process.client,&d,false).await?;
@@ -456,6 +462,12 @@ async fn execute(
             a.phase = phase;
             a.acknowledgment_ms = Some(crate::now());
             a.settled_ms = Some(crate::now());
+            if a.phase == Phase::Completed && report.trim().is_empty() {
+                a.phase = Phase::Failed;
+                a.report = None;
+                a.detail = "OpenCode ended without a member report".into();
+                return;
+            }
             a.text = report.clone();
             a.report = Some(deck2_shared::TaskReport {
                 attempt: owner.attempt.clone(),
@@ -541,6 +553,11 @@ fn decision(
             });
         }
     }
+    let one_shot = o.member_shell(p)
+        && (matches!(o.member.as_str(), "investigate" | "quality")
+            || o.snapshot.session_contract.as_ref().is_some_and(|c| c.approvals == "yolo")
+            || o.requires_shell_review(p, Path::new(&app.project)));
+    let reusable = method == "permission.asked" && !one_shot;
     r.attempt = o.attempt.clone();
     Ok(Decision {
         task: o.task.clone(),
@@ -560,13 +577,12 @@ fn decision(
                     p["patterns"]
                 )
             },
-            identity: if method == "permission.asked" {
+            identity: if reusable {
                 Some(json!({"permission":p["permission"],"patterns":p["patterns"]}).to_string())
             } else {
                 None
             },
-            always_note: if method == "permission.asked"
-                && p["always"].as_array().is_some_and(|a| !a.is_empty())
+            always_note: if reusable && p["always"].as_array().is_some_and(|a| !a.is_empty())
             {
                 Some("OpenCode stores this permission in native storage for future sessions. Deck cannot revoke it.".into())
             } else {
@@ -776,6 +792,44 @@ pub(crate) fn action_view(method:&str,parameters:&str)->Option<(&'static str,Val
 #[cfg(test)]
 mod location_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn member_shell_read_only_reviews_are_one_shot_even_with_native_patterns() {
+        let (_dir, app, _bridge) = crate::session_mcp::tests::fixture().await;
+        let r = app.receipt("coordination-root").unwrap();
+        let mut owner = Owner {
+            root: "coordination-root".into(),
+            task: Some("review".into()),
+            attempt: r.attempt,
+            session: r.session,
+            generation: "generation".into(),
+            member: "quality".into(),
+            snapshot: r.configuration.unwrap(),
+        };
+        for permission in ["bash", "external_directory"] {
+            let event = json!({"type":"permission.asked","properties":{
+                "id":"req","permission":permission,"patterns":["pwd"],"always":["*"],
+                "metadata":{"command":"pwd"}
+            }});
+            for role in ["quality", "investigate", "apply-fast"] {
+                owner.member = role.into();
+                let root = Path::new(&app.project);
+                assert!(!owner.requires_shell_review(&event["properties"], root));
+                let d = decision(&app, &owner, "thread", "message", &event).unwrap();
+                let native = d.native.unwrap();
+                assert_eq!(native.identity.is_some(), role == "apply-fast");
+                assert_eq!(native.always_note.is_some(), role == "apply-fast");
+                for command in [json!("git clean -fd"), Value::Null] {
+                    let mut protected = event.clone();
+                    protected["properties"]["metadata"]["command"] = command;
+                    assert!(owner.requires_shell_review(&protected["properties"], root));
+                    let d = decision(&app, &owner, "thread", "message", &protected).unwrap();
+                    let native = d.native.unwrap();
+                    assert!(native.identity.is_none() && native.always_note.is_none(), "{role}");
+                }
+            }
+        }
+    }
 
     #[tokio::test]
     async fn external_path_opencode_role_and_rules() {

@@ -8,6 +8,23 @@ pub(crate) fn tools(member: bool) -> Value {
     ];
     let mut result = json!({"name":"deck_task_result","description":"Retrieve an exact terminal report; retrieval is not integration.","inputSchema":{"type":"object","properties":{"taskId":{"type":"string"},"attempt":{"type":"integer","minimum":1}},"required":["taskId"]}});
     if member {
+        tools.push(json!({
+            "name":"deck_project_inspect",
+            "description":"Read-only terminal operations in the trusted assigned project. Use ls for one directory, cat for numbered text lines, grep for a literal substring in one file. Use project-relative paths or absolute paths inside the project. No shell expansion. Use startLine to page.",
+            "inputSchema":{"type":"object","additionalProperties":false,"required":["command","path"],"properties":{
+                "command":{"enum":["ls","cat","grep"],"type":"string"},
+                "path":{"type":"string","maxLength":4096},
+                "pattern":{"type":"string","maxLength":256},
+                "startLine":{"type":"integer","minimum":1}
+            }},
+            "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}
+        }));
+        tools.push(json!({
+            "name":"deck_git_inspect",
+            "description":"Inspect the current Git state of your assigned worktree. Returns branch and status including untracked files, staged and unstaged diff statistics, and up to ten recent HEAD commits. Call again to observe new changes.",
+            "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
+            "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}
+        }));
         result["inputSchema"]["required"] = json!(["taskId", "attempt"]);
         result["description"] = json!(
             "Read an exact assigned source report or an earlier attempt of your own task. This read cannot authorize integration."
@@ -107,13 +124,8 @@ pub(super) fn scoped_tools(scope: &Scope) -> Value {
             "then":{"properties":{"agent":new_owner}}
         }]);
     }
-    if scope.git_project.is_some() {
-        inventory.as_array_mut().unwrap().push(json!({
-            "name":"deck_git_inspect",
-            "description":"Inspect the current Git state of your assigned worktree. Returns branch and status including untracked files, staged and unstaged diff statistics, and up to ten recent HEAD commits. Call again to observe new changes.",
-            "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
-            "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}
-        }));
+    if scope.member_project.is_none() {
+        inventory.as_array_mut().unwrap().retain(|t| t["name"] != "deck_git_inspect");
     }
     if scope.agy {
         crate::agy::adapt_mcp_schemas(&mut inventory);

@@ -28,17 +28,20 @@ pub(crate) enum Kind {
 // The database directory also holds the launcher credentials and private
 // runtime files. Compare both directions, including SQLite sidecars and
 // directories that would enclose the state tree.
-fn outside_state(conn: &rusqlite::Connection, path: &str) -> bool {
-    let Some(db) = conn.path() else { return false };
+pub(crate) fn state_directory(conn: &rusqlite::Connection) -> Result<Option<std::path::PathBuf>, String> {
+    let db = conn.path().ok_or("State location unavailable")?;
     if db.is_empty() {
-        return true; // In-memory store
+        return Ok(None); // In-memory store
     }
-    let Ok(db) = Path::new(db).canonicalize() else {
-        return false;
-    };
+    let db = Path::new(db).canonicalize().map_err(|_| "Cannot resolve state location")?;
+    Ok(Some(db.parent().ok_or("Missing state directory")?.to_owned()))
+}
+
+fn outside_state(conn: &rusqlite::Connection, path: &str) -> bool {
     let path = Path::new(path);
-    db.parent()
-        .is_some_and(|state| !path.starts_with(state) && !state.starts_with(path))
+    state_directory(conn).is_ok_and(|state| {
+        state.is_none_or(|state| !path.starts_with(&state) && !state.starts_with(path))
+    })
 }
 
 pub(crate) fn writable_member(role: &str) -> bool {

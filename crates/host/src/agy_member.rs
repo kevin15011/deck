@@ -11,8 +11,8 @@ use futures_util::{
 };
 
 const MEMBER_QUALIFICATION: &str = "deck2-antigravity-acp-member-v1";
-const NO_SHELL_GUIDANCE: &str = "Antigravity member tool policy: Shell and command execution are disabled for this role. \
-     Requesting a command execution tool such as run_command will abort the turn. \
+const NO_SHELL_GUIDANCE: &str = "Antigravity member tool policy: Shell and command execution require a trusted project. \
+     For terminal-style inspection in trusted projects use deck_project_inspect (ls, cat, grep) or deck_git_inspect. \
      Use allowed read and search tools, including Codebase Memory (CBM) MCP tools when available. \
      Always return a text report, even if you are blocked. Describe what blocked the work.\n\n";
 
@@ -198,7 +198,7 @@ impl Diagnostics {
     }
 
     fn read(&mut self, tool: &Value) -> Option<&mut ReadStatus> {
-        let id = tool["toolCallId"].as_str().filter(|id| valid_id(id, 200))?;
+        let id = tool["toolCallId"].as_str().filter(|id| valid_id(id, TOOL_CALL_ID_LIMIT))?;
         if matches!(tool["name"].as_str(), Some("read_file" | "view_file"))
             && self.reads.len() < MAX_PERMISSION_IDS
         {
@@ -258,7 +258,7 @@ impl MemberStop {
             return Ok(());
         };
         Err(format!(
-            "Antigravity {problem} (ACP stop reason: {}{}). Verify the assignment directory and permissions. Use absolute paths for reads and request a text report even if blocked.",
+            "Antigravity {problem} (ACP stop reason: {}{}). For trusted projects use deck_project_inspect for reads and report any remaining blocker in text.",
             self.reason, self.diagnostics.detail()
         ))
     }
@@ -274,7 +274,7 @@ struct Member<'a> {
 
 impl Member<'_> {
     fn can_shell(&self) -> bool {
-        self.trusted && matches!(self.task.owner.as_str(), "apply-fast" | "apply-deep")
+        self.trusted
     }
 
     fn current(&self, store: &Store, task: &Task, attempt: &TaskAttempt) -> Result<(), String> {
@@ -413,7 +413,8 @@ impl Member<'_> {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let can_write = crate::external_path::writable_member(&self.task.owner);
         let can_shell = self.can_shell();
-        let yolo = cfg!(target_os = "linux") && self.attempt.configuration.as_ref()
+        let review_once = cfg!(target_os = "macos") || !can_write;
+        let yolo = can_shell && self.attempt.configuration.as_ref()
             .and_then(|snapshot| snapshot.session_contract.as_ref())
             .is_some_and(|contract| contract.approvals == "yolo");
         let bearer = bridge.config["http_headers"]["Authorization"]
@@ -470,7 +471,7 @@ impl Member<'_> {
                         continue;
                     }
                     let tool = &params["toolCall"];
-                    let item = tool["toolCallId"].as_str().filter(|id| valid_id(id, 200));
+                    let item = tool["toolCallId"].as_str().filter(|id| valid_id(id, TOOL_CALL_ID_LIMIT));
                     let fresh_tool = item.is_some_and(|id| remember_permission_id(&mut tool_ids, id));
                     if !fresh_tool && let Some(prior) = pending.iter().find(|(_, r)| Some(r.item.as_str()) == item).map(|(wire, _)| wire.clone()) {
                         pending.remove(&prior).unwrap().abort.abort();
@@ -492,14 +493,27 @@ impl Member<'_> {
                     let identity = tools.identity(tool);
                     let options = &params["options"];
                     if authorized.is_ok() && can_shell && identity == approval::ToolIdentity::Native
-                        && approval::outcome(options, true)["outcome"]["outcome"] == "selected"
+                        && tool["kind"] == "execute"
                         && let Some((wire, item)) = wire.zip(item)
-                        && let Some(args) = approval::member_shell_args(tool, self.project, item, bearer)
                     {
-                        if yolo && !crate::permission_bounds::claude_bash_requires_fresh_review(
-                            args["input"]["command"].as_str().unwrap_or_default(),
-                            Path::new(&self.project.root),
-                        ) {
+                        let parsed = if approval::outcome(options, true)["outcome"]["outcome"] == "selected" {
+                            approval::member_shell_args(tool, self.project, item, bearer)
+                        } else {
+                            Err(Denial::AllowOnce)
+                        };
+                        let args = match parsed {
+                            Ok(args) => args,
+                            Err(reason) => {
+                                diagnostics.denied(reason);
+                                client.reply(id.clone(), approval::outcome(options, false)).await?;
+                                continue;
+                            }
+                        };
+                        let nested = args["input"]["cwd"].is_string();
+                        let root = Path::new(&self.project.root);
+                        let cwd = args["input"]["cwd"].as_str().map(Path::new).unwrap_or(root);
+                        if yolo && crate::permission_bounds::yolo_shell(&args["input"]["command"], root, cwd) {
+                            self.check_live()?;
                             client.reply(id.clone(), approval::outcome(options, true)).await?;
                             continue;
                         }
@@ -508,7 +522,7 @@ impl Member<'_> {
                         let wire = wire.to_owned();
                         replies.push(Box::pin(async move {
                             let review = async {
-                                if cfg!(target_os = "macos") {
+                                if review_once || nested {
                                     bridge.approve_bash_once(self.app, self.project, &args).await
                                 } else {
                                     bridge.approve_claude_bash(self.app, self.project, &args).await
@@ -521,10 +535,18 @@ impl Member<'_> {
                     }
                     let permission = authorized.and_then(|()| match identity {
                         approval::ToolIdentity::Session => Ok(()),
-                        approval::ToolIdentity::UnrecognizedMcp => Err(Denial::Policy),
+                        approval::ToolIdentity::UnrecognizedMcp => Err(Denial::UnknownMcp),
                         _ if !self.trusted => Err(Denial::Authority),
                         approval::ToolIdentity::External => Ok(()),
-                        approval::ToolIdentity::Native => self.native_permission(tool, can_write, bearer),
+                        approval::ToolIdentity::Native => self.native_permission(tool, can_write, bearer)
+                            .map_err(|reason| match (reason, tool["kind"].as_str()) {
+                                (Denial::Policy, Some("execute")) if !can_shell => Denial::ShellRole,
+                                (Denial::Policy, Some("execute")) => Denial::ShellInput,
+                                (Denial::Policy, Some("edit")) if !can_write => Denial::EditRole,
+                                (Denial::Policy, Some("edit")) => Denial::EditTarget,
+                                (Denial::Policy, Some("read" | "search")) => Denial::SearchInput,
+                                _ => reason,
+                            }),
                     });
                     let outcome = approval::outcome(options, permission.is_ok());
                     let result = permission.and_then(|()| {

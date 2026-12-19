@@ -300,7 +300,8 @@ for line in sys.stdin:
             if trusted and not catalog:
                 workspace_tools.extend(["Read", "Glob", "Grep"])
                 if not member or apply_fixture:
-                    workspace_tools.extend(["Edit", "Write", "Bash"])
+                    workspace_tools.extend(["Edit", "Write"])
+                workspace_tools.append("Bash")
             tools = [] if catalog else workspace_tools + ["Skill"]
             assert set(value("--tools").replace(",", " ").split()) == set(tools)
             assert value("--permission-mode") == ("dontAsk" if catalog else "default")
@@ -469,9 +470,14 @@ for line in sys.stdin:
             ask("member-write", "Write", {"file_path": str(project / "escaped"), "content": "escaped"})
         elif reply["request_id"] == "permission-member-write":
             assert reply["response"]["behavior"] == "deny"
-            bash("member-bash", command="touch read-only-bash")
+            if (home / "review-user-mcp").exists() and member_action == "complete":
+                bash("member-bash", command="touch read-only-bash")
+            else:
+                bash("member-bash", command="touch read-only-bash", dangerouslyDisableSandbox=True)
         elif reply["request_id"] == "permission-member-bash":
             assert reply["response"]["behavior"] == "deny"
+            listing = call("deck_project_inspect", {"command": "ls", "path": "."}, 90)
+            assert "tracked.txt" in listing["entries"] and "primary-only.txt" not in listing["entries"]
             git = call("deck_git_inspect", {}, 91)
             status = git["status"].splitlines()
             assert " M tracked.txt" in status and "?? untracked.txt" in status, git

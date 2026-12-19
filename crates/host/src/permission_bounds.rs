@@ -14,6 +14,13 @@ pub(crate) fn claude_bash_requires_fresh_review(command: &str, root: &Path) -> b
     protected_git_requires_fresh_review(command, root, root)
 }
 
+// Called after the adapter verifies project trust, task authority and YOLO.
+pub(crate) fn yolo_shell(command: &Value, root: &Path, cwd: &Path) -> bool {
+    command.as_str().is_some_and(|text| {
+        !text.trim().is_empty() && !protected_git_requires_fresh_review(text, root, cwd)
+    })
+}
+
 pub(crate) fn protected_git_requires_fresh_review(command: &str, root: &Path, cwd: &Path) -> bool {
     bash::visible_protected_git(command, root, cwd)
 }

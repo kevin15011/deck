@@ -8,8 +8,10 @@ use std::{
 #[path = "context_mode_package.rs"]
 pub(crate) mod package;
 
+#[cfg(test)]
 const TOOLS: [&str; 3] = ["ctx_execute", "ctx_search", "ctx_index"];
 
+#[cfg(test)]
 pub(crate) fn context_tools_verified(ids: &Value) -> bool {
     ids.as_array().is_some_and(|ids| {
         TOOLS
@@ -276,7 +278,6 @@ pub(crate) fn cached_package(spec: &str) -> Option<PathBuf> {
 #[derive(Default)]
 pub(crate) struct Launch {
     pub omit: bool,
-    pub expected: bool,
     pub managed_plugin: Option<String>,
 }
 
@@ -312,7 +313,6 @@ pub(crate) fn launch(project: &Path, trusted: bool, eligible: bool) -> Result<La
     };
     Ok(Launch {
         omit,
-        expected: !omit && (declared.present() || managed_plugin.is_some()),
         managed_plugin,
     })
 }

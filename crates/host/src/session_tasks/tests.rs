@@ -274,13 +274,25 @@ async fn readonly_quality_consumes_scoped_skill_without_native_approval() {
     let binary = dir.path().join("codex");
     let mut script = include_str!("../../tests/fake_session_native.py").to_string();
     let needle = "  if not member and text.startswith('CONTINUE_MIXED '):";
-    let behavior="  if member and 'READONLY_SKILL_CHECK' in text:\n   assert permissions==':read-only' and policy=='never'\n   if overrides['deck-session'].get('tools',{}).get('deck_skill_load',{}).get('approval_mode')=='approve':\n    output=tool('deck_skill_load',{'skill':'deck-verification'})['sha256']\n   else:output='blocked by native approval policy'\n   out({'method':'item/agentMessage/delta','params':{'threadId':thread,'turnId':turn,'delta':output}})\n   out({'method':'turn/completed','params':{'threadId':thread,'turn':{'id':turn,'status':'completed'}}})\n   continue\n".replace("\\n","\n");
+    let behavior = r#"  if member and 'READONLY_SKILL_CHECK' in text:
+   assert permissions==':read-only' and policy=='never'
+   policies=overrides['deck-session'].get('tools',{})
+   assert all(policies.get(name,{}).get('approval_mode')=='approve' for name in ['deck_skill_load','deck_project_inspect','deck_git_inspect'])
+   inspection=tool('deck_project_inspect',{'command':'cat','path':'fixture.txt'})
+   assert inspection['lines']==[{'line':1,'text':'project text'}]
+   output=tool('deck_skill_load',{'skill':'deck-verification'})['sha256']
+   out({'method':'item/agentMessage/delta','params':{'threadId':thread,'turnId':turn,'delta':output}})
+   out({'method':'turn/completed','params':{'threadId':thread,'turn':{'id':turn,'status':'completed'}}})
+   continue
+"#;
     assert!(script.contains(needle));
     script = script.replace(needle, &format!("{behavior}{needle}"));
     std::fs::write(&binary, script).unwrap();
     std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
     let hash = digest(&std::fs::read(&binary).unwrap());
     let mut s = Store::open_memory(dir.path().to_str().unwrap()).unwrap();
+    s.set_trust(dir.path().to_str().unwrap(), true).unwrap();
+    std::fs::write(dir.path().join("fixture.txt"), "project text").unwrap();
     s.register_codex(hash.clone()).unwrap();
     s.create_session(&serde_json::from_value(json!({"api":deck2_shared::API,"id":"readonly-skill-session","title":"Quality","members":{"lead":{"runnerId":"codex","modelId":"gpt-6.1-sol"},"quality":{"runnerId":"codex","modelId":"gpt-6.1-sol"}}})).unwrap()).unwrap();
     root(&mut s, "readonly-skill-root", "readonly-skill-session");
@@ -538,6 +550,22 @@ async fn member_cancel_during_preparation_and_running_preserves_sibling() {
             Phase::Completed
         );
     }
+}
+
+// A blank turn must fail without keeping the session reserved or publishing a report.
+#[tokio::test]
+async fn blank_member_completion_releases_capacity_without_a_success_report() {
+    let (dir, app, owners) = parallel_fixture(&["blank-report"]);
+    let (task, attempt) = &owners[0];
+    std::fs::write(dir.path().join("release-blank-report"), "").unwrap();
+    app.start_task(task, attempt).unwrap();
+    member_settled(&app, task).await;
+    let store = app.store.lock().unwrap();
+    let task = store.task(task).unwrap();
+    let attempt = &task.attempts[0];
+    assert_eq!(attempt.phase, Phase::Failed, "{}", attempt.detail);
+    assert!(attempt.report.is_none() && attempt.settled_ms.is_some());
+    assert!(!store.member_blocks_root(&Mode::SessionV1, &task.session).unwrap());
 }
 
 #[tokio::test]
@@ -1303,15 +1331,15 @@ async fn qualified_continuity_uses_native_resume_and_only_confirmed_absence_rese
             );
         } else {
             assert!(result.is_ok(), "{scenario}: {result:?}");
-            assert_eq!(a.phase, Phase::Completed);
-            assert_eq!(
-                a.report.as_ref().unwrap().text,
-                if scenario.starts_with("approval") {
-                    ""
-                } else {
-                    "Connected reply"
-                }
-            );
+            if scenario.starts_with("approval") {
+                // The fixture performs the approved effect but never emits a
+                // report. Preserve the effect and consent without claiming success.
+                assert_eq!(a.phase, Phase::Failed);
+                assert!(a.report.is_none() && a.settled_ms.is_some());
+            } else {
+                assert_eq!(a.phase, Phase::Completed);
+                assert_eq!(a.report.as_ref().unwrap().text, "Connected reply");
+            }
             assert_eq!(task.authority_root(a), "native-policy-later");
             if scenario.starts_with("approval") {
                 assert_eq!(

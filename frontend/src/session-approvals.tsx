@@ -10,8 +10,8 @@ function YoloWarnings({ acknowledged, onAcknowledged, disabled=false }: { acknow
     const panel=useRef<HTMLDivElement>(null);
     useLayoutEffect(()=>{const node=panel.current;if(!node)return;if(!matchMedia('(prefers-reduced-motion: reduce)').matches)gsap.fromTo(node,{opacity:.5,y:4},{opacity:1,y:0,duration:.18,ease:'power2.out',clearProps:'opacity,transform'});return ()=>{gsap.killTweensOf(node);};},[]);
     return <div ref={panel} className="yolo-warning"><ul>
-        <li>Depending on the runner, agents can run shell commands, edit or delete files and use the network without asking you first.</li>
-        <li>Codex Lead can use full access in trusted projects. Read-only and narrower role policies still apply.</li>
+        <li>In trusted projects, agents and subagents can run shell commands without asking, even during investigation and review. Commands may change files or use the network.</li>
+        <li>Runner restrictions and protected Git confirmations still apply. Codex Lead can use full access in trusted projects.</li>
         <li>Claude Code can edit workspace files in trusted projects in either mode. OpenCode applies its native permission rules.</li>
         <li>You can switch it off at any time. The change applies from your next message.</li>
     </ul><label className="approval-checkbox"><input type="checkbox" required checked={acknowledged} disabled={disabled} onChange={event=>onAcknowledged(event.target.checked)}/>I understand the risks</label></div>;
