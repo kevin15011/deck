@@ -220,9 +220,6 @@ async fn cancel_prepared(native: &mut Native, app: &App, id: &str) -> Result<(),
     })
 }
 
-#[derive(Clone, Copy)]
-enum Retry { Cold, IsolateContext }
-
 pub(super) async fn run_inner(
     app: &App,
     id: &str,
@@ -231,14 +228,10 @@ pub(super) async fn run_inner(
 ) -> Result<(), String> {
     // Only a settled, pre-dispatch preparation may request another pass.
     // Recreate the bridge, role snapshot and process from the current configuration.
-    let mut prepare_again = None;
+    let mut prepare_again = false;
     run_once(app, id, binary, cancel, Some(&mut prepare_again)).await?;
-    match prepare_again {
-        Some(Retry::Cold) => run_once(app, id, binary, cancel, None).await?,
-        Some(Retry::IsolateContext) => {
-            super::mcp::ISOLATE_CONTEXT.scope((),run_once(app,id,binary,cancel,None)).await?;
-        }
-        None => {}
+    if prepare_again {
+        run_once(app, id, binary, cancel, None).await?;
     }
     Ok(())
 }
@@ -248,17 +241,25 @@ async fn run_once(
     id: &str,
     binary: &Path,
     cancel: &mut watch::Receiver<bool>,
-    retry_preparation: Option<&mut Option<Retry>>,
+    retry_preparation: Option<&mut bool>,
 ) -> Result<(), String> {
     let app = &app.for_command(id)?;
     if graceful_stop(app) && crate::tasks::undispatched_codex_input(&app.receipt(id)?) {
         app.change(id, |r| { preserve_undispatched(r); })?;
         return Ok(());
     }
-    if app.receipt(id)?.cancel_requested {
-        app.change(id, |r| r.phase = Phase::Cancelled)?;
-        return Ok(());
-    }
+    let cancelled = || -> Result<bool, String> {
+        if !*cancel.borrow() && !app.receipt(id)?.cancel_requested {
+            return Ok(false);
+        }
+        app.change(id, |r| {
+            r.cancel_requested = true;
+            r.phase = Phase::Cancelled;
+            r.detail = "Cancelled before native acquisition".into();
+        })?;
+        Ok(true)
+    };
+    if cancelled()? { return Ok(()); }
     let preparing_ms = crate::now();
     app.change(id, |r| {
         r.phase = Phase::Preparing;
@@ -280,6 +281,7 @@ async fn run_once(
         bridge_start_ms,
         bridge_role_ms,
     } = start_bridge_role(app, id, connected, project_trusted).await?;
+    if cancelled()? { return Ok(()); }
     let AcquiredNative {
         mut native,
         reuse_key,
@@ -344,13 +346,12 @@ async fn run_once(
         let prepare_ms = prepare_started.elapsed().as_millis() as u64;
         let delivery = record_prepared_native(
             &mut native,
-            app,
             &receipt,
             modes,
             &group_key,
             resume.is_some(),
             delivery,
-        )?;
+        );
         if *cancel.borrow() || app.receipt(id)?.cancel_requested {
             cancel_prepared(&mut native, app, id).await?;
             return Ok(None);
@@ -460,7 +461,7 @@ async fn run_once(
             bridge.as_ref(),
             &attempt,
             written,
-            reuse_key.is_some() && !super::mcp::isolated(),
+            reuse_key.is_some(),
             cancel,
         )
         .await;
@@ -533,7 +534,7 @@ async fn prepare_native_turn(
     bridge: Option<&crate::session_mcp::Bridge>,
     retain: bool,
     cancel: &mut watch::Receiver<bool>,
-    retry_preparation: Option<&mut Option<Retry>>,
+    retry_preparation: Option<&mut bool>,
 ) -> Result<Option<PreparedNativeTurn>, String> {
     let NativeRunModes {
         connected, editing, ..
@@ -542,14 +543,6 @@ async fn prepare_native_turn(
     {
         Ok(Some(prepared)) => Ok(prepared),
         Ok(None) => return Ok(None),
-        Err(error) if error == super::mcp::UNVERIFIED_CONTEXT && connected
-            && retry_preparation.is_some() && app.receipt(id)?.dispatch_ms.is_none() => {
-            native.retire_thread().await?;
-            if let Some(retry) = retry_preparation {
-                *retry = Some(Retry::IsolateContext);
-            }
-            return Ok(None);
-        }
         Err(error) if error == handoff::BUSY && connected && retry_preparation.is_some() => {
             let Some(thread) = resume.as_deref() else {
                 return Err(error);
@@ -559,7 +552,7 @@ async fn prepare_native_turn(
             }
             native.retire_thread().await?;
             if let Some(retry) = retry_preparation {
-                *retry = Some(Retry::Cold);
+                *retry = true;
             }
             return Ok(None);
         }
@@ -571,7 +564,7 @@ async fn prepare_native_turn(
             );
             native.terminate().await?;
             if let Some(retry) = retry_preparation {
-                *retry = Some(Retry::Cold);
+                *retry = true;
             }
             return Ok(None);
         }
@@ -584,7 +577,7 @@ async fn prepare_native_turn(
         {
             native.terminate().await?;
             if let Some(retry) = retry_preparation {
-                *retry = Some(Retry::Cold);
+                *retry = true;
             }
             return Ok(None);
         }
@@ -701,13 +694,12 @@ async fn replace_missing_native_thread(
 
 fn record_prepared_native(
     native: &mut Native,
-    app: &App,
     receipt: &deck2_shared::Receipt,
     modes: NativeRunModes,
     group_key: &str,
     resuming: bool,
     mut delivery: String,
-) -> Result<String, String> {
+) -> String {
     let NativeRunModes {
         connected,
         editing,
@@ -720,13 +712,6 @@ fn record_prepared_native(
     }
     if connected {
         native.runtime_session = Some(receipt.session.clone());
-        let store = app.store.lock().unwrap();
-        let epoch = store.session_epoch(&receipt.session)?.epoch;
-        if !native.timing.thread_reused {
-            store.record_catalog(&receipt.session, epoch, native.mcp_catalog.clone(), false)?;
-        }
-    }
-    if connected {
         delivery = format!(
             "Canonical Lead and session MCP supplied on {} with current attempt credentials; native acknowledged the admitted permission policy. Model and hook compliance require runtime evidence.",
             if resuming {
@@ -772,7 +757,7 @@ fn record_prepared_native(
     if receipt.mode == Mode::ReviewedEdit {
         delivery = "Delivered deck2-reviewed-v1; native acknowledged read-only/on-request/user. File effects require a durable action-bound response. Broad requests denied.".into();
     }
-    Ok(delivery)
+    delivery
 }
 
 fn bind_native_dispatch(

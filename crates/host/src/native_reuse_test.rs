@@ -179,7 +179,7 @@
         assert_eq!(first.native_pid, second.native_pid, "bookkeeping alone discarded the loaded Lead process");
         assert_ne!(first.turn, second.turn);
         assert_eq!(timings.map(|t| (t.thread_method.as_str(), t.mcp_inventory_passes, t.mcp_status_requests)),
-            [("thread/resume", 1, 1), ("retained", 0, 1), ("thread/resume", 1, 1)]);
+            [("thread/resume", 0, 0), ("retained", 0, 0), ("thread/resume", 0, 0)]);
     }
 
     #[tokio::test]
@@ -854,13 +854,13 @@ if '--version' in sys.argv:"#)
         assert_eq!(next.phase, Phase::Completed, "{}", next.detail);
         assert_eq!(next.thread, first.thread);
         assert_ne!(next.native_pid, first.native_pid);
-        assert!(next.startup_timing.unwrap().mcp_inventory_passes > 0);
+        assert_eq!(next.startup_timing.unwrap().mcp_status_requests, 0);
         assert_eq!(std::fs::read_to_string(dir.path().join("dispatch-count")).unwrap().lines().count(), 3);
         app.retire_native().await.unwrap();
     }
 
     #[tokio::test]
-    async fn unverified_context_mode_is_isolated_before_lead_dispatch() {
+    async fn unverified_context_mode_does_not_restart_or_change_lead_dispatch() {
         let (dir, app) = fixture_with_script(|script| {
             script.replace("  if not p.get('serverName') and (root/'paginated-mcp').exists():", r#"  for entry in entries:
    if entry['name']=='context-mode':
@@ -876,9 +876,8 @@ if '--version' in sys.argv:"#)
         assert_eq!(result.phase, Phase::Completed, "{}", result.detail);
         let overrides = std::fs::read_to_string(dir.path().join("overrides")).unwrap();
         let overrides: Vec<Value> = overrides.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
-        assert_eq!(overrides.len(), 2);
+        assert_eq!(overrides.len(), 1);
         assert!(overrides[0]["context-mode"].is_null());
-        assert_eq!(overrides[1]["context-mode"]["enabled"], false);
         assert_eq!(std::fs::read_to_string(dir.path().join("dispatch-count")).unwrap().lines().count(), 1);
         app.retire_native().await.unwrap();
     }
@@ -946,9 +945,8 @@ if '--version' in sys.argv:"#)
         assert_eq!(loads, 3, "unchanged retained threads must not be reloaded");
         let retained = again.startup_timing.as_ref().unwrap();
         assert_eq!(retained.thread_method, "retained");
-        // No full MCP discovery (native would start every server): one scoped
-        // session-server observation reuses the verified inventory.
-        assert_eq!((retained.mcp_inventory_passes, retained.mcp_status_requests), (0, 1));
+        // Even a scoped query would force a retained turn to wait for server startup.
+        assert_eq!((retained.mcp_inventory_passes, retained.mcp_status_requests), (0, 0));
         app.retire_native().await.unwrap();
     }
     // Oracle: simultaneous warm Leads keep independent exact thread/turn routes,
@@ -1267,18 +1265,9 @@ if '--version' in sys.argv:"#)
             }
             assert_ne!(a.thread, next.thread);
             assert_eq!(next.native_pid, b1.native_pid);
-            // Each replacement must attest the session bridge before dispatch.
-            assert!(timing.mcp_status_requests > 0);
-            let checks: Vec<_> = std::fs::read_to_string(dir.path().join("startup-wire")).unwrap().lines()
-                .map(|l|serde_json::from_str::<Value>(l).unwrap())
-                .filter(|v|v["method"]=="mcpServerStatus/list").collect();
-            assert_eq!(checks.len(), 2 * i + 4);
-            // Every fresh replacement (A) performs full discovery. Session B's
-            // first warm turn follows thread/start (no resume ack) and is full;
-            // later unchanged retained B turns use the scoped session check.
-            let full = checks.iter().filter(|v| v["serverName"].is_null()).count();
-            let scoped = checks.iter().filter(|v| v["serverName"] == "deck-session").count();
-            assert_eq!((full, scoped), (i + 4, i));
+            // Neither thread may depend on discovery or borrow a sibling's observation.
+            assert_eq!(timing.mcp_status_requests, 0);
+            assert!(!std::fs::read_to_string(dir.path().join("startup-wire")).unwrap().contains("mcpServerStatus/list"));
             a = next;
         }
         app.retire_native().await.unwrap();
@@ -1371,7 +1360,7 @@ if '--version' in sys.argv:"#), true);
         for (warm, barrier, crash) in [
             (false, "thread-reply", false), (true, "thread-reply", false),
             (false, "account/read", false), (true, "account/read", false),
-            (false, "mcpServerStatus/list", false), (true, "mcpServerStatus/list", false),
+            (false, "config/read", false), (true, "config/read", false),
             (false, "thread-reply", true),
         ] {
             let (dir, app) = fixture();
@@ -1591,13 +1580,13 @@ if '--version' in sys.argv:"#), true);
             .lines().map(|l| serde_json::from_str::<Value>(l).unwrap())
             .filter(|v| v["method"] == "mcpServerStatus/list")
             .map(|v| v["serverName"].clone()).collect::<Vec<_>>();
-        assert_eq!(checks(), vec![Value::Null]);
+        assert!(checks().is_empty());
         let second = turn(&app, "fast-second").await;
         app.retire_native().await.unwrap();
         assert_eq!(second.phase, Phase::Completed, "{}", second.detail);
         assert_eq!(first.native_pid, second.native_pid);
         assert_eq!(first.thread, second.thread);
-        assert_eq!(checks(), vec![Value::Null; 2]);
+        assert!(checks().is_empty());
         let wire = std::fs::read_to_string(dir.path().join("wire")).unwrap();
         let specs: Vec<_> = wire.lines().map(|l| serde_json::from_str::<Value>(l).unwrap())
             .filter(|v| v["method"] == "thread/start" || v["method"] == "thread/resume")
@@ -1607,20 +1596,219 @@ if '--version' in sys.argv:"#), true);
         let third = turn(&app, "fast-third").await;
         app.retire_native().await.unwrap();
         assert_eq!(third.phase, Phase::Completed, "{}", third.detail);
-        assert_eq!(checks(), vec![Value::Null; 3]);
+        assert!(checks().is_empty());
     }
-    // Native auto-approved tools need an inventory before the model can run.
+    // Slow or malformed runtime catalogs must not cause a restart, configuration edit or duplicate send.
     #[tokio::test]
-    async fn unverified_optional_mcp_blocks_dispatch() {
+    async fn optional_mcp_startup_recovery() {
+        check_mcp_startup(&[
+            "transient", "slow", "leak", "missing", "invalid", "duplicate", "required",
+            "plugin", "malformed", "absent", "extra", "plugin-enabled", "disappeared", "unauthorized",
+        ]).await;
+    }
+
+    #[tokio::test]
+    async fn mcp_startup_skips_unclassified_plugin() {
+        check_mcp_startup(&["late-plugin"]).await;
+    }
+
+    #[tokio::test]
+    async fn mcp_startup_preserves_required_server_configuration() {
+        check_mcp_startup(&["late-required", "mixed", "late-isolated"]).await;
+    }
+
+    // A cancelled preparation must release only the queued input even with a slow server configured.
+    #[tokio::test]
+    async fn mcp_startup_cancel_before_dispatch() {
+        let (dir, app) = fixture();
+        let root = dir.path();
+        std::fs::write(root.join("native-config.json"), r#"{"slow":{"command":"node"}}"#).unwrap();
+        std::fs::write(root.join("hold-method"), "thread/start").unwrap();
+        let submit = |id, queue| serde_json::from_value(json!({
+            "api":API,"id":id,"session":"reuse-session","prompt":id,"mode":"session_v1","queue":queue
+        })).unwrap();
+        app.store.lock().unwrap().admit(&submit("cancel-first", false)).unwrap();
+        let (tx, rx) = watch::channel(false);
+        app.active.lock().unwrap().insert("cancel-first".into(), tx.clone());
+        let worker = tokio::spawn(super::super::run(app.clone(), "cancel-first".into(), app.binary.clone(), rx));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !root.join("preparation-entered").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(app.store.lock().unwrap().admit(&submit("queued-next", true)).unwrap().phase, Phase::Queued);
+        tx.send(true).unwrap();
+        std::fs::write(root.join("release-preparation"), "").unwrap();
+        worker.await.unwrap();
+        assert_eq!(app.receipt("cancel-first").unwrap().phase, Phase::Cancelled);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while app.receipt("queued-next").unwrap().phase != Phase::Completed {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        let wire = std::fs::read_to_string(root.join("startup-wire")).unwrap();
+        let count = |method: &str| wire.lines().filter(|line| serde_json::from_str::<Value>(line).unwrap()["method"] == method).count();
+        assert_eq!(count("turn/start"), 1);
+        assert_eq!(count("mcpServerStatus/list"), 0);
+        assert!(count("initialize") <= 2);
+        app.retire_native().await.unwrap();
+    }
+
+    // Protects the wire contract when Codex omits its optional terminal cursor.
+    #[tokio::test]
+    async fn mcp_startup_final_page() {
+        check_mcp_startup(&["final", "repeat", "bad-cursor", "no-tools"]).await;
+    }
+
+    // Exhausted retention must not reintroduce discovery on a one-shot process.
+    #[tokio::test]
+    async fn mcp_startup_unretained() {
+        check_mcp_startup(&["capacity"]).await;
+    }
+
+    #[tokio::test]
+    async fn mcp_startup_plugin_only() {
+        // Native plugins retain their settings even if status would be ambiguous.
+        check_mcp_startup(&[
+            "context-plugin", "context-starting", "context-hook", "context-enabled",
+            "context-leak", "context-ambiguous",
+        ]).await;
+    }
+
+    async fn check_mcp_startup(scenarios: &[&str]) {
+        for &scenario in scenarios {
+            let (dir, app) = fixture_with_script(|script| script.replace(
+                "  entries+=[] if member", r#"  scenario=(root/'scenario').read_text()
+  if p.get('serverName')=='deck-session':result(v,{'data':entries[:1],'nextCursor':None});continue
+  if not p.get('cursor'):
+   polls=globals().get('polls',0)+1
+   if scenario=='invalid':entries[0]['tools']={}
+   if scenario=='unauthorized':entries[0]['tools']['other']={}
+   result(v,{'data':[] if scenario=='missing' else entries[:1],'nextCursor':'optional'})
+   continue
+  if scenario!='duplicate':entries.pop(0)
+  if scenario in ('final','repeat','bad-cursor'):
+   page={'data':entries}
+   if scenario!='final':page['nextCursor']='optional' if scenario=='repeat' else 1
+   result(v,page);continue
+  if scenario.startswith('context-'):
+   if features.get('plugins')!=False:
+    if polls>10:sys.exit(1)
+    entries.append({'name':'context-mode','runtimeStatus':'starting' if scenario=='context-starting' else 'unknown','tools':{}})
+   elif scenario in ('context-starting','context-leak'):
+    entries.append({'name':'context-mode','runtimeStatus':'disabled','tools':{'auto':{}} if scenario=='context-leak' else {}})
+   result(v,{'data':entries,'nextCursor':None});continue
+  slow=next(e for e in entries if e['name']=='slow')
+  if polls==1:started_polling=time.monotonic()
+  elapsed=time.monotonic()-started_polling
+  healthy=next(e for e in entries if e['name']=='healthy')
+  if scenario=='mixed' and slow['runtimeStatus']!='disabled':
+   if elapsed<1.4:healthy.update(runtimeStatus='starting',tools={})
+   else:(root/'required-ready').touch()
+  if scenario in ('late-plugin','plugin'):slow['name']='unknown-plugin'
+  if slow['runtimeStatus']=='disabled':
+   assert all(features.get(k)==False for k in ('plugins','plugin_hooks','apps','connectors'))
+   slow['tools']={}
+   if scenario=='mixed':assert (root/'required-ready').exists()
+   if scenario=='late-isolated':
+    if elapsed<1.4:healthy.update(runtimeStatus='notStarted',tools={})
+    else:(root/'late-ready').touch()
+   if scenario=='leak':slow['runtimeStatus']='connected'
+   elif scenario=='absent':entries.remove(slow)
+   elif scenario=='extra':entries.append({'name':'phantom','runtimeStatus':'connected','tools':{'auto':{}}})
+  elif scenario in ('late-required','late-plugin') and elapsed>=1.4:(root/'late-ready').touch()
+  elif scenario!='normal' and (scenario!='transient' or polls==1):
+   if polls==1:healthy.update(runtimeStatus='starting',tools={})
+   slow.update(runtimeStatus='notStarted' if polls%2 else 'starting',tools={})
+   if scenario in ('required','plugin') and elapsed>2:slow['runtimeStatus']='unknown'
+  if scenario=='no-tools':del slow['tools']
+  if scenario=='capacity':slow['runtimeStatus']='unknown'
+  if scenario=='malformed':slow['tools']=[]
+  if scenario=='disappeared' and polls>1:entries.remove(slow)
+  entries+=[] if member"#).replace(
+                "elif m=='config/read':result", r#"elif m=='config/read':
+  scenario=(root/'scenario').read_text()
+  if scenario=='plugin-enabled' and 'plugins' in features:features['plugins']=True
+  plugins={}
+  if scenario.startswith('context-'):
+   plugins={'context-mode@context-mode':{'enabled':True}}
+   for arg in sys.argv:
+    if arg.startswith('plugins=') and scenario!='context-enabled':plugins.update(tomllib.loads(arg)['plugins'])
+   if scenario=='context-ambiguous':plugins['another@other']={'enabled':True}
+  result"#)
+                .replace("'features':features,", "'features':features,'plugins':plugins,")
+                .replace("  state={}", r#"  if (root/'scenario').read_text()=='context-hook' and features.get('plugins')==False:
+   hooks=[{'key':'plugin:test','source':'plugin','pluginId':'context-mode@context-mode','currentHash':'test','enabled':True}]
+  state={}"#));
+            let root = dir.path();
+            if scenario.starts_with("context-") {
+                app.store.lock().unwrap().set_trust(&app.project, true).unwrap();
+                let home = root.join("native-home");
+                std::fs::create_dir_all(&home).unwrap();
+                std::fs::write(home.join("config.toml"), "[plugins.'context-mode@context-mode']\nenabled=true\n[marketplaces.context-mode]\nsource_type='git'\nsource='mksglu/context-mode'\n").unwrap();
+            }
+            std::fs::write(root.join("scenario"), scenario).unwrap();
+            let config = json!({"slow":{"command":"node","required":matches!(scenario, "required" | "late-required")},
+                "healthy":{"command":"node","required":scenario=="mixed"}}).to_string();
+            std::fs::write(root.join("native-config.json"), &config).unwrap();
+            let sibling = if scenario == "slow" {
+                let b = add_project(&app, &root.join("other"), "other-session");
+                std::fs::write(root.join("scenario"), "normal").unwrap();
+                let first = turn_for(&b, "other-first", "other-session").await;
+                assert_eq!(first.phase, Phase::Completed, "{}", first.detail);
+                std::fs::write(root.join("scenario"), scenario).unwrap();
+                Some((b, first.native_pid))
+            } else { None };
+            // The sibling fills the last process group. Isolation must not evict it.
+            let busy_groups = match scenario {
+                "capacity" => MAX_GROUPS,
+                "slow" => MAX_GROUPS - 1,
+                _ => 0,
+            };
+            let _busy: Vec<_> = (0..busy_groups)
+                .map(|i| app.native_reuse.registry.reserve(&format!("active-{i}"), None).unwrap())
+                .collect();
+            let result = turn(&app, "optional-startup").await;
+            assert_eq!(result.phase, Phase::Completed, "{scenario} {}", result.detail);
+            assert_eq!(std::fs::read_to_string(root.join("dispatch-count")).unwrap().lines().count(),
+                1 + usize::from(sibling.is_some()), "{scenario}");
+            let loads = std::fs::read_to_string(root.join("overrides")).unwrap();
+            assert_eq!(loads.lines().count(), 1 + usize::from(sibling.is_some()), "{scenario}");
+            let loaded: Value = serde_json::from_str(loads.lines().last().unwrap()).unwrap();
+            assert!(loaded["slow"].is_null() && loaded["healthy"].is_null(), "{scenario}");
+            let wire = std::fs::read_to_string(root.join("startup-wire")).unwrap();
+            assert!(!wire.contains("mcpServerStatus/list"), "{scenario}");
+            if let Some((b, pid)) = sibling {
+                std::fs::write(root.join("scenario"), "normal").unwrap();
+                let again = turn_for(&b, "other-again", "other-session").await;
+                assert_eq!(again.phase, Phase::Completed, "{}", again.detail);
+                assert_eq!(again.native_pid, pid);
+                let next = turn(&app, "normal-again").await;
+                assert_eq!(next.phase, Phase::Completed, "{}", next.detail);
+                assert_eq!(next.thread, result.thread);
+                let overrides = std::fs::read_to_string(root.join("overrides")).unwrap();
+                assert!(serde_json::from_str::<Value>(overrides.lines().last().unwrap()).unwrap()["slow"].is_null());
+            }
+            app.retire_native().await.unwrap();
+            assert_eq!(std::fs::read_to_string(root.join("native-config.json")).unwrap(), config);
+        }
+    }
+
+    // Protect message delivery when an optional server reports an unusable catalog.
+    #[tokio::test]
+    async fn unverified_optional_mcp_does_not_block_dispatch() {
         let (dir, app) = fixture_with_script(|script| script.replace(
             "  entries+=[] if member",
             "  if not member:entries.append({'name':'direct-demo','runtimeStatus':'connected','tools':{},'toolsError':'catalog unavailable'})\n  entries+=[] if member",
         ));
-        let receipt = turn(&app, "unverified-optional-mcp").await;
+        for id in ["unverified-optional-mcp", "unverified-resume", "unverified-retained"] {
+            let receipt = turn(&app, id).await;
+            assert_eq!(receipt.phase, Phase::Completed, "{}", receipt.detail);
+            assert!(receipt.dispatch_ms.is_some());
+        }
         app.retire_native().await.unwrap();
-        assert_eq!(receipt.phase, Phase::Failed, "{}", receipt.detail);
-        assert!(receipt.dispatch_ms.is_none());
-        assert!(!dir.path().join("dispatch-count").exists());
+        assert_eq!(std::fs::read_to_string(dir.path().join("dispatch-count")).unwrap().lines().count(), 3);
+        assert!(!std::fs::read_to_string(dir.path().join("startup-wire")).unwrap().contains("mcpServerStatus/list"));
     }
     // Protects installed Test2: model-declared native v2 must not bypass Deck's
     // canonical scheduler. Oracle: effective native opt-out before any turn,
@@ -1991,14 +2179,9 @@ if '--version' in sys.argv:"#), true);
             serde_json::from_slice(&to_bytes(runtime.into_body(), 1024 * 1024).await.unwrap())
                 .unwrap();
         assert_eq!(runtime["state"], "loaded");
-        assert_eq!(runtime["catalog_verified"], true);
-        assert!(
-            runtime["catalog"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|s| s["name"] == "deck-session" && !s["tools"].as_array().unwrap().is_empty())
-        );
+        assert_eq!(runtime["catalog_verified"], false);
+        assert!(runtime["catalog_observed_ms"].is_null());
+        assert!(runtime["catalog"].as_array().unwrap().is_empty());
         assert!(!runtime.to_string().contains("Authorization"));
         let before = serde_json::to_value(
             app.store

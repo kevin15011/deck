@@ -1136,8 +1136,6 @@ impl NativeTurn<'_> {
                 phase
             };
             r.detail = match r.phase {
-                Phase::Completed if super::mcp::isolated() =>
-                    "Native turn completed with Context Mode MCP disabled after failed verification.",
                 Phase::Completed => "Native turn completed. Output is recorded, not independently verified.",
                 Phase::Cancelled => "Native acknowledged interruption. Partial output retained.",
                 Phase::Failed if r.decisions.iter().any(|d| d.task.is_none() && d.state == DecisionState::Uncertain) =>

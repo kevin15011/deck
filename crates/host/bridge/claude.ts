@@ -3,6 +3,7 @@ import {randomUUID} from 'node:crypto';
 import {lstat, realpath} from 'node:fs/promises';
 import {join} from 'node:path';
 import {createInterface} from 'node:readline';
+import {verifyUsage} from './claude-usage';
 import {looksSecret, plainPath, summarizeCommand} from './command-summary';
 
 const [binary, requestedThread, operation, sources, rawSettings, model, effort, rawContext] = process.argv.slice(2);
@@ -62,8 +63,6 @@ const options: Options = {
 const deckServer = 'deck-session';
 const deckToolPrefix = `mcp__${deckServer}__`;
 const isUserMcpTool = (tool: string) => tool.startsWith('mcp__') && !tool.startsWith(deckToolPrefix);
-const sameTools = (actual: string[], expected: string[]) =>
-  actual.length === expected.length && expected.every(name => actual.includes(name));
 const contextPlugin = 'context-mode@context-mode';
 const contextServer = 'plugin:context-mode:context-mode';
 const contextPrefix = 'mcp__plugin_context-mode_context-mode__';
@@ -75,7 +74,6 @@ type ContextPolicy = {
   plugins?: string[];
   servers?: string[];
   strictMcp?: boolean;
-  suppressOptional?: boolean;
 };
 function contextOptions(context: ContextPolicy, eligible: boolean) {
   const servers = ['context-mode', 'context_mode', ...(context.servers ?? []), ...(eligible ? [] : [contextServer])];
@@ -206,19 +204,42 @@ async function run() {
       resume = false;
     }
   }
-  await runNative(bootstrap, member, leadYolo, thread, resume, bootstrap.contextMode?.suppressOptional === true);
+  await runNative(bootstrap, member, leadYolo, thread, resume);
 }
 
 async function runNative(
-  bootstrap: Bootstrap, member: boolean, leadYolo: boolean, thread: string, resume: boolean, fallback: boolean,
+  bootstrap: Bootstrap, member: boolean, leadYolo: boolean, thread: string, resume: boolean,
 ): Promise<void> {
   const deckTools = bootstrap.toolNames.map(name => deckToolPrefix + name);
   const context = bootstrap.contextMode ?? {};
-  const eligible = !member && !fallback && !!context.serverPath;
+  const eligible = !member && !!context.serverPath;
   const {blockedPrefixes, ...restricted} = contextOptions(context, eligible);
   const blockContextTool = (tool: string) => blockedPrefixes.some(prefix => tool.startsWith(prefix));
-  let contextVerified = false;
-  let retry = false;
+  function validContextSource(servers: McpServerStatus[]) {
+    const candidates = servers.filter(server => {
+      const config = server.config;
+      return contextName(server.name) || context.servers?.includes(server.name) ||
+        (!!config && (('command' in config && typeof config.command === 'string' &&
+          [config.command, ...(Array.isArray(config.args) ? config.args : [])]
+            .some(arg => typeof arg === 'string' && contextName(arg))) ||
+          ('url' in config && typeof config.url === 'string' && contextName(config.url))));
+    }).filter(server => server.status !== 'disabled');
+    const [candidate] = candidates;
+    const config = candidate?.config;
+    const advertised = Array.isArray(candidate?.tools) && candidate.tools.flatMap(tool =>
+      typeof tool.name === 'string'
+        ? [tool.name.startsWith(contextPrefix) ? tool.name.slice(contextPrefix.length) : tool.name]
+        : []);
+    return eligible && candidates.length === 1 && candidate.name === contextServer &&
+      candidate.source === 'plugin' && candidate.status === 'connected' &&
+      !!config && 'command' in config && typeof config.command === 'string' &&
+      (config.command === 'node' || config.command.endsWith('/node')) &&
+      Array.isArray(config.args) && config.args.length === 3 &&
+      config.args[0] === context.serverPath && config.args[1] === '--agent' && config.args[2] === 'claude-code' &&
+      !!advertised && new Set(advertised).size === advertised.length &&
+      contextTools.every(name => advertised.includes(name)) &&
+      (candidate.serverInfo === undefined || candidate.serverInfo?.name === 'context-mode');
+  }
   let stopped = false;
   let sent = false;
   let turnActive = false;
@@ -316,7 +337,17 @@ async function runNative(
       canUseTool: async (tool, input, {signal, toolUseID, requestId}) => {
         const deny = {behavior: 'deny', message: 'Deck did not authorize this tool call.'} as const;
         const userMcp = isUserMcpTool(tool);
-        if (blockContextTool(tool) || (tool.startsWith(contextPrefix) && !contextVerified)) return deny;
+        if (blockContextTool(tool)) return deny;
+        if (tool.startsWith(contextPrefix)) {
+          // A plugin connection is relevant only to its own action. Do not hold
+          // the user's message or restart the SDK while an MCP is unavailable.
+          if (!eligible || signal.aborted || stopped || !turnActive || !sent) return deny;
+          try {
+            if (!validContextSource(await native.mcpServerStatus())) return deny;
+          } catch {
+            return deny;
+          }
+        }
         if (!turnActive || !sent || stopped || signal.aborted || (!bootstrap.workspaceTools.includes(tool) && !userMcp) ||
             typeof toolUseID !== 'string' || !toolUseID || toolUseID.length > 128) return deny;
         const edit = tool === 'Edit' || tool === 'Write';
@@ -374,91 +405,28 @@ async function runNative(
     }
     // Read the native plan on this exact SDK process. Credits can otherwise
     // take over after the included cap. Skip transcript-derived usage stats.
-    async function verifyUsage() {
+    async function checkUsage() {
       const checkedUsage = readiness("usage");
-      const usage = await readUsage(native);
+      const {type, usage} = await verifyUsage(plan!, () => readUsage(native), abortController.signal);
       checkedUsage();
-      const quota = quotaMetadata(plan!, usage);
-      const credits = usage.rate_limits?.extra_usage;
-      if (usage.rate_limits_available !== true || usage.subscription_type !== plan ||
-          !credits || credits.is_enabled !== false) {
-        emit({type: credits?.is_enabled === true ? 'credits_enabled' : 'usage_unverified', quota});
-        return undefined;
-      }
-      if ([usage.rate_limits?.five_hour, usage.rate_limits?.seven_day, usage.rate_limits?.seven_day_oauth_apps]
-          .some(window => (window?.utilization ?? 0) >= 100)) {
-        emit({type: 'plan_limit', quota});
+      const quota = usage && quotaMetadata(plan!, usage);
+      if (type !== 'ready') {
+        emit({type, quota});
         return undefined;
       }
       return {quota};
     }
-    async function inventory(quota: ReturnType<typeof quotaMetadata>) {
-      const verified = readiness("deck_inventory");
-      // One native snapshot verifies the Deck server. Other servers can still be pending.
-      const servers = await native.mcpServerStatus();
-      verified();
-      const deckServers = servers.filter(candidate => candidate.name === deckServer);
-      const [server] = deckServers;
-      const advertised = server?.tools?.map(tool => tool.name);
-      if (deckServers.length !== 1 || server?.status !== 'connected' ||
-          server.source !== 'dynamic' || !advertised ||
-          !sameTools(advertised, bootstrap.toolNames)) {
-        emit({type: 'coordination_unavailable', quota});
-        return undefined;
-      }
-      return servers;
-    }
-    function contextInventory(servers: McpServerStatus[]) {
-      const candidates = servers.filter(server => {
-        const config = server.config;
-        return contextName(server.name) || context.servers?.includes(server.name) ||
-          (!!config && (('command' in config && typeof config.command === 'string' &&
-            [config.command, ...(Array.isArray(config.args) ? config.args : [])]
-              .some(arg => typeof arg === 'string' && contextName(arg))) ||
-            ('url' in config && typeof config.url === 'string' && contextName(config.url))));
-      }).filter(server => server.status !== 'disabled');
-      const [candidate] = candidates;
-      const config = candidate?.config;
-      const advertised = Array.isArray(candidate?.tools) && candidate.tools.flatMap(tool =>
-        typeof tool.name === 'string'
-          ? [tool.name.startsWith(contextPrefix) ? tool.name.slice(contextPrefix.length) : tool.name]
-          : []);
-      contextVerified = eligible && candidates.length === 1 && candidate.name === contextServer &&
-        candidate.source === 'plugin' && candidate.status === 'connected' &&
-        !!config && 'command' in config && typeof config.command === 'string' &&
-        (config.command === 'node' || config.command.endsWith('/node')) &&
-        Array.isArray(config.args) && config.args.length === 3 &&
-        config.args[0] === context.serverPath && config.args[1] === '--agent' && config.args[2] === 'claude-code' &&
-        !!advertised && new Set(advertised).size === advertised.length &&
-        contextTools.every(name => advertised.includes(name)) &&
-        (candidate.serverInfo === undefined || candidate.serverInfo?.name === 'context-mode');
-      if (eligible ? !contextVerified : candidates.length !== 0) return undefined;
-      return {
-        verified: contextVerified,
-        version: contextVerified && typeof candidate?.serverInfo?.version === 'string'
-          ? candidate.serverInfo.version.slice(0, 128) : undefined,
-        degraded: fallback,
-      };
-    }
-    const usageCheck = await verifyUsage();
+    const usageCheck = await checkUsage();
     if (!usageCheck) return;
     // Register over the SDK control pipe so the per-attempt token stays out of argv.
     const registered = readiness("deck_registration");
     const registration = await native.setMcpServers({[deckServer]: bootstrap.server});
     registered();
-    if (!registration.added.includes(deckServer) || deckServer in registration.errors) {
+    if (registration.added.length !== 1 || registration.added[0] !== deckServer || deckServer in registration.errors) {
       emit({type: 'coordination_unavailable', quota: usageCheck.quota});
       return;
     }
-    const servers = await inventory(usageCheck.quota);
-    if (!servers) return;
-    const contextMode = contextInventory(servers);
-    if (!contextMode) {
-      if (eligible) retry = true;
-      else emit({type: 'context_mode_blocked'});
-      return;
-    }
-    emit({type: 'ready', quota: usageCheck.quota, contextMode});
+    emit({type: 'ready', quota: usageCheck.quota});
     // Current-request occupancy comes from the CLI itself: 'summary' answers from
     // the last response's usage (input + cache read/creation) and local estimates,
     // with no token-count API calls. Reads are serialized and coalesced, never block
@@ -602,17 +570,14 @@ async function runNative(
               native.close();
               return;
             }
-            const nextUsage = await verifyUsage();
-            const servers = nextUsage && await inventory(nextUsage.quota);
-            const contextMode = servers && contextInventory(servers);
-            if (!nextUsage || !contextMode) {
-              if (servers) emit({type: eligible ? 'context_mode_retry' : 'context_mode_blocked'});
+            const nextUsage = await checkUsage();
+            if (!nextUsage) {
               closing = true;
               closeUsers();
               native.close();
               return;
             }
-            emit({type: 'ready', quota: nextUsage.quota, contextMode});
+            emit({type: 'ready', quota: nextUsage.quota});
             continue;
           }
           if (message.type === 'send') {
@@ -733,11 +698,13 @@ async function runNative(
         const mainThread = !('parent_tool_use_id' in event) || !event.parent_tool_use_id;
         if (event.type === 'system' && event.subtype === 'init') {
           const deckServers = event.mcp_servers.filter(candidate => candidate.name === deckServer);
-          if (!sameTools(event.tools.filter(tool => tool.startsWith(deckToolPrefix)), deckTools) ||
+          // A missing or starting server is allowed. A duplicate reserved
+          // identity or an unexpected executable capability is not.
+          if (event.tools.some(tool => tool.startsWith(deckToolPrefix) && !deckTools.includes(tool)) ||
               // The SDK can advertise its discovery helper alongside dynamic MCP tools.
               // This init check does not add it to the executable tool configuration.
               event.tools.some(tool => !tool.startsWith('mcp__') && tool !== 'ToolSearch' && !tools.includes(tool)) ||
-              deckServers.length !== 1 || deckServers[0]?.status !== 'connected') {
+              deckServers.length > 1) {
             throw Error('Unexpected runtime capabilities');
           }
           sessionInitialized = true;
@@ -819,13 +786,10 @@ async function runNative(
     closeSteering();
     for (const resolve of pending.values()) resolve(null);
     pending.clear();
-    if (!retry) {
-      input.close();
-      process.stdin.pause();
-    }
+    input.close();
+    process.stdin.pause();
     native.close();
     if (stdinLoop) await stdinLoop.catch(() => {});
-    if (retry) await runNative(bootstrap, member, leadYolo, thread, resume, true);
   }
   if (stdinError !== undefined) throw stdinError;
 }

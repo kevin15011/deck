@@ -18,6 +18,8 @@ async function check() {
     const burst = '**Burst begins** ' + Array.from({length:48}, (_,i)=>'word-'+i).join(' ');
     const final = '\n\n```text\nFinal marker 🧭\n```';
     fs.writeFileSync(codex, native.replace("  if text=='Stream fixture answer':", `  if text in ('Motion pointer fixture answer','Motion keyboard fixture answer','Reduced motion fixture answer','Live navigation fixture answer'):
+   # A delta without a declared answer phase represents a progress update.
+   out({'method':'item/started','params':{'threadId':thread,'turnId':turn,'item':{'type':'agentMessage','id':'motion','phase':'final_answer','text':''}}})
    out({'method':'item/agentMessage/delta','params':{'threadId':thread,'turnId':turn,'itemId':'motion','delta':${JSON.stringify(burst)}}})
    for _ in range(500):
     if (root/'finish-motion').exists(): break
@@ -169,15 +171,13 @@ print(json.dumps([[r['delta'],r['attemptNumber']] for r in rows if r['delta']]))
             firstPaintAfterOutputMs:painted[0]-turn.first_output_ms, lastPaintAfterNativeMs:painted[1]-end,
             cold:first.startup_timing,warm:turn.startup_timing}));
         for (const timing of [first.startup_timing, turn.startup_timing]) {
-            assert(timing.mcp_inventory_entries > 0);
-            assert(timing.mcp_inventory_passes >= 1);
-            assert.equal(timing.mcp_initial_page_ms + timing.mcp_pagination_ms + timing.mcp_retry_rpc_ms,
-                timing.mcp_inventory_ms);
+            assert.equal(timing.mcp_status_requests, 0);
+            assert.equal(timing.mcp_inventory_passes, 0);
+            assert.equal(timing.mcp_inventory_entries, 0);
+            assert.equal(timing.mcp_inventory_ms, 0);
         }
         assert(turn.startup_timing.thread_reused);
         assert.equal(turn.native_pid, first.native_pid);
-        assert.equal(turn.startup_timing.mcp_status_requests, 2);
-        assert(turn.startup_timing.mcp_inventory_entries > first.startup_timing.mcp_inventory_entries);
         assert(events.length < 40);
         assert(painted[1]-end < 1000,'Last fragment took at least a second to appear');
 

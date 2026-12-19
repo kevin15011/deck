@@ -223,7 +223,6 @@ impl Native {
         Ok(Self {
             retained_lease: None,
             runtime_session: None,
-            mcp_catalog: Vec::new(),
             retired_paths: Vec::new(),
             management_identity: None,
             settlement_owner: None,
@@ -260,9 +259,7 @@ impl Native {
             role: None,
             hook_state,
             context_mode,
-            excluded_context_servers: Default::default(),
-            context_catalog_eligible: false,
-            context_observation: None,
+            denied_mcp: Default::default(),
             loaded_resume: None,
             admitted_mcp: Default::default(),
             session_authorization,
@@ -338,7 +335,7 @@ impl Native {
         shared.reserve(&route)?;
         Ok(Self {
             retained_lease: None,
-            runtime_session: None, mcp_catalog: vec![], retired_paths: vec![],
+            runtime_session: None, retired_paths: vec![],
             management_identity, binary,
             initialized, timing: deck2_shared::StartupTiming {process_reused: true, ..Default::default()},
             settlement_owner: None, child: None, group: Some(shared.pid), image_files: None,
@@ -348,10 +345,9 @@ impl Native {
             developer: false, model: None, effort: None, reasoning: None, queued: Default::default(),
             member_steering_rpcs: Default::default(),
             yolo: false, connected: true, session_mcp: None, session_member: false,
-            read_only_role: false, role: None, hook_state, loaded_resume: None, admitted_mcp: Default::default(),
-            context_mode: None, excluded_context_servers: Default::default(),
-            context_catalog_eligible: false,
-            context_observation: None,
+            read_only_role: false, role: None, hook_state, loaded_resume: None,
+            admitted_mcp: Default::default(),
+            context_mode: None, denied_mcp: Default::default(),
             session_authorization: None, process_owner: None, codebase: None, codebase_slot: None,
             codebase_artifacts: None, capability_note: String::new(), external_tools: None,
         })

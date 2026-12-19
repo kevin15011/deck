@@ -403,7 +403,6 @@ fn startup_detail(r: &Receipt, detail: &str) -> String {
         ("selection", "model selection"),
         ("usage", "plan usage"),
         ("deck_registration", "Deck registration"),
-        ("deck_inventory", "Deck inventory"),
     ].iter().filter_map(|(stage, label)| stages.get(*stage).map(|ms| format!("{label} {ms} ms")))
         .collect::<Vec<_>>().join(", ");
     format!("{detail} Claude readiness: {timings}.")
@@ -434,7 +433,6 @@ fn readiness_progress(timing: &mut deck2_shared::StartupTiming, event: &Value) -
         "selection" => "Validating Claude model and effort",
         "usage" => "Checking Claude plan usage",
         "deck_registration" => "Registering Deck session tools",
-        "deck_inventory" => "Verifying Deck session tools",
         _ => return Err("Unknown Claude startup stage".into()),
     };
     if let Some(ms) = event["elapsed_ms"].as_u64().filter(|ms| *ms <= 60_000) {
@@ -524,20 +522,6 @@ fn bootstrap_with_server(
     })
 }
 
-fn record_context_mode(app: &App, generation: &str, ready: &Value) -> Option<context_lifecycle::Observation> {
-    let evidence = &ready["contextMode"];
-    if let Some(verified) = evidence["verified"].as_bool()
-        && (verified || evidence["degraded"] == true)
-    {
-        let version = evidence["version"].as_str()
-            .filter(|value| value.len() <= 128)
-            .and_then(|value| semver::Version::parse(value).ok())
-            .map(|value| value.to_string());
-        return Some(app.context_mode.record(RUNNER, &app.project, generation, version, verified));
-    }
-    None
-}
-
 fn check_ready(app: &App, ready: &Value, assignment: &str) -> Result<(), String> {
     if ready["quota"].is_object() {
         let _ = app.observe_claude_quota(&ready["quota"]);
@@ -547,8 +531,10 @@ fn check_ready(app: &App, ready: &Value, assignment: &str) -> Result<(), String>
         Some("selection_unavailable") => return Err(format!("Claude Code no longer offers the selected model or effort. Update the {assignment} assignment. No input was sent.")),
         Some("credits_enabled") => "Claude usage credits are enabled. Disable them in Claude account settings to use the included plan in Deck.",
         Some("plan_limit") => "Claude's included plan limit has been reached. Try again after it resets.",
-        Some("usage_unverified") => "Claude did not confirm that paid usage credits are disabled. Try again when plan usage is available.",
-        Some("coordination_unavailable") => "Claude Code could not verify its scoped Deck session tools. No input was sent.",
+        Some("plan_mismatch") => "Claude reported a different plan. Check the active Claude Code subscription before resending. No input was sent.",
+        Some("usage_unavailable") => "Claude could not verify included usage for this plan. Try again when Claude shows your plan limits. No input was sent.",
+        Some("usage_unverified") => "Claude did not confirm that paid usage credits are disabled. Check that credits are off in Claude account settings, then resend when plan usage is available. No input was sent.",
+        Some("coordination_unavailable") => "Claude Code could not register its private Deck session endpoint. No input was sent.",
         Some("context_mode_blocked") => "Claude Code could not isolate an unexpected Context Mode registration. No input was sent.",
         _ => "Claude SDK did not attest the subscription profile. No input was sent.",
     };
@@ -709,8 +695,6 @@ pub(crate) async fn lead(
     // Attempt to reuse a parked Claude Lead process for this exact session,
     // thread and launch profile. Fresh executions retire any parked process.
     let mut warm_parts: Option<(reuse::ParkedParts, deck2_shared::StartupTiming, u64)> = None;
-    let mut context_observation = None;
-    let mut suppress_optional = false;
     if let Some(parked) = app
         .claude_reuse
         .take(&receipt.session, &thread, &reuse_key, &context_generation, receipt.fresh || resume.is_none())
@@ -755,14 +739,14 @@ pub(crate) async fn lead(
             }
             Ok(Some(ready)) if ready["type"] == "ready" => {
                 check_ready(app, &ready, "Lead")?;
-                context_observation = record_context_mode(app, &context_generation, &ready);
                 let ready_ms = ready_started.elapsed().as_millis() as u64;
                 warm_parts = Some((parts, warm_timing, ready_ms));
             }
             Ok(Some(ready))
                 if matches!(
                     ready["type"].as_str(),
-                    Some("credits_enabled" | "plan_limit" | "selection_unavailable")
+                    Some("credits_enabled" | "plan_limit" | "selection_unavailable"
+                        | "plan_mismatch" | "usage_unavailable" | "usage_unverified")
                 ) =>
             {
                 drop(bridge);
@@ -771,19 +755,12 @@ pub(crate) async fn lead(
                 return app.change(id, |r| {
                     r.native_pid = None;
                     r.startup_timing = Some(warm_timing.clone());
+                    r.claude_startup_retry = None;
                     r.phase = Phase::Failed;
                     r.detail = startup_detail(r, &message);
                 });
             }
-            Ok(Some(ready)) if ready["type"] == "usage_unverified" => {
-                drop(bridge);
-                let _ = reuse::retire_process(reuse::Parked::new(parts)).await;
-                let message = check_ready(app, &ready, "Lead").unwrap_err();
-                app.change(id, |r| r.startup_timing = Some(warm_timing.clone()))?;
-                return requeue_startup(app, id, &message);
-            }
-            fallback => {
-                suppress_optional = matches!(fallback, Ok(Some(event)) if event["type"] == "context_mode_retry");
+            _ => {
                 // Stale, disconnected or exited idle process: retire cleanly and fall back to cold start.
                 let _ = reuse::retire_process(reuse::Parked::new(parts)).await;
             }
@@ -898,7 +875,6 @@ pub(crate) async fn lead(
                     config["contextMode"] = context::launch(
                         &home, &storage, trusted.then(|| Path::new(&project.root)), false,
                     ).await;
-                    config["contextMode"]["suppressOptional"] = json!(suppress_optional);
                     send(&mut stdin, config).await?;
                     loop {
                         let event = frame(&mut stdout, &mut partial).await?;
@@ -917,12 +893,11 @@ pub(crate) async fn lead(
                     }
                 }) => ready.map_err(|_| "Claude SDK readiness timed out after 60 s")??,
             };
-            retryable = matches!(ready["type"].as_str(), Some("transport_error" | "usage_unverified"));
-            if ready["type"] == "transport_error" {
+            retryable = ready["type"] == "transport_error";
+            if retryable {
                 return Err("Claude SDK stopped during readiness".into());
             }
             check_ready(app, &ready, "Lead")?;
-            context_observation = record_context_mode(app, &context_generation, &ready);
             ready_started.elapsed().as_millis() as u64
         };
         let prompt = {
@@ -1025,7 +1000,6 @@ pub(crate) async fn lead(
             key: reuse_key,
             context_generation,
             context_project: app.project.clone(),
-            _context_observation: context_observation,
             epoch: reuse_epoch,
             expires: Instant::now() + reuse::IDLE_TIMEOUT,
             pid,
@@ -1079,6 +1053,7 @@ pub(crate) async fn lead(
         Err(message) if !dispatched && retryable => requeue_startup(app, id, &message),
         Err(message) if !dispatched => app.change(id, |r| {
             r.native_pid = None;
+            r.claude_startup_retry = None;
             r.phase = Phase::Failed;
             r.detail = startup_detail(r, &message);
         }),

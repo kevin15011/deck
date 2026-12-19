@@ -241,7 +241,7 @@ async fn verify_coordination(host: &App, dir: &Path) {
         .await;
     let marker = |name: &str| std::fs::write(dir.join(name), "").unwrap();
     let mut duplicate_outcomes = Vec::new();
-    for mode in ["duplicate-deck-status", "duplicate-deck-init"] {
+    for mode in ["duplicate-deck-registration", "duplicate-deck-init"] {
         marker(mode);
         let mut command = send_command(mode, "Check configured roles");
         command["fresh"] = json!(true);
@@ -257,7 +257,7 @@ async fn verify_coordination(host: &App, dir: &Path) {
     assert_eq!(
         duplicate_outcomes,
         [(Phase::Failed, false, false), (Phase::Failed, true, false)],
-        "a duplicate reserved server must fail before ready in status, and before acknowledgment in init"
+        "a duplicate reserved server must fail at registration or before acknowledgment in init"
     );
     let codex_session = "codex-concurrent-lead";
     browser
@@ -460,7 +460,7 @@ async fn verify_startup_retry(host: &App, dir: &Path) {
     assert!(queued.dispatch_ms.is_none() && queued.native_pid.is_none());
     let done = wait_for(host, "startup-retry", |r| r.phase == Phase::Completed).await;
     assert_eq!(done.attempt, queued.attempt);
-    assert!(done.startup_timing.unwrap().claude_stages_ms.contains_key("deck_inventory"));
+    assert!(done.startup_timing.unwrap().claude_stages_ms.contains_key("deck_registration"));
     assert_eq!(wire_rows(dir).iter().filter(|row| row["message"]["type"] == "user").count(), 1);
 
     std::fs::write(dir.join("credits-enabled"), "").unwrap();
@@ -544,7 +544,7 @@ async fn verify_startup_restart(host: App, dir: &Path) {
     let first_prompt = "Readiness fixture";
     let next_prompt = "Readiness after restart";
     browser.request("POST", "/api/commands", send_command("restart-undelivered", first_prompt)).await;
-    let starting = wait_for(&host, "restart-undelivered", |r| r.detail == "Verifying Deck session tools…").await;
+    let starting = wait_for(&host, "restart-undelivered", |r| r.detail == "Registering Deck session tools…").await;
     assert!(starting.dispatch_ms.is_none() && starting.native_pid.is_some());
     assert!(starting.startup_timing.unwrap().claude_stages_ms.contains_key("usage"));
     browser.request("POST", "/api/commands", send_command("restart-follow-up", next_prompt)).await;
@@ -1056,7 +1056,7 @@ async fn run_sdk_case(dir: &Path, action: &str) {
 }
 
 #[tokio::test]
-async fn claude_sdk_degrades_context_mode_before_dispatch_and_retires_stale_reuse() {
+async fn claude_sdk_skips_mcp_discovery_and_retires_stale_reuse() {
     if BRIDGE.is_empty() {
         return;
     }
@@ -1080,11 +1080,12 @@ async fn verify_context_mode(host: &App, dir: &Path) {
     let first = wait_for(host, "optional-broken", |r| r.phase == Phase::Completed).await;
     let rows = sdk_messages(dir);
     assert_eq!(rows.iter().filter(|row| row["message"]["type"] == "user").count(), 1);
-    // The model catalog starts a separate SDK process without a session.
+    // The model catalog is separate. Ordinary messages never start a second
+    // SDK process just because a Context Mode status would report failure.
     assert_eq!(rows.iter().filter(|row| row["catalog"] == false &&
-        row["message"]["request"]["subtype"] == "initialize").count(), 2);
+        row["message"]["request"]["subtype"] == "initialize").count(), 1);
     assert_eq!(rows.iter().filter(|row| row["catalog"] == false &&
-        row["message"]["request"]["subtype"] == "mcp_status").count(), 2);
+        row["message"]["request"]["subtype"] == "mcp_status").count(), 0);
     assert!(host.claude_reuse.loaded_session(SESSION));
 
     std::fs::remove_file(dir.join("context-mode-failed")).unwrap();
@@ -1101,8 +1102,56 @@ async fn verify_context_mode(host: &App, dir: &Path) {
     let rows = wire_rows(dir);
     assert_eq!(rows.iter().filter(|row| row["message"]["type"] == "user").count(), 2);
     let status = browser.request("GET", "/api/tools/context-mode/runners/claude", Value::Null).await;
-    assert_eq!(status["effective"], "tools_observed");
-    assert_eq!(status["loaded_version"], "2.2.7");
+    assert_ne!(status["effective"], "tools_observed");
+    assert!(status["loaded_version"].is_null());
+    assert!(!sdk_messages(dir).iter().any(|row| row["message"]["request"]["subtype"] == "mcp_status"));
+}
+
+#[tokio::test]
+async fn claude_sdk_startup_usage_rechecks_before_cold_and_warm_dispatch() {
+    if BRIDGE.is_empty() {
+        return;
+    }
+    let dir = sdk_fixture();
+    run_sdk_case(dir.path(), "usage-proof").await;
+}
+
+async fn verify_usage_proof(host: &App, dir: &Path) {
+    let browser = Browser::open(host).await;
+    browser.request("POST", "/api/sessions", json!({
+        "api": API, "id": SESSION, "title": "Claude usage proof",
+        "members": {"lead": {"runnerId": "claude", "modelId": "default"}}
+    })).await;
+    let count = |subtype: &str| {
+        sdk_messages(dir).iter().filter(|row| {
+            row["catalog"] == false && row["message"]["request"]["subtype"] == subtype
+        }).count()
+    };
+    for (id, prompt, turns) in [("usage-cold", "persistent-batch:1", 1), ("usage-warm", "persistent-batch:2", 2)] {
+        std::fs::write(dir.join("missing-credits-once"), "").unwrap();
+        browser.request("POST", "/api/commands", send_command(id, prompt)).await;
+        let done = wait_for(host, id, |r| {
+            matches!(r.phase, Phase::Completed | Phase::Failed) || r.claude_startup_retry.is_some()
+        }).await;
+        assert_eq!(done.phase, Phase::Completed, "{}", done.detail);
+        assert!(done.claude_startup_retry.is_none());
+        assert_eq!(done.startup_timing.unwrap().process_reused, turns == 2);
+        assert_eq!(count("initialize"), 1);
+        assert_eq!(count("get_usage"), 2 * turns);
+        assert_eq!(wire_rows(dir).len(), turns);
+        assert!(host.claude_reuse.loaded_session(SESSION));
+    }
+    std::fs::write(dir.join("missing-credits"), "").unwrap();
+    for (id, starts) in [("warm-blocked", 1), ("cold-blocked", 2)] {
+        browser.request("POST", "/api/commands", send_command(id, "Do not dispatch")).await;
+        let blocked = wait_for(host, id, |r| r.phase == Phase::Failed || r.claude_startup_retry.is_some()).await;
+        assert_eq!(blocked.phase, Phase::Failed, "{}", blocked.detail);
+        assert!(blocked.detail.contains("credits") && !blocked.detail.contains("sign-in"));
+        assert!(blocked.dispatch_ms.is_none() && blocked.claude_startup_retry.is_none());
+        assert_eq!(wire_rows(dir).len(), 2);
+        assert_eq!(count("initialize"), starts);
+        assert_eq!(count("get_usage"), 4 + 3 * starts);
+    }
 }
 
 #[tokio::test]
@@ -1218,6 +1267,10 @@ async fn claude_sdk_normal_entrypoint_streams_stops_and_resumes_once() {
     let host = app(&dir);
     if action == "context-mode" {
         verify_context_mode(&host, &dir).await;
+        return;
+    }
+    if action == "usage-proof" {
+        verify_usage_proof(&host, &dir).await;
         return;
     }
     if action == "startup" {
@@ -2169,7 +2222,7 @@ async fn claude_sdk_member_assignments_and_outcomes() {
             run_member_fixture("claude", "browser").await;
             return;
         }
-        for (runner, stage) in [("codex", "normal"), ("claude", "normal"), ("claude", "crash")] {
+        for (runner, stage) in [("codex", "normal"), ("codex", "usage-blocked"), ("claude", "normal"), ("claude", "crash")] {
             run_member_fixture(runner, stage).await;
         }
         return;
@@ -2265,6 +2318,13 @@ async fn claude_sdk_member_assignments_and_outcomes() {
         std::fs::write(dir.join("review-user-mcp"), "").unwrap();
         std::fs::write(dir.join("unexpected-mcp"), "").unwrap();
     }
+    // A Codex Lead isolates the member's usage reads and user messages on the Claude wire.
+    let recover_usage = runner == "codex" && stage == "normal";
+    if recover_usage {
+        std::fs::write(dir.join("missing-credits-once"), "").unwrap();
+    } else if stage == "usage-blocked" {
+        std::fs::write(dir.join("missing-credits"), "").unwrap();
+    }
     let id = "delegates-claude-member";
     let prompt = if runner == RUNNER {
         "delegate-claude-member"
@@ -2279,6 +2339,17 @@ async fn claude_sdk_member_assignments_and_outcomes() {
         std::fs::write(dir.join("claude-member-lead-complete"), "").unwrap();
     }
     let origin = wait_for(&host, id, |r| r.phase == Phase::Completed).await;
+    let usage_reads = || sdk_messages(&dir).iter().filter(|row| {
+        row["catalog"] == false && row["message"]["request"]["subtype"] == "get_usage"
+    }).count();
+    if stage == "usage-blocked" {
+        let task = member_state(&browser, SESSION, |t| t["attempts"][0]["phase"] == "failed").await;
+        let settled = host.store.lock().unwrap().task(task["id"].as_str().unwrap()).unwrap();
+        assert!(settled.attempts[0].detail.contains("credits"));
+        assert_eq!(usage_reads(), 3);
+        assert!(wire_rows(&dir).is_empty());
+        return;
+    }
     if let Some(scenario) = stage.strip_prefix("protocol-") {
         let task = member_state(&browser, SESSION, |t| {
             matches!(t["attempts"][0]["phase"].as_str(), Some("completed" | "failed"))
@@ -3338,7 +3409,7 @@ async fn verify_batch_and_reuse(host: &App, dir: &Path) {
     );
     assert!(!second_timing.claude_stages_ms.contains_key("deck_registration"));
     assert!(second_timing.claude_stages_ms.contains_key("usage"));
-    assert!(second_timing.claude_stages_ms.contains_key("deck_inventory"));
+    assert!(!second_timing.claude_stages_ms.contains_key("deck_inventory"));
     assert!(
         second.revision < 25,
         "40 rapid deltas across 4 waves on reused turn should coalesce; got revision {}",

@@ -18,9 +18,9 @@ const wait=ms=>new Promise(r=>setTimeout(r,ms));const result={passed:false,binar
  }
  assert(result.turns.every(t=>t.thread===result.turns[0].thread));
  const wire=fs.readFileSync(path.join(root,'startup-wire'),'utf8').trim().split('\n').map(JSON.parse);result.wire=wire;result.version_probes=wire.filter(e=>e.method==='spawn'&&e.version).length;result.mcp_pages=wire.filter(e=>e.method==='mcpServerStatus/list').length;
- // Required session attestation uses the live named lookup even on a cold
- // start. The delayed, paginated inventory oracle must never be reached.
- assert.deepEqual(wire.filter(e=>e.method==='mcpServerStatus/list').map(e=>e.serverName),Array(6).fill('deck-session'));
+ // A delayed inventory must never be requested on cold or resumed sends.
+ assert.equal(result.mcp_pages,0);
+ assert.equal(wire.filter(e=>e.method==='turn/start').length,6);
  const resumed=result.turns.slice(1);const median=key=>resumed.map(t=>t[key]).sort((a,b)=>a-b)[2];result.resumed_median={preparation_ms:median('preparation_ms'),first_output_ms:median('first_output_ms')};
  if(process.env.DECK2_CHROMIUM){
   const {chromium}=require('playwright');browser=await chromium.launch({executablePath:process.env.DECK2_CHROMIUM,headless:true,args:['--no-sandbox']});const page=await browser.newPage();page.setDefaultTimeout(10000);page.on('pageerror',e=>{result.browser_errors??=[];result.browser_errors.push(e.message);});
