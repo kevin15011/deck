@@ -904,6 +904,15 @@ for line in sys.stdin:
         let steer = |id: &str| json!({"id":id,"result":{"turnId":"same-turn"}});
         p.register_steering("a", "deck-steer-a").unwrap();
         p.register_steering("b", "deck-steer-b").unwrap();
+        // Internal queue wake-up hint replies never disturb explicit steering
+        // or enter either thread's mailbox.
+        p.route(json!({"id":"deck-queue-hint-1","error":{"code":-32600,"message":"busy"}}))
+            .unwrap();
+        p.route(json!({"id":"deck-queue-hint-1","result":{"turnId":"old-turn"}}))
+            .unwrap();
+        assert!(ar.try_recv().is_err());
+        assert!(br.try_recv().is_err());
+        assert!(p.alive());
         p.route(steer("deck-steer-b")).unwrap();
         p.route(steer("deck-steer-a")).unwrap();
         assert_eq!(ar.try_recv().unwrap().unwrap()["id"], "deck-steer-a");

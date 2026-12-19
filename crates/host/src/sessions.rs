@@ -289,6 +289,40 @@ impl Store {
         self.conn.execute("INSERT INTO meta(key,value) VALUES('lead_cursor',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [&r.session]).map_err(|_| "Cannot persist Lead cursor")?;
         Ok(Some(r))
     }
+    /// Check whether genuine user input or an unintegrated member outcome is
+    /// queued behind an active `session_v1` Lead turn for this session.
+    /// Read-only: never consumes, reorders, acknowledges, or mutates queued items.
+    pub(crate) fn has_queued_session_work(&self, active: &Receipt) -> Result<bool, String> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT receipts.body FROM receipts INDEXED BY receipts_pending
+                 WHERE (json_extract(receipts.body, '$.phase') IN ('completed', 'cancelled', 'failed')) IS NOT TRUE
+                   AND json_extract(receipts.body, '$.phase') = 'queued'
+                   AND json_extract(receipts.body, '$.session') = ?1
+                   AND json_extract(receipts.body, '$.mode') = 'session_v1'
+                   AND receipts.id <> ?2
+                   AND json_extract(receipts.body, '$.dispatch_ms') IS NULL
+                   AND json_extract(receipts.body, '$.recalled_ms') IS NULL
+                   AND json_extract(receipts.body, '$.steered_to') IS NULL
+                   AND json_extract(receipts.body, '$.cancel_requested') IS NOT TRUE",
+            )
+            .map_err(|_| "Cannot check queued session work")?;
+        let rows = stmt
+            .query_map(rusqlite::params![active.session, active.id], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(|_| "Cannot check queued session work")?;
+        for row in rows {
+            let body = row.map_err(|_| "Cannot check queued session work")?;
+            let candidate: Receipt = serde_json::from_str(&body)
+                .map_err(|_| "Corrupt receipt; preserve state for inspection".to_owned())?;
+            if !self.outcome_reviewed_by_lead(&candidate, Some(&active.attempt))? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
     pub(crate) fn forget_native(&mut self, id: &str) -> Result<(), String> {
         let mut s = self.session_by_id(id)?;
         s.native = None;
