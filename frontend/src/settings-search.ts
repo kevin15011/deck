@@ -51,7 +51,7 @@ const index = [
  ...settings('Application', [
   ['deck-updates', 'Deck updates', 'Check for updates and install a verified Deck release.', 'version build download update later restart'],
   ['web-terminals', 'Web terminals', 'Enable interactive shells for local and paired devices.', 'pty shell mobile'],
-  ['install-deck', 'Install Deck', 'Open Deck as an app on this device.', 'pwa desktop standalone shortcut'],
+  ['install-deck', 'Install Deck', 'Install Deck or create a browser shortcut.', 'pwa desktop standalone shortcut firefox zen chrome edge safari webloc dock'],
   ['browser-access', 'Browser access', 'Keep access in this browser profile for up to 180 days, including after Deck restarts.', 'remember forget authorization sign in device'],
   ['connect-phone', 'Connect phone', 'Open this Deck workspace on your phone with Tailscale.', 'remote access mobile qr pairing paired devices workspace address'],
   ['storage', 'Storage', 'See how much disk space Deck 2 uses.', 'disk logs sqlite database archive cleanup files attachments'],

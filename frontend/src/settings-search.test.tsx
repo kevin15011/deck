@@ -15,6 +15,14 @@ beforeAll(async () => {
    import {RtkSettings} from './frontend/src/configuration';
    import {useAutoCompact} from './frontend/src/auto-compact';
    import {useInstallDeck} from './frontend/src/install-settings';
+   if(location.hash==='#early-install'){
+    const event=new Event('beforeinstallprompt',{cancelable:true});
+    Object.assign(event,{prompt:async()=>{
+     document.body.dataset.prompt='used';
+     return {outcome:'dismissed'};
+    }});
+    window.dispatchEvent(event);
+   }
    function Fixture() {
     const [open, setOpen] = useState(true);
     return <Appearance open={open} narrow={innerWidth < 1000} installDeck={useInstallDeck()}
@@ -67,6 +75,7 @@ test('searches settings across sections and filters the sidebar by matching sett
    ['tokens', 'RTK', 'Agents & tools'],
    ['playwright-cli', 'Playwright CLI', 'Agents & tools'],
    ['logs', 'Storage', 'Application'],
+   ['zen', 'Install Deck', 'Application'],
    ['approvals', 'Answer approvals', 'Notifications'],
    ['font', 'Interface font', 'Appearance'],
    ['message box', 'Conversation width', 'Chat'],
@@ -77,6 +86,62 @@ test('searches settings across sections and filters the sidebar by matching sett
   }
  } finally { await page.close(); }
 });
+
+// Protects one-use prompts arriving while the app is still starting and retry after dismissal.
+test('Install Deck retains an early prompt and switches to options until a new prompt arrives',async()=>{
+ const page=await browser.newPage();
+ page.setDefaultTimeout(2300);
+ try{
+  await page.goto(server.url.href+'#early-install');
+  await page.getByRole('button',{name:'Application',exact:true}).click();
+  const card=page.locator('[data-setting-id="install-deck"]');
+  const install=card.getByRole('button',{name:'Install',exact:true});
+  await install.click();
+  expect(await page.locator('body').getAttribute('data-prompt')).toBe('used');
+  await card.getByRole('region').waitFor();
+  expect(await install.count()).toBe(0);
+  await page.evaluate(()=>{
+   const event=Object.assign(new Event('beforeinstallprompt',{cancelable:true}),{
+    prompt:async()=>{throw new Error('unavailable')},
+   });
+   window.dispatchEvent(event);
+  });
+  await install.click();
+  await card.getByRole('region').waitFor();
+  expect(await install.count()).toBe(0);
+  await page.evaluate(()=>window.dispatchEvent(new Event('appinstalled')));
+  await card.getByRole('button',{name:'Installed',exact:true}).waitFor();
+  expect(await card.getByRole('region').isVisible()).toBe(false);
+ }finally{await page.close()}
+},12000);
+
+// Protects the Firefox/Zen fallback and keeps launch capabilities out of the downloaded shortcut.
+test('Install Deck offers repeatable Firefox and Zen options and a root-only Mac shortcut',async()=>{
+ const page=await browser.newPage({userAgent:'Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:158.0) Gecko/20100101 Firefox/158.0'});
+ page.setDefaultTimeout(2500);
+ try{
+  await page.goto(server.url.href+'#private-fragment');
+  await page.getByRole('button',{name:'Application',exact:true}).click();
+  const card=page.locator('[data-setting-id="install-deck"]');
+  const toggle=card.getByRole('button',{name:/options/i});
+  await toggle.press('Enter');
+  const panel=card.getByRole('region');
+  await panel.waitFor();
+  expect(await panel.innerText()).toContain('Zen');
+  const [download]=await Promise.all([
+   page.waitForEvent('download'),
+   panel.getByRole('button',{name:/Download Deck.webloc/}).click(),
+  ]);
+  expect(download.suggestedFilename()).toBe('Deck.webloc');
+  const xml=await Bun.file(await download.path()).text();
+  expect(xml).toContain('<string>'+server.url.href+'</string>');
+  expect(xml).not.toContain('private-fragment');
+  await toggle.click();
+  await panel.waitFor({state:'hidden'});
+  await toggle.click();
+  await panel.waitFor();
+ }finally{await page.close()}
+},12000);
 
 test('opens an asynchronous setting from the sidebar and highlights the real target', async () => {
  const page = await mount();
