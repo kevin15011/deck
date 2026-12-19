@@ -1177,8 +1177,8 @@ fn continuity_input_invalidates_after_tools_and_compaction() {
     assert!(input["requestInput"].is_null());
 }
 
-// Tests inject bound evidence at the production launch seam. This qualifies
-// start/resume/ack contracts, not a real provider's compaction configuration.
+// Tests exercise both injected-bound contracts and production-style automatic
+// Codex selection at the launch seam (not a real provider's compaction config).
 #[tokio::test]
 async fn qualified_continuity_uses_native_resume_and_only_confirmed_absence_reseeds() {
     use std::os::unix::fs::PermissionsExt;
@@ -1190,16 +1190,34 @@ async fn qualified_continuity_uses_native_resume_and_only_confirmed_absence_rese
         "transport",
         "approval",
         "approval-reuse",
+        "auto-resume",
+        "auto-too-full",
+        "auto-fresh",
+        "auto-missing",
+        "auto-wrong-ack",
+        "auto-transport",
+        "auto-contradictory",
+        "auto-alias",
     ] {
+        let auto = scenario.starts_with("auto-");
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().to_str().unwrap();
         let binary = dir.path().join("codex");
         std::fs::write(&binary, include_str!("../../tests/fake_session_native.py")).unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
         let hash = digest(&std::fs::read(&binary).unwrap());
+        let runner = deck2_shared::RunnerBinding {
+            path: binary.to_str().unwrap().into(),
+            executable: hash.clone(),
+            ownership: "external".into(),
+            model: None,
+            qualification: "fixture-qualified".into(),
+            catalog: None,
+        };
         let mut store = Store::open_memory(project).unwrap();
         store.register_codex(hash.clone()).unwrap();
-        let c=serde_json::from_value(json!({"api":deck2_shared::API,"id":"native-policy-session","title":"Fixture","members":{"lead":{"runnerId":"codex","modelId":"gpt-6.1-sol"},"apply-deep":{"runnerId":"codex","modelId":"gpt-6.1-sol"}}})).unwrap();
+        let model = if scenario == "auto-alias" { "openai-codex/gpt-6.1-sol" } else { "gpt-6.1-sol" };
+        let c=serde_json::from_value(json!({"api":deck2_shared::API,"id":"native-policy-session","title":"Fixture","members":{"lead":{"runnerId":"codex","modelId":"gpt-6.1-sol"},"apply-deep":{"runnerId":"codex","modelId":model}}})).unwrap();
         store.create_session(&c).unwrap();
         root(&mut store, "native-policy-root", "native-policy-session");
         let result = tool(
@@ -1212,34 +1230,114 @@ async fn qualified_continuity_uses_native_resume_and_only_confirmed_absence_rese
         .unwrap();
         let id = result["taskId"].as_str().unwrap().to_string();
         let mut t = store.task(&id).unwrap();
-        let a = &mut t.attempts[0];
-        a.phase = Phase::Completed;
-        a.dispatch_ms = Some(crate::now() - 10);
-        a.acknowledgment_ms = Some(crate::now() - 10);
-        a.settled_ms = Some(crate::now());
-        a.native_session = Some("normal-thread".into());
-        a.native_message = Some("normal-turn".into());
-        a.structured=Some(json!({"requestInput":{"tokens":100,"basis":"codex-last-input","nativeThreadId":"normal-thread","nativeTurnId":"normal-turn","modelId":"gpt-6.1-sol","final":true}}).to_string());
-        store.save_normal_task(&t).unwrap();
+        if auto {
+            let ended = crate::now() - 360_000;
+            let (input_tokens, total_tokens) = if scenario == "auto-too-full" {
+                (210_000u64, 215_000u64)
+            } else {
+                (100_000u64, 105_000u64)
+            };
+            let a = &mut t.attempts[0];
+            let first_attempt = a.id.clone();
+            a.configuration.as_mut().unwrap().runner = Some(runner.clone());
+            a.phase = Phase::Completed;
+            a.dispatch_ms = Some(ended - 1_000);
+            a.acknowledgment_ms = Some(ended - 900);
+            a.settled_ms = Some(ended);
+            a.native_session = Some("normal-thread".into());
+            a.native_message = Some("normal-turn".into());
+            a.observed_model = Some("gpt-6.1-sol".into());
+            let usage = json!({
+                "method": "thread/tokenUsage/updated",
+                "params": {
+                    "threadId": "normal-thread",
+                    "turnId": "normal-turn",
+                    "tokenUsage": {
+                        "last": { "inputTokens": input_tokens, "totalTokens": total_tokens },
+                        "modelContextWindow": 258_400
+                    }
+                }
+            });
+            crate::observations::observe(
+                &mut a.context,
+                &usage,
+                "normal-thread",
+                "normal-turn",
+                &first_attempt,
+                a.observed_model.as_deref(),
+            );
+            if let Some(reading) = a.context.observation.as_mut() {
+                reading.observed_ms = ended - 100;
+            }
+            crate::codex_protocol::observe_input(a, &usage);
+            let mut prior_state: Value =
+                serde_json::from_str(a.structured.as_deref().unwrap()).unwrap();
+            prior_state["requestInput"]["final"] = json!(true);
+            a.structured = Some(prior_state.to_string());
+            a.report = Some(deck2_shared::TaskReport {
+                attempt: first_attempt.clone(),
+                digest: digest(b"Prior report"),
+                text: "Prior report".into(),
+            });
+            store.save_normal_task(&t).unwrap();
+            let seq = terminal_seq(&store, &id, &first_attempt).unwrap();
+            tool(
+                &mut store,
+                "native-policy-root",
+                "deck_task_result",
+                &json!({"taskId": &id, "attempt": 1}),
+                "auto-read",
+            )
+            .unwrap();
+            tool(
+                &mut store,
+                "native-policy-root",
+                "deck_task_integrate",
+                &json!({"taskId": &id, "attempt": 1, "state": "integrated", "note": "Checked prior report", "evidenceSeqs": [seq]}),
+                "auto-integrate",
+            )
+            .unwrap();
+        } else {
+            let a = &mut t.attempts[0];
+            a.phase = Phase::Completed;
+            a.dispatch_ms = Some(crate::now() - 10);
+            a.acknowledgment_ms = Some(crate::now() - 10);
+            a.settled_ms = Some(crate::now());
+            a.native_session = Some("normal-thread".into());
+            a.native_message = Some("normal-turn".into());
+            a.structured = Some(json!({"requestInput":{"tokens":100,"basis":"codex-last-input","nativeThreadId":"normal-thread","nativeTurnId":"normal-turn","modelId":"gpt-6.1-sol","final":true}}).to_string());
+            store.save_normal_task(&t).unwrap();
+        }
         let mut origin = store.get("native-policy-root").unwrap().unwrap();
         origin.phase = Phase::Completed;
         store.save(&mut origin).unwrap();
         root(&mut store, "native-policy-later", "native-policy-session");
-        let r=tool(&mut store,"native-policy-later","deck_delegate",&json!({"agent":"apply-deep","continueTaskId":id,"task":if scenario.starts_with("approval") {"Native command"} else {"Continue fixture"},"continuity":if scenario=="fresh" {"fresh"} else {"native"},"continuityJustification":"Qualified fixture context retained"}),"second").unwrap();
+        let delegate_args = if auto {
+            let mut args = json!({"agent":"apply-deep","continueTaskId":id,"task":"Continue fixture"});
+            if scenario == "auto-fresh" {
+                args["continuity"] = json!("fresh");
+            }
+            args
+        } else {
+            json!({"agent":"apply-deep","continueTaskId":id,"task":if scenario.starts_with("approval") {"Native command"} else {"Continue fixture"},"continuity":if scenario=="fresh" {"fresh"} else {"native"},"continuityJustification":"Qualified fixture context retained"})
+        };
+        let r = tool(
+            &mut store,
+            "native-policy-later",
+            "deck_delegate",
+            &delegate_args,
+            "second",
+        )
+        .unwrap();
         assert_eq!(r["attempt"], 2);
         let mut t = store.task(&id).unwrap();
         let a = &mut t.attempts[1];
-        a.configuration.as_mut().unwrap().runner = Some(deck2_shared::RunnerBinding {
-            path: binary.to_str().unwrap().into(),
-            executable: hash.clone(),
-            ownership: "external".into(),
-            model: None,
-            qualification: "fixture-qualified".into(),
-            catalog: None,
-        });
+        a.configuration.as_mut().unwrap().runner = Some(runner);
         a.phase = Phase::Preparing;
         let attempt = a.id.clone();
-        let bound = json!({"runnerId":"codex","modelId":"gpt-6.1-sol","version":"0.166.0","configKey":crate::session_continuity::config_key(a),"inputSafeExclusiveCap":150000,"triggerTokens":160000,"basis":"input","evidenceRef":"injected exact fixture runner/model/config evidence"});
+        let bound = (!auto).then(|| {
+            json!({"runnerId":"codex","modelId":"gpt-6.1-sol","version":"0.166.0","configKey":crate::session_continuity::config_key(a),"inputSafeExclusiveCap":150000,"triggerTokens":160000,"basis":"input","evidenceRef":"injected exact fixture runner/model/config evidence"})
+        });
         store.save_task(&t).unwrap();
         let app = App::new(
             store,
@@ -1250,14 +1348,17 @@ async fn qualified_continuity_uses_native_resume_and_only_confirmed_absence_rese
             "recover".into(),
         );
         *app.native_role_root.lock().unwrap() = dir.path().join("empty-roles");
-        *app.continuity_bound.lock().unwrap() = Some(bound);
-        if scenario == "missing" {
+        *app.continuity_bound.lock().unwrap() = bound;
+        if scenario == "auto-contradictory" {
+            std::fs::write(dir.path().join("contradictory-reply"), "").unwrap();
+        }
+        if matches!(scenario, "missing" | "auto-missing" | "auto-contradictory") {
             std::fs::write(dir.path().join("missing-history"), "").unwrap();
         }
-        if scenario == "wrong-ack" {
+        if matches!(scenario, "wrong-ack" | "auto-wrong-ack") {
             std::fs::write(dir.path().join("wrong-member-cwd"), "").unwrap();
         }
-        if scenario == "transport" {
+        if matches!(scenario, "transport" | "auto-transport") {
             std::fs::write(dir.path().join("lose-resume"), "").unwrap();
         }
         let result = if scenario.starts_with("approval") {
@@ -1319,7 +1420,7 @@ async fn qualified_continuity_uses_native_resume_and_only_confirmed_absence_rese
         let a = task.attempts.last().unwrap();
         let state: Value = serde_json::from_str(a.structured.as_deref().unwrap()).unwrap();
         let journey = std::fs::read_to_string(dir.path().join("journey")).unwrap_or_default();
-        if ["wrong-ack", "transport"].contains(&scenario) {
+        if ["wrong-ack", "transport", "auto-wrong-ack", "auto-transport", "auto-contradictory"].contains(&scenario) {
             assert!(result.is_err(), "{scenario}");
             assert!(
                 a.dispatch_ms.is_none(),
@@ -1329,6 +1430,10 @@ async fn qualified_continuity_uses_native_resume_and_only_confirmed_absence_rese
                 !journey.contains("thread/start"),
                 "uncertain identity cannot fresh replay"
             );
+            if auto {
+                assert_eq!(state["selection"]["continuity"], "native");
+                assert_eq!(state["selection"]["override"], "none");
+            }
         } else {
             assert!(result.is_ok(), "{scenario}: {result:?}");
             if scenario.starts_with("approval") {
@@ -1350,8 +1455,8 @@ async fn qualified_continuity_uses_native_resume_and_only_confirmed_absence_rese
             assert_eq!(
                 journey,
                 match scenario {
-                    "native" | "approval" | "approval-reuse" => "thread/resume\n",
-                    "fresh" => "thread/start\n",
+                    "native" | "approval" | "approval-reuse" | "auto-resume" | "auto-alias" => "thread/resume\n",
+                    "fresh" | "auto-fresh" | "auto-too-full" => "thread/start\n",
                     _ => "thread/resume-missing\nthread/start\n",
                 }
             );
@@ -1415,10 +1520,39 @@ async fn qualified_continuity_uses_native_resume_and_only_confirmed_absence_rese
                 );
                 assert_eq!(reused.state, deck2_shared::DecisionState::Settled);
             }
-            if scenario == "missing" {
+            if matches!(scenario, "missing" | "auto-missing") {
+                assert_eq!(state["selection"]["continuity"], "reseeded");
                 assert_eq!(state["selection"]["reason"], "native-session-not-found");
             } else if scenario == "native" {
                 assert_eq!(state["selection"]["override"], "granted");
+            } else if matches!(scenario, "auto-resume" | "auto-alias") {
+                assert_eq!(state["selection"]["continuity"], "native");
+                assert_eq!(state["selection"]["override"], "none");
+                assert!(
+                    state["selection"]["reason"]
+                        .as_str()
+                        .is_some_and(|r| !r.is_empty()),
+                    "{scenario} must record a selection reason"
+                );
+            } else if scenario == "auto-fresh" {
+                assert_eq!(state["selection"]["continuity"], "reseeded");
+                assert_eq!(state["selection"]["override"], "none");
+                assert_eq!(state["selection"]["reason"], "forced-fresh");
+            } else if scenario == "auto-too-full" {
+                assert_eq!(state["selection"]["continuity"], "reseeded");
+                assert_eq!(state["selection"]["override"], "none");
+                assert!(
+                    !matches!(
+                        state["selection"]["reason"].as_str(),
+                        None
+                            | Some("")
+                            | Some("native-compaction-bound-unknown")
+                            | Some("predecessor-age")
+                            | Some("latest-attempt-integrated")
+                    ),
+                    "{scenario} must reject on context budget, got {:?}",
+                    state["selection"]["reason"]
+                );
             }
         }
     }

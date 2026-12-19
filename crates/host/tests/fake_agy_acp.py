@@ -189,13 +189,13 @@ for line in sys.stdin:
             assert re.fullmatch(r"deck[0-9a-f]{32}", servers[0]["name"])
             log("deck-server", servers[0]["name"])
             resumed = method == "session/resume"
-            forget_member = host_context and (root / "forget-member-session").exists()
+            forget_member = member and (member_log_root / "forget-member-session").exists()
             if resumed and ((root / "forget-session").exists() or forget_member):
                 log("resume-rejected", params["sessionId"])
                 resumed = False
                 if forget_member:
                     session = "replacement-agy-fixture"
-                reason = "invalid parameters" if (root / "ambiguous-resume").exists() else "session not found"
+                reason = "invalid parameters" if (member_log_root / "ambiguous-resume").exists() else "session not found"
                 send(id=request_id, error={"code": -32602, "message": reason})
                 continue
             if resumed:
@@ -466,8 +466,9 @@ for line in sys.stdin:
                     (root / "phase2-investigate-task").write_text(task, encoding="utf-8")
         if prompt == "phase2-continue":
             task = (root / "phase2-investigate-task").read_text(encoding="utf-8")
-            args = {"agent": "investigate", "continueTaskId": task, "task": "Phase 2 fixture work for investigate.",
-                    "continuity": "native", "continuityJustification": "Correct the fixture member report"}
+            args = {"agent": "investigate", "continueTaskId": task, "task": "Phase 2 fixture work for investigate."}
+            if not (root / "automatic-resume").exists():
+                args.update(continuity="native", continuityJustification="Correct the fixture member report")
             result = mcp("tools/call", {"name": "deck_delegate", "arguments": args})
             assert not result.get("isError"), result
         if prompt == "member-no-report":

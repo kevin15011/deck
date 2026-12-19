@@ -80,7 +80,9 @@ for line in sys.stdin:
   if m=='thread/resume' and (root/'lose-resume').exists():sys.exit(0)
   if m=='thread/resume' and (root/'missing-history').exists() and p['threadId']=='normal-thread':
    with (root/'journey').open('a') as f:f.write('thread/resume-missing\n')
-   out({'id':v['id'],'error':{'code':-32600,'message':'no rollout found for thread id '+p['threadId']}})
+   reply={'id':v['id'],'error':{'code':-32600,'message':'no rollout found for thread id '+p['threadId']}}
+   if (root/'contradictory-reply').exists():reply['result']={'thread':{'id':p['threadId']}}
+   out(reply)
    continue
   already_loaded=thread in loaded_threads
   loaded_threads.add(thread)

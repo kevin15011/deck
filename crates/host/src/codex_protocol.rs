@@ -488,16 +488,18 @@ pub(crate) fn observe_input(a: &mut deck2_shared::TaskAttempt, v: &Value) {
     crate::session_continuity::observe(a, observation);
 }
 
+/// The Deck catalog accepts a qualified alias. Codex acknowledges the raw ID.
+pub(crate) fn native_model_id(model: &str) -> &str {
+    model.strip_prefix("openai-codex/").unwrap_or(model)
+}
+
 /// Resolve only a verified Codex inventory into native model/effort identifiers.
 pub(crate) fn resolve_model(
     models: &Value,
     a: &deck2_shared::MemberAssignment,
     fallback: Option<&str>,
 ) -> Result<(String, Option<String>), String> {
-    let raw = a
-        .model_id
-        .strip_prefix("openai-codex/")
-        .unwrap_or(&a.model_id);
+    let raw = native_model_id(&a.model_id);
     if a.runner_id != "codex"
         || raw.is_empty()
         || raw.len() > 160

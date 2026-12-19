@@ -140,7 +140,7 @@ pub(crate) fn compatible_predecessor(task: &Task, prior: &TaskAttempt, next: &Ta
 }
 
 #[cfg(target_os = "linux")]
-fn state_owner(task: &Task, attempt: &TaskAttempt) -> String {
+pub(super) fn state_owner(task: &Task, attempt: &TaskAttempt) -> String {
     digest(
         format!(
             "{}:{}:{}:{}:{}",
@@ -739,7 +739,9 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
     let mut thread = None;
     let result = async {
         let mut replaced = false;
-        let fallback = cfg!(target_os = "macos").then_some(ResumeFallback::Member(&mut replaced));
+        // Only the exact ACP session-not-found response can replace a member
+        // transcript. This happens before the first prompt, on either platform.
+        let fallback = Some(ResumeFallback::Member(&mut replaced));
         update(app, &task.id, &attempt.id, |a| a.native_pid = Some(pid))?;
         app.history.lock().map_err(|_| "Original ownership unavailable")?.track_process(pid)?;
         tokio::select! {

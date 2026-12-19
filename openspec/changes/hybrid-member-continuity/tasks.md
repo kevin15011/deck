@@ -1,0 +1,3 @@
+- [x] Verify actual resume dispatch, explicit fresh, missing transcript and ambiguous transport.
+- [x] Check binding, usage budget, older integrated work and review isolation.
+- [x] Align Lead routing guidance and independently verify the candidate.

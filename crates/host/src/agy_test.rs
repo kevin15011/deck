@@ -274,7 +274,14 @@ fn agy_resume_requires_specific_session_loss() {
     assert!(matches!(reject(-32000, "session not found"), Err(Error::Authentication)));
 }
 
-#[cfg(target_os = "macos")]
+// Exercise default selection separately from the explicit native fixture.
+#[tokio::test]
+async fn agy_member_automatic_resume_replaces_only_missing_session() {
+    let dir = fixture();
+    std::fs::write(dir.path().join("automatic-resume"), "").unwrap();
+    run_case(dir.path(), "phase2").await;
+}
+
 #[tokio::test]
 async fn agy_member_ambiguous_resume_stops_before_dispatch() {
     let dir = fixture();
@@ -1637,8 +1644,23 @@ async fn exercise_phase2(
             .then_some(())
     })
     .await;
+    // The isolated Linux fixture sees the task-owned profile, not the host log.
+    #[cfg(target_os = "linux")]
+    let wire_dir = {
+        let task = reports.iter().find(|t| t.owner == "investigate").unwrap();
+        host.artifact_root().unwrap().join("agy-members")
+            .join(member::state_owner(task, &task.attempts[0])).join("profile")
+    };
     #[cfg(target_os = "macos")]
-    std::fs::write(dir.join("forget-member-session"), "").unwrap();
+    let wire_dir = dir.to_owned();
+    let ambiguous = dir.join("ambiguous-resume").exists();
+    let forget = cfg!(target_os = "macos") || ambiguous || dir.join("automatic-resume").exists();
+    if forget {
+        std::fs::write(wire_dir.join("forget-member-session"), "").unwrap();
+        if ambiguous {
+            std::fs::write(wire_dir.join("ambiguous-resume"), "").unwrap();
+        }
+    }
     browser
         .send("agy-member-followup", "phase2-continue", false)
         .await;
@@ -1660,9 +1682,8 @@ async fn exercise_phase2(
     let (prior, next) = (&current.attempts[0], &current.attempts[1]);
     assert_ne!(prior.native_pid, next.native_pid);
     let selection: Value = serde_json::from_str(next.structured.as_deref().unwrap()).unwrap();
-    #[cfg(target_os = "macos")]
-    {
-        let wire = std::fs::read_to_string(dir.join("member-wire")).unwrap();
+    if forget {
+        let wire = std::fs::read_to_string(wire_dir.join("member-wire")).unwrap();
         let events = wire
             .lines()
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
@@ -1682,9 +1703,9 @@ async fn exercise_phase2(
         assert_ne!(prior.native_session, next.native_session);
         assert_eq!(selection["selection"]["continuity"], "reseeded");
         assert_eq!(selection["selection"]["reason"], "native-session-rejected");
-    }
-    #[cfg(target_os = "linux")]
-    {
+        let expected = if dir.join("automatic-resume").exists() { "none" } else { "refused" };
+        assert_eq!(selection["selection"]["override"], expected);
+    } else {
         assert_eq!(prior.native_session, next.native_session);
         assert_eq!(selection["selection"]["continuity"], "native");
     }

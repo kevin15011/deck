@@ -1,0 +1,5 @@
+# Local continuation policy
+
+Use only the immediately preceding completed, acknowledged attempt with a matching report, project, assignment, provenance and native identity. Validate runner-specific data before resume. Use an occupancy budget below 80% of the smaller of the observed model capacity and the applicable compaction setting. This is a scheduling margin, not proof of a provider compaction limit. Require exact final Codex input plus a matching current context observation. Preserve the existing Claude and Antigravity transcript path when no usage is available. Keep unsupported native paths on bounded handoff. Never reuse a thread across tasks or use time or adoption alone to reject a valid correction.
+
+Explicit fresh, review isolation, justified override checks, live authority, sandbox, scope, cancellation and storage boundaries remain in force. Never retry an ambiguous dispatch. Only confirmed pre-dispatch absence can start a replacement. Persist selection and reason via existing attempt metadata. Roll back by reverting the policy and assignment guidance. No changes to provider compaction settings.
