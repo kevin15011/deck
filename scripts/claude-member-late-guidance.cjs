@@ -1,3 +1,4 @@
+const hostEnv = require('./fixtures/host-env.cjs');
 // Production host + real SDK bridge + fake Claude CLI + Chromium. A late native receipt must
 // turn "Delivery unknown" into "Delivered live" on an already-open conversation.
 const assert = require('node:assert/strict');
@@ -34,8 +35,8 @@ fs.chmodSync(file('claude'), 0o700);
 fs.symlinkSync(fs.realpathSync(process.execPath), file('node'));
 const host = spawn(binary, ['serve', '--foreground', '--project', project, '--state-dir', state, '--no-open', '--no-history'], {
     stdio: 'inherit',
-    env: {PATH: root, HOME: root, CLAUDE_CONFIG_DIR: file('claude-config'), XDG_DATA_HOME: file('data'),
-        XDG_CONFIG_HOME: file('config'), XDG_RUNTIME_DIR: file('runtime'), DECK2_SDK_FIXTURE: root},
+    env: hostEnv({PATH: root, HOME: root, CLAUDE_CONFIG_DIR: file('claude-config'), XDG_DATA_HOME: file('data'),
+        XDG_CONFIG_HOME: file('config'), XDG_RUNTIME_DIR: file('runtime'), DECK2_SDK_FIXTURE: root}),
 });
 const stopped = new Promise(resolve => host.once('exit', resolve));
 async function until(check, description, tries = 300) {

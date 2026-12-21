@@ -188,6 +188,7 @@ type PendingInputCallbacksOptions = {
  volatileDrafts: React.RefObject<Map<string, { text: string; baseline: string }>>;
  draftRef: React.RefObject<string>;
  pendingRef: React.RefObject<string>;
+ onDraftCleared?: () => void;
 };
 
 export function pendingInputCallbacks({
@@ -202,6 +203,7 @@ export function pendingInputCallbacks({
  volatileDrafts,
  draftRef,
  pendingRef,
+ onDraftCleared,
 }: PendingInputCallbacksOptions) {
  function refreshPending() {
   const p = pendingCommands(localStorage, scope.current, selectedRef.current)[0];
@@ -253,6 +255,7 @@ export function pendingInputCallbacks({
   const binding = submissionSelection.current;
   if (binding?.id === p.id && selectionRef.current === binding.selection) selectDecision(undefined);
   clearPending(p);
+  if (remaining === '') onDraftCleared?.();
  }
  return {
   refreshPending,

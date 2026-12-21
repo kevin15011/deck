@@ -1710,6 +1710,12 @@ select:focus-visible, .question-panel textarea:focus-visible {
     .session-mobile-status { display: flex; gap: .5rem; color: var(--muted); text-transform: capitalize; }
 }
 
+.session-trust { min-width:0; padding:1rem; border:1px solid var(--border); border-radius:10px; font-size:.85rem; }
+.session-trust legend { padding:0 .35rem; font-weight:600; }
+.session-trust code { overflow-wrap:anywhere; }
+.session-trust p { color:var(--muted); line-height:1.5; margin:.5rem 0; }
+.workspace-dialog .session-trust label { flex-direction:row; align-items:center; gap:.5rem; color:var(--ink); cursor:pointer; min-height:2rem; }
+.workspace-dialog .session-trust input { width:auto; flex:none; accent-color:var(--action); }
 .assignments-dialog { width: min(800px, calc(100vw - 2rem)); }
 .assignment-rows { display: grid; gap: .75rem; }
 .assignment-row { display: grid; grid-template-columns: 7rem minmax(0, 1fr); gap: .5rem .75rem; align-items: start; }

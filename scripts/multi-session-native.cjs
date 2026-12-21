@@ -1,3 +1,4 @@
+const hostEnv = require('./fixtures/host-env.cjs');
 // Explicit opt-in real native/browser qualification in disposable Deck state.
 const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),assert=require('node:assert/strict'),crypto=require('node:crypto'),{spawn}=require('node:child_process'),{chromium}=require('playwright');
 const binary=path.resolve(process.argv[2]||'dist/deck'),out=path.resolve(process.argv[3]||'target/multi-session-native.json');
@@ -7,7 +8,7 @@ assert.equal(sha(native),'b8a11fedf24b2dfb59a70c9e52b030f9a508dcd49cd2dd0d41956f
 const root=fs.mkdtempSync(path.join(os.tmpdir(),'deck2-multi-')),state=path.join(root,'state');
 for(const name of ['project-a','project-b']){const project=path.join(root,name);fs.mkdirSync(project);fs.mkdirSync(path.join(project,'.deck2'));fs.writeFileSync(path.join(project,'.deck2/config.json'),JSON.stringify({capabilities:{'codebase-memory':{enabled:false}}}));}
 const result={passed:false,binary_sha256:sha(binary),native_sha256:sha(native),root,model,effort,turns:[],basis:'Actual pinned native, embedded browser, disposable host state; existing auth, no copied credentials or modified global profile.'};
-const host=spawn(binary,['serve','--foreground','--project',path.join(root,'project-a'),'--state-dir',state,'--codex',native,'--no-open'],{stdio:'ignore'});
+const host=spawn(binary,['serve','--foreground','--project',path.join(root,'project-a'),'--state-dir',state,'--codex',native,'--no-open'],{env: hostEnv(), stdio:'ignore'});
 const wait=ms=>new Promise(r=>setTimeout(r,ms));let browser,page,base;const start=performance.now();
 (async()=>{try{
  for(let n=0;n<300&&!fs.existsSync(path.join(state,'launcher.json'));n++){assert.equal(host.exitCode,null);await wait(100);}

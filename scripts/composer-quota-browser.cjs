@@ -1,3 +1,4 @@
+const hostEnv = require('./fixtures/host-env.cjs');
 // Exercises the packaged UI, authenticated quota routes and real SDK with fake native providers.
 const assert = require('node:assert/strict');
 const {spawn} = require('node:child_process');
@@ -48,7 +49,7 @@ if '--settings' in sys.argv:
 fs.writeFileSync(file('agy'), agy, {mode:0o700});
 const host = spawn(binary, ['serve','--foreground','--project',project,'--state-dir',state,'--codex',file('codex'),'--no-open','--no-history'], {
     stdio:'ignore',
-    env:{...process.env, HOME:root, CLAUDE_CONFIG_DIR:file('claude-config'), CODEX_HOME:file('codex-auth'), PATH:root+':'+process.env.PATH},
+    env: hostEnv({...process.env, HOME:root, CLAUDE_CONFIG_DIR:file('claude-config'), CODEX_HOME:file('codex-auth'), PATH:root+':'+process.env.PATH}),
 });
 const stopped = new Promise(resolve => host.once('exit', resolve));
 let browser;
@@ -240,7 +241,9 @@ async function main() {
     await trigger.click();
     const stale = panel.getByRole('region',{name:'Claude quota'});
     await stale.getByText('Scheduled reset time passed',{exact:true}).waitFor();
-    assert.equal(await stale.getByRole('progressbar',{name:'Claude 5-hour subscription quota'}).getAttribute('aria-valuenow'),'10');
+    // Preserve the last balance in the details without presenting it as a live meter.
+    await stale.getByText('Historical · 10% remaining',{exact:true}).waitFor();
+    assert.equal(await stale.getByRole('progressbar',{name:'Claude 5-hour subscription quota'}).count(),0);
     const finalWire = nativeWire('wire').map(record => record.message);
     assert.equal(finalWire.filter(message => message.request?.subtype === 'get_usage').length,1,'Opening or resizing Usage does not refresh Claude');
     assert(!finalWire.some(message => message.type === 'user'));

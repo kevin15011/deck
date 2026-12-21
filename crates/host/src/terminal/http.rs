@@ -1,8 +1,7 @@
 use super::{
-    Attachment, Config, ConfigureError, Disconnect, Error, Terminal, actions::Action, pty::Size,
+    Attachment, Disconnect, Error, Terminal, actions::Action, pty::Size,
 };
 use crate::{
-    API,
     remote_access::{self, direct_local, funnel},
     server::{App, problem},
     web_identity::{self, RequestAuthority},
@@ -55,7 +54,7 @@ fn reject(error: Error) -> Response {
         Error::Disabled => (
             StatusCode::FORBIDDEN,
             "terminals-disabled",
-            "Enable terminals in Settings on the Deck host.",
+            "Terminal state is unavailable. Check the Deck host state directory.",
         ),
         Error::Stopping => (
             StatusCode::CONFLICT,
@@ -154,7 +153,7 @@ fn config_local_only() -> Response {
     problem(
         StatusCode::FORBIDDEN,
         "terminal-config-local",
-        "Open Settings on the Deck host to change terminal access.",
+        "Terminal configuration is local to the Deck host.",
     )
 }
 
@@ -178,6 +177,8 @@ async fn config(State(app): State<App>, headers: HeaderMap, peer: Peer) -> Respo
 struct SetConfig {
     enabled: bool,
     #[serde(default)]
+    repair: bool,
+    #[serde(default)]
     force: bool,
 }
 
@@ -193,27 +194,14 @@ async fn set_config(
     if let Some(response) = web_identity::effect_denied() {
         return response;
     }
-    let config = Config {
-        enabled: body.enabled,
-    };
-    match app.terminals.configure(&dir, config, body.force) {
-        Ok(closing) => {
-            for terminal in closing {
-                terminal.wait().await;
-            }
-            Json(config).into_response()
-        }
-        Err(ConfigureError::Busy(count)) => (StatusCode::CONFLICT, Json(json!({
-            "api": API, "code": "terminals_busy",
-            "message": "Terminals have work in progress. Turning off web terminals will end that work.",
-            "busyTerminals": count,
-        }))).into_response(),
-        Err(ConfigureError::Save) => problem(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "terminal-config",
-            "Terminal settings could not be saved.",
-        ),
+    // Older clients may still send PUT. Never close a shell on a legacy write.
+    if !body.enabled || body.force {
+        return problem(StatusCode::CONFLICT, "terminal-always-on", "Web terminals are always available.");
     }
+    if body.repair && app.terminals.repair_config(&dir).is_err() {
+        return problem(StatusCode::SERVICE_UNAVAILABLE, "terminal-config", "Terminal repair failed.");
+    }
+    config(State(app), headers, peer).await
 }
 
 async fn list(State(app): State<App>, headers: HeaderMap, peer: Peer) -> Response {
@@ -509,9 +497,6 @@ async fn upgrade(
         Ok(caller) => caller,
         Err(response) => return response,
     };
-    // Subscribe before checking availability so an in-flight upgrade also
-    // observes a disable, even if terminals have already been re-enabled.
-    let mut disabled = app.terminals.0.disabled.subscribe();
     let authorize = || caller.current() && web_identity::admit().is_ok();
     if let Err(error) = app.terminals.get(id, authorize)
         && app.terminals.replay(id, authorize).is_err()
@@ -527,11 +512,7 @@ async fn upgrade(
         .max_write_buffer_size(64 * 1024)
         .on_upgrade(move |socket| async move {
             let _permit = permit;
-            tokio::select! {
-                biased;
-                _ = disabled.changed() => (),
-                _ = connected(app, id, caller, socket) => (),
-            }
+            connected(app, id, caller, socket).await;
         })
 }
 

@@ -31,6 +31,10 @@ type AppDialogsProps = {
  updates: ReturnType<typeof useUpdates>;
  chatWidth: import('./preferences').ChatWidth;
  setChatWidth: React.Dispatch<React.SetStateAction<import('./preferences').ChatWidth>>;
+ terminalPosition: import('./preferences').TerminalPosition;
+ onTerminalPosition: (value: import('./preferences').TerminalPosition) => void;
+ quotaRunners: readonly import('./quota-types').QuotaRunner[];
+ setQuotaRunners: React.Dispatch<React.SetStateAction<readonly import('./quota-types').QuotaRunner[]>>;
  settingsOpen: boolean;
  setSettingsOpen: React.Dispatch<React.SetStateAction<boolean>>;
  font:
@@ -137,6 +141,10 @@ export function AppDialogs({
  updates,
  chatWidth,
  setChatWidth,
+ terminalPosition,
+ onTerminalPosition,
+ quotaRunners,
+ setQuotaRunners,
  settingsOpen,
  setSettingsOpen,
  font,
@@ -153,6 +161,9 @@ export function AppDialogs({
  React.useEffect(() => {
   if (!settingsOpen) setDictationSettings(false);
  }, [settingsOpen, setDictationSettings]);
+ const target = sessionDialog === 'transition' ? conversation?.project
+  : w?.projects?.find(project => project.id === creationProject);
+ const trusted = target && (w?.project_trust?.[target.id] ?? (target.root === w?.project && w.trusted));
  return (
   <>
    <Appearance
@@ -189,12 +200,18 @@ export function AppDialogs({
      );
      const current = column?.getBoundingClientRect().width;
      gsap.killTweensOf(node, '--chat-column-width');
-     savePreference('chat-width', value);
      setChatWidth(value);
      if (current !== undefined) {
       // Start at the current visual width; the effect retargets after layout commits.
       node.style.setProperty('--chat-column-width', current + 'px');
      }
+    }}
+    quotaRunners={quotaRunners}
+    terminalPosition={terminalPosition}
+    onTerminalPosition={onTerminalPosition}
+    onQuotaRunners={(value) => {
+     savePreference('quota-runners', JSON.stringify(value));
+     setQuotaRunners(value);
     }}
     onTheme={(value, bounds) => {
      reveal.current?.select(value, bounds);
@@ -212,6 +229,7 @@ export function AppDialogs({
     )}
    </>
    <WorkspaceDialog
+    project={target} trusted={trusted}
     transitionSource={sessionDialog === 'transition' ? conversation : undefined}
     projectId={
      sessionDialog === 'assignments' || sessionDialog === 'transition' ? selectedProject?.id : creationProject

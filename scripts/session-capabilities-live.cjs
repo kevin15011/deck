@@ -1,3 +1,4 @@
+const hostEnv = require('./fixtures/host-env.cjs');
 // Explicit isolated browser/native qualification. Only public fixture evidence is retained.
 const {chromium}=require('playwright');
 const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),assert=require('node:assert/strict'),crypto=require('node:crypto'),{spawn}=require('node:child_process');
@@ -9,7 +10,7 @@ const root=fs.mkdtempSync(path.join(os.tmpdir(),'deck2-capability-live-')),f=fix
 // included in review artifacts. Native owns authentication in this temporary home.
 fs.copyFileSync(path.join(authFixture,'auth.json'),path.join(f.native,'auth.json'));fs.chmodSync(path.join(f.native,'auth.json'),0o600);
 fs.writeFileSync(path.join(root,'codex'),fs.readFileSync(path.join(__dirname,'session-capability-native-proxy.py'),'utf8').replace("os.environ['DECK2_REAL_CODEX']",JSON.stringify(native)));fs.chmodSync(path.join(root,'codex'),0o700);
-const host=spawn(binary,['serve','--foreground','--project',project,'--state-dir',path.join(root,'state'),'--codex',path.join(root,'codex'),'--no-open'],{stdio:'ignore',env:{...process.env,CODEX_HOME:f.native,HOME:root,XDG_CONFIG_HOME:path.join(root,'config'),XDG_CACHE_HOME:path.join(root,'cache-home'),XDG_DATA_HOME:path.join(root,'data')}}),wait=ms=>new Promise(r=>setTimeout(r,ms));let browser;
+const host=spawn(binary,['serve','--foreground','--project',project,'--state-dir',path.join(root,'state'),'--codex',path.join(root,'codex'),'--no-open'],{stdio:'ignore',env: hostEnv({...process.env,CODEX_HOME:f.native,HOME:root,XDG_CONFIG_HOME:path.join(root,'config'),XDG_CACHE_HOME:path.join(root,'cache-home'),XDG_DATA_HOME:path.join(root,'data')})}),wait=ms=>new Promise(r=>setTimeout(r,ms));let browser;
 const started=Date.now(),result={binarySha256:crypto.createHash('sha256').update(fs.readFileSync(binary)).digest('hex'),native,fixture:root,checks:[],passed:false};
 (async()=>{try{
  await seed(f,cbm);require('node:child_process').spawnSync('git',['init','-q',project]);

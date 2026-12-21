@@ -1,24 +1,37 @@
 use super::Native;
-use super::runtime::MCP_STATUS_TIMEOUT;
 use deck2_shared::{Decision, DecisionResponse, DecisionState};
 use serde_json::{Value, json};
 use std::path::Path;
-use std::time::{Duration, Instant};
+// A launch restriction is an upper bound, never evidence that a tool is live.
+// Both the user's config and Deck's overrides can narrow access.
+fn permits(spec: &Value, tool: &str) -> bool {
+    spec["enabled"] != false
+        && (spec["enabled_tools"].is_null() || spec["enabled_tools"].as_array()
+            .is_some_and(|names| names.iter().any(|name| name == tool)))
+        && (spec["disabled_tools"].is_null() || spec["disabled_tools"].as_array()
+            .is_some_and(|names| names.iter().all(|name| name != tool)))
+}
 
-pub(super) const UNVERIFIED_CONTEXT: &str =
-    "Context Mode MCP could not be verified before dispatch";
-
-// Scoped to a single cold pre-dispatch retry. Never apply a fallback to
-// another session or a member, or mutate a native profile to obtain it.
-tokio::task_local! { pub(super) static ISOLATE_CONTEXT: (); }
-pub(super) fn isolated() -> bool { ISOLATE_CONTEXT.try_with(|_| ()).is_ok() }
+#[test]
+fn mcp_startup_required_registration_keeps_tool_limits_on_override_collision() {
+    // Neither a required registration nor an override may undo a tool restriction.
+    let required = json!({"command":"node","required":true,"disabled_tools":["write"]});
+    let optional = json!({"command":"node","required":false,"enabled_tools":["read","write"]});
+    for (base, overrides) in [(&required, &optional), (&optional, &required)] {
+        let allowed = |name| permits(base, name) && permits(overrides, name);
+        assert!(allowed("read"));
+        assert!(!allowed("write"));
+        assert!(!allowed("other"));
+    }
+}
 
 impl Native {
     pub(super) fn prepare_overrides(
         &mut self,
         project: &str,
-        configured_servers: &Value,
+        config: &Value,
     ) -> Result<(serde_json::Map<String, Value>, usize), String> {
+        let configured_servers = &config["mcp_servers"];
         let servers = configured_servers
             .as_object()
             .ok_or("Native MCP inventory unavailable; dispatch blocked")?;
@@ -92,38 +105,40 @@ impl Native {
         }
         self.prepare_managed_codebase(project, configured_servers, servers, &mut disabled)?;
         self.prepare_external_tools(project, servers, &mut disabled)?;
-        self.excluded_context_servers.clear();
-        self.context_catalog_eligible = false;
-        if let Some(mode) = &self.context_mode {
-            let mut declared = servers.iter().filter(|(name, spec)| {
-                crate::external_tools::context_mode::context_server(name, spec)
-            });
-            if !mode.allowed {
-                self.excluded_context_servers.insert("context-mode".into());
-                for (name, _) in declared {
+        if self.context_mode.as_ref().is_some_and(|mode| !mode.allowed) {
+            for (name, spec) in servers {
+                if crate::external_tools::context_mode::context_server(name, spec) {
                     disabled.insert(name.clone(), json!({"enabled":false}));
-                    self.excluded_context_servers.insert(name.clone());
                 }
-            } else {
-                self.context_catalog_eligible = match declared.next() {
-                    // Native plugin registrations may be absent from config/read.
-                    None => mode.plugin_configured,
-                    Some((name, spec)) => {
-                        name == "context-mode" && spec["enabled"] != false && declared.next().is_none()
-                    }
-                };
             }
         }
-        if isolated() {
-            if !self.connected || self.session_member || self.read_only_role
-                || !servers.get("context-mode").is_some_and(|server| {
-                    server.is_object() && server.get("required").is_none_or(|v| v.is_null() || v == false)
-                })
-            {
-                return Err("Unable to prove Context Mode is an optional direct server".into());
+        // Configure permissions locally. Querying the native status endpoint here
+        // can launch every server and make ordinary messages wait for discovery.
+        self.admitted_mcp.clear();
+        self.denied_mcp.clear();
+        for (name, spec) in servers.iter().chain(&disabled) {
+            if spec["enabled"] == false {
+                self.denied_mcp.insert(name.clone());
             }
-            disabled.insert("context-mode".into(), json!({"enabled":false}));
-            self.capability_note.push_str(" Context Mode MCP is unavailable for this turn. Use the remaining verified tools.");
+        }
+        if self.context_mode.as_ref().is_some_and(|mode| !mode.allowed) {
+            self.denied_mcp.insert("context-mode".into());
+        }
+        if self.connected && self.session_mcp.is_some() {
+            let tools = crate::session_mcp::tools(self.session_member);
+            self.admitted_mcp.insert("deck-session".into(), tools.as_array().unwrap().iter()
+                .map(|tool| tool["name"].as_str().unwrap().to_owned()).collect());
+        }
+        if self.connected && self.read_only_role {
+            for (name, spec) in &disabled {
+                if name == "deck-session" || self.denied_mcp.contains(name) { continue; }
+                if let Some(tools) = spec["enabled_tools"].as_array() {
+                    let allowed = tools.iter().filter_map(Value::as_str)
+                        .filter(|tool| permits(&configured_servers[name], tool) && permits(spec, tool))
+                        .map(str::to_owned).collect();
+                    self.admitted_mcp.insert(name.clone(), allowed);
+                }
+            }
         }
         // config/read serializes absent optional durations as null. Native's
         // JSON-to-TOML override path cannot represent null; omission preserves
@@ -326,221 +341,6 @@ impl Native {
 }
 
 impl Native {
-    pub(super) async fn verify_session_mcp(&mut self, thread: &str) -> Result<(), String> {
-        let deadline = tokio::time::Instant::now() + MCP_STATUS_TIMEOUT;
-        let retained_lead = self.retained_full_lead();
-        loop {
-            self.timing.mcp_inventory_passes += 1;
-            self.admitted_mcp.clear();
-            self.mcp_catalog.clear();
-            let mut session_starting = false;
-            let mut cursor = Value::Null;
-            let mut seen = false;
-            let mut starting = false;
-            let mut optional_starting = false;
-            for page in 0..16 {
-                let started = Instant::now();
-                let inventory=self.request("mcpServerStatus/list",json!({"threadId":thread,"detail":"toolsAndAuthOnly","cursor":cursor,"limit":100})).await?;
-                let rpc_ms = started.elapsed().as_millis() as u64;
-                self.timing.mcp_inventory_ms += rpc_ms;
-                if self.timing.mcp_inventory_passes > 1 {
-                    self.timing.mcp_retry_rpc_ms += rpc_ms;
-                } else if page == 0 {
-                    self.timing.mcp_initial_page_ms += rpc_ms;
-                } else {
-                    self.timing.mcp_pagination_ms += rpc_ms;
-                }
-                self.timing.mcp_status_requests += 1;
-                let validation = Instant::now();
-                let entries = inventory["data"]
-                    .as_array()
-                    .ok_or("Native MCP inventory malformed")?;
-                self.timing.mcp_inventory_entries += entries.len() as u64;
-                for entry in entries {
-                    let name = entry["name"].as_str().ok_or("Native MCP name missing")?;
-                    // Persist presentation metadata only, never native transport,
-                    // authentication material, descriptions or server error text.
-                    let tools: Vec<_> = entry["tools"]
-                        .as_object()
-                        .into_iter()
-                        .flat_map(|tools| tools.keys().cloned())
-                        .collect();
-                    self.mcp_catalog.push(json!({"name":name,
-                        "status":entry["runtimeStatus"].as_str().unwrap_or("unknown"), "tools":tools}));
-                    if self.excluded_context_servers.contains(name)
-                        && (entry["runtimeStatus"] != "disabled"
-                            || !entry["tools"].as_object().is_some_and(|tools| tools.is_empty()))
-                    {
-                        return Err("Codex still exposes Context Mode after it was disabled. Check its registration in Settings → External Tools.".into());
-                    }
-                    if isolated() && name == "context-mode"
-                        && (entry["runtimeStatus"] != "disabled"
-                            || !entry["tools"].as_object().is_some_and(|tools|tools.is_empty())) {
-                        return Err("Context Mode isolation could not be confirmed before dispatch".into());
-                    }
-                    if entry["runtimeStatus"] == "disabled" {
-                        continue;
-                    }
-                    if name == "deck-session" {
-                        seen = true;
-                        if entry["runtimeStatus"] == "starting"
-                            || entry["runtimeStatus"] == "notStarted"
-                        {
-                            starting = true;
-                            session_starting = true;
-                            continue;
-                        }
-                        if entry["runtimeStatus"] != "connected" {
-                            return Err("Session MCP runtime is not connected".into());
-                        }
-                        let tools = entry["tools"]
-                            .as_object()
-                            .filter(|_| entry["toolsError"].is_null())
-                            .ok_or("Session MCP tool inventory missing")?;
-                        let inventory = crate::session_mcp::tools(self.session_member);
-                        let required = inventory
-                            .as_array()
-                            .unwrap()
-                            .iter()
-                            .map(|t| t["name"].as_str().unwrap())
-                            .collect::<Vec<_>>();
-                        if required.iter().any(|name| !tools.contains_key(*name))
-                            || self.session_member
-                                && tools.keys().any(|name| !required.contains(&name.as_str()))
-                        {
-                            return Err("Session MCP runtime tools differ from caller role".into());
-                        }
-                    } else if name == "codebase-memory"
-                        && self.codebase.is_some()
-                        && matches!(
-                            entry["runtimeStatus"].as_str(),
-                            Some("starting" | "notStarted")
-                        )
-                    {
-                        starting = true;
-                        continue;
-                    } else if self.read_only_role {
-                        let allowed = if name == "codebase-memory"
-                            || name.ends_with("-codebase-memory")
-                        {
-                            vec![
-                                "search_graph",
-                                "trace_path",
-                                "get_code_snippet",
-                                "check_index_coverage",
-                                "query_graph",
-                                "get_architecture",
-                                "search_code",
-                                "index_status",
-                                "list_projects",
-                            ]
-                        } else if name == "context7" || name.ends_with("-context7") {
-                            vec!["resolve-library-id", "query-docs"]
-                        } else if name == "web-search" || name.ends_with("-web-search") {
-                            vec!["search", "extract"]
-                        } else {
-                            return Err("Read-only member exposes an unadmitted native MCP".into());
-                        };
-                        if entry["runtimeStatus"] == "connected"
-                            && (!entry["toolsError"].is_null()
-                                || entry["tools"].as_object().is_none_or(|tools| {
-                                    tools.keys().any(|tool| !allowed.contains(&tool.as_str()))
-                                }))
-                        {
-                            return Err("Read-only MCP tool isolation failed".into());
-                        }
-                    } else if suppressed_session_server(name) {
-                        return Err("Suppressed session MCP remains active".into());
-                    }
-                    // Personal and plugin tools can run without an elicitation. Wait
-                    // for a determinate runtime observation before admitting a turn.
-                    if retained_lead && name != "deck-session" {
-                        match entry["runtimeStatus"].as_str() {
-                            Some("starting" | "notStarted") => optional_starting = true,
-                            Some("connected")
-                                if entry["tools"].is_object() && entry["toolsError"].is_null() => {}
-                            Some("failed" | "cancelled" | "authenticationRequired") => {}
-                            _ if name == "context-mode" && !isolated() => return Err(UNVERIFIED_CONTEXT.into()),
-                            _ => {
-                                return Err(
-                                    "Optional MCP runtime could not be verified before dispatch"
-                                        .into(),
-                                );
-                            }
-                        }
-                    }
-                    if entry["runtimeStatus"] == "connected"
-                        && entry["toolsError"].is_null()
-                        && entry["tools"]
-                            .as_object()
-                            .is_some_and(|tools| !tools.is_empty())
-                    {
-                        self.admitted_mcp.insert(
-                            name.into(),
-                            entry["tools"]
-                                .as_object()
-                                .unwrap()
-                                .keys()
-                                .cloned()
-                                .collect(),
-                        );
-                    }
-                }
-                self.timing.mcp_inventory_validation_ms += validation.elapsed().as_millis() as u64;
-                cursor = inventory.get("nextCursor").cloned().unwrap_or(Value::Null);
-                if cursor.is_null() {
-                    break;
-                }
-                if page == 15 {
-                    return Err("Native MCP inventory exceeded pagination bound".into());
-                }
-            }
-            if !seen {
-                return Err("Managed session MCP is absent from runtime".into());
-            }
-            if !starting && !optional_starting {
-                self.record_context_mode_runtime();
-                return Ok(());
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return if session_starting {
-                    Err("Managed session MCP did not become ready".into())
-                } else if optional_starting {
-                    Err("Optional MCP runtime did not settle before dispatch".into())
-                } else {
-                    Ok(())
-                };
-            }
-            let started = Instant::now();
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            self.timing.mcp_retry_wait_ms += started.elapsed().as_millis() as u64;
-        }
-    }
-
-    fn record_context_mode_runtime(&mut self) {
-        use crate::external_tools::context_mode::lifecycle;
-        if !self.context_catalog_eligible || isolated() || self.timing.process_reused {
-            return;
-        }
-        let Some(mode) = &self.context_mode else { return };
-        let Some(generation) = &mode.runtime_generation else { return };
-        let mut observed = self.mcp_catalog.iter().filter(|entry| entry["name"] == "context-mode");
-        let Some(entry) = observed.next() else { return };
-        if observed.next().is_some()
-            || generation != &lifecycle::fingerprint("codex", &mode.home)
-            || !lifecycle::enabled("codex")
-        {
-            return;
-        }
-        let verified = entry["status"] == "connected"
-            && self.admitted_mcp.get("context-mode").is_some_and(|tools| {
-                ["ctx_execute", "ctx_search", "ctx_index"].iter().all(|tool| tools.contains(*tool))
-            });
-        // Codex reports tool status and names here. It exposes no MCP server version.
-        self.context_observation = Some(mode.runtime.record("codex", &mode.project, generation, None, verified));
-    }
-}
-impl Native {
     pub(crate) fn verify_role(&self) -> Result<(), String> {
         self.role.as_ref().map(|r| r.verify()).unwrap_or(Ok(()))?;
         self.codebase.as_ref().map(|b| b.verify()).unwrap_or(Ok(()))
@@ -578,7 +378,7 @@ impl Native {
             return false;
         }
         if name == "deck-session" {
-            ["deck_session_history", "deck_approve", "deck_task_result"].contains(&tool)
+            ["deck_session_history", "deck_approve", "deck_task_result", "deck_project_inspect", "deck_git_inspect", "deck_skill_search", "deck_skill_load"].contains(&tool)
         } else if name == "codebase-memory" || name.ends_with("-codebase-memory") {
             [
                 "search_graph",
@@ -607,52 +407,6 @@ fn suppressed_session_server(name: &str) -> bool {
 }
 
 impl Native {
-    fn retained_full_lead(&self) -> bool {
-        self.shared.is_some()
-            && self.transport.is_some()
-            && !self.session_member
-            && !self.read_only_role
-            && self.codebase.is_none()
-    }
-
-    /// Scoped readiness for a retained thread whose load parameters are
-    /// unchanged: the previous full inventory stays admitted and only the
-    /// Deck-owned session MCP is re-observed. `false` requires full discovery.
-    pub(super) async fn verify_retained_session_mcp(
-        &mut self,
-        thread: &str,
-    ) -> Result<bool, String> {
-        if self.mcp_catalog.is_empty() || !self.admitted_mcp.contains_key("deck-session") {
-            return Ok(false);
-        }
-        let started = Instant::now();
-        let entry = self.named_mcp_status(thread, "deck-session").await?;
-        self.timing.mcp_status_requests += 1;
-        self.timing.mcp_session_status_ms += started.elapsed().as_millis() as u64;
-        let Some(entry) = entry else { return Ok(false) };
-        let Some(tools) = entry["tools"]
-            .as_object()
-            .filter(|_| entry["runtimeStatus"] == "connected" && entry["toolsError"].is_null())
-        else {
-            return Ok(false);
-        };
-        let inventory = crate::session_mcp::tools(self.session_member);
-        let required: Vec<&str> = inventory
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|t| t["name"].as_str().unwrap())
-            .collect();
-        if required.iter().any(|name| !tools.contains_key(*name))
-            || self.session_member && tools.keys().any(|name| !required.contains(&name.as_str()))
-        {
-            return Ok(false);
-        }
-        self.admitted_mcp
-            .insert("deck-session".into(), tools.keys().cloned().collect());
-        Ok(true)
-    }
-
     async fn named_mcp_status(
         &mut self,
         thread: &str,
@@ -691,19 +445,19 @@ impl Native {
         ) else {
             return Ok(false);
         };
-        if suppressed_session_server(server)
-            || !self
-                .admitted_mcp
-                .get(server)
-                .is_some_and(|tools| tools.contains(tool))
-        {
+        if !self.connected || suppressed_session_server(server) || self.denied_mcp.contains(server) {
             return Ok(false);
         }
-        // Deck owns this immutable catalog and authenticates each invocation
-        // against its live binding. Other catalogs belong to the native runtime.
+        // The authenticated session bridge owns this exact role-specific catalog.
         if server == "deck-session" {
-            return Ok(true);
+            return Ok(self.session_mcp.is_some()
+                && self.admitted_mcp.get(server).is_some_and(|tools| tools.contains(tool)));
         }
+        if self.read_only_role && !self.readonly_mcp_permitted(params) {
+            return Ok(false);
+        }
+        // Personal and plugin tools have no startup grant. Check the requesting
+        // tool at the operation boundary, including when releasing a response.
         let entry = self.named_mcp_status(thread, server).await?;
         if !entry
             .as_ref()

@@ -20,7 +20,7 @@ import {useConversationScroll} from './use-conversation-scroll';
 import {useAutoCompact} from './auto-compact';
 import {useQuota} from './quota';
 import {useInstallDeck} from './install-settings';
-import {readPreference,resolveChatWidth} from './preferences';
+import {readPreference,resolveQuotaRunners} from './preferences';
 import React,{useRef,useState} from 'react';
 import {createRoot} from 'react-dom/client';
 import {PermissionDock} from './permission-dock';
@@ -31,6 +31,7 @@ import {useProjectTerminalState,useTerminalBridge,HostTerminals,SessionTerminalD
 import {useLayoutMotion,useTranscriptTransition,useLayoutPreferences} from './app-layout';
 import {useTranscriptState,useTranscriptPresence,ConversationPane,SessionTranscript,ConversationFeedback,MobileConversationStatus} from './app-transcript';
 import {useInspector,WorkspaceTabs,SessionSettings,SessionInspector} from './app-inspector';
+import {dismissComposerKeyboard} from './composer-keyboard';
 import {useComposerActions} from './app-composer-actions';
 import {useAppSidebar,SettingsButton,SessionSidebar} from './app-sidebar';
 import {SessionHeader} from './app-header';
@@ -52,7 +53,8 @@ function App({authError,offerRemember,pairingFailed}:Awaited<ReturnType<typeof b
  const {w, setW, error, setError, connected, setConnected, busy, setBusy}=useWorkspaceState({authError});
  const autoCompact=useAutoCompact(connected,w?.host_id??'');
  const {openingSession, setOpeningSession, selectionEpoch, sessionSwitch, latestWorkspace}=useSessionSwitchState({w});
- const quota=useQuota(quotaApi,connected);
+ const [quotaRunners,setQuotaRunners]=useState(()=>resolveQuotaRunners(readPreference('quota-runners')));
+ const quota=useQuota(quotaApi,connected,quotaRunners);
  const notifications=usePushNotifications(quotaApi);
  const original=useOriginalHistory(connected,setError);
  const {
@@ -66,16 +68,18 @@ function App({authError,offerRemember,pairingFailed}:Awaited<ReturnType<typeof b
  const [trustBusy,setTrustBusy]=useState(false);
  const {mode, setMode}=useComposerMode();
  const {notificationsOpen,setNotificationsOpen,dictationSettings,setDictationSettings,updateSettings,setUpdateSettings,updates}=useAppDialogSettings();
- const [chatWidth,setChatWidth]=useState(()=>resolveChatWidth(readPreference('chat-width')));
- const terminalState=useProjectTerminalState();
+ const terminalState=useProjectTerminalState(scope.current);
  const {setTerminalPaste,terminalPasteId}=terminalState;
+ const [rightTerminalSlot,setRightTerminalSlot]=useState<HTMLElement|null>(null);
  const {
   settingsOpen, setSettingsOpen, font, setFont, split, theme, setTheme, tab, setTab, nav, setNav,
   contentMode, reveal, narrow, sidebarDocked, toggleSidebarPin, globalTerminals, setGlobalTerminals,
-  terminalDock, setTerminalDock, mobile, activeTab, chatPaneVisible, mobileInspectorOpen, mobileHeader,
+  chatWidth, setChatWidth, terminalPosition, changeTerminalPosition,
+  terminalDock, setTerminalDock, desktopInspectorOpen, setDesktopInspectorOpen,
+  mobile, activeTab, chatPaneVisible, mobileInspectorOpen, mobileHeader,
   openProjectTerminal, returnToMobileChat, revealComposer, sessionBodyVisible, showTerminalDock, mobileTerminal,
   showLiveAttention, overlaysClosed, openPreviewSettings,
- }=useWorkspaceScreen({selected, originalSelection:original.selection, openingSession, sessionDialog});
+ }=useWorkspaceScreen({scope:scope.current, hasProject:!!selectedProject, originalSelection:original.selection, openingSession, sessionDialog});
  const {composerDock, permissionDock, conversationFloat, composerWrap, composerInput, bindComposerInput}=useComposerElements();
  const {root, tabsRef}=useLayoutMotion({chatWidth, tab:activeTab});
  const feed=useWorkspaceFeedState();
@@ -93,8 +97,9 @@ function App({authError,offerRemember,pairingFailed}:Awaited<ReturnType<typeof b
  const {refreshPending,clearPending,acknowledge}=pendingInputCallbacks({
  selectionRef, submissionSelection, selectDecision, setDraft, setPending, scope, selectedRef, images,
  volatileDrafts, draftRef, pendingRef,
+ onDraftCleared:()=>dismissComposerKeyboard(composerInput.current),
 });
- useLayoutPreferences({font, split, theme, contentMode});
+ useLayoutPreferences({font, theme});
  useWorkspaceFeed({
  authError, offerRemember, setPairingRequired, setW, setError, setConnected, scope, selectedRef, retry,
  ...feed, sendFlight, sendError, denied, choose,
@@ -114,9 +119,9 @@ function App({authError,offerRemember,pairingFailed}:Awaited<ReturnType<typeof b
   transcript, following, receipts, chatPaneVisible, terminalScope,
  });
  const {
-  contextReceipt, leadContext, subagentErrors, activeSubagents, inspectorOpen, setInspectorOpen,
+  contextReceipt, leadContext, subagentErrors, activeSubagents, inspectorOpen,
   activityVisible, activity, memberActivity, inspectorTrigger, permissionRows,
- }=useInspector({w, connected, selected, tab:activeTab, content, receipts, openOverride:mobileInspectorOpen});
+ }=useInspector({w, connected, selected, tab:activeTab, content, receipts, openOverride:mobileInspectorOpen??desktopInspectorOpen});
  const {
  availabilityNotice, previousFolder, reviewVisible, reviewScope, reviewStore, changedFiles, reviewLoaded,
  selectedAvailability, selectedTeamAvailability, projectTrusted, working, selectedWorking,
@@ -138,14 +143,15 @@ function App({authError,offerRemember,pairingFailed}:Awaited<ReturnType<typeof b
 });
  const {
  trust, openSessionDialog, sidebarChanged, createConversation, sessionSaved, sessionAction, queueControl,
- changeTab,
  }=createSessionActions({
  w, setW, setError, busy, selected, selectedRef, setCreationProject, setSessionDialog, trustBusy,
- setTrustBusy, setGlobalTerminals, setTab, setNav, refreshWorkspace, store, choose,
+ setTrustBusy, setGlobalTerminals, setNav, refreshWorkspace, choose,
  selectedProject, projectTrusted, selectionEpoch, clearPendingNavigation:()=>clearPendingNavigation(),
 });
+ const showTerminalTab=!!selectedProject&&!mobile&&terminalPosition==='right';
  const tabs=<WorkspaceTabs {...{
- connected, tab, tabsRef, subagentErrors, activeSubagents, changeTab,
+ connected, tab, tabsRef, subagentErrors, activeSubagents, showTerminalTab,
+ changeTab:setTab,
  }}/>;
  const settingsButton=<SettingsButton {...{settingsOpen,setSettingsOpen,setNav}}/>;
  const {
@@ -153,6 +159,7 @@ function App({authError,offerRemember,pairingFailed}:Awaited<ReturnType<typeof b
  }=useHistoryNavigation({
  w, setError, connected, original, selected, sessionDialog, setGlobalTerminals,
  settingsOpen, setSettingsOpen, nav, setNav, revealComposer, refreshWorkspace,
+ composerVisible: mobile ? chatPaneVisible : contentMode !== 'workspace',
  sending, cancelSessionSwitch, choose, selectionEpoch,
 });
  const sessionSettings=<SessionSettings {...{
@@ -195,7 +202,7 @@ function App({authError,offerRemember,pairingFailed}:Awaited<ReturnType<typeof b
   }}/>
  </ConversationPane>;
 
- return <WorkspaceFrame {...{root,chatWidth,sidebarDocked,globalTerminals}} scope={scope.current} blocked={!overlaysClosed}
+ return <WorkspaceFrame {...{root,chatWidth,terminalPosition,sidebarDocked,globalTerminals}} scope={scope.current} blocked={!overlaysClosed}
   sidebar={<SessionSidebar {...{
    sidebarMeta, setSidebarMeta, w, connected, busy, openingSession, original, selected, globalTerminals,
    setGlobalTerminals, nav, setNav, drawer, backdropPressed, narrow, sidebarDocked, toggleSidebarPin,
@@ -210,9 +217,10 @@ function App({authError,offerRemember,pairingFailed}:Awaited<ReturnType<typeof b
    onRetry={selectLiveSession}
    header={<SessionHeader {...{
     w, connected, busy, pending, selected, mode, setUpdateSettings, updates, setTerminalPaste, terminalDock,
-    setTerminalDock, setSettingsOpen, tab, setTab, refreshWorkspace, activeSubagents, inspectorOpen,
-    setInspectorOpen, inspectorTrigger, permissionRows, conversation, selectedProject, terminalSummary, receipts,
-    changedFiles, selectedWorking, openSessionDialog, opener, mobile:mobileHeader,
+    setTerminalDock, terminalPosition, openProjectTerminal, setSettingsOpen, tab, setTab, refreshWorkspace,
+    activeSubagents, inspectorOpen, setInspectorOpen:setDesktopInspectorOpen, inspectorTrigger, permissionRows,
+    conversation, selectedProject, terminalSummary, receipts, changedFiles, selectedWorking, openSessionDialog,
+    opener, mobile:mobileHeader,
    }}/>}
    {...{showLiveAttention,offerRemember}}
    attention={attentionBubbles}
@@ -225,10 +233,17 @@ function App({authError,offerRemember,pairingFailed}:Awaited<ReturnType<typeof b
     setSessionDialog, mode, settingsOpen, tab:activeTab, nav, setRetry, narrow, mobile:narrow, receipts, memberDecisions,
     inspectorOpen, activityVisible, activity, memberActivity, inspectorTrigger, conversation, retainedHistory,
     previousFolder, reviewVisible, reviewScope, reviewStore, reviewLoaded, selectedWorking, cancel,
-    sessionAction, tabs, sessionSettings,
+    sessionAction, tabs, sessionSettings, showTerminalTab, terminalSlotRef:setRightTerminalSlot,
    }}/>}
    terminalDock={<SessionTerminalDock {...{selected,terminalInventory,selectedProject,copyTerminalOutput}}
     dock={terminalState} open={showTerminalDock} mobile={mobileTerminal}/>}
+   terminalPosition={terminalPosition}
+   terminalOpen={showTerminalDock&&!!selectedProject}
+   terminalHeight={terminalState.terminalHeight}
+   setTerminalHeight={terminalState.setTerminalHeight}
+   terminalWidth={terminalState.terminalWidth}
+   setTerminalWidth={terminalState.setTerminalWidth}
+   rightTerminalSlot={rightTerminalSlot}
    project={selectedProject}
    openPreviewSettings={openPreviewSettings}
    terminals={terminalSummary}
@@ -236,7 +251,7 @@ function App({authError,offerRemember,pairingFailed}:Awaited<ReturnType<typeof b
   <AppDialogs {...{
    installDeck, w, connected, autoCompact, notifications, notificationsOpen, setNotificationsOpen, selected,
    preview, setPreview, creationProject, sessionDialog, setSessionDialog, dictationSettings, setDictationSettings,
-   updateSettings, setUpdateSettings, updates, chatWidth, setChatWidth, settingsOpen, setSettingsOpen, font, setFont,
+   updateSettings, setUpdateSettings, updates, chatWidth, setChatWidth, terminalPosition, onTerminalPosition:changeTerminalPosition, quotaRunners, setQuotaRunners, settingsOpen, setSettingsOpen, font, setFont,
    theme, setTheme, reveal, root, narrow, conversation, selectedProject, sessionSaved,
   }}/>
  </WorkspaceFrame>;

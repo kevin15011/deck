@@ -57,42 +57,24 @@ fn workspace_write(tool: &Value, project: &ProjectBinding) -> bool {
     let name = tool["name"].as_str().unwrap_or_default();
     let write = match name {
         "write_file" => "Write",
+        "write_to_file" | "edit_file" => {
+            let Some(create) = external_edit(name, &tool["rawInput"]) else { return false };
+            if create { "Write" } else { "Edit" }
+        }
         "replace_file_content" | "multi_replace_file_content" | "replace" => "Edit",
         _ => return false,
     };
-    let paths = |input: &Value| -> Vec<String> {
-        ["Path", "TargetFile", "path", "file_path"]
-            .iter()
-            .filter_map(|key| input.get(key))
-            .map(|path| path.as_str().unwrap_or_default().to_owned())
-            .collect()
-    };
-    let mut targets = paths(&tool["rawInput"]);
-    if targets.is_empty() {
+    let mut paths = PATH_FIELDS.iter().filter_map(|key| tool["rawInput"].get(*key));
+    let Some(path) = paths.next().and_then(Value::as_str) else { return false };
+    if paths.next().is_some() || path.is_empty() || path.chars().any(char::is_control) {
         return false;
     }
-    targets.extend(paths(&tool["args"]));
-    for key in ["locations", "content"] {
-        targets.extend(
-            tool[key]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|item| key == "locations" || item["type"] == "diff")
-                .map(|item| item["path"].as_str().unwrap_or_default().to_owned()),
-        );
-    }
     let root = Path::new(&project.root);
-    let target = root.join(&targets[0]);
-    targets.iter().all(|path| {
-        !path.is_empty()
-            && !path.chars().any(char::is_control)
-            && root.join(path) == target
-            && crate::claude::approval::workspace_write_target(
-                &json!({"tool":write,"file_path":path}),
-                project,
-            )
-    })
+    let target = root.join(path);
+    consistent_input(tool, path, |v| v.as_str().is_some_and(|p| root.join(p) == target)).is_some()
+        && crate::claude::approval::workspace_write_target(
+            &json!({"tool":write,"file_path":path}), project,
+        )
 }
 
 pub(super) fn member_workspace_permission(
@@ -148,7 +130,7 @@ fn valid_read(tool: &Value, check: impl Fn(&str, bool) -> bool) -> bool {
     let Some(fields) = raw.and_then(|raw| review_fields(kind, raw)) else {
         return false;
     };
-    if tool.get("args").is_some_and(|args| {
+    if tool.get("args").filter(|v| !v.is_null()).is_some_and(|args| {
         review_fields(kind, args).is_none_or(|args| {
             args.iter()
                 .any(|(key, value)| fields.get(key) != Some(value))
@@ -297,11 +279,11 @@ fn consistent_input(tool: &Value, path: &str, same: impl Fn(&Value) -> bool) -> 
     if PATH_FIELDS
         .iter()
         .any(|key| tool.get(*key).is_some_and(|v| !same(v)))
-        || tool.get("locations").is_some_and(|v| {
+        || tool.get("locations").filter(|v| !v.is_null()).is_some_and(|v| {
             v.as_array()
                 .is_none_or(|a| a.iter().any(|v| !same(&v["path"])))
         })
-        || tool.get("content").is_some_and(|v| {
+        || tool.get("content").filter(|v| !v.is_null()).is_some_and(|v| {
             v.as_array().is_none_or(|a| {
                 a.iter()
                     .any(|v| (v["type"] == "diff" || v.get("path").is_some()) && !same(&v["path"]))
@@ -311,7 +293,7 @@ fn consistent_input(tool: &Value, path: &str, same: impl Fn(&Value) -> bool) -> 
         return None;
     }
     let mut normalized = tool.clone();
-    if let Some(args) = normalized.get_mut("args") {
+    if let Some(args) = normalized.get_mut("args").filter(|v| !v.is_null()) {
         for (key, value) in args.as_object_mut()? {
             if PATH_FIELDS.contains(&key.as_str()) {
                 if !same(value) || !raw.contains_key(key) {
@@ -329,7 +311,7 @@ fn consistent_input(tool: &Value, path: &str, same: impl Fn(&Value) -> bool) -> 
     Some(())
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Denial {
     RequestId,
     ToolId,
@@ -339,6 +321,19 @@ pub(super) enum Denial {
     Missing,
     Unsafe,
     Policy,
+    ShellRole,
+    ShellTool,
+    ShellMissing,
+    ShellScope,
+    ShellInput,
+    ShellSize,
+    ShellDirectory,
+    ShellSensitive,
+    ShellConflict,
+    EditRole,
+    EditTarget,
+    SearchInput,
+    UnknownMcp,
     AllowOnce,
     Review,
 }
@@ -354,6 +349,19 @@ impl Denial {
             Self::Missing => "missing target",
             Self::Unsafe => "protected or unsafe target",
             Self::Policy => "role or tool policy",
+            Self::ShellRole => "shell requires project trust",
+            Self::ShellTool => "unrecognized native shell tool",
+            Self::ShellMissing => "native shell command missing",
+            Self::ShellScope => "shell request changes sandbox or process lifetime",
+            Self::ShellInput => "invalid or unsupported shell argument",
+            Self::ShellSize => "command and directory exceed review size",
+            Self::ShellDirectory => "working directory outside the assigned project or unavailable",
+            Self::ShellSensitive => "command contains sensitive or opaque arguments",
+            Self::ShellConflict => "conflicting shell argument copies",
+            Self::EditRole => "file edit requested by read-only role",
+            Self::EditTarget => "file edit has an invalid target or unsupported arguments",
+            Self::SearchInput => "invalid file listing or search arguments",
+            Self::UnknownMcp => "unrecognized MCP identity",
             Self::AllowOnce => "missing or ambiguous allow_once",
             Self::Review => "shell review declined or unavailable",
         }
@@ -560,13 +568,16 @@ fn review_tool_name(name: &str) -> bool {
 }
 
 fn safe_review_text(text: &str, multiline: bool) -> bool {
+    valid_text(text, multiline) && !crate::execution_view::sensitive_bash(text)
+}
+
+fn valid_text(text: &str, multiline: bool) -> bool {
     !text.is_empty()
         && text.len() <= REVIEW_INPUT_LIMIT
         && !text.chars().any(|ch| {
             ch.is_control() && !(multiline && matches!(ch, '\t' | '\n' | '\r'))
                 || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
         })
-        && !crate::execution_view::sensitive_bash(text)
 }
 
 fn displayable_path(text: &str, root: Option<&Path>) -> Option<PathBuf> {
@@ -704,14 +715,41 @@ fn fetch_origin(url: &reqwest::Url) -> Option<String> {
         .then(|| format!("{}/…", url.origin().ascii_serialization()))
 }
 
+const SHELL_SCOPE_FLAGS: &[&str] = &["BypassSandbox", "IsDaemon"];
+
 fn review_fields(kind: &str, input: &Value) -> Option<serde_json::Map<String, Value>> {
+    parse_fields(kind, input, false, false)
+}
+
+fn parse_fields(
+    kind: &str,
+    input: &Value,
+    private_shell: bool,
+    allow_scope_flags: bool,
+) -> Option<serde_json::Map<String, Value>> {
     let mut fields = serde_json::Map::new();
     let read_search = matches!(kind, "read" | "search");
     for (key, value) in input.as_object()? {
         let field = match (kind, key.as_str()) {
-            ("execute", "CommandLine" | "command") => "CommandLine",
-            ("execute", "Cwd" | "cwd") => "Cwd",
-            ("execute", "WaitMsBeforeAsync" | "SafeToAutoRun") => key,
+            // Descriptive metadata never supplies command text or approval.
+            ("execute", "toolSummary" | "description" | "Description" | "Explanation" | "explanation")
+                if value.is_null() || value.as_str().is_some_and(|v| v.len() <= REVIEW_INPUT_LIMIT) => continue,
+            // Scheduling metadata cannot authorize execution or change the reviewed command.
+            ("execute", "Blocking" | "SafeToAutoRun")
+                if value.is_null() || value.is_boolean() => continue,
+            // Antigravity may serialize absent scope changes as null. Member shell
+            // keeps explicit booleans until both envelopes are compared.
+            ("execute", "BypassSandbox" | "IsDaemon") if value.is_null() => continue,
+            ("execute", "BypassSandbox" | "IsDaemon")
+                if allow_scope_flags && value.is_boolean() =>
+            {
+                key.as_str()
+            }
+            ("execute", "BypassSandbox" | "IsDaemon") if value == false => continue,
+            ("execute", "NotificationTimeoutSeconds" | "WaitMsBeforeAsync" | "timeout" | "timeout_ms")
+                if value.is_null() || value.is_u64() => continue,
+            ("execute", "CommandLine" | "command" | "command_line") => "CommandLine",
+            ("execute", "Cwd" | "cwd" | "working_directory") => "Cwd",
             ("fetch", "Url" | "url" | "URL") => "Url",
             (
                 "read" | "search",
@@ -728,6 +766,8 @@ fn review_fields(kind: &str, input: &Value) -> Option<serde_json::Map<String, Va
         };
         let safe_text = |text: &str| read_search || safe_review_text(text, field == "CommandLine");
         let allowed = match field {
+            "BypassSandbox" | "IsDaemon" => value.is_boolean(),
+            "CommandLine" if private_shell => value.as_str().is_some_and(|text| valid_text(text, true)),
             "Url" => value.as_str().is_some_and(|text| {
                 safe_text(text)
                     && (text.starts_with("https://") || text.starts_with("http://"))
@@ -738,9 +778,8 @@ fn review_fields(kind: &str, input: &Value) -> Option<serde_json::Map<String, Va
                     .iter()
                     .all(|item| item.as_str().is_some_and(safe_text))
             }),
-            "CaseInsensitive" | "MatchPerLine" | "IsRegex" | "SafeToAutoRun" => value.is_boolean(),
-            "StartLine" | "EndLine" | "Offset" | "ByteOffset" | "Limit" | "FindingsLimit"
-            | "WaitMsBeforeAsync" => value.as_u64().is_some(),
+            "CaseInsensitive" | "MatchPerLine" | "IsRegex" => value.is_boolean(),
+            "StartLine" | "EndLine" | "Offset" | "ByteOffset" | "Limit" | "FindingsLimit" => value.as_u64().is_some(),
             _ => value.as_str().is_some_and(safe_text),
         };
         if !allowed || fields.insert(field.to_owned(), value.clone()).is_some() {
@@ -750,13 +789,91 @@ fn review_fields(kind: &str, input: &Value) -> Option<serde_json::Map<String, Va
     Some(fields)
 }
 
+fn shell_fields(
+    tool: &Value,
+    project: &ProjectBinding,
+    private_shell: bool,
+    allow_scope_flags: bool,
+) -> Result<Value, Denial> {
+    if !matches!(tool["name"].as_str(), Some("run_command" | "run_shell_command")) {
+        return Err(Denial::ShellTool);
+    }
+    let mut copies = ["rawInput", "args"]
+        .into_iter()
+        .filter_map(|key| tool.get(key).filter(|value| !value.is_null()))
+        .map(|value| {
+            if !allow_scope_flags
+                && SHELL_SCOPE_FLAGS.iter().any(|flag| value[*flag] == true)
+            {
+                return Err(Denial::ShellScope);
+            }
+            parse_fields("execute", value, private_shell, allow_scope_flags)
+                .ok_or(Denial::ShellInput)
+        });
+    let mut first = copies.next().ok_or(Denial::ShellMissing)??;
+    if !first.get("CommandLine").is_some_and(Value::is_string) {
+        return Err(Denial::ShellMissing);
+    }
+    if let Some(other) = copies.next() {
+        let other = other?;
+        if let Some(other_command) = other.get("CommandLine")
+            && first.get("CommandLine") != Some(other_command)
+        {
+            return Err(Denial::ShellConflict);
+        }
+        if let Some(cwd) = other.get("Cwd").and_then(Value::as_str) {
+            let root = Path::new(&project.root);
+            let resolve = |text| {
+                displayable_path(text, Some(root))
+                    .map(|path| root.join(path))
+                    .ok_or(Denial::ShellDirectory)
+            };
+            if resolve(cwd)?
+                != resolve(first.get("Cwd").and_then(Value::as_str).unwrap_or("."))?
+            {
+                return Err(Denial::ShellConflict);
+            }
+        }
+        for flag in SHELL_SCOPE_FLAGS {
+            let Some(value) = other.get(*flag) else {
+                continue;
+            };
+            if let Some(existing) = first.get(*flag) {
+                if existing != value {
+                    return Err(Denial::ShellConflict);
+                }
+            } else {
+                first.insert((*flag).to_owned(), value.clone());
+            }
+        }
+    }
+    for flag in SHELL_SCOPE_FLAGS {
+        if first.get(*flag).is_some_and(|value| value == false) {
+            first.remove(*flag);
+        }
+    }
+    let input = Value::Object(first);
+    if input.to_string().len() > REVIEW_INPUT_LIMIT {
+        return Err(Denial::ShellSize);
+    }
+    Ok(input)
+}
+
 fn review_input(tool: &Value, project: &ProjectBinding, bearer: Option<&str>) -> Option<Value> {
     let name = tool["name"]
         .as_str()
         .filter(|name| review_tool_name(name))?;
     let kind = tool["kind"].as_str()?;
-    let raw = tool.get("rawInput");
-    let args = tool.get("args");
+    if kind == "execute" {
+        let input = shell_fields(tool, project, false, false).ok()?;
+        if bearer.is_some_and(|token| input.as_object().unwrap().values()
+            .filter_map(Value::as_str).any(|text| text.contains(token))) {
+            return None;
+        }
+        return Some(json!({"tool":name,"input":input,"kind":kind}));
+    }
+    let raw = tool.get("rawInput").filter(|v| !v.is_null());
+    let args = tool.get("args").filter(|v| !v.is_null());
     let input = review_fields(kind, raw.or(args)?)?;
     if !input.values().any(Value::is_string) {
         return None;
@@ -773,12 +890,6 @@ fn review_input(tool: &Value, project: &ProjectBinding, bearer: Option<&str>) ->
         return None;
     }
     match kind {
-        "execute" if matches!(name, "run_command" | "run_shell_command") => {
-            let command = shell_command(&input)?;
-            if bearer.is_some_and(|bearer| command.contains(bearer)) {
-                return None;
-            }
-        }
         "fetch" => {
             let url = reqwest::Url::parse(input["Url"].as_str()?).ok()?;
             if !url.username().is_empty()
@@ -800,28 +911,104 @@ fn review_input(tool: &Value, project: &ProjectBinding, bearer: Option<&str>) ->
     Some(json!({"tool":name,"input":input,"kind":kind}))
 }
 
-pub(super) fn member_shell_args(
+#[derive(Debug, PartialEq)]
+pub(super) enum MemberShell {
+    AllowOnce,
+    Review(Value),
+}
+
+pub(super) fn member_shell(
     tool: &Value,
     project: &ProjectBinding,
     item: &str,
     bearer: &str,
-) -> Option<Value> {
+    yolo: bool,
+) -> Result<MemberShell, Denial> {
     if tool["kind"] != "execute" {
-        return None;
+        return Err(Denial::ShellInput);
     }
-    let args = review_input(tool, project, None)?;
-    let input = &args["input"];
-    if input
-        .get("Cwd")
-        .is_some_and(|cwd| cwd.as_str() != Some(&project.root))
-    {
-        return None;
+    let raw = tool.get("rawInput").filter(|v| !v.is_null());
+    let args = tool.get("args").filter(|v| !v.is_null());
+    for input in [raw, args].into_iter().flatten() {
+        for key in ["CommandLine", "command", "command_line", "cwd", "Cwd", "working_directory"] {
+            if input[key].as_str().is_some_and(|text| text.contains(bearer)
+                || (!yolo && crate::execution_view::sensitive_bash(text))) {
+                return Err(Denial::ShellSensitive);
+            }
+        }
     }
-    let command = shell_command(input)?;
-    if command.contains(bearer) || token_shaped(command) {
-        return None;
+    let reviewed = shell_fields(tool, project, yolo, true)?;
+    let input = &reviewed;
+    let root = Path::new(&project.root);
+    let cwd = input["Cwd"].as_str().unwrap_or(".");
+    let directory = root.join(displayable_path(cwd, Some(root)).ok_or(Denial::ShellDirectory)?);
+    if !directory.starts_with(root) || !directory.is_dir()
+        || directory.canonicalize().ok().as_ref() != Some(&directory) {
+        return Err(Denial::ShellDirectory);
     }
-    Some(json!({"tool_name":"Bash","input":{"command":command},"tool_use_id":item}))
+    let command = shell_command(input).ok_or(Denial::ShellInput)?;
+    // A one-shot ACP reply contains no command. Display heuristics such as
+    // token length must never reject a private search for a long symbol.
+    if yolo && crate::permission_bounds::yolo_shell(&input["CommandLine"], root, &directory) {
+        return Ok(MemberShell::AllowOnce);
+    }
+    if crate::execution_view::sensitive_bash(command) {
+        return Err(Denial::ShellSensitive);
+    }
+    // A slash is a base64 character. Exclude only complete verified project
+    // path arguments from this heuristic. Review still receives the original.
+    let opaque = |word: &str| {
+        if !token_shaped(word) { return false; }
+        if !word.contains('/') || word.contains("://") { return true; }
+        let Some(path) = displayable_path(word, Some(root)) else { return true; };
+        let path = directory.join(path);
+        let Ok(relative) = path.strip_prefix(root) else { return true; };
+        if relative.iter().any(|name| token_shaped(&name.to_string_lossy())) {
+            return true;
+        }
+        !path.canonicalize().is_ok_and(|resolved| resolved.starts_with(root))
+    };
+    // Recognize standalone quoted paths, without decoding escapes or changing
+    // the command that the reviewer sees. Never interpret shell expressions.
+    let boundary = |ch: char| {
+        ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | '(' | ')' | '<' | '>')
+    };
+    let mut rest = command.trim_start_matches(boundary);
+    while !rest.is_empty() && token_shaped(rest) {
+        let (word, tail) = if let Some(quote @ ('\'' | '"')) = rest.chars().next() {
+            let end = rest[1..].find(quote).ok_or(Denial::ShellInput)? + 1;
+            let tail = &rest[end + 1..];
+            if tail.is_empty() || tail.starts_with(boundary) {
+                (&rest[1..end], tail)
+            } else {
+                rest.split_at(rest.find(char::is_whitespace).unwrap_or(rest.len()))
+            }
+        } else {
+            rest.split_at(rest.find(boundary).unwrap_or(rest.len()))
+        };
+        if opaque(word) {
+            return Err(Denial::ShellSensitive);
+        }
+        rest = tail.trim_start_matches(boundary);
+    }
+    let mut input = json!({"command":command});
+    if directory != root {
+        input["cwd"] = json!(directory);
+    }
+    for flag in SHELL_SCOPE_FLAGS {
+        if reviewed[flag] == true {
+            input[flag] = json!(true);
+        }
+    }
+    Ok(MemberShell::Review(json!({"tool_name":"Bash","input":input,"tool_use_id":item})))
+}
+
+#[cfg(test)]
+fn member_shell_args(tool: &Value, project: &ProjectBinding, item: &str, bearer: &str) -> Result<Value, Denial> {
+    match member_shell(tool, project, item, bearer, false)? {
+        MemberShell::Review(args) => Ok(args),
+        MemberShell::AllowOnce => panic!("Ask first must never auto-approve a command"),
+    }
 }
 
 fn current(store: &Store, receipt: &Receipt, project: &ProjectBinding) -> Result<bool, String> {
@@ -1095,6 +1282,343 @@ pub(super) fn settle(receipt: &mut Receipt) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Only writable roles with one consistent ordinary path may edit.
+    #[test]
+    fn member_local_edit_variants_respect_role_and_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let project = ProjectBinding { root: root.display().to_string(), id:"test".into(), identity:None };
+        std::fs::write(root.join("source.rs"), "before").unwrap();
+        for mut tool in [
+            json!({"kind":"edit","name":"edit_file","rawInput":{"Path":"source.rs","Target":"before","Replacement":"after"}}),
+            json!({"kind":"edit","name":"write_to_file","rawInput":{"TargetFile":"new.rs","CodeContent":"new"}}),
+        ] {
+            assert!(member_workspace_permission(&tool,&project,true));
+            assert!(!member_workspace_permission(&tool,&project,false));
+            tool["locations"]=json!([{"path":"other.rs"}]);
+            assert!(!member_workspace_permission(&tool,&project,true));
+            tool["locations"]=json!([]);
+            tool["rawInput"]["SearchPath"]=json!("other.rs");
+            assert!(!member_workspace_permission(&tool,&project,true));
+        }
+    }
+
+    // Protects foreground commands from rejection due to provider metadata,
+    // without treating a scope change or conflicting copy as the same command.
+    #[test]
+    fn member_shell_preserves_antigravity_foreground_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = ProjectBinding {
+            root: dir.path().canonicalize().unwrap().display().to_string(),
+            id: "fixture".into(),
+            identity: None,
+        };
+        let command = "pwd && wc -l frontend/src/quota.tsx";
+        let args = json!({"CommandLine":command, "WaitMsBeforeAsync":500,
+            "toolSummary":"Only a description, not the command"});
+        let mut tool = json!({"name":"run_command","kind":"execute","rawInput":args,"args":args});
+        let review = |v: &Value| member_shell_args(v, &project, "item", "private-sentinel");
+        assert_eq!(review(&tool).unwrap()["input"], json!({"command":command}));
+        tool["args"]["BypassSandbox"] = json!(false);
+        tool["args"]["IsDaemon"] = json!(false);
+        tool["args"]["NotificationTimeoutSeconds"] = json!(10);
+        assert_eq!(review(&tool).unwrap()["input"], json!({"command":command}));
+        assert_eq!(review_input(&tool, &project, None).unwrap()["input"], json!({"CommandLine":command}));
+        for key in ["IsDaemon", "BypassSandbox"] {
+            let mut changed = tool.clone();
+            changed["args"][key] = json!(true);
+            let mut expected = json!({"command":command});
+            expected[key] = json!(true);
+            assert_eq!(review(&changed).unwrap()["input"], expected);
+            assert!(review_input(&changed, &project, None).is_none());
+        }
+        tool["args"]["CommandLine"] = json!("pwd");
+        assert_eq!(review(&tool), Err(Denial::ShellConflict));
+    }
+
+    // Protects exact command and directory agreement across the legacy ACP aliases.
+    #[test]
+    fn member_shell_distinguishes_execution_metadata_from_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = ProjectBinding {
+            root: dir.path().canonicalize().unwrap().display().to_string(),
+            id: "fixture".into(),
+            identity: None,
+        };
+        let raw = json!({"CommandLine":"npm test","Cwd":format!("{}/", project.root),
+            "Blocking":true,"WaitMsBeforeAsync":0,"explanation":"Run the project tests"});
+        let review = |raw: &Value, args: &Value| member_shell_args(
+            &json!({"kind":"execute","name":"run_command","rawInput":raw,"args":args}),
+            &project, "test", "private-sentinel",
+        );
+        assert_eq!(review(&raw, &raw).unwrap()["input"], json!({"command":"npm test"}));
+        let private_cwd = json!({"kind":"execute","name":"run_command",
+            "rawInput":{"CommandLine":"pwd","Cwd":"private-sentinel"}});
+        assert!(review_input(&private_cwd, &project, Some("private-sentinel")).is_none());
+        let args = json!({"command":"npm test","cwd":".","WaitMsBeforeAsync":500});
+        assert_eq!(review(&raw, &args).unwrap()["input"], json!({"command":"npm test"}));
+        for conflict in [json!({"command":"npm test && echo second"}), json!({"Cwd":"elsewhere"})] {
+            assert_eq!(review(&raw, &conflict), Err(Denial::ShellConflict));
+        }
+        for (key, val) in [("Blocking",json!("true")), ("stdin",json!("data"))] {
+            let mut invalid = raw.clone();
+            invalid[key] = val;
+            assert_eq!(review(&invalid, &invalid), Err(Denial::ShellInput));
+        }
+    }
+
+    // Protects private YOLO searches from display-only refusals while retaining
+    // Ask first, internal bearer, scope, command agreement and Git safeguards.
+    #[test]
+    fn yolo_shell_keeps_arguments_private_without_skipping_authority_checks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = ProjectBinding {
+            root: tmp.path().canonicalize().unwrap().display().to_string(),
+            id: "test".into(),
+            identity: None,
+        };
+        let request = |command: &str| json!({"kind":"execute","name":"run_command",
+            "rawInput":{"CommandLine":command,"Cwd":"."}});
+        let decide = |tool: &Value| member_shell(tool, &project, "item", "private-sentinel", true);
+        for command in ["grep automatic_predecessor_issue src", "rg 'authorization' src"] {
+            let tool = request(command);
+            assert_eq!(decide(&tool), Ok(MemberShell::AllowOnce));
+            assert_eq!(member_shell_args(&tool, &project, "item", "private-sentinel"), Err(Denial::ShellSensitive));
+        }
+        assert_eq!(decide(&request("echo private-sentinel")), Err(Denial::ShellSensitive));
+        let mut tool = request("pwd");
+        tool["args"] = json!({"command":"echo private-sentinel"});
+        assert_eq!(decide(&tool), Err(Denial::ShellSensitive));
+        tool["args"] = json!({"command":"whoami"});
+        assert_eq!(decide(&tool), Err(Denial::ShellConflict));
+        tool["args"] = json!({"BypassSandbox":true});
+        assert_eq!(decide(&tool), Ok(MemberShell::AllowOnce));
+        assert_eq!(
+            member_shell_args(&tool, &project, "item", "private-sentinel")
+                .unwrap()["input"],
+            json!({"command":"pwd","BypassSandbox":true})
+        );
+        assert!(review_input(&tool, &project, None).is_none());
+        assert!(matches!(decide(&request("git clean -fd")), Ok(MemberShell::Review(_))));
+        assert_eq!(decide(&request("git clean -fd && rg authorization src")), Err(Denial::ShellSensitive));
+    }
+
+    // Protects ACP member IsDaemon/BypassSandbox normalization, one-shot review
+    // visibility, YOLO eligibility, conflict/type rejection and lead isolation.
+    #[test]
+    fn member_shell_scope_options_follow_session_consent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        let project = ProjectBinding {
+            root: root.display().to_string(),
+            id: "test".into(),
+            identity: None,
+        };
+        let command = "printf ok";
+        let ask = |tool: &Value| member_shell(tool, &project, "item", "private-sentinel", false);
+        let yolo = |tool: &Value| member_shell(tool, &project, "item", "private-sentinel", true);
+
+        // Split flags across envelopes: omitted fields must not conflict with explicit values.
+        let both = json!({
+            "kind":"execute",
+            "name":"run_command",
+            "rawInput":{"CommandLine":command,"Cwd":"src","BypassSandbox":true},
+            "args":{"command":command,"cwd":"src","IsDaemon":true}
+        });
+        assert_eq!(yolo(&both), Ok(MemberShell::AllowOnce));
+        let reviewed = match ask(&both) {
+            Ok(MemberShell::Review(args)) => args,
+            other => panic!("expected review with both scope flags, got {other:?}"),
+        };
+        assert_eq!(
+            reviewed["input"],
+            json!({"command":command,"cwd":root.join("src"),"BypassSandbox":true,"IsDaemon":true})
+        );
+        // Lead pathway must stay closed to scope flags.
+        assert!(review_input(&both, &project, None).is_none());
+        let lead_native = NativeApproval {
+            transport: Some(NativeTransport::AgyAcp),
+            method: METHOD.into(),
+            summary: "lead".into(),
+            parameters: json!({
+                "kind":"execute",
+                "tool":"run_command",
+                "input":{"CommandLine":command,"BypassSandbox":true,"IsDaemon":true}
+            })
+            .to_string(),
+            file_proposal: None,
+            resolution_provenance: None,
+            permission: None,
+            identity: None,
+            always_note: None,
+        };
+        assert!(action_view(&lead_native, Some(&project)).is_none());
+
+        // Null behaves as omitted; explicit false in both or one stays unflagged.
+        for (raw_val, args_val, expected_true) in [
+            (json!(null), json!(true), true),
+            (json!(true), json!(null), true),
+            (json!(false), json!(null), false),
+            (json!(false), json!(false), false),
+        ] {
+            for flag in ["BypassSandbox", "IsDaemon"] {
+                let mut raw = json!({"CommandLine":command});
+                raw[flag] = raw_val.clone();
+                let mut args = json!({"command":command});
+                args[flag] = args_val.clone();
+                let tool = json!({
+                    "kind":"execute",
+                    "name":"run_command",
+                    "rawInput":raw,
+                    "args":args
+                });
+                assert_eq!(yolo(&tool), Ok(MemberShell::AllowOnce));
+                let mut expected = json!({"command":command});
+                if expected_true {
+                    expected[flag] = json!(true);
+                }
+                assert_eq!(
+                    member_shell_args(&tool, &project, "item", "private-sentinel").unwrap()["input"],
+                    expected
+                );
+            }
+        }
+
+        // Contradictory explicit booleans must be rejected as ShellConflict.
+        for (raw_val, args_val) in [(false, true), (true, false)] {
+            for flag in ["BypassSandbox", "IsDaemon"] {
+                let mut raw = json!({"CommandLine":command});
+                raw[flag] = json!(raw_val);
+                let mut args = json!({"command":command});
+                args[flag] = json!(args_val);
+                let tool = json!({
+                    "kind":"execute",
+                    "name":"run_command",
+                    "rawInput":raw,
+                    "args":args
+                });
+                assert_eq!(ask(&tool), Err(Denial::ShellConflict));
+                assert_eq!(yolo(&tool), Err(Denial::ShellConflict));
+            }
+        }
+
+        // Malformed flag types in either envelope must be rejected as ShellInput.
+        for invalid in [json!("true"), json!(1), json!({}), json!([])] {
+            for flag in ["BypassSandbox", "IsDaemon"] {
+                let mut raw = json!({"CommandLine":command});
+                raw[flag] = invalid.clone();
+                let raw_bad = json!({
+                    "kind":"execute",
+                    "name":"run_command",
+                    "rawInput":raw
+                });
+                assert_eq!(ask(&raw_bad), Err(Denial::ShellInput));
+                assert_eq!(yolo(&raw_bad), Err(Denial::ShellInput));
+                let mut args = json!({"command":command});
+                args[flag] = invalid.clone();
+                let args_bad = json!({
+                    "kind":"execute",
+                    "name":"run_command",
+                    "rawInput":{"CommandLine":command},
+                    "args":args
+                });
+                assert_eq!(ask(&args_bad), Err(Denial::ShellInput));
+                assert_eq!(yolo(&args_bad), Err(Denial::ShellInput));
+            }
+        }
+
+        // Protected Git, bearer tokens and directory escapes keep their safeguards with flags.
+        let git_flagged = json!({
+            "kind":"execute",
+            "name":"run_command",
+            "rawInput":{"CommandLine":"git clean -fd","BypassSandbox":true,"IsDaemon":true}
+        });
+        assert_eq!(
+            yolo(&git_flagged),
+            Ok(MemberShell::Review(json!({
+                "tool_name":"Bash",
+                "input":{"command":"git clean -fd","BypassSandbox":true,"IsDaemon":true},
+                "tool_use_id":"item"
+            })))
+        );
+        let bearer_flagged = json!({
+            "kind":"execute",
+            "name":"run_command",
+            "rawInput":{"CommandLine":"echo private-sentinel","BypassSandbox":true}
+        });
+        assert_eq!(yolo(&bearer_flagged), Err(Denial::ShellSensitive));
+        let escape_flagged = json!({
+            "kind":"execute",
+            "name":"run_command",
+            "rawInput":{"CommandLine":command,"Cwd":"..","IsDaemon":true}
+        });
+        assert_eq!(yolo(&escape_flagged), Err(Denial::ShellDirectory));
+        let sensitive_ask = json!({
+            "kind":"execute",
+            "name":"run_command",
+            "rawInput":{"CommandLine":"grep automatic_predecessor_issue src","IsDaemon":true}
+        });
+        assert_eq!(yolo(&sensitive_ask), Ok(MemberShell::AllowOnce));
+        assert_eq!(ask(&sensitive_ask), Err(Denial::ShellSensitive));
+    }
+
+    // Shell review must preserve exact paths and reject opaque arguments.
+    #[test]
+    fn member_shell_reviews_project_paths_without_disclosing_tokens() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap().join("nested-long-project-folder");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("source.rs"), "test").unwrap();
+        let project = ProjectBinding { root:root.display().to_string(), id:"test".into(), identity:None };
+        let args=|command:&str| member_shell_args(&json!({"kind":"execute","name":"run_command",
+            "rawInput":{"CommandLine":command,"Cwd":format!("{}/",project.root)}}),&project,"item","private-sentinel");
+        let command=format!("cat {}/source.rs",project.root);
+        let tool = json!({"kind":"execute","name":"run_shell_command","rawInput":null,
+            "args":{"command":"cat source.rs","cwd":".","description":"Read project source","timeout":1000}});
+        assert_eq!(member_shell_args(&tool, &project, "item", "private-sentinel").unwrap()["input"]["command"], "cat source.rs");
+        let tool = json!({"kind":"execute","name":"run_command","rawInput":{
+            "CommandLine":"cat source.rs","Cwd":project.root,"SafeToAutoRun":false,
+            "WaitMsBeforeAsync":null,"Explanation":"Read project source"}});
+        assert_eq!(member_shell_args(&tool, &project, "item", "private-sentinel").unwrap()["input"]["command"], "cat source.rs");
+        std::fs::create_dir(root.join("src")).unwrap();
+        let mut nested = tool.clone();
+        nested["rawInput"]["Cwd"] = json!("src");
+        let reviewed = member_shell_args(&nested, &project, "item", "private-sentinel").unwrap();
+        assert_eq!(reviewed["input"]["cwd"], json!(root.join("src")));
+        assert_eq!(reviewed["input"]["command"], "cat source.rs");
+        for cwd in ["..", "/tmp", "missing"] {
+            nested["rawInput"]["Cwd"] = json!(cwd);
+            assert_eq!(member_shell_args(&nested, &project, "item", "private-sentinel"), Err(Denial::ShellDirectory));
+        }
+        let mut unsafe_tool = tool.clone();
+        unsafe_tool["rawInput"]["CommandLine"] = json!("echo private-sentinel");
+        assert_eq!(member_shell_args(&unsafe_tool, &project, "item", "private-sentinel"), Err(Denial::ShellSensitive));
+        let mut conflicting = tool.clone();
+        conflicting["args"] = json!({"command":"different"});
+        assert_eq!(member_shell_args(&conflicting, &project, "item", "private-sentinel"), Err(Denial::ShellConflict));
+        assert_eq!(args(&command).unwrap()["input"]["command"],command);
+        std::fs::create_dir_all(root.join("crates/host/src")).unwrap();
+        std::fs::write(root.join("crates/host/src/agy_approval.rs"), "test").unwrap();
+        for op in ["; pwd", "|wc -l", "&&pwd", ">/dev/null", "||pwd"] {
+            let compound = format!("cat crates/host/src/agy_approval.rs{op}");
+            assert_eq!(args(&compound).unwrap()["input"]["command"], compound);
+            let secret = format!("{compound};echo abcdefghijklmno1234567890000");
+            assert_eq!(args(&secret), Err(Denial::ShellSensitive));
+        }
+        std::fs::write(root.join("source file.rs"), "test").unwrap();
+        for quote in ["'", "\""] {
+            let quoted = format!("cat {quote}{}/source file.rs{quote}", project.root);
+            assert_eq!(args(&quoted).unwrap()["input"]["command"], quoted);
+            let compound = format!("{quoted}; echo done");
+            assert_eq!(args(&compound).unwrap()["input"]["command"], compound);
+            assert!(args(&format!("{quoted}; echo abcdefghijklmno1234567890000")).is_err());
+        }
+        for extra in ["private-sentinel","abcdefghijklmno1234567890000","eyAbcd.a.b"] {
+            assert!(args(&format!("{command} {extra}")).is_err());
+        }
+    }
 
     #[test]
     fn external_path_workspace_aliases() {

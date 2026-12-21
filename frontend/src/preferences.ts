@@ -1,3 +1,5 @@
+import type { QuotaRunner } from './quota-types';
+
 export const FONTS = [
     { id: 'system', label: 'System' }, { id: 'inter', label: 'Inter' },
     { id: 'geist', label: 'Geist' }, { id: 'jetbrains-mono', label: 'JetBrains Mono' },
@@ -77,6 +79,38 @@ export function resolveContentMode(value:unknown,legacyCollapsed:unknown=''):Con
 
 export type ChatWidth='full'|'compact';
 export function resolveChatWidth(value:unknown):ChatWidth { return value==='full'?'full':'compact'; }
+
+export const TERMINAL_POSITIONS = [
+    { id: 'bottom', label: 'Bottom' },
+    { id: 'right', label: 'Right' },
+    { id: 'left', label: 'Left' },
+] as const;
+export type TerminalPosition = typeof TERMINAL_POSITIONS[number]['id'];
+export function resolveTerminalPosition(value: unknown): TerminalPosition {
+    return value === 'right' || value === 'left' ? value : 'bottom';
+}
+
+export const QUOTA_RUNNERS = [
+    { id: 'claude', label: 'Claude' },
+    { id: 'codex', label: 'Codex' },
+    { id: 'agy', label: 'Antigravity' },
+] as const satisfies readonly { id: QuotaRunner; label: string }[];
+const QUOTA_RUNNER_IDS = new Set<string>(QUOTA_RUNNERS.map(runner => runner.id));
+export const DEFAULT_QUOTA_RUNNERS: readonly QuotaRunner[] = QUOTA_RUNNERS.map(runner => runner.id);
+
+export function resolveQuotaRunners(value: unknown): readonly QuotaRunner[] {
+    if (typeof value !== 'string' || !value.trim()) return [...DEFAULT_QUOTA_RUNNERS];
+    try {
+        const parsed: unknown = JSON.parse(value);
+        if (!Array.isArray(parsed) || !parsed.every((item): item is QuotaRunner => typeof item === 'string' && QUOTA_RUNNER_IDS.has(item))) {
+            return [...DEFAULT_QUOTA_RUNNERS];
+        }
+        const selected = new Set(parsed);
+        return QUOTA_RUNNERS.filter(runner => selected.has(runner.id)).map(runner => runner.id);
+    } catch {
+        return [...DEFAULT_QUOTA_RUNNERS];
+    }
+}
 
 export function resolveSidebarPinned(value:unknown,legacyCollapsed:unknown):boolean {
  return value==='true'||value!=='false'&&legacyCollapsed!=='true';

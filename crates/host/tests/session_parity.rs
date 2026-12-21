@@ -105,7 +105,7 @@ async fn two_messages_resume_one_native_context_with_current_session_bridge() {
         .filter(|v| v["method"] == "mcpServerStatus/list")
         .map(|v| v["serverName"].as_str())
         .collect();
-    assert_eq!(mcp_checks, vec![None; 2], "each attempt attests the live MCP inventory");
+    assert!(mcp_checks.is_empty(), "real bridge calls must work without status discovery");
     let retired = reqwest::Client::new().post(current["url"].as_str().unwrap())
         .header("authorization",old["http_headers"]["Authorization"].as_str().unwrap())
         .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).send().await;

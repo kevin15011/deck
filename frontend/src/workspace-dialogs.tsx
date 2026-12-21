@@ -3,7 +3,7 @@ import {YoloFields} from './session-approvals';
 // adapts the original creation/revision contract to the Rust host.
 import React,{useEffect,useLayoutEffect,useRef,useState} from 'react';
 import {gsap} from 'gsap';
-import {API,request,load,save as persist,HttpError,sessionContract,workspace,type Session,type SessionContract,type MemberAssignment as Assignment} from './api';
+import {API,request,hostRequest,type ProjectBinding,load,save as persist,HttpError,sessionContract,workspace,type Session,type SessionContract,type MemberAssignment as Assignment} from './api';
 import {transitionPreview,transitionCommand,transitionedSession,type TransitionCommand} from './session-transition';
 import {lastAssignmentsKey,memberIds,restoreAssignments} from './last-assignments';
 interface RunnerOption {runnerId:string;label:string;available:boolean;reasonCode?:string;reason?:string;models:{modelId:string;label:string;thinkingLevels:string[]}[]}
@@ -153,10 +153,16 @@ function AssignmentRows({ session, runners, onAssigned, onPending, onClose, pend
     </>;
 }
 
-export function WorkspaceDialog({open,session,transitionSource,projectId,onClose,onSaved}:{transitionSource?:Session;projectId?:string;open:boolean;session?:Session;onClose:()=>void;onSaved:(id:string)=>void}) {
+export function WorkspaceDialog({open,session,transitionSource,projectId,project,trusted,onClose,onSaved}:{project?:ProjectBinding;trusted?:boolean;transitionSource?:Session;projectId?:string;open:boolean;session?:Session;onClose:()=>void;onSaved:(id:string)=>void}) {
  const ref=useRef<HTMLDialogElement>(null),returnFocus=useRef<HTMLElement|null>(null),creationId=useRef('');
  const [runners,setRunners]=useState<RunnerOption[]>([]),[title,setTitle]=useState(''),[drafts,setDrafts]=useState<Record<string,Assignment>>({});
  const [yolo,setYolo]=useState(false),[ack,setAck]=useState(false);
+ const [choice,setChoice]=useState<{key:string;grant:boolean}>();
+ const [savedTrust,setSavedTrust]=useState('');
+ const bindingKey=JSON.stringify([project?.id,project?.identity,project?.root]);
+ const askTrust=!session && project && project.id===projectId && !trusted && savedTrust!==bindingKey;
+ const grant=choice?.key===bindingKey && choice.grant;
+ useLayoutEffect(()=>{setChoice(undefined);setSavedTrust('');},[open,bindingKey]);
  const command=useRef<TransitionCommand|undefined>(undefined),sending=useRef(false);
  const [digest,setDigest]=useState(''),[refresh,setRefresh]=useState(0),[retained,setRetained]=useState(false);
  const transitionKey=transitionSource?`transition.${location.host}.${transitionSource.id}`:'';
@@ -193,6 +199,22 @@ export function WorkspaceDialog({open,session,transitionSource,projectId,onClose
  },[open,session?.id,transitionSource?.id,projectId,refresh]);
 
  async function save(){if(sending.current||pending||(!session&&yolo&&!ack))return;sending.current=true;setPending(true);setError('');try{
+  if(askTrust && grant && !retained && project){
+   // Consume this consent once, even if the reply is lost. A second grant
+   // after a revocation must always come from a fresh user choice.
+   setChoice(undefined);
+   try {
+    await hostRequest('POST','/api/project/trust',{api:API,project:project.root,binding:project,trusted:true});
+    setSavedTrust(bindingKey);
+   } catch(error) {
+    if(!(error instanceof HttpError && error.status>=400 && error.status<500)){
+     const latest=await hostRequest('GET','/api/workspace').then(workspace).catch(()=>undefined);
+     const sameFolder=latest?.projects?.some(p=>p.id===project.id&&p.root===project.root&&p.identity===project.identity);
+     if(sameFolder&&latest?.project_trust?.[project.id]===true)setSavedTrust(bindingKey);
+    }
+    throw error;
+   }
+  }
   if(transitionSource){
    if(!digest||!transitionSource.project)throw Error('Refresh the historical preview before creating a session.');
    const retrying=!!command.current;
@@ -212,6 +234,13 @@ export function WorkspaceDialog({open,session,transitionSource,projectId,onClose
  }catch(e){setError(String(e));}finally{sending.current=false;setPending(false);}}
  return <dialog ref={ref} className="workspace-dialog assignments-dialog" aria-labelledby="session-dialog-title" onCancel={e=>{e.preventDefault();if(!pending)onClose();}}><form onSubmit={e=>{e.preventDefault();if(!session)void save();}}><div className="dialog-heading"><h2 id="session-dialog-title">{session?'Session assignments':transitionSource?'Start canonical session':'New session'}</h2><button type="button" className="quiet" aria-label="Close dialog" disabled={pending} onClick={onClose}>✕</button></div>
  {session?<><p className="muted">Changes apply to future work. Existing delegated tasks keep their recorded assignments.</p><p className="muted">Changing the Lead starts a new native context. Your conversation stays here.</p></>:<label>Session name<input required autoFocus disabled={pending||retained} value={title} maxLength={160} onChange={e=>setTitle(e.target.value)}/></label>}
+ {askTrust && !retained && <fieldset className="session-trust" disabled={pending}>
+  <legend>Do you trust this folder?</legend>
+  <code>{project.root}</code>
+  <p>Trust lets Deck index this folder and allows agents to edit files when their role and session permissions allow it. You can revoke trust in Project settings.</p>
+  <label><input type="radio" name="folder-trust" checked={grant} onChange={()=>setChoice({key:bindingKey,grant:true})}/>Trust this folder</label>
+  <label><input type="radio" name="folder-trust" checked={!grant} onChange={()=>setChoice({key:bindingKey,grant:false})}/>Continue without trust</label>
+ </fieldset>}
  {session ? <AssignmentRows key={session.id} session={session} runners={runners} pending={pending}
     loading={loading} onPending={setPending} onAssigned={()=>onSaved(session.id)} onClose={onClose}/>
  : loading?<p role="status">Loading available models…</p>:<section><h3>Lead</h3><AssignmentFields runners={runners} value={drafts.lead??{runnerId:'',modelId:''}} onChange={lead=>setDrafts(previous=>({...previous,lead}))} disabled={pending||retained}/></section>}

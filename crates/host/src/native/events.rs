@@ -21,11 +21,39 @@ pub(super) struct NativeTurn<'a> {
 
 type PendingSteering = (String, deck2_shared::SteeringCommand, tokio::time::Instant);
 
-#[derive(Default)]
+const QUEUE_HINT_RPC_PREFIX: &str = "deck-queue-hint-";
+const QUEUE_HINT_TEXT: &str = "Host notice. Work is queued behind this turn. This is no new user request or permission. Preserve the current request and finish work that depends on this turn. If only waiting for delegated results, yield promptly so Deck can deliver them. Do not poll, abandon unfinished work or claim it is complete.";
+const QUEUE_HINT_GRACE: Duration = Duration::from_secs(10);
+
+fn queue_hint_wire(thread: &str, turn_id: &str) -> Value {
+    json!({
+        "id": format!("{QUEUE_HINT_RPC_PREFIX}{}", uuid::Uuid::new_v4()),
+        "method": "turn/steer",
+        "params": {
+            "threadId": thread,
+            "expectedTurnId": turn_id,
+            "clientUserMessageId": uuid::Uuid::new_v4().to_string(),
+            "input": [{"type": "text", "text": QUEUE_HINT_TEXT}],
+        },
+    })
+}
+
 struct TurnControls {
     cancelling: bool,
     steering: Option<PendingSteering>,
+    next_hint_check: Option<tokio::time::Instant>,
     revoked_replies: std::collections::HashSet<String>,
+}
+
+impl Default for TurnControls {
+    fn default() -> Self {
+        Self {
+            cancelling: false,
+            steering: None,
+            next_hint_check: Some(tokio::time::Instant::now() + QUEUE_HINT_GRACE),
+            revoked_replies: Default::default(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -178,6 +206,15 @@ impl NativeTurn<'_> {
                     return Err("Native cancellation timed out. Process group terminated; outcome remains uncertain. Inspect before recovery.".into());
                 },
             };
+            if value.get("method").is_none()
+                && value["id"]
+                    .as_str()
+                    .is_some_and(|rpc| rpc.starts_with(QUEUE_HINT_RPC_PREFIX))
+            {
+                // Internal wake-up hints are best-effort; negative or late acks
+                // never fail the active turn or interact with explicit steering.
+                continue;
+            }
             if value.get("method").is_none()
                 && control
                     .steering
@@ -402,8 +439,87 @@ impl NativeTurn<'_> {
             }
             self.deliver_decision_replies(native, &receipt, &mut control.revoked_replies)
                 .await?;
+            if self.should_send_queue_hint(&receipt, control) {
+                control.next_hint_check = None;
+                write_control(native, queue_hint_wire(thread, turn_id)).await?;
+            }
         }
         Ok(())
+    }
+
+    fn queue_hint_eligible(&self, receipt: &deck2_shared::Receipt, control: &TurnControls) -> bool {
+        self.modes.connected
+            && self.can_steer
+            && !control.cancelling
+            && control.steering.is_none()
+            && receipt.mode == deck2_shared::Mode::SessionV1
+            && receipt.phase == Phase::Running
+            && !receipt.cancel_requested
+            && receipt.can_steer
+            && receipt.generation == self.generation
+            && receipt.attempt == self.receipt.attempt
+            && receipt.thread.as_deref() == Some(self.thread)
+            && receipt.turn.as_deref() == Some(self.turn_id)
+            && !receipt.steering.iter().any(|input| {
+                matches!(
+                    input.state,
+                    deck2_shared::SteeringState::Pending
+                        | deck2_shared::SteeringState::Dispatching
+                )
+            })
+            && !receipt.decisions.iter().any(|d| {
+                matches!(
+                    d.state,
+                    DecisionState::Pending
+                        | DecisionState::Responded
+                        | DecisionState::Dispatching
+                )
+            })
+            && self.app.persistence_available()
+            && !self
+                .app
+                .shutdown_requested
+                .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn should_send_queue_hint(
+        &self,
+        receipt: &deck2_shared::Receipt,
+        control: &mut TurnControls,
+    ) -> bool {
+        let now = tokio::time::Instant::now();
+        if control.next_hint_check.is_none_or(|due| now < due)
+            || !self.queue_hint_eligible(receipt, control)
+        {
+            return false;
+        }
+        control.next_hint_check = Some(now + Duration::from_secs(1));
+        // Idle turns need only an indexed queue probe. Release Store before
+        // taking the history lock, then check the target again after validation.
+        let queued = {
+            let Ok(store) = self.app.store.lock() else {
+                return false;
+            };
+            store.has_queued_session_work(receipt).unwrap_or(false)
+        };
+        if !queued || self.app.check_original_context(&receipt.session).is_err()
+        {
+            return false;
+        }
+        // Recheck the active receipt and queue under one Store lock so a
+        // concurrent Send now promotion, approval, or cancellation wins cleanly.
+        let Ok(store) = self.app.store.lock() else {
+            return false;
+        };
+        let Ok(Some(current)) = store.get(self.id) else {
+            return false;
+        };
+        if !self.queue_hint_eligible(&current, control) {
+            return false;
+        }
+        store
+            .has_queued_session_work(&current)
+            .unwrap_or(false)
     }
 
     async fn deliver_decision_replies(
@@ -1136,8 +1252,6 @@ impl NativeTurn<'_> {
                 phase
             };
             r.detail = match r.phase {
-                Phase::Completed if super::mcp::isolated() =>
-                    "Native turn completed with Context Mode MCP disabled after failed verification.",
                 Phase::Completed => "Native turn completed. Output is recorded, not independently verified.",
                 Phase::Cancelled => "Native acknowledged interruption. Partial output retained.",
                 Phase::Failed if r.decisions.iter().any(|d| d.task.is_none() && d.state == DecisionState::Uncertain) =>
@@ -2084,6 +2198,525 @@ printf '%s\n' '{"method":"turn/completed","params":{"threadId":"thread","turn":{
                 Some("Oversized native action")
             );
             assert!(app.receipt(turn.id).unwrap().decisions.is_empty());
+        }
+    }
+
+    fn queue_hint_script() -> &'static str {
+        r#"#!/usr/bin/env python3
+import sys, json, pathlib, threading, time
+root = pathlib.Path(__file__).parent
+wire = root / "wire.jsonl"
+def watch_complete():
+    while True:
+        if (root / "finish-turn").exists():
+            print(json.dumps({"method": "turn/completed", "params": {"threadId": "thread", "turn": {"id": "turn", "status": "completed"}}}), flush=True)
+            return
+        time.sleep(0.01)
+threading.Thread(target=watch_complete, daemon=True).start()
+for line in sys.stdin:
+    v = json.loads(line)
+    with wire.open("a") as f:
+        f.write(line)
+    m = v.get("method")
+    if m == "turn/steer":
+        if (root / "nack-hint").exists() and v.get("id", "").startswith("deck-queue-hint-"):
+            print(json.dumps({"id": v["id"], "error": {"code": -32600, "message": "busy"}}), flush=True)
+            if (root / "late-hint-ack").exists():
+                print(json.dumps({"id": v["id"], "result": {"turnId": "old-turn"}}), flush=True)
+        else:
+            print(json.dumps({"id": v["id"], "result": {"turnId": v["params"]["expectedTurnId"]}}), flush=True)
+        if (root / "complete-after-hint").exists() and v.get("id", "").startswith("deck-queue-hint-"):
+            print(json.dumps({"method": "turn/completed", "params": {"threadId": "thread", "turn": {"id": "turn", "status": "completed"}}}), flush=True)
+    elif m == "turn/interrupt":
+        print(json.dumps({"id": v["id"], "result": {}}), flush=True)
+        print(json.dumps({"method": "turn/completed", "params": {"threadId": "thread", "turn": {"id": "turn", "status": "interrupted"}}}), flush=True)
+"#
+    }
+
+    fn read_wire(dir: &tempfile::TempDir) -> Vec<Value> {
+        let path = dir.path().join("wire.jsonl");
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return Vec::new();
+        };
+        raw.lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn hint_steers(dir: &tempfile::TempDir) -> Vec<Value> {
+        read_wire(dir)
+            .into_iter()
+            .filter(|v| {
+                v["method"] == "turn/steer"
+                    && v["id"]
+                        .as_str()
+                        .is_some_and(|id| id.starts_with("deck-queue-hint-"))
+            })
+            .collect()
+    }
+
+    fn queue_user_input(app: &App, session: &str, id: &str, prompt: &str) -> Receipt {
+        let mut store = app.store.lock().unwrap();
+        let submit = serde_json::from_value(json!({
+            "api": API, "id": id, "session": session,
+            "prompt": prompt, "mode": "session_v1", "queue": true
+        }))
+        .unwrap();
+        store.admit(&submit).unwrap()
+    }
+
+    fn steerable_fixture(connected: bool) -> (tempfile::TempDir, App, Receipt) {
+        let (dir, app, mut receipt) = fixture(connected, queue_hint_script());
+        if connected {
+            receipt.can_steer = true;
+            let mut store = app.store.lock().unwrap();
+            let mut session = store.session_by_id("approval-session").unwrap();
+            let mut members = session.contract.as_mut().unwrap().members.clone();
+            members.insert(
+                "investigate".into(),
+                serde_json::from_value(json!({"runnerId": "codex", "modelId": "gpt-6.1-sol"})).unwrap(),
+            );
+            session.contract.as_mut().unwrap().members = members;
+            store.save_session(&session).unwrap();
+            if let Some(c) = receipt.configuration.as_mut().and_then(|c| c.session_contract.as_mut()) {
+                c.members = session.contract.unwrap().members;
+            }
+            store.save(&mut receipt).unwrap();
+        }
+        (dir, app, receipt)
+    }
+
+    // Protects the first turn of a backlog from an immediate yield instruction.
+    #[tokio::test(start_paused = true)]
+    async fn queue_hint_preserves_current_work_before_the_first_safe_handoff() {
+        let (_dir, app, receipt) = steerable_fixture(true);
+        let mut turn = native_turn(&app, &receipt);
+        turn.can_steer = true;
+        queue_user_input(&app, &receipt.session, "behind-active-turn", "Next request");
+        let mut control = TurnControls::default();
+        assert!(!turn.should_send_queue_hint(&receipt, &mut control));
+        tokio::time::advance(Duration::from_secs(11)).await;
+        assert!(turn.should_send_queue_hint(&receipt, &mut control));
+    }
+
+    // Protects idle turns from doing a second queue probe on every control tick.
+    #[tokio::test(start_paused = true)]
+    async fn queue_hint_throttles_idle_probes_without_losing_followups() {
+        let (_dir, app, receipt) = steerable_fixture(true);
+        let mut turn = native_turn(&app, &receipt);
+        turn.can_steer = true;
+        let mut control = TurnControls::default();
+        tokio::time::advance(Duration::from_secs(11)).await;
+        assert!(!turn.should_send_queue_hint(&receipt, &mut control));
+        queue_user_input(&app, &receipt.session, "after-idle", "Next request");
+        tokio::time::advance(Duration::from_millis(100)).await;
+        assert!(!turn.should_send_queue_hint(&receipt, &mut control));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(turn.should_send_queue_hint(&receipt, &mut control));
+    }
+
+    // Protects exact-turn delivery, payload separation and coalescing despite late replies.
+    #[tokio::test]
+    async fn queue_hint_signals_busy_lead_once_for_queued_user_input_and_ignores_bad_acks() {
+        let (dir, app, receipt) = steerable_fixture(true);
+        std::fs::write(dir.path().join("nack-hint"), "").unwrap();
+        std::fs::write(dir.path().join("late-hint-ack"), "").unwrap();
+        {
+            let mut store = app.store.lock().unwrap();
+            let other = serde_json::from_value(json!({
+                "api": API, "id": "other-session", "title": "Other",
+                "members": {"lead": {"runnerId": "codex", "modelId": "gpt-6.1-sol"}}
+            }))
+            .unwrap();
+            store.create_session(&other).unwrap();
+        }
+        let mut turn = native_turn(&app, &receipt);
+        turn.can_steer = true;
+        let mut native = Native::start(&app.binary).await.unwrap();
+        let (_tx, mut rx) = watch::channel(false);
+        let completed = {
+            let receive = turn.receive(&mut native, None, &receipt.attempt, receipt.text.len(), false, &mut rx);
+            tokio::pin!(receive);
+            let first_secret = "Secret user follow-up payload";
+            let observe = async {
+                // Move the timer past startup while retaining real subprocess I/O.
+                tokio::task::yield_now().await;
+                tokio::time::pause();
+                tokio::time::advance(QUEUE_HINT_GRACE).await;
+                tokio::time::resume();
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                assert!(read_wire(&dir).is_empty(), "idle turn must not receive hint");
+
+                queue_user_input(&app, "other-session", "other-queued", "Unrelated secret");
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                assert!(read_wire(&dir).is_empty(), "unrelated session must not trigger hint");
+
+                let first = queue_user_input(&app, "approval-session", "queued-first", first_secret);
+                let hint = tokio::time::timeout(Duration::from_secs(2), async {
+                    loop {
+                        let steers = hint_steers(&dir);
+                        if !steers.is_empty() {
+                            break steers;
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .expect("busy steerable Codex Lead should receive a queue wake-up hint");
+                assert_eq!(hint.len(), 1);
+                let msg = &hint[0];
+                assert_eq!(msg["params"]["threadId"], "thread");
+                assert_eq!(msg["params"]["expectedTurnId"], "turn");
+                let client_id = msg["params"]["clientUserMessageId"].as_str().unwrap();
+                assert!(uuid::Uuid::parse_str(client_id).is_ok());
+                let text = msg["params"]["input"][0]["text"].as_str().unwrap();
+                assert!(!text.contains(first_secret));
+                assert!(!text.contains("queued-first"));
+                assert!(!text.contains("Unrelated secret"));
+                let lowered = text.to_lowercase();
+                assert!(lowered.contains("queue") || lowered.contains("pending"));
+                assert!(lowered.contains("yield"));
+                assert!(lowered.contains("poll"));
+                assert!(lowered.contains("no new user"));
+
+                let second = queue_user_input(&app, "approval-session", "queued-second", "Second secret");
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                assert_eq!(hint_steers(&dir).len(), 1, "hints must coalesce to one per turn");
+
+                let store_check = app.store.lock().unwrap();
+                let after_first = store_check.get(&first.id).unwrap().unwrap();
+                let after_second = store_check.get(&second.id).unwrap().unwrap();
+                assert_eq!(after_first.phase, Phase::Queued);
+                assert_eq!(after_second.phase, Phase::Queued);
+                assert!(after_first.dispatch_ms.is_none() && after_first.steered_to.is_none());
+                assert!(after_second.dispatch_ms.is_none() && after_second.steered_to.is_none());
+                let root_now = store_check.get("approval-root").unwrap().unwrap();
+                assert!(root_now.steering.is_empty());
+                assert_eq!(root_now.phase, Phase::Running);
+                drop(store_check);
+                std::fs::write(dir.path().join("finish-turn"), "").unwrap();
+            };
+            tokio::select! {
+                result = &mut receive => panic!("turn exited before observation completed: {result:?}"),
+                () = observe => tokio::time::timeout(Duration::from_secs(2), &mut receive)
+                    .await
+                    .expect("turn should complete cleanly after negative and late hint acks")
+                    .expect("negative and late hint acks must not fail the active turn"),
+            }
+        };
+        assert!(!completed);
+        assert_eq!(app.receipt("approval-root").unwrap().phase, Phase::Completed);
+        native.terminate().await.unwrap();
+    }
+
+    // Protects the durable outcome when the native runner rejects a hint.
+    #[tokio::test]
+    async fn queue_hint_signals_queued_member_outcome_and_yields_cleanly() {
+        let (dir, app, receipt) = steerable_fixture(true);
+        std::fs::write(dir.path().join("nack-hint"), "").unwrap();
+        std::fs::write(dir.path().join("complete-after-hint"), "").unwrap();
+        let task_id = {
+            let mut store = app.store.lock().unwrap();
+            let delegated = crate::session_tasks::tool(
+                &mut store,
+                "approval-root",
+                "deck_delegate",
+                &json!({"agent": "investigate", "task": "Inspect sensitive target"}),
+                "delegate-hint-test",
+            )
+            .unwrap();
+            let id = delegated["taskId"].as_str().unwrap().to_owned();
+            let mut task = store.task(&id).unwrap();
+            let attempt = &mut task.attempts[0];
+            attempt.phase = Phase::Completed;
+            attempt.settled_ms = Some(crate::now());
+            attempt.report = Some(deck2_shared::TaskReport {
+                attempt: attempt.id.clone(),
+                digest: crate::tasks::digest(b"Sensitive member evidence"),
+                text: "Sensitive member evidence".into(),
+            });
+            let attempt_id = attempt.id.clone();
+            store.save_normal_task(&task).unwrap();
+            store.enqueue_task_outcome(&id, &attempt_id).unwrap();
+            id
+        };
+        let mut turn = native_turn(&app, &receipt);
+        turn.can_steer = true;
+        let mut native = Native::start(&app.binary).await.unwrap();
+        let (_tx, mut rx) = watch::channel(false);
+        let result = tokio::time::timeout(QUEUE_HINT_GRACE + Duration::from_secs(3),
+            turn.receive(&mut native, None, &receipt.attempt, receipt.text.len(), false, &mut rx),
+        )
+        .await
+        .expect("busy steerable Codex Lead should yield after outcome queue hint")
+        .expect("negative hint ack must not fail the active turn");
+        assert!(!result);
+        let steers = hint_steers(&dir);
+        assert_eq!(steers.len(), 1);
+        let text = steers[0]["params"]["input"][0]["text"].as_str().unwrap();
+        assert!(!text.contains("Sensitive member evidence"));
+        assert!(!text.contains("Inspect sensitive target"));
+        assert!(!text.contains(&task_id));
+        let outcome = app
+            .store
+            .lock()
+            .unwrap()
+            .pending_receipts()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.continuation.is_some())
+            .unwrap();
+        assert_eq!(outcome.phase, Phase::Queued);
+        assert!(outcome.dispatch_ms.is_none());
+        native.terminate().await.unwrap();
+    }
+
+    // Protects explicit controls and recovery of adopted work across interruption.
+    #[tokio::test]
+    async fn queue_hint_skips_ineligible_states_and_preserves_explicit_steering_and_approvals() {
+        // 1. Non-steerable Codex turn (can_steer = false)
+        {
+            let (dir, app, receipt) = steerable_fixture(true);
+            queue_user_input(&app, "approval-session", "q-non-steerable", "Wait");
+            let mut turn = native_turn(&app, &receipt);
+            turn.can_steer = false;
+            let mut native = Native::start(&app.binary).await.unwrap();
+            let (_tx, mut rx) = watch::channel(false);
+            let _ = tokio::time::timeout(
+                Duration::from_millis(250),
+                turn.receive(&mut native, None, &receipt.attempt, receipt.text.len(), false, &mut rx),
+            )
+            .await;
+            assert!(hint_steers(&dir).is_empty(), "non-steerable turn must not get hint");
+            native.terminate().await.unwrap();
+        }
+        // 2. Non-session_v1 turn
+        {
+            let (dir, app, receipt) = steerable_fixture(false);
+            let mut turn = native_turn(&app, &receipt);
+            turn.can_steer = true;
+            let mut native = Native::start(&app.binary).await.unwrap();
+            let (_tx, mut rx) = watch::channel(false);
+            let _ = tokio::time::timeout(
+                Duration::from_millis(250),
+                turn.receive(&mut native, None, &receipt.attempt, receipt.text.len(), false, &mut rx),
+            )
+            .await;
+            assert!(hint_steers(&dir).is_empty(), "non-session_v1 turn must not get hint");
+            native.terminate().await.unwrap();
+        }
+        // 3. Pending approval defers hint until decision is resolved and delivered
+        {
+            let (dir, app, receipt) = steerable_fixture(true);
+            queue_user_input(&app, "approval-session", "q-during-approval", "Next");
+            let decision = {
+                let current = app.receipt(&receipt.id).unwrap();
+                crate::codex_protocol::native_decision(
+                    &current,
+                    &receipt.generation,
+                    "thread",
+                    "turn",
+                    &file_request(42, 42),
+                )
+                .unwrap()
+            };
+            crate::codex_protocol::record_decision(&app, decision).unwrap();
+            let mut turn = native_turn(&app, &receipt);
+            turn.can_steer = true;
+            let mut native = Native::start(&app.binary).await.unwrap();
+            let (tx, rx) = watch::channel(false);
+            let mut control = TurnControls {
+                next_hint_check: Some(tokio::time::Instant::now()),
+                ..TurnControls::default()
+            };
+            let sleep = tokio::time::sleep(Duration::from_secs(10));
+            tokio::pin!(sleep);
+            turn.poll_controls(&mut native, &rx, &mut control, sleep.as_mut())
+                .await
+                .unwrap();
+            assert!(hint_steers(&dir).is_empty(), "pending approval must defer hint");
+            app.change(&receipt.id, |r| {
+                r.decisions[0].state = DecisionState::Delivered;
+            })
+            .unwrap();
+            turn.poll_controls(&mut native, &rx, &mut control, sleep.as_mut())
+                .await
+                .unwrap();
+            let steers = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let s = hint_steers(&dir);
+                    if !s.is_empty() {
+                        break s;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("hint should fire after approval is delivered");
+            assert_eq!(steers.len(), 1);
+            let _ = tx.send(true);
+            turn.poll_controls(&mut native, &rx, &mut control, sleep.as_mut())
+                .await
+                .unwrap();
+            assert_eq!(app.receipt(&receipt.id).unwrap().phase, Phase::Cancelling);
+            assert_eq!(hint_steers(&dir).len(), 1);
+            native.terminate().await.unwrap();
+        }
+        // 4. Explicit Send now pending/dispatching takes priority over queue hint
+        {
+            let (dir, app, receipt) = steerable_fixture(true);
+            let source = queue_user_input(&app, "approval-session", "q-explicit-steer", "Explicit text");
+            app.change(&receipt.id, |r| {
+                r.steering.push(deck2_shared::SteeringReceipt {
+                    command: deck2_shared::SteeringCommand {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        session: "approval-session".into(),
+                        thread_id: "thread".into(),
+                        expected_turn_id: "turn".into(),
+                        text: "Explicit text".into(),
+                    },
+                    state: deck2_shared::SteeringState::Pending,
+                    admitted_ms: crate::now(),
+                    queued_source: Some(deck2_shared::QueuedSteeringSource {
+                        id: source.id.clone(),
+                        attempt: source.attempt.clone(),
+                    }),
+                    resend_requested: false,
+                });
+            })
+            .unwrap();
+            let mut turn = native_turn(&app, &receipt);
+            turn.can_steer = true;
+            let mut native = Native::start(&app.binary).await.unwrap();
+            let (_tx, rx) = watch::channel(false);
+            let mut control = TurnControls {
+                next_hint_check: Some(tokio::time::Instant::now()),
+                ..TurnControls::default()
+            };
+            let sleep = tokio::time::sleep(Duration::from_secs(10));
+            tokio::pin!(sleep);
+            turn.poll_controls(&mut native, &rx, &mut control, sleep.as_mut())
+                .await
+                .unwrap();
+            let wire = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let wire = read_wire(&dir);
+                    if wire.iter().any(|v| {
+                        v["method"] == "turn/steer"
+                            && v["id"]
+                                .as_str()
+                                .is_some_and(|id| id.starts_with("deck-steer-"))
+                    }) {
+                        break wire;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "explicit Send now must dispatch normally; wire={:?} steering={:?}",
+                    read_wire(&dir),
+                    app.receipt(&receipt.id).unwrap().steering
+                )
+            });
+            assert!(
+                wire.iter().any(|v| v["method"] == "turn/steer"
+                    && v["id"]
+                        .as_str()
+                        .is_some_and(|id| id.starts_with("deck-steer-"))),
+                "explicit Send now must dispatch normally"
+            );
+            assert!(hint_steers(&dir).is_empty(), "queue hint must not fire alongside explicit Send now");
+            native.terminate().await.unwrap();
+        }
+        // 5. Already-integrated member outcome does not trigger a wake-up hint
+        {
+            let (dir, app, receipt) = steerable_fixture(true);
+            {
+                let mut store = app.store.lock().unwrap();
+                let mut prior = store
+                    .admit(&serde_json::from_value(json!({
+                        "api": API, "id": "prior-completed-lead", "session": "approval-session",
+                        "prompt": "Prior turn", "mode": "session_v1", "queue": true
+                    }))
+                    .unwrap())
+                    .unwrap();
+                prior.phase = Phase::Running;
+                store.save(&mut prior).unwrap();
+                let delegated = crate::session_tasks::tool(
+                    &mut store,
+                    "prior-completed-lead",
+                    "deck_delegate",
+                    &json!({"agent": "investigate", "task": "Already integrated task"}),
+                    "delegate-integrated",
+                )
+                .unwrap();
+                let id = delegated["taskId"].as_str().unwrap().to_owned();
+                let mut task = store.task(&id).unwrap();
+                let attempt = &mut task.attempts[0];
+                attempt.phase = Phase::Completed;
+                attempt.settled_ms = Some(crate::now());
+                attempt.report = Some(deck2_shared::TaskReport {
+                    attempt: attempt.id.clone(),
+                    digest: crate::tasks::digest(b"Done"),
+                    text: "Done".into(),
+                });
+                let attempt_id = attempt.id.clone();
+                store.save_normal_task(&task).unwrap();
+                store.enqueue_task_outcome(&id, &attempt_id).unwrap();
+                let report = crate::session_tasks::tool(
+                    &mut store,
+                    "prior-completed-lead",
+                    "deck_task_result",
+                    &json!({"taskId": id, "attempt": 1}),
+                    "read-integrated",
+                )
+                .unwrap();
+                crate::session_tasks::tool(
+                    &mut store,
+                    "prior-completed-lead",
+                    "deck_task_integrate",
+                    &json!({"taskId": id, "attempt": 1, "state": "integrated", "note": "Reviewed", "evidenceSeqs": report["evidenceSeqs"]}),
+                    "integrate-done",
+                )
+                .unwrap();
+                let outcome = store.pending_receipts().unwrap().into_iter()
+                    .find(|r| r.continuation.is_some()).unwrap();
+                assert!(!store.outcome_already_integrated(&outcome).unwrap(),
+                    "a crash before Lead settlement must preserve recovery");
+                assert!(!store.has_queued_session_work(&prior).unwrap(),
+                    "a running Lead must not be nudged about its own adoption");
+                assert!(store.has_queued_session_work(&receipt).unwrap(),
+                    "another Lead must still see the unsettled adoption");
+                prior.phase = Phase::Completed;
+                store.save(&mut prior).unwrap();
+            }
+            let mut turn = native_turn(&app, &receipt);
+            turn.can_steer = true;
+            let mut native = Native::start(&app.binary).await.unwrap();
+            let (_tx, rx) = watch::channel(false);
+            let mut control = TurnControls {
+                next_hint_check: Some(tokio::time::Instant::now()),
+                ..TurnControls::default()
+            };
+            let sleep = tokio::time::sleep(Duration::from_secs(10));
+            tokio::pin!(sleep);
+            turn.poll_controls(&mut native, &rx, &mut control, sleep.as_mut())
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            assert!(
+                !app.store
+                    .lock()
+                    .unwrap()
+                    .has_queued_session_work(&receipt)
+                    .unwrap(),
+                "already-integrated outcome must not count as pending queued work"
+            );
+            assert!(hint_steers(&dir).is_empty(), "already-integrated outcome must not trigger hint");
+            native.terminate().await.unwrap();
         }
     }
 }

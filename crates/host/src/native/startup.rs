@@ -91,9 +91,6 @@ pub(super) async fn acquire_native(
     if context_mode.as_ref().is_some_and(|mode| !mode.allowed) {
         group_key = crate::tasks::digest(format!("{group_key}|context-mode-disabled").as_bytes());
     }
-    if super::mcp::isolated() {
-        group_key = crate::tasks::digest(format!("{group_key}|isolated|{id}").as_bytes());
-    }
     if inventory_hooks.is_some() {
         // Hook policy is fixed at launch and a drifted runtime is retired whole,
         // so a hook-enabled process never hosts another session's thread.

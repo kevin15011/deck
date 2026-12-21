@@ -1,3 +1,4 @@
+const hostEnv = require('./fixtures/host-env.cjs');
 // Measure native emission through visible text in the packaged browser UI.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -29,8 +30,8 @@ async function check() {
     const binary = path.resolve(process.argv[2] || 'dist/deck');
     const host = spawn(binary, ['serve', '--foreground', '--no-open', '--project', project,
         '--state-dir', state, '--codex', codex], {
-        env: { ...process.env, HOME: root, CODEX_HOME: path.join(root, 'native'),
-            XDG_DATA_HOME: path.join(root, 'data'), XDG_CONFIG_HOME: path.join(root, 'config') },
+        env: hostEnv({ ...process.env, HOME: root, CODEX_HOME: path.join(root, 'native'),
+            XDG_DATA_HOME: path.join(root, 'data'), XDG_CONFIG_HOME: path.join(root, 'config') }),
         stdio: ['ignore', 'ignore', 'inherit'],
     });
     let browser, page;

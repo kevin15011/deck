@@ -1,5 +1,6 @@
 import React, {useEffect, useLayoutEffect, useRef, useState} from 'react';
 import {hostRequest} from '../api';
+import {TerminalRepair} from './terminal-settings';
 import {MobileSheet} from '../app-mobile';
 import {NavigationIcon} from '../navigation-icon';
 import {DirectoryInput} from '../directory-input';
@@ -136,7 +137,7 @@ export default function TerminalView({project,projects,inventory,pasteRequest,on
    onClick={()=>{setShowMenu(false);void manage('close');}}>Close</button>
  </>;
  return <section className="terminal-view" data-mobile-terminal={mobile ? '' : undefined} aria-label={project?'Project terminals':'Host terminals'}>
-  {!items&&<p role="status" className="terminal-notice">{accessError||'Loading terminals…'}</p>}
+  {!items&&(accessError?<TerminalRepair message={accessError} onRepaired={refresh}/>:<p role="status" className="terminal-notice">Loading terminals…</p>)}
   {items&&<>
    <div className="terminal-toolbar">
     {!!visible.length&&<div className="terminal-list" role="group" aria-label="Open terminals">

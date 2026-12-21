@@ -2207,3 +2207,67 @@ async fn general_relay_scope_reuses_delivered_consent_with_truthful_provenance()
         serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(body["behavior"], "deny");
 }
+
+// Protects authenticated member reads. Ordinary project text is visible, while
+// state, links, unrelated targets and access after revocation must fail.
+#[tokio::test]
+async fn member_inspection_binds_project_and_revocation() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let state = root.join("custom-state");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::write(state.join("launcher.json"), "private").unwrap();
+    let mut store = Store::open(&state.join("host.db"), root.to_str().unwrap()).unwrap();
+    store.set_trust(root.to_str().unwrap(), true).unwrap();
+    let (_dir, app, lead) = fixture_with_store(dir, store).await;
+    let (task, attempt) = {
+        let mut store = app.store.lock().unwrap();
+        let request = crate::session_tasks::tool(
+            &mut store, "coordination-root", "deck_delegate",
+            &json!({"agent":"apply-deep","task":"Inspect this folder"}), "inspect-member",
+        ).unwrap();
+        let task = store.task(request["taskId"].as_str().unwrap()).unwrap();
+        (task.id, task.attempts[0].id.clone())
+    };
+    let member = Bridge::start_member(&app, &task, &attempt).await.unwrap();
+    std::fs::write(root.join("source file"), "one\ntwo\n").unwrap();
+    std::os::unix::fs::symlink("source file", root.join("link")).unwrap();
+    // Ordinary project evidence must not require shell access or a runner-specific grant.
+    assert!(member.inventory().as_array().unwrap().iter().any(|t| t["name"] == "deck_git_inspect"));
+    assert!(!lead.inventory().as_array().unwrap().iter().any(|t| t["name"] == "deck_git_inspect"));
+    let name = "deck_project_inspect";
+    let query = json!({"command":"grep","path":"source file","pattern":"two"});
+    let inspect = |args| call(member.config.clone(), name, args);
+    // Equivalent project paths must not force members to fall back to a shell.
+    for path in ["./source file".to_owned(), root.join("source file").display().to_string()] {
+        let response = inspect(json!({"command":"cat","path":path})).await;
+        assert_eq!(share_result(&response)["lines"][0]["text"], "one");
+    }
+    let found = inspect(query.clone()).await;
+    assert_eq!(share_result(&found)["lines"][0], json!({"line":2,"text":"two"}));
+    let listed = share_result(&inspect(json!({"command":"ls","path":"."})).await);
+    assert!(listed["entries"].as_array().unwrap().contains(&json!("source file")));
+    assert!(!listed["entries"].as_array().unwrap().contains(&json!("link")));
+    assert!(!listed["entries"].as_array().unwrap().contains(&json!("custom-state")));
+    for args in [
+        json!({"command":"cat","path":root.join("custom-state/launcher.json")}),
+        json!({"command":"cat","path":root.join("../source file")}),
+        json!({"command":"cat","path":root.join("link")}),
+        json!({"command":"cat","path":"./.env"}),
+        json!({"command":"cat","path":"custom-state/launcher.json"}),
+        json!({"command":"ls","path":"custom-state"}),
+        json!({"command":"cat","path":"../source file"}),
+        json!({"command":"cat","path":"link"}),
+        json!({"command":"cat","path":".env"}),
+        json!({"command":"bash","path":"source file"}),
+        json!({"command":"cat","path":"source file","exec":true}),
+    ] {
+        assert_eq!(inspect(args).await["result"]["isError"], true);
+    }
+    assert!(call(lead.config.clone(), name, query.clone()).await.get("error").is_some());
+    app.store.lock().unwrap().set_trust(root.to_str().unwrap(), false).unwrap();
+    let git_revoked = call(member.config.clone(), "deck_git_inspect", json!({})).await;
+    assert!(git_revoked.get("error").is_some() || git_revoked["result"]["isError"] == true);
+    let revoked = inspect(query).await;
+    assert!(revoked.get("error").is_some() || revoked["result"]["isError"] == true);
+}

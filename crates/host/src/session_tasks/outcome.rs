@@ -112,6 +112,16 @@ impl Store {
         &self,
         r: &deck2_shared::Receipt,
     ) -> Result<bool, String> {
+        self.outcome_reviewed_by_lead(r, None)
+    }
+
+    // Only a live notification may skip its own adopting attempt. A durable
+    // dequeue always requires proof that the adopting Lead completed.
+    pub(crate) fn outcome_reviewed_by_lead(
+        &self,
+        r: &deck2_shared::Receipt,
+        active_attempt: Option<&str>,
+    ) -> Result<bool, String> {
         let Some(c) = &r.continuation else {
             return Ok(false);
         };
@@ -133,6 +143,9 @@ impl Store {
         }
         if has_unresolved_findings(&task)? {
             return Ok(false);
+        }
+        if active_attempt == Some(lead_attempt) {
+            return Ok(true);
         }
         // Integration is durable before the Lead finishes its turn. If that turn
         // was interrupted, the queued outcome still gives the Lead a way to resume.

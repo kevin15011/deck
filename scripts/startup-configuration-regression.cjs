@@ -1,3 +1,4 @@
+const hostEnv = require('./fixtures/host-env.cjs');
 // STARTUP-Q01: private historical copy, packaged host/browser, no commands or model calls.
 // Never serialize message content, native identifiers, launcher credentials or DOM captures.
 const { chromium } = require('playwright');
@@ -25,7 +26,7 @@ const delay = ms => new Promise(r => setTimeout(r, ms));
 async function start() {
   const old = fs.existsSync(path.join(state, 'launcher.json')) ? fs.readFileSync(path.join(state, 'launcher.json'), 'utf8') : '';
   const log = fs.openSync(path.join(root, 'host.log'), 'a', 0o600);
-  host = spawn(binary, ['serve', '--foreground', '--project', before.project, '--state-dir', state, '--codex', sentinel, '--no-open'], { stdio: ['ignore', log, log] });
+  host = spawn(binary, ['serve', '--foreground', '--project', before.project, '--state-dir', state, '--codex', sentinel, '--no-open'], {env: hostEnv(),  stdio: ['ignore', log, log] });
   fs.closeSync(log);
   const deadline = Date.now() + 15000;
   while (Date.now() < deadline) {

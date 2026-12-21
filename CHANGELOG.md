@@ -1,5 +1,21 @@
 # Deck changelog
 
+## [2.5.0](https://github.com/kevin15011/deck/compare/v2.4.0...v2.5.0)
+
+### Sessions and agents
+
+- Follow-ups to the same task can resume a compatible runner session. New tasks and independent reviews start fresh.
+- A busy Codex Lead can receive a reminder when messages or team results are waiting. The reminder leaves the queue in order.
+- In trusted projects, Antigravity follows your session's shell approval settings. Approvals for commands that request daemon mode or a sandbox bypass apply to one invocation only.
+- Deck recovers more reliably when restarting on macOS and can start work while optional MCP tools are still loading.
+
+### Working in Deck
+
+- Dock the terminal on either side of the chat or below it. Your browser remembers panel sizes, visibility and chat preferences for each session.
+- Open a notification to reveal its chat. On mobile, the keyboard closes once Deck accepts your message.
+- Choose which runner quotas appear and refresh usage in Settings. Runner and tool maintenance actions are available again.
+- Create shortcuts for Firefox and Zen. Standalone source builds can now check for signed updates.
+
 ## [2.4.0](https://github.com/kevin15011/deck/compare/v2.3.0...v2.4.0)
 
 ### Before you upgrade

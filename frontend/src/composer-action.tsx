@@ -7,9 +7,10 @@ type ComposerActionProps = {
     label: string;
     title: string;
     onStop: () => void;
+    restoreEmptyFocus?: boolean;
 };
 
-export function ComposerAction({stop, stopping, disabled, label, title, onStop}: ComposerActionProps) {
+export function ComposerAction({stop, stopping, disabled, label, title, onStop, restoreEmptyFocus = true}: ComposerActionProps) {
     const action = useRef<HTMLButtonElement>(null);
     const focused = useRef(false);
 
@@ -19,10 +20,11 @@ export function ComposerAction({stop, stopping, disabled, label, title, onStop}:
         focused.current = false;
         if (document.activeElement !== document.body && document.activeElement !== button) return;
         const prompt = button.form?.querySelector('textarea');
+        if (!restoreEmptyFocus && !prompt?.value) return;
         if (prompt?.getClientRects().length && !prompt.disabled && !prompt.closest('[hidden], [inert]')) {
             prompt.focus({preventScroll: true});
         }
-    }, [disabled]);
+    }, [disabled, restoreEmptyFocus]);
 
     return <button
         ref={action}

@@ -1,51 +1,93 @@
-import React, { useCallback, useState, type ReactNode, type RefObject } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { createPortal } from 'react-dom';
 import type { Workspace } from './api';
 import { useAppLayout, useSidebarLayout } from './app-layout';
 import { MobileNavigation, mobileInspectorTab, type MobileView } from './app-mobile';
 import { TerminalBadges, type projectTerminalSummary } from './app-terminal';
 import { BrowserDeviceOffer } from './browser-device';
 import { OriginalConversation, type HistorySelection, type useOriginalHistory } from './history';
+import { PaneDivider } from './pane-divider';
 import { PreviewControl } from './previews';
 import { SecondaryInfoProvider } from './secondary-info';
 import { SessionLoading } from './session-loading';
-import type { ChatWidth } from './preferences';
+import { readPreference, resolveTerminalPosition, type ChatWidth, type TerminalPosition } from './preferences';
+import { storedFlag, useLayoutPreference } from './session-layout';
 
 type OpeningSession = { id: string; name: string; error?: string };
 
-export function useWorkspaceScreen({ selected, originalSelection, openingSession, sessionDialog }: {
- selected: string;
+export function useWorkspaceScreen({ scope, hasProject, originalSelection, openingSession, sessionDialog }: {
+ scope: string;
+ hasProject: boolean;
  originalSelection: HistorySelection | undefined;
  sessionDialog: string | null;
  openingSession: OpeningSession | undefined;
 }) {
- const layout = useAppLayout();
+ const layout = useAppLayout(scope);
  const { narrow, sidebarDocked, toggleSidebarPin } = useSidebarLayout(layout);
  const [globalTerminals, setGlobalTerminals] = useState(
   () => new URL(location.href).searchParams.get('terminals') === '1',
  );
- const [terminalDock, setTerminalDock] = useState(false);
- const [mobileChoice, setMobileChoice] = useState<{ session: string; view: MobileView }>();
+ const [terminalPosition, setTerminalPosition] = useLayoutPreference(scope, 'terminal-position',
+  value => resolveTerminalPosition(value || readPreference('terminal-position')));
+ const [terminalDock, setTerminalDock] = useLayoutPreference(scope, 'terminal-open', storedFlag);
+ const [inspectorOpen, setDesktopInspectorOpen] = useLayoutPreference(scope, 'inspector-open', storedFlag);
+ const [terminalFront, setTerminalFront] = useLayoutPreference(scope, 'terminal-front', storedFlag);
+ const [mobileChoice, setMobileChoice] = useLayoutPreference<MobileView>(scope, 'mobile-view', value =>
+  value === 'terminals' || value === 'previews' || value === 'files' || value === 'team' || value === 'activity'
+   ? value : 'chat');
+ const wasNarrow = useRef(narrow);
 
- const mobileView = mobileChoice?.session === selected ? mobileChoice.view : 'chat';
+ // The right-hand terminal overlays the session's last inspector tab. Moving
+ // it away restores that tab and its visibility without sharing mutable refs.
+ const rightActive = terminalFront && terminalPosition === 'right' && terminalDock && hasProject;
+ const tab = rightActive ? 'terminal' : layout.tab;
+ const desktopInspectorOpen = rightActive || inspectorOpen;
+ const mobileView = (mobileChoice === 'terminals' && (!terminalDock || !hasProject))
+  || (mobileChoice === 'previews' && !hasProject) ? 'chat' : mobileChoice;
  const inspectorTab = mobileInspectorTab(mobileView);
  const mobile = narrow ? { view: mobileView, select: selectMobileView } : undefined;
- const activeTab = mobile ? inspectorTab ?? (mobileView === 'chat' ? 'conversation' : mobileView) : layout.tab;
+ const activeTab = mobile ? inspectorTab ?? (mobileView === 'chat' ? 'conversation' : mobileView) : tab;
  const sessionBodyVisible = !globalTerminals && (!originalSelection || !!openingSession);
- const { contentMode, setContentMode, setTab, setSettingsOpen, nav, settingsOpen } = layout;
- // Preserve the desktop tab when returning from a narrow screen unless the action reveals the composer.
+ const { contentMode, setContentMode, setSettingsOpen, nav, settingsOpen } = layout;
+
+ function setTab(value: string) {
+  setTerminalFront(value === 'terminal');
+  if (value === 'terminal') setTerminalDock(true);
+  else {
+   layout.setTab(value);
+   if (rightActive) setDesktopInspectorOpen(true);
+  }
+ }
+
+ useEffect(() => {
+  const becameDesktop = wasNarrow.current && !narrow;
+  wasNarrow.current = narrow;
+  if (becameDesktop && terminalPosition === 'right' && mobileView === 'terminals') setTerminalFront(true);
+ }, [narrow, terminalPosition, mobileView, setTerminalFront]);
+
  const revealComposer = useCallback(() => {
-  if (narrow) setTab('conversation');
+  if (narrow) setMobileChoice('chat');
   else if (contentMode === 'workspace') setContentMode('both');
- }, [narrow, contentMode, setTab, setContentMode]);
+ }, [narrow, contentMode, setMobileChoice, setContentMode]);
 
  function selectMobileView(view: MobileView) {
-  setMobileChoice({ session: selected, view });
+  setMobileChoice(view);
   if (view === 'terminals') setTerminalDock(true);
  }
 
  function openProjectTerminal() {
-  if (mobile) mobile.select('terminals');
-  else setTerminalDock(true);
+  if (mobile) {
+   mobile.select('terminals');
+   return;
+  }
+  setTerminalDock(true);
+  if (terminalPosition === 'right') setTerminalFront(true);
+ }
+
+ function changeTerminalPosition(next: TerminalPosition) {
+  if (next === terminalPosition) return;
+  setTerminalPosition(next);
+  setTerminalFront(next === 'right' && terminalDock);
  }
 
  function returnToMobileChat() {
@@ -53,13 +95,16 @@ export function useWorkspaceScreen({ selected, originalSelection, openingSession
  }
 
  return {
-  ...layout, narrow, sidebarDocked, toggleSidebarPin, globalTerminals, setGlobalTerminals,
+  ...layout, tab, setTab, narrow, sidebarDocked, toggleSidebarPin, globalTerminals, setGlobalTerminals,
   sessionBodyVisible, showTerminalDock: terminalDock && sessionBodyVisible,
   showLiveAttention: !originalSelection, overlaysClosed: !settingsOpen && !nav && !sessionDialog,
   openPreviewSettings: () => setSettingsOpen(true),
   mobileTerminal: mobile && { active: mobileView === 'terminals' },
-  terminalDock, setTerminalDock, mobile, activeTab, chatPaneVisible: !mobile || mobileView === 'chat',
-  mobileInspectorOpen: mobile && !!inspectorTab, openProjectTerminal, returnToMobileChat, revealComposer,
+  terminalPosition, changeTerminalPosition,
+  terminalDock, setTerminalDock, desktopInspectorOpen, setDesktopInspectorOpen,
+  mobile, activeTab, chatPaneVisible: !mobile || mobileView === 'chat',
+  mobileInspectorOpen: mobile ? !!inspectorTab : undefined,
+  openProjectTerminal, returnToMobileChat, revealComposer,
   mobileHeader: mobile && {
    switchSession: () => layout.setNav(true),
    openActivity: () => selectMobileView('activity'),
@@ -67,9 +112,10 @@ export function useWorkspaceScreen({ selected, originalSelection, openingSession
  };
 }
 
-export function WorkspaceFrame({ root, chatWidth, sidebarDocked, globalTerminals, scope, blocked, sidebar, hostTerminals, originalHistory, children }: {
+export function WorkspaceFrame({ root, chatWidth, terminalPosition, sidebarDocked, globalTerminals, scope, blocked, sidebar, hostTerminals, originalHistory, children }: {
  root: RefObject<HTMLDivElement | null>;
  chatWidth: ChatWidth;
+ terminalPosition: TerminalPosition;
  sidebarDocked: boolean;
  globalTerminals: boolean;
  scope: string;
@@ -81,7 +127,7 @@ export function WorkspaceFrame({ root, chatWidth, sidebarDocked, globalTerminals
 }) {
  const skip = globalTerminals ? { target: '#host-terminals', label: 'terminals' } : { target: '#conversation', label: 'conversation' };
  return <SecondaryInfoProvider scopeKey={scope} blocked={blocked}>
-  <div ref={root} data-chat-width={chatWidth} data-sidebar-docked={sidebarDocked ? 'true' : undefined} className="workbench">
+  <div ref={root} data-chat-width={chatWidth} data-terminal-position={terminalPosition} data-sidebar-docked={sidebarDocked ? 'true' : undefined} className="workbench">
    <a className="skip" href={skip.target}>Skip to {skip.label}</a>
    {sidebar}
    {globalTerminals ? hostTerminals : originalHistory}
@@ -123,6 +169,13 @@ type SessionScreenProps = {
  conversation: ReactNode;
  inspector: ReactNode;
  terminalDock: ReactNode;
+ terminalPosition: TerminalPosition;
+ terminalOpen: boolean;
+ terminalHeight: number;
+ setTerminalHeight: (value: number) => void;
+ terminalWidth: number;
+ setTerminalWidth: (value: number) => void;
+ rightTerminalSlot: HTMLElement | null;
  project: Workspace['sessions'][number]['project'];
  connected: boolean;
  openPreviewSettings: () => void;
@@ -133,10 +186,43 @@ type SessionScreenProps = {
 
 export function SessionScreen({
  mobile, activeTab, visible, openingSession, loadingHistory, split, content, onRetry, header, attention,
- showLiveAttention, offerRemember, workspace, availability, notice, conversation, inspector, terminalDock, project,
- connected, openPreviewSettings, terminals, changedFiles, activeSubagents,
+ showLiveAttention, offerRemember, workspace, availability, notice, conversation, inspector, terminalDock,
+ terminalPosition, terminalOpen, terminalHeight, setTerminalHeight, terminalWidth, setTerminalWidth,
+ rightTerminalSlot, project, connected, openPreviewSettings, terminals, changedFiles, activeSubagents,
 }: SessionScreenProps) {
  const [previewCount, setPreviewCount] = useState<{ projectId: string; count: number }>();
+ const [bottomSlot, setBottomSlot] = useState<HTMLDivElement | null>(null);
+ const [leftSlot, setLeftSlot] = useState<HTMLElement | null>(null);
+ // Keep one persistent portal host so moving between bottom, right, and left never remounts TerminalView.
+ const [terminalHost] = useState<HTMLDivElement | null>(() => {
+  if (typeof document === 'undefined') return null;
+  const host = document.createElement('div');
+  host.className = 'terminal-dock-host';
+  return host;
+ });
+ const placement = mobile ? 'mobile' : terminalPosition;
+ const showLeft = placement === 'left' && terminalOpen;
+ const showBottom = (placement === 'bottom' || placement === 'mobile') && terminalOpen;
+
+ useLayoutEffect(() => {
+  if (!terminalHost) return;
+  const target = placement === 'right' ? rightTerminalSlot : placement === 'left' ? leftSlot : bottomSlot;
+  if (!target) {
+   terminalHost.remove();
+   return;
+  }
+  if (terminalHost.parentElement !== target) {
+   const active = document.activeElement;
+   const restoreFocus = active instanceof HTMLElement && terminalHost.contains(active) ? active : null;
+   target.appendChild(terminalHost);
+   if (restoreFocus?.isConnected) restoreFocus.focus({ preventScroll: true });
+  }
+ }, [terminalHost, placement, rightTerminalSlot, leftSlot, bottomSlot]);
+
+ useEffect(() => () => {
+  terminalHost?.remove();
+ }, [terminalHost]);
+
  return <div hidden={!visible} data-live-session-opening={openingSession ? true : undefined} data-mobile-workspace={mobile && ''}
   className={'app-body' + (loadingHistory ? ' session-opening' : '') + ' content-both'}
   style={{ '--pane-split': split + '%' } as React.CSSProperties}>
@@ -144,8 +230,13 @@ export function SessionScreen({
   {showLiveAttention && attention}
   {offerRemember && workspace && <BrowserDeviceOffer connected={connected}/>}
   {availability}
-  <div className="session-panes" data-mobile-view={mobile?.view}>
+  <div className="session-panes" data-mobile-view={mobile?.view} data-terminal-position={mobile ? undefined : terminalPosition}>
    {notice}
+   {showLeft && <>
+    <aside ref={setLeftSlot} id="session-terminal-left" className="terminal-side-panel" aria-label="Project terminals"
+     style={{ width: terminalWidth + '%' }}/>
+    <PaneDivider variant="terminal-left" hidden={false} value={terminalWidth} onChange={setTerminalWidth}/>
+   </>}
    <div ref={content} inert={!!openingSession} className={'panes slice-panes ' + (activeTab !== 'conversation' ? 'activity-selected' : '')}>
     {conversation}
     {inspector}
@@ -153,7 +244,12 @@ export function SessionScreen({
      previewRevision={workspace?.preview_revision} onOpenSettings={openPreviewSettings} embedded={{ active: mobile.view === 'previews' }}
      onCount={setPreviewCount}/>}
    </div>
-   {terminalDock}
+   {showBottom && <>
+    {!mobile && <PaneDivider variant="terminal-bottom" hidden={false} value={terminalHeight} onChange={setTerminalHeight}/>}
+    <div ref={setBottomSlot} className="terminal-dock" hidden={!!mobile && mobile.view !== 'terminals'}
+     style={mobile ? undefined : { height: terminalHeight + '%' }}/>
+   </>}
+   {terminalHost ? createPortal(terminalDock, terminalHost) : null}
    {openingSession && <SessionLoading name={openingSession.name} error={openingSession.error} onRetry={() => onRetry(openingSession.id)}/>}
   </div>
   {mobile && <MobileNavigation view={mobile.view} onSelect={mobile.select} hasProject={!!project}

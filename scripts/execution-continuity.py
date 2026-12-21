@@ -53,6 +53,7 @@ class Host:
         native.write_text(original)
         native.chmod(0o700)
         self.env = dict(
+            DECK_UPDATE_DISABLED="1",
             HOME=str(root), PATH=f"{Path(shutil.which('python3')).parent}:/usr/bin:/bin", LANG="C.UTF-8",
             XDG_STATE_HOME=str(root / "xdg"), XDG_CACHE_HOME=str(root / "cache"),
             XDG_CONFIG_HOME=str(root / "cfg"), CODEX_HOME=str(root / "native"),

@@ -30,9 +30,7 @@ const COOKIE_VALUE: &str = "local-test-browser";
 
 fn enabled(dir: &Path) -> Manager {
     let manager = Manager::default();
-    manager
-        .configure(dir, Config { enabled: true }, false)
-        .unwrap();
+    manager.load(Some(dir));
     manager
 }
 
@@ -101,7 +99,7 @@ fn scrollback_keeps_only_the_latest_bytes() {
 }
 
 #[test]
-fn terminal_preference_defaults_on_without_writing_and_preserves_choices() {
+fn terminal_availability_ignores_legacy_choices_without_rewriting_them() {
     let dir = tempfile::tempdir().unwrap();
     let manager = Manager::default();
     assert!(matches!(manager.list(), Err(Error::Disabled)));
@@ -110,16 +108,13 @@ fn terminal_preference_defaults_on_without_writing_and_preserves_choices() {
     assert!(!dir.path().join(CONFIG_FILE).try_exists().unwrap());
 
     for enabled in [false, true] {
-        manager
-            .configure(dir.path(), Config { enabled }, false)
-            .unwrap();
+        let path = dir.path().join(CONFIG_FILE);
+        let old = serde_json::to_vec(&Config { enabled }).unwrap();
+        std::fs::write(&path, &old).unwrap();
         let restarted = Manager::default();
         restarted.load(Some(dir.path()));
-        if enabled {
-            assert!(restarted.list().is_ok_and(|list| list.is_empty()));
-        } else {
-            assert!(matches!(restarted.list(), Err(Error::Disabled)));
-        }
+        assert!(restarted.list().is_ok_and(|list| list.is_empty()));
+        assert_eq!(std::fs::read(path).unwrap(), old);
     }
 }
 
@@ -355,7 +350,7 @@ async fn json_body(response: axum::response::Response) -> Value {
 }
 
 #[tokio::test]
-async fn local_settings_can_replace_a_dangling_terminal_preference_with_disabled() {
+async fn local_settings_can_repair_a_dangling_preference_without_following_it() {
     let dir = tempfile::tempdir().unwrap();
     let target = dir.path().join("missing");
     std::os::unix::fs::symlink(&target, dir.path().join(CONFIG_FILE)).unwrap();
@@ -385,11 +380,18 @@ async fn local_settings_can_replace_a_dangling_terminal_preference_with_disabled
     let response = request(Method::PUT, config, r#"{"enabled":false}"#)
         .await
         .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let response = request(Method::PUT, config, r#"{"enabled":true}"#).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(dir.path().join(CONFIG_FILE).is_symlink());
+    let response = request(Method::PUT, config, r#"{"enabled":true,"repair":true}"#).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let response = request(Method::GET, config, "").await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(json_body(response).await["enabled"], false);
-    assert!(!Config::load(dir.path()).unwrap().enabled);
+    assert_eq!(json_body(response).await["enabled"], true);
+    assert!(Config::load(dir.path()).unwrap().enabled);
+    let response = request(Method::GET, "/api/terminals", "").await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
     assert!(!target.try_exists().unwrap());
 }
 
@@ -479,11 +481,11 @@ async fn config_and_transport_are_guarded_through_the_production_router() {
     )
     .await
     .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.status(), StatusCode::CONFLICT);
     let response = request(Method::GET, "/api/terminals", local, false, "")
         .await
         .unwrap();
-    assert_eq!(json_body(response).await["code"], "terminals-disabled");
+    assert_eq!(json_body(response).await["terminals"], serde_json::json!([]));
 }
 
 type Socket = WebSocketStream<TcpStream>;
@@ -522,12 +524,12 @@ async fn expect_bytes(ws: &mut Socket, needle: &[u8]) {
 }
 
 #[tokio::test]
-async fn disabling_web_terminals_closes_idle_shells() {
+async fn legacy_disable_preserves_idle_shells() {
     disable_web_terminals(false).await;
 }
 
 #[tokio::test]
-async fn disabling_web_terminals_requires_force_for_foreground_work() {
+async fn legacy_force_disable_preserves_foreground_work() {
     disable_web_terminals(true).await;
 }
 
@@ -538,9 +540,7 @@ async fn disable_web_terminals(busy: bool) {
         let addr = listener.local_addr().unwrap();
         let app = app(addr, dir.path(), Policy::default());
         let manager = &app.terminals;
-        manager
-            .configure(dir.path(), Config { enabled: true }, false)
-            .unwrap();
+        manager.load(Some(dir.path()));
         let id = manager
             .create(dir.path().into(), None, Size::DEFAULT, None, || true)
             .unwrap_or_else(|_| panic!("shell opens"))
@@ -580,21 +580,16 @@ async fn disable_web_terminals(busy: bool) {
         }
         let foreground = pty::foreground(terminal.master.as_raw_fd());
         let response = disable(r#"{"enabled":false}"#).await.unwrap();
-        let response = if busy {
-            assert_eq!(response.status(), StatusCode::CONFLICT);
-            let warning: Value = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
-            assert_eq!(warning["code"], "terminals_busy");
-            assert_eq!(warning["busyTerminals"], 1);
-            assert!(manager.list().is_ok());
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert!(manager.list().is_ok());
+        if busy {
+            let forced = disable(r#"{"enabled":false,"force":true}"#).await.unwrap();
+            assert_eq!(forced.status(), StatusCode::CONFLICT);
             assert_eq!(manager.busy_count(), 1);
-            let persisted = Manager::default();
-            persisted.load(Some(dir.path()));
-            assert!(persisted.list().is_ok());
-            disable(r#"{"enabled":false,"force":true}"#).await.unwrap()
-        } else {
-            response
-        };
-        assert_eq!(response.status(), StatusCode::OK);
+        }
+        assert_eq!(unsafe { libc::kill(terminal.pid, 0) }, 0);
+        manager.shutdown();
+        manager.drain().await;
         assert_eq!(
             unsafe { libc::kill(terminal.pid, 0) },
             -1,
@@ -616,7 +611,7 @@ async fn disable_web_terminals(busy: bool) {
         }
         let persisted = Manager::default();
         persisted.load(Some(dir.path()));
-        assert!(matches!(persisted.list(), Err(Error::Disabled)));
+        assert!(persisted.list().is_ok());
         server.abort();
     })
     .await
@@ -749,9 +744,7 @@ async fn restart_warns_for_foreground_work_and_an_accepted_restart_reaps_it() {
     let dir = tempfile::tempdir().unwrap();
     let addr: SocketAddr = "127.0.0.1:3333".parse().unwrap();
     let app = app(addr, dir.path(), Policy::default());
-    app.terminals
-        .configure(dir.path(), Config { enabled: true }, false)
-        .unwrap();
+    app.terminals.load(Some(dir.path()));
     let router = crate::server::router(app.clone());
     let request = |method, body: Body| {
         router.clone().oneshot(
@@ -802,9 +795,7 @@ async fn saved_actions_are_guarded_and_replay_result_from_the_project_root() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = app(addr, temp.path(), Policy::default());
-    app.terminals
-        .configure(temp.path(), Config { enabled: true }, false)
-        .unwrap();
+    app.terminals.load(Some(temp.path()));
     let server = tokio::spawn(
         axum::serve(
             listener,

@@ -34,6 +34,19 @@ const CLAUDE: &str = "claude";
 const AGY: &str = "agy";
 pub(crate) const AGY_REFRESH_KEY: &str = "quota:agy";
 
+// Keep the existing one-decimal contract except where it would erase a positive balance.
+fn reported_usage(used: f64) -> f64 {
+    if used > 99.9 && used < 100.0 {
+        used
+    } else {
+        (used * 10.0).round() / 10.0
+    }
+}
+
+fn is_codex_bucket(limits: &Value) -> bool {
+    limits.is_object() && (limits["limitId"].is_null() || limits["limitId"] == CODEX)
+}
+
 // Original quota allowlist: account identifiers, credits and raw payloads never leave the host.
 pub(crate) fn snapshot(data: &Value, at: u64) -> Value {
     let mut windows = vec![];
@@ -51,7 +64,7 @@ pub(crate) fn snapshot(data: &Value, at: u64) -> Value {
             .as_f64()
             .filter(|p| p.is_finite() && (0.0..=100.0).contains(p))
         {
-            let mut window = json!({"id":id,"usedPercent":(used*10.0).round()/10.0});
+            let mut window = json!({"id":id,"usedPercent":reported_usage(used)});
             if let Some(reset) = w["resetsAt"]
                 .as_f64()
                 .filter(|p| p.is_finite() && *p > 0.0 && *p * 1000.0 <= 8.64e15)
@@ -111,7 +124,7 @@ fn claude_snapshot(data: &Value, at: u64) -> Result<Value, String> {
         if windows.iter().any(|window: &Value| window["id"] == id) {
             continue;
         }
-        let mut window = json!({"id":id,"usedPercent":(used * 10.0).round() / 10.0});
+        let mut window = json!({"id":id,"usedPercent":reported_usage(used)});
         if let Some(reset) = item["resetsAt"]
             .as_u64()
             .filter(|ms| (1..=8_640_000_000_000_000).contains(ms))
@@ -119,6 +132,9 @@ fn claude_snapshot(data: &Value, at: u64) -> Result<Value, String> {
             window["resetsAt"] = json!(reset);
         }
         windows.push(window);
+    }
+    if windows.is_empty() {
+        return Err("Claude did not report subscription quota.".into());
     }
     let mut snapshot = json!({"runnerId":CLAUDE,"updatedAt":at,"windows":windows,"plan":plan});
     if data["extraUsage"] == true {
@@ -248,8 +264,11 @@ fn agy_quota_windows(
         else {
             continue;
         };
-        let used = (((1.0 - remaining) * 1000.0).round() / 10.0).clamp(0.0, 100.0);
-        let used = if used == 0.0 { 0.0 } else { used };
+        let used = if remaining == 0.0 {
+            100.0
+        } else {
+            reported_usage(((1.0 - remaining) * 100.0).min(100.0_f64.next_down()))
+        };
         let mut window = json!({"id":id,"usedPercent":used});
         let reset = entry["reset_time"]
             .as_str()
@@ -298,15 +317,32 @@ impl App {
         }
     }
 
-    pub(crate) fn observe_quota(&self, value: &Value) -> Result<(), String> {
-        if value["method"] == "account/rateLimits/updated"
-            && value["params"]["rateLimits"].is_object()
+    fn store_codex_quota(&self, limits: &Value) -> Result<(), String> {
+        let next = snapshot(limits, crate::now());
+        let store = self.store.lock().unwrap();
+        // A plan-only response is compatible with accounts without quota windows.
+        // It must not turn previously observed usage into a fresh empty reading.
+        if next["windows"].as_array().is_some_and(Vec::is_empty)
+            && store.quota(CODEX)?.is_some_and(|old| {
+                old["windows"].as_array().is_some_and(|w| !w.is_empty())
+            })
         {
-            self.store.lock().unwrap().save_quota(
-                CODEX,
-                &snapshot(&value["params"]["rateLimits"], crate::now()),
-            )?;
+            return Err("Codex did not report current usage. Previous snapshot kept.".into());
         }
+        store.save_quota(CODEX, &next)
+    }
+
+    pub(crate) fn observe_quota(&self, value: &Value) -> Result<(), String> {
+        if value["method"] != "account/rateLimits/updated" {
+            return Ok(());
+        }
+        let limits = &value["params"]["rateLimits"];
+        if !is_codex_bucket(limits) {
+            return Ok(());
+        }
+        // Quota notifications are informational and cannot settle a user turn.
+        let result = self.store_codex_quota(limits);
+        self.quota_runtime.lock().unwrap().error = result.err();
         Ok(())
     }
     pub(crate) fn observe_claude_quota(&self, data: &Value) -> Result<(), String> {
@@ -638,12 +674,7 @@ async fn refresh_with_origin(
     let result = match runner {
         CODEX => native_refresh(&binary.expect("codex binary"), Some(reservation.clone()))
             .await
-            .and_then(|data| {
-                app.store
-                    .lock()
-                    .unwrap()
-                    .save_quota(CODEX, &snapshot(&data, crate::now()))
-            })
+            .and_then(|data| app.store_codex_quota(&data))
             .map_err(|_| "Could not refresh Codex quota. Previous snapshot kept.".into()),
         CLAUDE => crate::native::PROBE_RESERVATION
             .scope(reservation.clone(), crate::claude::read_quota())
@@ -735,7 +766,10 @@ async fn native_refresh(
         n.request("initialize",json!({"clientInfo":{"name":"deck-quota","version":"1.0.0"},"capabilities":{"experimentalApi":true}})).await?;
         n.write(json!({"method":"initialized"})).await?;
         let result=n.request("account/rateLimits/read",json!({})).await?;
-        result.get("rateLimits").filter(|v|v.is_object()).cloned().ok_or("No quota event arrived. Previous snapshot kept.".into())
+        result["rateLimitsByLimitId"].get(CODEX)
+            .or_else(|| result.get("rateLimits"))
+            .filter(|limits| is_codex_bucket(limits))
+            .cloned().ok_or("No Codex quota event arrived. Previous snapshot kept.".into())
     }).await.map_err(|_|"Quota refresh timed out".to_string()).and_then(|r|r);
     n.terminate().await?;
     result
@@ -758,6 +792,20 @@ mod tests {
             command.id = command.id.replace(':', "-");
             assert!(store.accept(&command).is_ok(), "{runner}");
         }
+    }
+
+    #[test]
+    fn quota_distinguishes_exhaustion_from_small_balances() {
+        for used in [99.96, 100.0] {
+            let at = 123;
+            let codex = snapshot(&json!({"primary":{"windowDurationMins":10080,"usedPercent":used}}), at);
+            let claude = claude_snapshot(&json!({"plan":"pro","windows":[{"id":"seven-day","usedPercent":used}]}), at).unwrap();
+            let agy = agy_snapshot(&json!({"quota":{"gemini-weekly":{"remaining_fraction":(100.0-used)/100.0}}}), at).unwrap();
+            for data in [codex, claude, agy] {
+                assert_eq!(data["windows"][0]["usedPercent"].as_f64().unwrap() == 100.0, used == 100.0);
+            }
+        }
+        assert!(claude_snapshot(&json!({"plan":"pro","windows":[]}), 123).is_err());
     }
 
     #[test]
@@ -1015,7 +1063,7 @@ for line in sys.stdin:
     // cached observations survive and compatible ordinary work is not excluded.
     #[tokio::test]
     async fn quota_failures_settle_and_preserve_snapshot() {
-        for failure in ["spawn", "initialize", "request", "malformed", "compatible"] {
+        for failure in ["spawn", "initialize", "request", "malformed", "empty", "compatible"] {
             let dir = tempfile::tempdir().unwrap();
             let binary = dir.path().join("codex");
             if failure != "spawn" {
@@ -1041,12 +1089,22 @@ for line in sys.stdin:
                 "r".into(),
             );
             *app.scope_root.lock().unwrap() = Some(dir.path().join("scopes"));
-            let previous = snapshot(&json!({"planType":"old"}), 1);
+            let previous = if failure == "empty" {
+                snapshot(&json!({"planType":"pro", "primary":{"windowDurationMins":10080,"usedPercent":71}}), 1)
+            } else {
+                snapshot(&json!({"planType":"old"}), 1)
+            };
             app.store
                 .lock()
                 .unwrap()
                 .save_quota(CODEX, &previous)
                 .unwrap();
+            if failure == "empty" {
+                for limits in [json!({"planType":"pro"}), json!({"limitId":"other","primary":{"windowDurationMins":10080,"usedPercent":100}})] {
+                    app.observe_quota(&json!({"method":"account/rateLimits/updated","params":{"rateLimits":limits}})).unwrap();
+                    assert_eq!(app.store.lock().unwrap().quota(CODEX).unwrap().as_ref(), Some(&previous));
+                }
+            }
             if failure == "compatible" {
                 let (tx, _) = tokio::sync::watch::channel(false);
                 app.active.lock().unwrap().insert("ordinary".into(), tx);
@@ -1089,7 +1147,8 @@ for line in sys.stdin:
  elif m=='initialized':continue
  elif m=='account/rateLimits/read':
   (root/'cwd').write_text(os.getcwd())
-  r={'rateLimits':{'planType':'pro','primary':{'windowDurationMins':300,'usedPercent':12}}}
+  r={'rateLimits':{'limitId':'other','primary':{'windowDurationMins':300,'usedPercent':100}},
+     'rateLimitsByLimitId':{'codex':{'limitId':'codex','planType':'pro','primary':{'windowDurationMins':300,'usedPercent':12}}}}
  else:sys.exit(3)
  print(json.dumps({'id':v['id'],'result':r}),flush=True)
 "#,

@@ -12,18 +12,36 @@ beforeAll(async () => {
    import React, {useState} from 'react';
    import {createRoot} from 'react-dom/client';
    import {Appearance, AgentSettings} from './frontend/src/appearance';
+   import {WorkspaceDialog} from './frontend/src/workspace-dialogs';
    import {RtkSettings} from './frontend/src/configuration';
    import {useAutoCompact} from './frontend/src/auto-compact';
    import {useInstallDeck} from './frontend/src/install-settings';
+   import {readPreference, resolveQuotaRunners, resolveTerminalPosition, savePreference} from './frontend/src/preferences';
+   if(location.hash==='#early-install'){
+    const event=new Event('beforeinstallprompt',{cancelable:true});
+    Object.assign(event,{prompt:async()=>{
+     document.body.dataset.prompt='used';
+     return {outcome:'dismissed'};
+    }});
+    window.dispatchEvent(event);
+   }
    function Fixture() {
     const [open, setOpen] = useState(true);
+    const [terminalPosition, setTerminalPosition] = useState(() => resolveTerminalPosition(readPreference('terminal-position')));
+    const [quotaRunners, setQuotaRunners] = useState(() => resolveQuotaRunners(readPreference('quota-runners')));
     return <Appearance open={open} narrow={innerWidth < 1000} installDeck={useInstallDeck()}
      resources={<AgentSettings autoCompact={useAutoCompact(false,'test')} w={{host_id:'test'}} connected={false}/>}
      notifications={{statusLabel:'Off'}} dictation={location.hash==="#handy"}
-     theme="dark" font="system" chatWidth="full" onChatWidth={()=>{}} onTheme={()=>{}}
-     onFont={()=>{}} onBack={()=>setOpen(false)}/>;
+     theme="dark" font="system" chatWidth="full" onChatWidth={()=>{}}
+     terminalPosition={terminalPosition} onTerminalPosition={value=>{savePreference('terminal-position', value);setTerminalPosition(value);}}
+     quotaRunners={quotaRunners} onQuotaRunners={value=>{savePreference('quota-runners', JSON.stringify(value));setQuotaRunners(value);}}
+     onTheme={()=>{}} onFont={()=>{}} onBack={()=>setOpen(false)}/>;
    }
-   createRoot(document.getElementById('root')).render(location.search
+   const folder={id:'new',root:'/work/new',identity:'1:2'};
+   createRoot(document.getElementById('root')).render(location.search==='?new'
+    ? <WorkspaceDialog open projectId="new" project={folder} trusted={location.hash==='#trusted'} onClose={()=>{}} onSaved={()=>{}}/>
+    : location.search==='?agents' ? <AgentSettings autoCompact={{}} w={{host_id:'test'}} connected/>
+    : location.search
     ? <RtkSettings w={{host_id:'test'}} connected /> : <Fixture/>);
   `},
   target: 'browser',
@@ -67,9 +85,12 @@ test('searches settings across sections and filters the sidebar by matching sett
    ['tokens', 'RTK', 'Agents & tools'],
    ['playwright-cli', 'Playwright CLI', 'Agents & tools'],
    ['logs', 'Storage', 'Application'],
+   ['zen', 'Install Deck', 'Application'],
    ['approvals', 'Answer approvals', 'Notifications'],
    ['font', 'Interface font', 'Appearance'],
    ['message box', 'Conversation width', 'Chat'],
+   ['terminal position', 'Terminal position', 'Chat'],
+   ['subscription usage', 'Subscription usage', 'Chat'],
   ]) {
    await searchBox(page).fill(query!);
    await result(page, title!).waitFor();
@@ -77,6 +98,62 @@ test('searches settings across sections and filters the sidebar by matching sett
   }
  } finally { await page.close(); }
 });
+
+// Protects one-use prompts arriving while the app is still starting and retry after dismissal.
+test('Install Deck retains an early prompt and switches to options until a new prompt arrives',async()=>{
+ const page=await browser.newPage();
+ page.setDefaultTimeout(2300);
+ try{
+  await page.goto(server.url.href+'#early-install');
+  await page.getByRole('button',{name:'Application',exact:true}).click();
+  const card=page.locator('[data-setting-id="install-deck"]');
+  const install=card.getByRole('button',{name:'Install',exact:true});
+  await install.click();
+  expect(await page.locator('body').getAttribute('data-prompt')).toBe('used');
+  await card.getByRole('region').waitFor();
+  expect(await install.count()).toBe(0);
+  await page.evaluate(()=>{
+   const event=Object.assign(new Event('beforeinstallprompt',{cancelable:true}),{
+    prompt:async()=>{throw new Error('unavailable')},
+   });
+   window.dispatchEvent(event);
+  });
+  await install.click();
+  await card.getByRole('region').waitFor();
+  expect(await install.count()).toBe(0);
+  await page.evaluate(()=>window.dispatchEvent(new Event('appinstalled')));
+  await card.getByRole('button',{name:'Installed',exact:true}).waitFor();
+  expect(await card.getByRole('region').isVisible()).toBe(false);
+ }finally{await page.close()}
+},12000);
+
+// Protects the Firefox/Zen fallback and keeps launch capabilities out of the downloaded shortcut.
+test('Install Deck offers repeatable Firefox and Zen options and a root-only Mac shortcut',async()=>{
+ const page=await browser.newPage({userAgent:'Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:158.0) Gecko/20100101 Firefox/158.0'});
+ page.setDefaultTimeout(2500);
+ try{
+  await page.goto(server.url.href+'#private-fragment');
+  await page.getByRole('button',{name:'Application',exact:true}).click();
+  const card=page.locator('[data-setting-id="install-deck"]');
+  const toggle=card.getByRole('button',{name:/options/i});
+  await toggle.press('Enter');
+  const panel=card.getByRole('region');
+  await panel.waitFor();
+  expect(await panel.innerText()).toContain('Zen');
+  const [download]=await Promise.all([
+   page.waitForEvent('download'),
+   panel.getByRole('button',{name:/Download Deck.webloc/}).click(),
+  ]);
+  expect(download.suggestedFilename()).toBe('Deck.webloc');
+  const xml=await Bun.file(await download.path()).text();
+  expect(xml).toContain('<string>'+server.url.href+'</string>');
+  expect(xml).not.toContain('private-fragment');
+  await toggle.click();
+  await panel.waitFor({state:'hidden'});
+  await toggle.click();
+  await panel.waitFor();
+ }finally{await page.close()}
+},12000);
 
 test('opens an asynchronous setting from the sidebar and highlights the real target', async () => {
  const page = await mount();
@@ -389,4 +466,163 @@ test('Handy install timeout rechecks eligibility without replaying installation'
   await card.locator('summary').first().click();
   await card.getByRole('link').waitFor();
  }finally{await page.close();}
+});
+
+
+test('new session binds consent to the target folder and retains the draft after a failed save', async()=>{
+ const page=await browser.newPage();
+ page.setDefaultTimeout(1600);
+ const calls:unknown[]=[];
+ await page.route('**/api/models*',route=>route.fulfill({json:{runners:[{runnerId:'codex',label:'Codex',available:true,models:[{modelId:'model',label:'Model',thinkingLevels:[]}]}]}}));
+ await page.route('**/api/project/trust',route=>{
+  calls.push(route.request().postDataJSON());
+  if(calls.length===2)return route.abort('failed');
+  if(calls.length>2)return route.fulfill({json:{trusted:true}});
+  return route.fulfill({status:409,json:{message:'Folder changed'}});
+ });
+ await page.route('**/api/sessions',route=>{
+  calls.push(route.request().postDataJSON().project_id);
+  return route.fulfill({status:409,json:{message:'Stopped at creation'}});
+ });
+ try {
+  await page.goto(new URL('?new',server.url).toString());
+  const title=page.getByLabel('Session name');
+  await title.fill('Retain me');
+  const grant=page.getByRole('radio',{name:'Trust this folder'});
+  await grant.check();
+  expect(calls).toEqual([]);
+  await page.getByRole('button',{name:'Create session'}).click();
+  await page.getByText(/Folder changed/).waitFor();
+  expect(await title.inputValue()).toBe('Retain me');
+  expect(calls).toEqual([{api:API,project:'/work/new',binding:{id:'new',root:'/work/new',identity:'1:2'},trusted:true}]);
+  // Lost trust replies must never silently repeat a possibly revoked grant.
+  await grant.check();
+  await page.getByRole('button',{name:'Create session'}).click();
+  await page.getByText(/Connection lost/).waitFor();
+  expect(await grant.isChecked()).toBe(false);
+  await page.getByRole('radio',{name:'Continue without trust'}).check();
+  await page.getByRole('button',{name:'Create session'}).click();
+  await page.getByText(/Stopped at creation/).waitFor();
+  expect(calls.slice(2)).toEqual(['new']);
+  // A confirmed grant belongs to the creation target and precedes creation
+  // exactly once, even when creation fails and is retried with the same draft.
+  await grant.check();
+  const submit=page.getByRole('button',{name:'Create session'});
+  await submit.click();
+  await page.getByText(/Stopped at creation/).waitFor();
+  expect(await grant.count()).toBe(0);
+  await submit.click();
+  await page.getByText(/Stopped at creation/).waitFor();
+  expect(calls.slice(3)).toEqual([calls[0],'new','new']);
+  await page.goto(new URL('?new#trusted',server.url).toString());
+  await page.reload();
+  await title.waitFor();
+  expect(await grant.count()).toBe(0);
+ } finally {await page.close();}
+});
+
+test('standalone Context Mode installs separately from runner plugins', async()=>{
+ const page=await browser.newPage();
+ page.setDefaultTimeout(1800);
+ const tools=['codebase-memory','rtk','context7','playwright-cli'].map(id=>({id,enabled:false,installed:false,version:null,update:{state:'not_installed'}}));
+ const cli={id:'context-mode-cli',enabled:false,installed:false,version:null,update:{state:'not_installed'}};
+ await page.route('**/api/tools',route=>route.fulfill({json:{api:API,tools:[...tools,cli]}}));
+ let body:unknown;
+ await page.route('**/api/tools/context-mode-cli',route=>{
+  body=route.request().postDataJSON();
+  return route.fulfill({json:{api:API,tools:[...tools,{...cli,managed:true,installed:true,version:'2.0.1',binary_path:'/home/fixture/.local/bin/context-mode',update:{state:'up_to_date',latest:'2.0.1'}}]}});
+ });
+ try {
+  await page.goto(new URL('?tools',server.url).toString());
+  const row=page.locator('[data-setting-id="context-mode-cli"]');
+  await row.getByRole('button',{name:'Install',exact:true}).click();
+  await row.getByText('/home/fixture/.local/bin/context-mode').waitFor();
+  expect(body).toEqual({api:API,action:'install'});
+ } finally {await page.close();}
+});
+
+test('active runner settings submit the checked installation and project revision',async()=>{
+ const page=await browser.newPage();
+ page.setDefaultTimeout(1800);
+ const rows=[{target:'agy',id:'native',revision:'sha',installed:'1.0',method:'native',state:'unknown'},
+             {target:'codex',method:'chatgpt',state:'unknown'},
+             {target:'pi',id:'pi-install',method:'terminal',state:'unknown'}];
+ let body:unknown;
+ let handoff:unknown;
+ await page.route('**/api/runners/maintenance',route=>{
+  handoff=route.request().postDataJSON();
+  return route.fulfill({json:{api:API,target:'pi',revision:7,executable:'/bin/pi',phase:'terminal_handoff',
+   updated:false,command:'/bin/pi update --self',detail:'Manual'}})
+ });
+ await page.route('**/api/runners',route=>route.fulfill({json:{revision:7,api:API,open_code:{assignment:null}}}));
+ await page.route('**/api/runners/maintenance/*',route=>{
+  if(route.request().url().endsWith('/updates')&&route.request().method()==='POST')body=route.request().postDataJSON();
+  return route.fulfill({json:rows});
+ });
+ try {
+  await page.goto(new URL('?agents',server.url).toString());
+  const card=page.locator('[data-setting-id="runner-updates"]');
+  await card.getByText(/Update in ChatGPT/).waitFor();
+  expect(body).toBeUndefined();
+  await card.getByRole('button',{name:'Update Antigravity',exact:true}).click();
+  await page.waitForLoadState('networkidle');
+  expect(body).toMatchObject({api:API,installation_id:'native',identity:'sha',expected_revision:7});
+  await card.getByRole('button',{name:'Prepare native update'}).click();
+  await card.getByText(/pi update --self/).waitFor();
+  expect(handoff).toEqual({api:API,target:'pi',expected_revision:7});
+ } finally {await page.close();}
+});
+
+test('searches and persists terminal position radio options in Chat', async () => {
+ const page = await mount();
+ try {
+  await searchBox(page).fill('terminal position');
+  await result(page, 'Terminal position').click();
+  await page.getByRole('heading', {name:'Chat', exact:true}).waitFor();
+  const row = page.locator('[data-setting-id="terminal-position"].settings-search-highlight');
+  await row.waitFor();
+  const group = row.getByRole('group', {name:'Terminal position'});
+  expect(await group.getByRole('radio', {name:'Bottom'}).isChecked()).toBe(true);
+  expect(await group.getByRole('radio', {name:'Right'}).isChecked()).toBe(false);
+  expect(await group.getByRole('radio', {name:'Left'}).isChecked()).toBe(false);
+  await group.getByRole('radio', {name:'Right'}).check();
+  expect(await page.evaluate(() => localStorage.getItem('deck2.terminal-position'))).toBe('right');
+  await page.reload();
+  await page.getByRole('button', {name:'Chat', exact:true}).click();
+  const reloaded = page.getByRole('group', {name:'Terminal position'});
+  expect(await reloaded.getByRole('radio', {name:'Right'}).isChecked()).toBe(true);
+  await reloaded.getByRole('radio', {name:'Left'}).check();
+  expect(await page.evaluate(() => localStorage.getItem('deck2.terminal-position'))).toBe('left');
+ } finally { await page.close(); }
+});
+
+test('searches and persists subscription usage checkboxes in Chat including empty selection', async () => {
+ const page = await mount();
+ try {
+  await searchBox(page).fill('antigravity quota');
+  await result(page, 'Subscription usage').click();
+  await page.getByRole('heading', {name:'Chat', exact:true}).waitFor();
+  const row = page.locator('[data-setting-id="subscription-usage"].settings-search-highlight');
+  await row.waitFor();
+  const group = row.getByRole('group', {name:'Subscription usage'});
+  const claude = group.getByRole('checkbox', {name:'Claude'});
+  const codex = group.getByRole('checkbox', {name:'Codex'});
+  const agy = group.getByRole('checkbox', {name:'Antigravity'});
+  expect(await claude.isChecked()).toBe(true);
+  expect(await codex.isChecked()).toBe(true);
+  expect(await agy.isChecked()).toBe(true);
+  await codex.uncheck();
+  expect(await page.evaluate(() => localStorage.getItem('deck2.quota-runners'))).toBe('["claude","agy"]');
+  await claude.uncheck();
+  await agy.uncheck();
+  expect(await page.evaluate(() => localStorage.getItem('deck2.quota-runners'))).toBe('[]');
+  await page.reload();
+  await page.getByRole('button', {name:'Chat', exact:true}).click();
+  const reloaded = page.getByRole('group', {name:'Subscription usage'});
+  expect(await reloaded.getByRole('checkbox', {name:'Claude'}).isChecked()).toBe(false);
+  expect(await reloaded.getByRole('checkbox', {name:'Codex'}).isChecked()).toBe(false);
+  expect(await reloaded.getByRole('checkbox', {name:'Antigravity'}).isChecked()).toBe(false);
+  await reloaded.getByRole('checkbox', {name:'Codex'}).check();
+  expect(await page.evaluate(() => localStorage.getItem('deck2.quota-runners'))).toBe('["codex"]');
+ } finally { await page.close(); }
 });

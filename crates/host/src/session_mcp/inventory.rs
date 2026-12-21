@@ -8,6 +8,23 @@ pub(crate) fn tools(member: bool) -> Value {
     ];
     let mut result = json!({"name":"deck_task_result","description":"Retrieve an exact terminal report; retrieval is not integration.","inputSchema":{"type":"object","properties":{"taskId":{"type":"string"},"attempt":{"type":"integer","minimum":1}},"required":["taskId"]}});
     if member {
+        tools.push(json!({
+            "name":"deck_project_inspect",
+            "description":"Read-only terminal operations in the trusted assigned project. Use ls for one directory, cat for numbered text lines, grep for a literal substring in one file. Use project-relative paths or absolute paths inside the project. No shell expansion. Use startLine to page.",
+            "inputSchema":{"type":"object","additionalProperties":false,"required":["command","path"],"properties":{
+                "command":{"enum":["ls","cat","grep"],"type":"string"},
+                "path":{"type":"string","maxLength":4096},
+                "pattern":{"type":"string","maxLength":256},
+                "startLine":{"type":"integer","minimum":1}
+            }},
+            "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}
+        }));
+        tools.push(json!({
+            "name":"deck_git_inspect",
+            "description":"Inspect the current Git state of your assigned worktree. Returns branch and status including untracked files, staged and unstaged diff statistics, and up to ten recent HEAD commits. Call again to observe new changes.",
+            "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
+            "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}
+        }));
         result["inputSchema"]["required"] = json!(["taskId", "attempt"]);
         result["description"] = json!(
             "Read an exact assigned source report or an earlier attempt of your own task. This read cannot authorize integration."
@@ -50,7 +67,7 @@ pub(crate) fn tools(member: bool) -> Value {
 
 fn lead_task_tools() -> [Value; 5] {
     let [mut delegate, guide, share, cancel, mut integrate] = [
-        json!({"name":"deck_delegate","description":"Assign substantive investigation, design, implementation, or independent review to a configured Deck specialist. For new tasks, supply agent and task. Continue with continueTaskId and recorded owner. Use commandId only for dependency replans.","inputSchema":{"type":"object","properties":{"agent":{"type":"string"},"task":{"type":"string"},"continueTaskId":{"type":"string"},"continuity":{"enum":["auto","fresh","native"],"description":"Defaults to automatic continuity. Use fresh to start a new transcript."},"continuityJustification":{"type":"string","maxLength":512,"description":"Required for an explicit native override, which is subject to launch-time policy."},"acceptance":{"type":"object"}},"required":["agent","task"],"dependentRequired":{"replan":["commandId","continueTaskId"],"commandId":["replan"]}}}),
+        json!({"name":"deck_delegate","description":"Assign work to a configured specialist. For follow-ups reuse continueTaskId and the recorded owner even after integration. Default to auto. Use commandId only for dependency replans.","inputSchema":{"type":"object","properties":{"agent":{"type":"string"},"task":{"type":"string"},"continueTaskId":{"type":"string"},"continuity":{"enum":["auto","fresh","native"],"description":"Defaults to automatic continuity. Use fresh to start a new transcript."},"continuityJustification":{"type":"string","maxLength":512,"description":"Required for an explicit native override, which is subject to launch-time policy."},"acceptance":{"type":"object"}},"required":["agent","task"],"dependentRequired":{"replan":["commandId","continueTaskId"],"commandId":["replan"]}}}),
         json!({"name":"deck_task_guide","description":"Send in-scope Lead guidance to the exact live Codex or Claude member turn. Use deck_task_list for its identities; the attempt must show guidance_open. Accepted means the member's native session acknowledged that input; guidance never changes the member's authority. Retry an interrupted call only with the same commandId and arguments. An unknown delivery never authorizes replay.","inputSchema":{"type":"object","additionalProperties":false,"required":["taskId","attemptId","threadId","expectedTurnId","commandId","text"],"properties":{"taskId":{"type":"string"},"attemptId":{"type":"string"},"threadId":{"type":"string"},"expectedTurnId":{"type":"string"},"commandId":{"type":"string","format":"uuid"},"text":{"type":"string","minLength":1,"maxLength":16384}}}}),
         json!({"name":"deck_share_image","description":"Share a project-relative PNG, JPEG or WebP screenshot in the current Lead reply. Use a unique requestId, and reuse it with the same arguments when retrying.","inputSchema":{"type":"object","additionalProperties":false,"required":["path","requestId"],"properties":{"path":{"type":"string","minLength":1,"maxLength":4096},"caption":{"type":"string","maxLength":4096},"requestId":{"type":"string","minLength":1,"maxLength":128}}},"annotations":{"destructiveHint":false,"openWorldHint":false}}),
         json!({"name":"deck_task_cancel","description":"Cancel a delegated task.","inputSchema":{"type":"object","properties":{"taskId":{"type":"string"}},"required":["taskId"]}}),
@@ -107,13 +124,8 @@ pub(super) fn scoped_tools(scope: &Scope) -> Value {
             "then":{"properties":{"agent":new_owner}}
         }]);
     }
-    if scope.git_project.is_some() {
-        inventory.as_array_mut().unwrap().push(json!({
-            "name":"deck_git_inspect",
-            "description":"Inspect the current Git state of your assigned worktree. Returns branch and status including untracked files, staged and unstaged diff statistics, and up to ten recent HEAD commits. Call again to observe new changes.",
-            "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
-            "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}
-        }));
+    if scope.member_project.is_none() {
+        inventory.as_array_mut().unwrap().retain(|t| t["name"] != "deck_git_inspect");
     }
     if scope.agy {
         crate::agy::adapt_mcp_schemas(&mut inventory);

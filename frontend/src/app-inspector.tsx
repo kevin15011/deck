@@ -7,7 +7,7 @@ import { contextReading, leadContextReceipt } from './context-window';
 import { useAutoCompact } from './auto-compact';
 import { SessionConfiguration } from './session-configuration';
 import { useConversationReview } from './use-conversation-review';
-import React, { useRef, useState, useMemo } from 'react';
+import React, { useRef, useMemo } from 'react';
 import { active, request, load, type Workspace, type Receipt, type Mode, type Session } from './api';
 import { pendingPermissionRows } from './permission-dock';
 import { SessionDecisions, type DecisionSelection } from './decisions';
@@ -30,7 +30,7 @@ type UseInspectorOptions = {
  tab: string;
  content: React.RefObject<HTMLDivElement | null>;
  receipts: Receipt[];
- openOverride?: boolean;
+ openOverride: boolean;
 };
 
 export function useInspector({ w, connected, selected, tab, content, receipts, openOverride }: UseInspectorOptions) {
@@ -47,8 +47,7 @@ export function useInspector({ w, connected, selected, tab, content, receipts, o
  const subagentErrors = w ? subagentErrorCount(w, selected) : 0;
  const activeSubagents = w ? workerCounts(w, selected).active : 0;
 
- const [floatingOpen, setInspectorOpen] = useState(false);
- const inspectorOpen = openOverride ?? floatingOpen;
+ const inspectorOpen = openOverride;
  const activityVisible = inspectorOpen && tab === 'activity';
  const memberRunning = w?.tasks.some((t) => t.session === selected && t.attempts.at(-1)?.phase === 'running');
  const activity = useActivity(
@@ -69,7 +68,6 @@ export function useInspector({ w, connected, selected, tab, content, receipts, o
   subagentErrors,
   activeSubagents,
   inspectorOpen,
-  setInspectorOpen,
   activityVisible,
   activity,
   memberActivity,
@@ -84,6 +82,7 @@ type WorkspaceTabsProps = {
  tabsRef: React.RefObject<HTMLDivElement | null>;
  subagentErrors: number;
  activeSubagents: number;
+ showTerminalTab?: boolean;
  changeTab: (value: string) => void;
 };
 
@@ -93,8 +92,10 @@ export function WorkspaceTabs({
  tabsRef,
  subagentErrors,
  activeSubagents,
+ showTerminalTab = false,
  changeTab,
 }: WorkspaceTabsProps) {
+ const tabList = showTerminalTab ? ['activity', 'subagents', 'review', 'terminal'] : ['activity', 'subagents', 'review'];
  return (
   <div
    ref={tabsRef}
@@ -119,7 +120,7 @@ export function WorkspaceTabs({
     }
    }}
   >
-   {['activity', 'subagents', 'review'].map((t) => (
+   {tabList.map((t) => (
     <button
      key={t}
      className={t === 'conversation' ? 'chat-tab' : undefined}
@@ -136,6 +137,8 @@ export function WorkspaceTabs({
       'Conversation'
      ) : t === 'review' ? (
       'Review'
+     ) : t === 'terminal' ? (
+      'Terminal'
      ) : t === 'subagents' ? (
       <>
        <span className="subagents-tab-title">
@@ -373,6 +376,8 @@ type SessionInspectorProps = {
  sessionAction: (action: 'release' | 'remove') => Promise<void>;
  tabs: React.ReactNode;
  sessionSettings: React.JSX.Element;
+ showTerminalTab?: boolean;
+ terminalSlotRef?: React.Ref<HTMLElement>;
 };
 
 export function SessionInspector({
@@ -413,6 +418,8 @@ export function SessionInspector({
  sessionAction,
  tabs,
  sessionSettings,
+ showTerminalTab = false,
+ terminalSlotRef,
 }: SessionInspectorProps) {
  const panels = (
    <div className="workspace-stack">
@@ -528,13 +535,23 @@ export function SessionInspector({
       )
      )}
     </section>
+    {showTerminalTab && !mobile && (
+     <section
+      ref={terminalSlotRef}
+      className="workspace-panel terminal-inspector-panel"
+      hidden={tab !== 'terminal'}
+      id="panel-terminal"
+      role="tabpanel"
+      aria-labelledby="tab-terminal"
+     />
+    )}
    </div>
  );
  if (mobile) return <section id="session-inspector" className="workspace-pane mobile-inspector"
   aria-label="Session inspector" hidden={!inspectorOpen}>
   {panels}
  </section>;
- return <Inspector key={selected} session={selected} open={inspectorOpen} narrow={narrow} returnFocus={inspectorTrigger}>
+ return <Inspector key={scope.current} scope={scope.current} session={selected} open={inspectorOpen} narrow={narrow} returnFocus={inspectorTrigger}>
   {tabs}
   {panels}
  </Inspector>;

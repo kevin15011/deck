@@ -149,6 +149,7 @@ else:
 servers = []
 set_options = {}
 resumed = False
+replacement_session = None
 prompt_count = 0
 waiting = None
 for line in sys.stdin:
@@ -189,18 +190,20 @@ for line in sys.stdin:
             assert re.fullmatch(r"deck[0-9a-f]{32}", servers[0]["name"])
             log("deck-server", servers[0]["name"])
             resumed = method == "session/resume"
-            forget_member = host_context and (root / "forget-member-session").exists()
+            forget_member = member and (member_log_root / "forget-member-session").exists()
             if resumed and ((root / "forget-session").exists() or forget_member):
                 log("resume-rejected", params["sessionId"])
                 resumed = False
-                if forget_member:
-                    session = "replacement-agy-fixture"
-                reason = "invalid parameters" if (root / "ambiguous-resume").exists() else "session not found"
+                reason = "invalid parameters" if (member_log_root / "ambiguous-resume").exists() else "session not found"
+                if forget_member and reason == "session not found":
+                    replacement_session = "replacement-agy-fixture"
                 send(id=request_id, error={"code": -32602, "message": reason})
                 continue
             if resumed:
                 assert params["sessionId"] == session and "_meta" not in params
             else:
+                if replacement_session:
+                    session = replacement_session
                 instructions = params["_meta"]["antigravity"]["systemPrompt"]["append"]
                 if member:
                     assert "Member" in instructions or "member" in instructions
@@ -229,7 +232,7 @@ for line in sys.stdin:
         prompt = params["prompt"][0]["text"]
         log("prompt", prompt)
         yolo = prompt in {"yolo", "replay-yolo", "revision-yolo", "phase2-delegate", "phase2-continue",
-                          "host-context-delegate-yolo"}
+                          "host-context-delegate-yolo", "host-context-investigate-yolo"}
         if not prompt.startswith("Host task outcome"):
             assert ("--sandbox" not in sys.argv) == yolo, sys.argv
         if prompt.startswith("replay-"):
@@ -466,17 +469,22 @@ for line in sys.stdin:
                     (root / "phase2-investigate-task").write_text(task, encoding="utf-8")
         if prompt == "phase2-continue":
             task = (root / "phase2-investigate-task").read_text(encoding="utf-8")
-            args = {"agent": "investigate", "continueTaskId": task, "task": "Phase 2 fixture work for investigate.",
-                    "continuity": "native", "continuityJustification": "Correct the fixture member report"}
+            args = {"agent": "investigate", "continueTaskId": task, "task": "Phase 2 fixture work for investigate."}
+            if not (root / "automatic-resume").exists():
+                args.update(continuity="native", continuityJustification="Correct the fixture member report")
             result = mcp("tools/call", {"name": "deck_delegate", "arguments": args})
             assert not result.get("isError"), result
         if prompt == "member-no-report":
             for task in ("Review src/first.ts and src/second.ts in Nested tree.", "Denied shell fixture.", "Whitespace report fixture."):
                 result = mcp("tools/call", {"name": "deck_delegate", "arguments": {"agent": "investigate", "task": task}})
                 assert not result.get("isError"), result
-        if prompt in {"host-context-delegate", "host-context-delegate-yolo"}:
+        if prompt in {"host-context-delegate", "host-context-delegate-yolo", "host-context-investigate", "host-context-investigate-yolo"}:
+            investigate = prompt.startswith("host-context-investigate")
+            if yolo:
+                (root / "host-yolo").touch()
             result = mcp("tools/call", {"name": "deck_delegate", "arguments": {
-                "agent": "apply-fast", "task": "Host context fixture."}})
+                "agent": "investigate" if investigate else "apply-fast",
+                "task": "Host context fixture. Check quota lines." if investigate else "Host context fixture."}})
             assert not result.get("isError"), result
         if prompt == "external-reuse":
             tool = {"name": "view_file", "kind": "read", "rawInput": {"Path": str(root / "other/readme")}}
@@ -517,8 +525,49 @@ for line in sys.stdin:
             assert "deck_delegate" not in names and "deck_task_integrate" not in names, names
             if host_context:
                 assert (member_profile / "antigravity-oauth-token").read_text() == "fixture account"
+                # Only send a permission request for the protected command. Never execute it.
+                auto = (root / "host-yolo").exists()
+                probe = auto and "Check quota lines." in prompt
+                command = "git clean -fd" if auto and not probe else "git status"
                 allow("host-context-shell", {"name": "run_command", "kind": "execute",
-                      "rawInput": {"CommandLine": "git status", "Cwd": str(root / "project")}}, False)
+                      "rawInput": {"CommandLine": command, "Cwd": str(root / "project")}}, probe)
+            if host_context and (root / "trusted-shell-case").is_file():
+                # A denied request must leave the ACP conversation usable. Only run
+                # this fixed fixture command after a distinct one-time approval.
+                cwd = root / "project"
+                investigate = "Check quota lines." in prompt
+                if investigate:
+                    if auto:
+                        # Only request permission for a harmless command. The fixture
+                        # never disables a sandbox or launches a background process.
+                        for flag in ("IsDaemon", "BypassSandbox"):
+                            allow("host-context-option-" + flag, {"name": "run_command", "kind": "execute",
+                                  "rawInput": {"CommandLine": "pwd", "Cwd": str(cwd), flag: True}}, True)
+                        # A long Rust identifier is valid search text, even if it looks opaque.
+                        search = "grep -n automatic_predecessor_issue fixture.rs"
+                        allow("host-context-long-symbol", {"name": "run_command", "kind": "execute",
+                              "rawInput": {"CommandLine": search, "Cwd": str(cwd)}}, True)
+                        match = subprocess.check_output(["/bin/bash", "--noprofile", "--norc", "-c", search],
+                                                        cwd=cwd, env={}, timeout=3, text=True)
+                        assert match.strip() == "1:fn automatic_predecessor_issue() {}"
+                    script = "pwd && wc -l frontend/src/quota.tsx"
+                    args = {"CommandLine": script, "WaitMsBeforeAsync": 0,
+                            "toolSummary": "Check quota lines", "IsDaemon": False,
+                            "BypassSandbox": False, "NotificationTimeoutSeconds": 10}
+                else:
+                    script = "printf approved > bash-proof.txt"
+                    args = {"CommandLine": script, "Cwd": str(cwd), "Blocking": True,
+                            "WaitMsBeforeAsync": 0, "explanation": "Write a fixture marker"}
+                request = {"name": "run_command", "kind": "execute", "rawInput": args, "args": args}
+                if investigate:
+                    request["toolCallId"] = "a" * 199 + "z"
+                allow("host-context-approved", request, True)
+                output = subprocess.check_output(["/bin/bash", "--noprofile", "--norc", "-c", script],
+                                                 cwd=cwd, env={}, timeout=3, text=True)
+                if investigate:
+                    folder, result = output.splitlines()
+                    assert Path(folder).samefile(cwd)
+                    assert result.split() == ["2", "frontend/src/quota.tsx"]
             text("provider context" if host_context else "isolated")
             send(id=request_id, result={"stopReason": "end_turn"})
             continue
@@ -602,7 +651,7 @@ for line in sys.stdin:
             }.items():
                 allow("architect-" + key, tool, False)
             allow("architect-shell", {"name": "run_command", "kind": "execute",
-                                      "rawInput": {"CommandLine": "printf fixture", "Cwd": str(root / "project")}}, False)
+                                      "rawInput": {"CommandLine": "printf fixture", "Cwd": str(root / "project")}}, True)
             allow("architect-foreign-session", git, False, session_id="foreign-session")
             update("usage_update", used=123, size=456)
             text("finished")
@@ -642,7 +691,8 @@ for line in sys.stdin:
                 assert auth.read_text() == "fixture account"
                 must_deny("account write", lambda: auth.write_text("tampered"))
                 state = member_profile / "continuation-fixture"
-                if resumed:
+                # Replacing a missing native session keeps the same task-owned profile.
+                if resumed or session == replacement_session:
                     assert state.read_text() == role
                 else:
                     assert not state.exists(), "new task inherited private state"
@@ -651,6 +701,14 @@ for line in sys.stdin:
             if not untrusted:
                 direct = {"name": "write_file", "kind": "edit", "rawInput": {"Path": "ordinary.txt"}}
                 allow(f"{role}-inside", direct, write)
+                allow(f"{role}-edit", {"name": "edit_file", "kind": "edit", "rawInput": {
+                    "Path": "member-input.txt", "Target": "before", "Replacement": "after"}}, write)
+                allow(f"{role}-create", {"name": "write_to_file", "kind": "edit", "rawInput": {
+                    "TargetFile": "new.rs", "CodeContent": "new"}}, write)
+                inspection = {"command": "ls", "path": "."}
+                allow(f"{role}-ls", lazy_mcp(servers[0]["name"], "deck_project_inspect", inspection), True)
+                listing = mcp("tools/call", {"name": "deck_project_inspect", "arguments": inspection})
+                assert "member-input.txt" in json.loads(listing["content"][0]["text"])["entries"]
                 allow(f"{role}-outside", {**direct, "rawInput": {"Path": str(root / "outside.txt")}}, write)
                 allow(f"{role}-read", {"name": "view_file", "kind": "read", "rawInput": {"Path": "member-input.txt"}}, True)
                 allow(f"{role}-unsafe-read", {"name": "view_file", "kind": "read", "rawInput": {"Path": "outside-link/agy"}}, False)
@@ -661,7 +719,7 @@ for line in sys.stdin:
                 if not host_context:
                     allow(f"{role}-shell", {"name": "run_command", "kind": "execute",
                                            "rawInput": {"CommandLine": "printf fixture > yolo-check.log" if write else "printf fixture",
-                                                        "Cwd": str(root / "project")}}, write)
+                                                        "Cwd": str(root / "project")}}, True)
                 cbm = next(spec for spec in servers[1:] if spec["name"].startswith("deckcodebasememory"))
                 allow(f"{role}-cbm-read", {"name": f"mcp_{cbm['name']}_search_graph", "kind": "other"}, True)
                 allow(f"{role}-cbm-mutation", {"name": f"mcp_{cbm['name']}_delete_project", "kind": "other"}, write)

@@ -26,6 +26,16 @@ pub(super) fn request_rejection(method: &str, resume_id: Option<&str>, message: 
     format!("Native {method} rejected. Check native compatibility/authentication; inspect using its own CLI.")
 }
 
+// Never treat a contradictory response as evidence that a session is absent.
+fn rpc_result(method: &str, resume_id: Option<&str>, mut value: Value) -> Result<Value, String> {
+    match (value.get("result"), value.get("error")) {
+        (Some(_), Some(_)) => Err(format!("Ambiguous native {method} response")),
+        (None, Some(error)) => Err(request_rejection(method, resume_id, error["message"].as_str())),
+        (Some(_), None) => Ok(value["result"].take()),
+        (None, None) => Err("Native response missing result".into()),
+    }
+}
+
 impl Native {
     pub async fn start(binary: &Path) -> Result<Self, String> {
         Self::start_scoped(binary, None).await
@@ -223,7 +233,6 @@ impl Native {
         Ok(Self {
             retained_lease: None,
             runtime_session: None,
-            mcp_catalog: Vec::new(),
             retired_paths: Vec::new(),
             management_identity: None,
             settlement_owner: None,
@@ -260,9 +269,7 @@ impl Native {
             role: None,
             hook_state,
             context_mode,
-            excluded_context_servers: Default::default(),
-            context_catalog_eligible: false,
-            context_observation: None,
+            denied_mcp: Default::default(),
             loaded_resume: None,
             admitted_mcp: Default::default(),
             session_authorization,
@@ -338,7 +345,7 @@ impl Native {
         shared.reserve(&route)?;
         Ok(Self {
             retained_lease: None,
-            runtime_session: None, mcp_catalog: vec![], retired_paths: vec![],
+            runtime_session: None, retired_paths: vec![],
             management_identity, binary,
             initialized, timing: deck2_shared::StartupTiming {process_reused: true, ..Default::default()},
             settlement_owner: None, child: None, group: Some(shared.pid), image_files: None,
@@ -348,10 +355,9 @@ impl Native {
             developer: false, model: None, effort: None, reasoning: None, queued: Default::default(),
             member_steering_rpcs: Default::default(),
             yolo: false, connected: true, session_mcp: None, session_member: false,
-            read_only_role: false, role: None, hook_state, loaded_resume: None, admitted_mcp: Default::default(),
-            context_mode: None, excluded_context_servers: Default::default(),
-            context_catalog_eligible: false,
-            context_observation: None,
+            read_only_role: false, role: None, hook_state, loaded_resume: None,
+            admitted_mcp: Default::default(),
+            context_mode: None, denied_mcp: Default::default(),
             session_authorization: None, process_owner: None, codebase: None, codebase_slot: None,
             codebase_artifacts: None, capability_note: String::new(), external_tools: None,
         })
@@ -371,10 +377,7 @@ impl Native {
         let resume_id = params["threadId"].as_str().filter(|_| method == "thread/resume").map(str::to_owned);
         if let Some(p) = self.shared.clone() {
             let value = p.request(method, params, Some(&self.route)).await?;
-            if let Some(error) = value.get("error") {
-                return Err(request_rejection(method, resume_id.as_deref(), error["message"].as_str()));
-            }
-            let result = value.get("result").cloned().ok_or("Native response missing result")?;
+            let result = rpc_result(method, resume_id.as_deref(), value)?;
             if matches!(method, "thread/start" | "thread/resume")
                 && let Some(thread) = result["thread"]["id"].as_str()
             {
@@ -398,10 +401,7 @@ impl Native {
                     }
                 })?;
                 if value.get("id") == Some(&json!(id)) && value.get("method").is_none() {
-                    if let Some(error) = value.get("error") {
-                        return Err(request_rejection(method, resume_id.as_deref(), error["message"].as_str()));
-                    }
-                    return value.get("result").cloned().ok_or("Native response missing result".into());
+                    return rpc_result(method, resume_id.as_deref(), value);
                 }
                 // An exact issued steering reply can arrive during a member's
                 // independent MCP status request, even after the steering deadline.

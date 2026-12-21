@@ -34,7 +34,7 @@ pub(crate) fn bind(
     snapshot.cbm = None;
     snapshot.helper = None;
     snapshot.investigator = None;
-    snapshot.exclusions = vec!["Trusted Claude Code Apply members use native Bash with session permissions. Attachments are unavailable. Live Lead guidance reaches the same native session.".into()];
+    snapshot.exclusions = vec!["Trusted Claude Code members may request native Bash under the session policy. Attachments are unavailable. Live Lead guidance reaches the same native session.".into()];
     Ok(provenance)
 }
 
@@ -190,8 +190,9 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
     }
     let bridge = crate::session_mcp::Bridge::start_member(app, task, attempt).await?;
     let can_write = trusted && crate::external_path::writable_member(&t.owner);
-    let allow_bash = can_write && matches!(t.owner.as_str(), "apply-fast" | "apply-deep");
-    let yolo = can_write && contract.approvals == "yolo";
+    let allow_bash = trusted;
+    let shell_yolo = allow_bash && contract.approvals == "yolo";
+    let yolo = can_write && shell_yolo;
     let script = bridge_script()?;
     let mut child = super::spawn_sdk(
         &launch,
@@ -454,14 +455,13 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
                 }
                 Some("permission_closed") if initialized => {}
                 Some("workspace_bash" | "mcp_permission") if initialized => {
-                    let auto_allow = yolo && if event["type"] == "workspace_bash" {
-                        bash_project.is_some() && bash::reviewed_args(&event).is_ok_and(|args| {
-                            args["input"]["command"].as_str().is_some_and(|command| {
-                                !crate::permission_bounds::claude_bash_requires_fresh_review(command, Path::new(&project.root))
-                            })
+                    let auto_allow = if event["type"] == "workspace_bash" {
+                        shell_yolo && bash::reviewed_args(&event).is_ok_and(|args| {
+                            let root = Path::new(&project.root);
+                            crate::permission_bounds::yolo_shell(&args["input"]["command"], root, root)
                         })
                     } else {
-                        event["tool"].as_str().is_some_and(crate::permission_bounds::claude_mcp_tool)
+                        yolo && event["tool"].as_str().is_some_and(crate::permission_bounds::claude_mcp_tool)
                             && event["input"].is_object()
                     };
                     if auto_allow {
@@ -484,13 +484,13 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
                         let result = allowed.then_some(()).ok_or("Claude member permission authority ended".into());
                         send(&mut stdin, bash::reply(request.to_owned(), result)).await?;
                     } else {
-                        relay_decisions.request(&event, app, &bridge, bash_project)?;
+                        relay_decisions.request(&event, app, &bridge, bash_project, !can_write)?;
                     }
                 }
                 Some("workspace_bash_closed" | "mcp_permission_closed") if initialized => relay_decisions.withdraw(&event),
                 Some("result") if event["outcome"] == "completed" && initialized => {
-                    let report = event["text"].as_str().filter(|s| s.len() <= MAX_TEXT)
-                        .ok_or("Invalid Claude member final report")?;
+                    let report = event["text"].as_str().filter(|s| s.len() <= MAX_TEXT && !s.trim().is_empty())
+                        .ok_or("Empty or invalid Claude member final report")?;
                     return Ok(report.to_owned());
                 }
                 Some("result") if event["outcome"] == "limited" =>

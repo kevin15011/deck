@@ -14,6 +14,7 @@ use std::sync::{Arc, Weak};
 mod coordination;
 mod inventory;
 mod project_tools;
+mod inspection;
 mod relay;
 
 use coordination::{call_store_tool, guide_task, start_delegate, wait};
@@ -32,7 +33,7 @@ struct Scope {
     member_task: Option<String>,
     delegate_roles: Option<Vec<String>>,
     agy: bool,
-    git_project: Option<deck2_shared::ProjectBinding>,
+    member_project: Option<deck2_shared::ProjectBinding>,
     role: std::sync::Mutex<Option<crate::session_roles::Role>>,
     codebase: crate::session_freshness::Slot,
 }
@@ -192,14 +193,14 @@ impl Bridge {
             member_task: None,
             delegate_roles,
             agy,
-            git_project: None,
+            member_project: None,
             role: std::sync::Mutex::new(None),
             codebase: Default::default(),
         });
         Self::bind(scope).await
     }
     pub async fn start_member(app: &App, task: &str, attempt: &str) -> Result<Self, String> {
-        let (t, root, git_project, agy) = {
+        let (t, root, member_project, agy) = {
             let store = app.store.lock().unwrap();
             let t = store.task(task)?;
             let a = t
@@ -216,7 +217,6 @@ impl Bridge {
             let project = a
                 .configuration
                 .as_ref()
-                .filter(|_| agy || runner == Some(deck2_shared::NativeRunner::Claude))
                 .map(|snapshot| &snapshot.project)
                 .filter(|project| store.trusted_project(&project.root).unwrap_or(false))
                 .cloned();
@@ -232,7 +232,7 @@ impl Bridge {
             member_task: Some(task.into()),
             delegate_roles: None,
             agy,
-            git_project,
+            member_project,
             role: std::sync::Mutex::new(None),
             codebase: Default::default(),
         });
@@ -487,6 +487,7 @@ async fn call_tool(
         "deck_task_wait" => wait(scope, app, args).await,
         "deck_share_image" => share_image(scope, app, args).await,
         "deck_git_inspect" => inspect_git(scope, app, args).await,
+        "deck_project_inspect" => inspection::run(scope, app, args).await,
         "deck_preview_expose" | "deck_preview_list" | "deck_preview_stop" => {
             preview_call(Arc::clone(scope), app, name, args).await
         }

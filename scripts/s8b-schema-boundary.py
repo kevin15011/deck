@@ -2,6 +2,7 @@
 """Actual S8a -> S8b migration; predecessor refusal leaves bytes untouched.
 Owned fixture only. A queued text command is never dispatched.
 """
+import os
 import hashlib,json,pathlib,signal,sqlite3,subprocess,tempfile,time,urllib.request
 repo=pathlib.Path(__file__).resolve().parents[1];out=repo/'target/s8b/schema';out.mkdir(parents=True,exist_ok=True)
 root=pathlib.Path(tempfile.mkdtemp(prefix='s8b-schema-',dir=out));project=root/'project';project.mkdir();state=root/'state'
@@ -11,7 +12,7 @@ def rows():
  with sqlite3.connect(f'file:{state}/state.db?mode=ro',uri=True) as c:return {t:c.execute(f'SELECT * FROM {t} ORDER BY rowid').fetchall() for t, in c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")}
 def start(binary,name,ready=True):
  log=(root/(name+'.log')).open('w');prior=(state/'launcher.json').read_bytes() if (state/'launcher.json').exists() else None
- p=subprocess.Popen([str(binary),'serve',*(['--foreground'] if binary == new else []),'--project',str(project),'--state-dir',str(state),'--codex',str(fake),'--no-open'],stdout=log,stderr=log)
+ p=subprocess.Popen([str(binary),'serve',*(['--foreground'] if binary == new else []),'--project',str(project),'--state-dir',str(state),'--codex',str(fake),'--no-open'],env=dict(os.environ, DECK_UPDATE_DISABLED="1"), stdout=log,stderr=log)
  deadline=time.monotonic()+20
  while p.poll() is None and time.monotonic()<deadline:
   if (state/'launcher.json').exists() and (state/'launcher.json').read_bytes()!=prior:break

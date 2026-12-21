@@ -1,3 +1,4 @@
+const hostEnv = require('./fixtures/host-env.cjs');
 // Protects the packaged read-only Review journey, async selection ownership and draft/image
 // continuity. Oracle: real synthetic Git index/worktree contents; no provider dispatch.
 const {chromium}=require('playwright');
@@ -16,7 +17,7 @@ fs.copyFileSync(path.join(repo,'crates/host/tests/fake_session_native.py'),path.
 const sentinel=path.join(root,'helper-executed'),helper=path.join(root,'evil-helper');fs.writeFileSync(helper,'#!/bin/sh\ntouch '+sentinel+'\n');fs.chmodSync(helper,0o700);const hostile={...process.env,GIT_EXTERNAL_DIFF:helper,GIT_CONFIG_COUNT:'2',GIT_CONFIG_KEY_0:'core.fsmonitor',GIT_CONFIG_VALUE_0:helper,GIT_CONFIG_KEY_1:'diff.external',GIT_CONFIG_VALUE_1:helper,GIT_INDEX_FILE:path.join(root,'outside-index')};
 const history=path.join(root,'history');fs.mkdirSync(history);
 const host=spawn(binary,['serve','--foreground','--project',project,'--state-dir',path.join(root,'state'),
- '--history-root',history,'--artifact-store',path.join(root,'tools'),'--codex',path.join(root,'codex'),'--no-open'],{stdio:'ignore',env:hostile});
+ '--history-root',history,'--artifact-store',path.join(root,'tools'),'--codex',path.join(root,'codex'),'--no-open'],{stdio:'ignore',env: hostEnv(hostile)});
 let browser,page;const wait=ms=>new Promise(r=>setTimeout(r,ms)),digest=b=>crypto.createHash('sha256').update(b).digest('hex');
 const result={binarySha256:digest(fs.readFileSync(binary)),imageFixtureSha256:digest(fs.readFileSync(path.join(repo,'scripts/fixtures/s8c-synthetic.png'))),checks:[],captures:[],passed:false};
 (async()=>{try{

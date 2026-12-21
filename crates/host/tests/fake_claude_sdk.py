@@ -266,6 +266,14 @@ persistent_turns = 0
 for line in sys.stdin:
     message = json.loads(line)
     if message.get("request", {}).get("subtype") == "mcp_set_servers":
+        # Interrupt mandatory transport registration independently of optional discovery.
+        if (home / "hold-startup").exists():
+            wait_for("release-startup")
+        if (home / "fail-startup-always").exists():
+            sys.exit(1)
+        if (home / "fail-startup-once").exists():
+            (home / "fail-startup-once").unlink()
+            sys.exit(1)
         assert set(message["request"]["servers"]) == {"deck-session"}
         server = message["request"]["servers"]["deck-session"]
         assert server["type"] == "http"
@@ -275,7 +283,8 @@ for line in sys.stdin:
         assert allowed == {
             "mcp__deck-session__" + tool["name"] for tool in inventory
         } | {"Skill"}
-        response(message["request_id"], {"added": ["deck-session"], "removed": [], "errors": {}})
+        added = ["deck-session"] * (2 if (home / "duplicate-deck-registration").exists() else 1)
+        response(message["request_id"], {"added": added, "removed": [], "errors": {}})
         continue  # Credentials never go to the fixture's wire log.
     with (home / "wire").open("a") as wire:
         wire.write(json.dumps({"thread": thread, "resume": resume, "catalog": catalog,
@@ -291,7 +300,8 @@ for line in sys.stdin:
             if trusted and not catalog:
                 workspace_tools.extend(["Read", "Glob", "Grep"])
                 if not member or apply_fixture:
-                    workspace_tools.extend(["Edit", "Write", "Bash"])
+                    workspace_tools.extend(["Edit", "Write"])
+                workspace_tools.append("Bash")
             tools = [] if catalog else workspace_tools + ["Skill"]
             assert set(value("--tools").replace(",", " ").split()) == set(tools)
             assert value("--permission-mode") == ("dontAsk" if catalog else "default")
@@ -320,24 +330,22 @@ for line in sys.stdin:
         elif request["subtype"] == "get_usage":
             assert not catalog or not trusted
             assert request["skip_behaviors"]
-            response(message["request_id"], {
+            usage = {
                 "subscription_type": "team", "rate_limits_available": True,
                 "rate_limits": {
                     "five_hour": {"utilization": 90, "resets_at": "2030-03-17T17:46:40Z"},
                     "seven_day": {"utilization": 95, "resets_at": None},
                     "seven_day_sonnet": {"utilization": None, "resets_at": None},
                     "extra_usage": {"is_enabled": (home / "credits-enabled").exists(), "used_credits": 15},
-                }})
+                }}
+            once = home / "missing-credits-once"
+            if not catalog and (once.exists() or (home / "missing-credits").exists()):
+                once.unlink(missing_ok=True)
+                del usage["rate_limits"]["extra_usage"]
+            response(message["request_id"], usage)
         elif request["subtype"] == "get_context_usage":
             context_reply(message)
         elif request["subtype"] == "mcp_status":
-            if (home / "hold-startup").exists():
-                wait_for("release-startup")
-            if (home / "fail-startup-always").exists():
-                sys.exit(1)
-            if (home / "fail-startup-once").exists():
-                (home / "fail-startup-once").unlink()
-                sys.exit(1)
             statuses = [{
                 "name": "deck-session", "status": "connected", "source": "dynamic",
                 "tools": [{"name": tool["name"]} for tool in inventory],
@@ -357,8 +365,6 @@ for line in sys.stdin:
             if (home / "unexpected-mcp").exists():
                 statuses.append({"name": "foreign", "status": "connected", "source": "user",
                                  "tools": [{"name": "lookup"}, {"name": "lookup_other"}]})
-            if (home / "duplicate-deck-status").exists():
-                statuses.append({"name": "deck-session", "status": "failed", "source": "user"})
             response(message["request_id"], {"mcpServers": statuses})
         elif request["subtype"] == "interrupt":
             if stopping or (member and member_action == "stop"):
@@ -464,9 +470,14 @@ for line in sys.stdin:
             ask("member-write", "Write", {"file_path": str(project / "escaped"), "content": "escaped"})
         elif reply["request_id"] == "permission-member-write":
             assert reply["response"]["behavior"] == "deny"
-            bash("member-bash", command="touch read-only-bash")
+            if (home / "review-user-mcp").exists() and member_action == "complete":
+                bash("member-bash", command="touch read-only-bash")
+            else:
+                bash("member-bash", command="touch read-only-bash", dangerouslyDisableSandbox=True)
         elif reply["request_id"] == "permission-member-bash":
             assert reply["response"]["behavior"] == "deny"
+            listing = call("deck_project_inspect", {"command": "ls", "path": "."}, 90)
+            assert "tracked.txt" in listing["entries"] and "primary-only.txt" not in listing["entries"]
             git = call("deck_git_inspect", {}, 91)
             status = git["status"].splitlines()
             assert " M tracked.txt" in status and "?? untracked.txt" in status, git

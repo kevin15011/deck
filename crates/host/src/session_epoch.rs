@@ -58,6 +58,7 @@ impl Store {
         self.conn.execute("INSERT INTO session_epochs VALUES(?1,?2) ON CONFLICT(session) DO UPDATE SET body=excluded.body",params![session,serde_json::to_string(epoch).map_err(|_|"Cannot encode session epoch")?]).map_err(|_|"Cannot persist session epoch")?;
         Ok(())
     }
+    #[cfg(test)]
     pub(crate) fn record_catalog(
         &self, session: &str, expected: u64, catalog: Vec<Value>, scoped: bool,
     ) -> Result<(), String> {
@@ -149,7 +150,7 @@ fn view(app: &App, session: &str) -> Result<Value, String> {
         "resources":if retained {app.native_reuse.resource_view(session)} else {Value::Null},
         "catalog_policy":if retained {"retained_lead"}else{"unavailable"}, "catalog_verified":e.opened, "catalog_observed_ms":e.observed_ms,
         "catalog":e.catalog,"catalog_scoped":e.catalog_scoped,"retained_thread_limit":crate::native::reuse::MAX_THREADS,"retained_process_limit":crate::native::reuse::MAX_GROUPS,"idle_timeout_seconds":crate::native::reuse::IDLE_TIMEOUT.as_secs(),
-        "message":"Plugin MCP support is preserved. Retained Lead connections verify the Deck session bridge before dispatch. Personal and plugin MCP servers remain native-owned; Deck verifies their sources when they request approval. Restart settles this retained thread and reconnects on your next message. Idle expiry after 30 minutes, capacity eviction or a crash reconnects on the next explicit message; history is preserved and earlier inputs are never replayed. Compatible sessions retain distinct threads in a shared process; restarting this session preserves idle siblings. Retention is bounded to 8 threads and 4 process groups."}),
+        "message":"Plugin MCP support is preserved. Messages do not wait for MCP discovery. Deck checks tool permissions when an operation requests approval. Restart settles this retained thread and reconnects on your next message. Idle expiry after 30 minutes, capacity eviction or a crash reconnects on the next explicit message; history is preserved and earlier inputs are never replayed. Compatible sessions retain distinct threads in a shared process; restarting this session preserves idle siblings. Retention is bounded to 8 threads and 4 process groups."}),
     )
 }
 async fn runtime(State(app): State<App>, Path(session): Path<String>) -> Response {

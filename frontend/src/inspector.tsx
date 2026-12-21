@@ -1,24 +1,28 @@
 import React,{useLayoutEffect,useRef,useState,type ReactNode,type RefObject} from 'react';
 import {gsap} from 'gsap';
-import {readPreference,savePreference} from './preferences';
+import {readPreference} from './preferences';
+import {storedFlag,useLayoutPreference} from './session-layout';
 import {clampInspectorWidth,readInspectorWidth,clampInspectorRect,readInspectorRect,type InspectorRect} from './inspector-size';
 
 /** Nonmodal on desktop; a focus-contained card on narrow screens. */
-export function Inspector({session,open,narrow,returnFocus,children}:{session:string;open:boolean;narrow:boolean;returnFocus:RefObject<HTMLElement|null>;children:ReactNode}){
+export function Inspector({session,scope,open,narrow,returnFocus,children}:{session:string;scope:string;open:boolean;narrow:boolean;returnFocus:RefObject<HTMLElement|null>;children:ReactNode}){
  const panel=useRef<HTMLElement>(null),wasOpen=useRef(false);
- const [width,setWidth]=useState(()=>readInspectorWidth(readPreference('inspector-width'))),[expanded,setExpanded]=useState(false);
- const [docked,setDocked]=useState(()=>readPreference('inspector-mode:'+session)==='docked');
- const [position,setPosition]=useState(()=>readInspectorRect(readPreference('inspector-position')));
+ const [width,setWidth]=useLayoutPreference(scope,'inspector-width',value=>readInspectorWidth(value||readPreference('inspector-width')));
+ const [expanded,setExpanded]=useLayoutPreference(scope,'inspector-expanded',storedFlag);
+ const [docked,setDocked]=useLayoutPreference(scope,'inspector-docked',value=>
+  value ? storedFlag(value) : readPreference('inspector-mode:'+session)==='docked');
+ const [position,setPosition]=useLayoutPreference(scope,'inspector-position',value=>
+  readInspectorRect(value||readPreference('inspector-position')),JSON.stringify);
  const [area,setArea]=useState({width:440,height:700});
  const drag=useRef<{id:number;x:number;y:number;kind:'width'|'move'|'size';box:InspectorRect;target:HTMLElement}|null>(null);
  const isDocked=docked&&!narrow,available=area.width;
  const floating=clampInspectorRect({...position,width},area);
- const actual=expanded?Math.max(0,available-(isDocked?0:24)):clampInspectorWidth(width,available);
+ // A docked inspector shares the space left after the terminal and sidebar.
+ const dockedLimit=Math.max(Math.min(300,available),available-320);
+ const actual=expanded?Math.max(0,available-(isDocked?0:24)):
+  Math.min(clampInspectorWidth(width,available),isDocked?dockedLimit:available);
  const rect=narrow?{x:available-actual-12,y:12,width:actual,height:Math.max(0,area.height-24)}:isDocked?{x:available-actual,y:0,width:actual,height:area.height}:expanded?{x:12,y:12,width:actual,height:Math.max(0,area.height-24)}:floating;
  useLayoutEffect(()=>{const node=panel.current;if(!node)return;const parent=node.parentElement!;const update=()=>setArea({width:parent.clientWidth,height:parent.clientHeight});update();const observer=new ResizeObserver(update);observer.observe(parent);return()=>observer.disconnect();},[]);
- useLayoutEffect(()=>{savePreference('inspector-width',String(width));},[width]);
- useLayoutEffect(()=>{savePreference('inspector-position',JSON.stringify(position));},[position]);
- useLayoutEffect(()=>{savePreference('inspector-mode:'+session,docked?'docked':'floating');},[session,docked]);
  useLayoutEffect(()=>{
   const node=panel.current;if(!node)return;const parent=node.parentElement!,chat=parent.querySelector<HTMLElement>(':scope > .chat-pane');
   const media=matchMedia('(prefers-reduced-motion: reduce)');

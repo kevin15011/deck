@@ -170,7 +170,6 @@ pub(crate) struct ParkedParts {
     pub(crate) key: String,
     pub(crate) context_generation: String,
     pub(crate) context_project: String,
-    pub(crate) _context_observation: Option<super::context_lifecycle::Observation>,
     pub(crate) epoch: u64,
     pub(crate) expires: Instant,
     pub(crate) pid: u32,

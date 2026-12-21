@@ -2,25 +2,32 @@ import { countOpenTerminals, useTerminalInventory } from './terminal/inventory';
 import { terminalDraft, type PasteRequest } from './terminal/bridges';
 import type { Navigation } from './sidebar';
 import type { useOriginalHistory } from './history';
-import { PaneDivider, defaultTerminalHeight } from './pane-divider';
+import { terminalSizes } from './pane-divider';
+import { useLayoutPreference } from './session-layout';
 import React, { useEffect, useRef, useState } from 'react';
 import { load, type Workspace } from './api';
 
+const serializeSelection = (id: string | undefined) => id ?? '';
 const TerminalView = React.lazy(() => import('./terminal/terminal-view'));
 
-export function useProjectTerminalState() {
+export function useProjectTerminalState(scope: string) {
  const [terminalPaste, setTerminalPaste] = useState<PasteRequest & { session: string }>();
  const terminalPasteId = useRef(0);
- const [terminalSelections, setTerminalSelections] = useState<Record<string, string | undefined>>({});
- const [terminalHeight, setTerminalHeight] = useState(defaultTerminalHeight);
+ const [terminalSelection, setTerminalSelection] = useLayoutPreference(scope, 'terminal-selection',
+  value => value || undefined, serializeSelection);
+ const [terminalHeight, setTerminalHeight] = useLayoutPreference(scope, 'terminal-height', terminalSizes.bottom.read);
+ const [terminalWidth, setTerminalWidth] = useLayoutPreference(scope, 'terminal-width', terminalSizes.left.read);
  return {
   terminalPaste,
   setTerminalPaste,
   terminalPasteId,
-  terminalSelections,
-  setTerminalSelections,
+  scope,
+  terminalSelection,
+  setTerminalSelection,
   terminalHeight,
   setTerminalHeight,
+  terminalWidth,
+  setTerminalWidth,
  };
 }
 
@@ -190,33 +197,27 @@ export function SessionTerminalDock({
  open,
 }: SessionTerminalDockProps) {
  if (!open || !selectedProject) return null;
- const { terminalPaste, setTerminalPaste, terminalSelections, setTerminalSelections, terminalHeight, setTerminalHeight } = dock;
+ const { terminalPaste, setTerminalPaste, terminalSelection, setTerminalSelection } = dock;
  return (
-  <>
-   {!mobile && <PaneDivider horizontal hidden={false} value={terminalHeight} onChange={setTerminalHeight} />}
-   <div id="session-terminal-dock" className="terminal-dock" hidden={!!mobile && !mobile.active} style={mobile ? undefined : { height: terminalHeight + '%' }}>
-    <React.Suspense
-     fallback={
-      <p className="terminal-notice" role="status">
-       Opening terminals…
-      </p>
-     }
-    >
-     <TerminalView
-      key={selectedProject.id}
-      project={selectedProject}
-      inventory={terminalInventory}
-      mobile={mobile}
-      selection={{
-       id: terminalSelections[selectedProject.id],
-       set: (id) => setTerminalSelections((current) => ({ ...current, [selectedProject.id]: id })),
-      }}
-      pasteRequest={terminalPaste?.session === selected ? terminalPaste : undefined}
-      onPasteHandled={(id) => setTerminalPaste((request) => (request?.id === id ? undefined : request))}
-      onOutput={copyTerminalOutput}
-     />
-    </React.Suspense>
-   </div>
-  </>
+  <div id="session-terminal-dock" className="terminal-dock-inner">
+   <React.Suspense
+    fallback={
+     <p className="terminal-notice" role="status">
+      Opening terminals…
+     </p>
+    }
+   >
+    <TerminalView
+     key={dock.scope}
+     project={selectedProject}
+     inventory={terminalInventory}
+     mobile={mobile}
+     selection={{id: terminalSelection, set: setTerminalSelection}}
+     pasteRequest={terminalPaste?.session === selected ? terminalPaste : undefined}
+     onPasteHandled={(id) => setTerminalPaste((request) => (request?.id === id ? undefined : request))}
+     onOutput={copyTerminalOutput}
+    />
+   </React.Suspense>
+  </div>
  );
 }

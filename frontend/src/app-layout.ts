@@ -1,3 +1,4 @@
+import { useLayoutPreference } from './session-layout';
 import { createThemeReveal } from './theme-reveal';
 import {
  readPreference,
@@ -5,28 +6,30 @@ import {
  resolveTheme,
  resolveFont,
  resolveSplit,
+ resolveChatWidth,
  resolveContentMode,
  resolveSidebarPinned,
- type ContentMode,
 } from './preferences';
 import { gsap } from 'gsap';
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useEntrances } from './motion';
 import { useActiveIndicator } from './view-motion';
 
-export function useAppLayout() {
+export function useAppLayout(scope: string) {
  const [settingsOpen, setSettingsOpen] = useState(false),
-  [font, setFont] = useState(() => resolveFont(readPreference('font'))),
-  [split, setSplit] = useState(() => resolveSplit(readPreference('pane-split')));
+  [font, setFont] = useState(() => resolveFont(readPreference('font')));
+ const [split] = useLayoutPreference(scope, 'pane-split', value => resolveSplit(value || readPreference('pane-split')));
  const [theme, setTheme] = useState(() => resolveTheme(readPreference('theme'))),
-  [tab, setTab] = useState('activity'),
   [nav, setNav] = useState(false);
- const [sidebarPinned, setSidebarPinned] = useState(() =>
-   resolveSidebarPinned(readPreference('sidebar-pinned'), readPreference('sidebar-collapsed')),
-  ),
-  [contentMode, setContentMode] = useState(() =>
-   resolveContentMode(readPreference('content-mode'), readPreference('workspace-collapsed')),
-  );
+ // Previous browser preferences seed untouched sessions, but are never overwritten.
+ const [chatWidth, setChatWidth] = useLayoutPreference(scope, 'chat-width',
+  value => resolveChatWidth(value || readPreference('chat-width')));
+ const [tab, setTab] = useLayoutPreference<string>(scope, 'panel',
+  value => value === 'review' || value === 'subagents' ? value : 'activity');
+ const [sidebarPinned, setSidebarPinned] = useLayoutPreference(scope, 'sidebar-pinned',
+  value => resolveSidebarPinned(value || readPreference('sidebar-pinned'), readPreference('sidebar-collapsed')));
+ const [contentMode, setContentMode] = useLayoutPreference(scope, 'content-mode',
+  value => resolveContentMode(value || readPreference('content-mode'), readPreference('workspace-collapsed')));
  const reveal = useRef<ReturnType<typeof createThemeReveal> | null>(null);
  useLayoutEffect(() => {
   document.documentElement.dataset.theme = theme;
@@ -42,6 +45,8 @@ export function useAppLayout() {
   font,
   setFont,
   split,
+  chatWidth,
+  setChatWidth,
   theme,
   setTheme,
   tab,
@@ -151,7 +156,6 @@ type UseLayoutPreferencesOptions = {
   | 'source-serif-4'
   | 'lora'
   | 'ibm-plex-mono';
- split: number;
  theme:
   | 'dark'
   | 'light'
@@ -172,10 +176,9 @@ type UseLayoutPreferencesOptions = {
   | 'rose-pine'
   | 'night-owl'
   | 'solarized-light';
- contentMode: ContentMode;
 };
 
-export function useLayoutPreferences({ font, split, theme, contentMode }: UseLayoutPreferencesOptions) {
+export function useLayoutPreferences({ font, theme }: UseLayoutPreferencesOptions) {
  useLayoutEffect(() => {
   savePreference('theme', theme);
  }, [theme]);
@@ -183,12 +186,6 @@ export function useLayoutPreferences({ font, split, theme, contentMode }: UseLay
   document.documentElement.dataset.font = font;
   savePreference('font', font);
  }, [font]);
- useEffect(() => {
-  savePreference('content-mode', contentMode);
- }, [contentMode]);
- useEffect(() => {
-  savePreference('pane-split', String(split));
- }, [split]);
 }
 
 type UseSidebarLayoutOptions = {
@@ -205,7 +202,6 @@ export function useSidebarLayout({ setNav, sidebarPinned, setSidebarPinned }: Us
  }, [sidebarDocked]);
  function toggleSidebarPin() {
   const pinned = !sidebarPinned;
-  savePreference('sidebar-pinned', String(pinned));
   setSidebarPinned(pinned);
   setNav(false);
  }

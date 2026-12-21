@@ -12,8 +12,8 @@ beforeAll(async()=>{
   entrypoints:[entry],
   files:{[entry]:`
    import {createRoot} from 'react-dom/client';
-   import {TerminalSettings} from './terminal-settings';
-   createRoot(document.getElementById('root')).render(<TerminalSettings/>);
+   import {TerminalRepair} from './terminal-settings';
+   createRoot(document.getElementById('root')).render(<TerminalRepair message="Unavailable" onRepaired={()=>{}}/>);
   `},
   target:'browser',
  });
@@ -37,27 +37,24 @@ async function openSettings(status:number,code:string,saveStatus=200,problem?:{c
   if(request.method()==='GET')return status?route.fulfill({status,json:{code}}):route.abort();
   const body=request.postDataJSON();
   writes.push(body);
-  if(saveStatus===409&&!body.force)return route.fulfill({status:409,json:{code:'terminals_busy',busyTerminals:1}});
+  if(saveStatus===409)return route.fulfill({status:409,json:{code:'terminals_busy',busyTerminals:1}});
   if(problem)return route.fulfill({status:saveStatus,json:problem});
-  return route.fulfill({status:body.force?200:saveStatus,json:body});
+  return route.fulfill({status:saveStatus,json:body});
  });
  await page.addScriptTag({content:script});
- await page.getByRole('status').filter({hasNotText:/checking/i}).or(page.getByText(/on the Deck host/)).first().waitFor();
+ await page.getByRole('status').filter({hasNotText:/checking/i}).waitFor();
  expect(writes).toEqual([]);
- expect(await page.getByRole('checkbox').isDisabled()).toBe(true);
+ expect(await page.getByRole('checkbox').count()).toBe(0);
  return writes;
 }
 
-test('local repair saves off before allowing a separate opt-in',async()=>{
+// Only a confirmed local repair may restore access. Never offer a switch.
+test('local repair restores access in one explicit request',async()=>{
  const writes=await openSettings(503,'terminal-config');
- await page.getByRole('button',{name:/replace.*off/i}).click();
- const toggle=page.getByRole('checkbox');
+ await page.getByRole('button').click();
  await page.getByRole('button').waitFor({state:'detached'});
- expect(writes).toEqual([{enabled:false}]);
- expect(await toggle.isChecked()).toBe(false);
- await toggle.click();
- await page.getByRole('checkbox',{checked:true}).waitFor();
- expect(writes).toEqual([{enabled:false},{enabled:true}]);
+ expect(writes).toEqual([{enabled:true,repair:true}]);
+ expect(await page.getByRole('checkbox').count()).toBe(0);
 });
 
 for(const problem of [
@@ -71,24 +68,20 @@ for(const problem of [
   if(problem.code==='terminal-config')expect(message).toContain('terminal-config.json');
   else expect(message).toContain(problem.message);
   expect(await page.getByRole('button').isEnabled()).toBe(true);
-  expect(writes).toEqual([{enabled:false}]);
-  expect(await page.getByRole('checkbox').isDisabled()).toBe(true);
+  expect(writes).toEqual([{enabled:true,repair:true}]);
+  expect(await page.getByRole('checkbox').count()).toBe(0);
  });
 }
 
-test('repair requires confirmation before forcing busy shells closed',async()=>{
+test('a busy response never forces terminals closed',async()=>{
  const writes=await openSettings(503,'terminal-config',409);
- page.once('dialog',dialog=>dialog.dismiss());
  await page.getByRole('button').click();
- await page.getByRole('button',{disabled:false}).waitFor();
- expect(writes).toEqual([{enabled:false}]);
- page.once('dialog',dialog=>dialog.accept());
- await page.getByRole('button').click();
- await page.getByRole('checkbox',{disabled:false}).waitFor();
- expect(writes).toEqual([{enabled:false},{enabled:false},{enabled:false,force:true}]);
+ await page.getByRole('alert').waitFor();
+ expect(writes).toEqual([{enabled:true,repair:true}]);
+ expect(await page.getByRole('button').isEnabled()).toBe(true);
 });
 
-for(const [status,code] of [[403,'terminal-config-local'],[503,'other'],[500,'terminal-config'],[0,'network']] as const){
+for(const [status,code] of [[200,'ok'],[403,'terminal-config-local'],[503,'other'],[500,'terminal-config'],[0,'network']] as const){
  test('no repair for '+status+' '+code,async()=>{
   await openSettings(status,code);
   expect(await page.getByRole('button').count()).toBe(0);

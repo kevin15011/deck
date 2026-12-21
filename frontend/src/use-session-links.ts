@@ -20,12 +20,13 @@ type SessionLinksOptions={
  setGlobalTerminals:(open:boolean)=>void;
  setSettingsOpen:(open:boolean)=>void;
  setNav:(open:boolean)=>void;
+ composerVisible:boolean;
  revealComposer:()=>void;
 };
 
 export function useSessionLinks({
  connected,w,original,selected,selectionEpoch,sending,sessionDialog,settingsOpen,nav,
- choose,selectHistory,setError,setGlobalTerminals,setSettingsOpen,setNav,revealComposer,
+ choose,selectHistory,setError,setGlobalTerminals,setSettingsOpen,setNav,composerVisible,revealComposer,
 }:SessionLinksOptions){
  const deepLinkHandled=useRef(false);
  useEffect(()=>{
@@ -48,9 +49,23 @@ export function useSessionLinks({
  const [,renderNavigation]=useState(0);
  useLayoutEffect(()=>{
   const pending=workerNavigation.current;if(!pending)return;
-  workerNavigation.current=undefined;
   const visible=original.selection?.session||selected;
-  if(pending.epoch===selectionEpoch.current&&visible===pending.session&&!settingsOpen&&!nav&&!sessionDialog&&true){if(pending.reply){const url=new URL(location.href);url.searchParams.set('reply',pending.reply);history.replaceState(null,'',url.pathname+url.search);}pending.port?.postMessage({opened:true});}
+  if(pending.epoch!==selectionEpoch.current||visible!==pending.session||settingsOpen||nav||sessionDialog){
+   workerNavigation.current=undefined;
+   return;
+  }
+  // The destination owns its view. Wait for that view to commit before replying.
+  if(!original.selection&&!composerVisible){
+   revealComposer();
+   return;
+  }
+  workerNavigation.current=undefined;
+  if(pending.reply){
+   const url=new URL(location.href);
+   url.searchParams.set('reply',pending.reply);
+   history.replaceState(null,'',url.pathname+url.search);
+  }
+  pending.port?.postMessage({opened:true});
  });
  useEffect(()=>{
   if(!('serviceWorker' in navigator))return;
@@ -60,7 +75,7 @@ export function useSessionLinks({
    if(event.data?.type!=='deck.open-session'||!safeSession(id)||!w||!connected)return;
    const epoch=++selectionEpoch.current;
    if(sending.current||sessionDialog)return;
-   const reveal=()=>{setSettingsOpen(false);setNav(false);revealComposer();workerNavigation.current={epoch:selectionEpoch.current,session:id,reply:typeof event.data.replyId==='string'&&/^reply-[1-9][0-9]*-[1-9][0-9]*$/.test(event.data.replyId)&&event.data.replyId.length<=48?event.data.replyId:undefined,port:event.ports[0]};renderNavigation(v=>v+1);};
+   const reveal=()=>{setSettingsOpen(false);setNav(false);workerNavigation.current={epoch:selectionEpoch.current,session:id,reply:typeof event.data.replyId==='string'&&/^reply-[1-9][0-9]*-[1-9][0-9]*$/.test(event.data.replyId)&&event.data.replyId.length<=48?event.data.replyId:undefined,port:event.ports[0]};renderNavigation(v=>v+1);};
    if(w.sessions.some(s=>s.id===id)){if(choose(w,id))reveal();return;}
    void request('GET',`/api/history/sessions/${encodeURIComponent(id)}?limit=1`).then(v=>{
     const summary=(v as {summary:{projectId:string;members?:{lead?:{runnerId?:string}}}}).summary;
@@ -70,7 +85,7 @@ export function useSessionLinks({
   };
   navigator.serviceWorker.addEventListener('message',listener);
   return()=>navigator.serviceWorker.removeEventListener('message',listener);
- },[connected,w,original.projects,sessionDialog,revealComposer]);
+ },[connected,w,original.projects,sessionDialog]);
  useEffect(()=>{
   const id=original.selection?.session||selected;
   const viewed=()=>{if(id&&safeSession(id)&&document.visibilityState==='visible'&&document.hasFocus())navigator.serviceWorker?.controller?.postMessage({type:'deck.session-viewed',sessionId:id});};viewed();

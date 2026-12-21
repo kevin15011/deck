@@ -24,7 +24,10 @@ async fn readonly_member_keeps_configured_graph_inventory_without_broader_tools(
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let binary = dir.path().join("codex");
-    std::fs::write(&binary, include_str!("../../../tests/fake_session_native.py")).unwrap();
+    // Fail immediately on a status RPC. Real bridge tools/list calls are still exercised.
+    let fake = include_str!("../../../tests/fake_session_native.py").replace(
+        " elif m=='mcpServerStatus/list':", " elif m=='mcpServerStatus/list':\n  sys.exit(71)");
+    std::fs::write(&binary, fake).unwrap();
     std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::write(dir.path().join("native-config.json"), json!({"codebase-memory":{"command":"/fixture/cbm","enabled_tools":["search_graph"]},"mail":{"command":"/fixture/mail"},"context7":{"enabled":false,"command":"/fixture/docs"}}).to_string()).unwrap();
     let role =
@@ -103,6 +106,7 @@ async fn readonly_member_keeps_configured_graph_inventory_without_broader_tools(
         &json!({"serverName":"codebase-memory","toolName":"search_graph"})
     ));
     assert!(n.readonly_mcp_permitted(&json!({"serverName":"deck-session","toolName":"deck_task_result"})),"exact host-scoped evidence reads must survive native approval policy");
+    assert!(n.readonly_mcp_permitted(&json!({"serverName":"deck-session","toolName":"deck_git_inspect"})));
     assert!(!n.readonly_mcp_permitted(&json!({"serverName":"deck-session","toolName":"deck_task_integrate"})));
     assert!(n.coordination_mcp_permitted(&json!({"serverName":"deck-session","toolName":"deck_task_result","_meta":{"tool_params":{}}}),&bridge));
     for p in [
@@ -140,12 +144,8 @@ async fn readonly_member_keeps_configured_graph_inventory_without_broader_tools(
     assert_eq!(recovered.0, "reseed-thread");
     assert_eq!(n.timing.thread_method, "thread/start");
     std::fs::write(dir.path().join("unadmitted-mcp"), "").unwrap();
-    assert!(
-        n.prepare_member(dir.path().to_str().unwrap(), None)
-            .await
-            .unwrap_err()
-            .contains("unadmitted")
-    );
+    n.prepare_member(dir.path().to_str().unwrap(), None).await.unwrap();
+    assert!(!n.readonly_mcp_permitted(&json!({"serverName":"mail","toolName":"send"})));
     std::fs::remove_file(dir.path().join("unadmitted-mcp")).unwrap();
     std::fs::write(dir.path().join("revoked-auth"), "").unwrap();
     assert!(

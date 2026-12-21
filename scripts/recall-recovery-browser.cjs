@@ -1,3 +1,4 @@
+const hostEnv = require('./fixtures/host-env.cjs');
 // P10/P16: real keys and default packaged composition; only native/network edges are synthetic.
 const {chromium}=require('playwright'),fs=require('fs'),path=require('path'),os=require('os'),assert=require('assert/strict'),crypto=require('crypto'),{spawn,execFileSync}=require('child_process');
 const repo=path.resolve(__dirname,'..'),binary=path.resolve(process.argv[2]||'dist/deck2'),out=path.resolve(process.env.DECK2_EVIDENCE_DIR||'target/recall95/red');fs.mkdirSync(out,{recursive:true});
@@ -9,7 +10,7 @@ const prepareReply="  result(v,{'thread':{'id':thread},'activePermissionProfile'
 assert(nativeSource.includes(prepareReply), 'The native fixture must support holding its preparation reply');
 const native=nativeSource.replace(prepareReply,"  while (root/'prepare-gate').exists():time.sleep(.02)\n"+prepareReply);
 fs.writeFileSync(path.join(root,'codex'),native,{mode:0o700});
-const host=spawn(binary,['serve','--foreground','--project',project,'--state-dir',path.join(root,'state'),'--codex',path.join(root,'codex'),'--no-open'],{stdio:'ignore',env:{...process.env,PATH:'/usr/bin:/bin',HOME:root,XDG_DATA_HOME:path.join(root,'data'),XDG_CONFIG_HOME:path.join(root,'config'),CODEX_HOME:path.join(root,'native')}});
+const host=spawn(binary,['serve','--foreground','--project',project,'--state-dir',path.join(root,'state'),'--codex',path.join(root,'codex'),'--no-open'],{stdio:'ignore',env: hostEnv({...process.env,PATH:'/usr/bin:/bin',HOME:root,XDG_DATA_HOME:path.join(root,'data'),XDG_CONFIG_HOME:path.join(root,'config'),CODEX_HOME:path.join(root,'native')})});
 const wait=ms=>new Promise(r=>setTimeout(r,ms));let browser,page;
 const result={binarySha256:crypto.createHash('sha256').update(fs.readFileSync(binary)).digest('hex'),checks:[],passed:false,root};const start=performance.now();
 (async()=>{try{

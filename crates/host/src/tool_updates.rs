@@ -26,8 +26,8 @@ impl Cache {
     async fn clear(&self){*self.0.lock().await=None;}
 }
 fn cache(tool:Tool)->&'static Cache {
-    static CACHES:OnceLock<[Cache;4]>=OnceLock::new();
-    &CACHES.get_or_init(Default::default)[match tool{Tool::CodebaseMemory=>0,Tool::Rtk=>1,Tool::Context7=>2,Tool::PlaywrightCli=>3}]
+    static CACHES:OnceLock<[Cache;5]>=OnceLock::new();
+    &CACHES.get_or_init(Default::default)[match tool{Tool::CodebaseMemory=>0,Tool::Rtk=>1,Tool::Context7=>2,Tool::PlaywrightCli=>3,Tool::ContextModeCli=>4}]
 }
 #[derive(Debug,Serialize,PartialEq)]
 #[serde(tag="state",rename_all="snake_case")]
@@ -53,6 +53,7 @@ async fn channel(tool:Tool)->Result<String,String>{
     if let Some(package) = match tool {
         Tool::Context7 => Some("@upstash/context7-mcp"),
         Tool::PlaywrightCli => Some(super::PLAYWRIGHT_PACKAGE),
+        Tool::ContextModeCli => Some("context-mode"),
         _ => None,
     } {
         let scratch=tempfile::Builder::new().prefix("d2-update-").tempdir().map_err(|_|"Update scratch unavailable")?;
@@ -67,7 +68,7 @@ async fn channel(tool:Tool)->Result<String,String>{
         let bytes=super::run(command,Duration::from_secs(7)).await?;
         return serde_json::from_slice::<String>(&bytes).map_err(|_|"Invalid npm version response".into());
     }
-    let repo=match tool {Tool::CodebaseMemory=>"DeusData/codebase-memory-mcp",Tool::Rtk=>"rtk-ai/rtk",Tool::Context7|Tool::PlaywrightCli=>unreachable!()};
+    let repo=match tool {Tool::CodebaseMemory=>"DeusData/codebase-memory-mcp",Tool::Rtk=>"rtk-ai/rtk",Tool::Context7|Tool::PlaywrightCli|Tool::ContextModeCli=>unreachable!()};
     // Fixed anonymous HTTPS destination, no redirects, proxies, or auth headers.
     let client=reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(7)).user_agent("Deck-update-check")

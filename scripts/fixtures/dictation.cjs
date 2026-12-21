@@ -1,3 +1,4 @@
+const hostEnv = require('./host-env.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
 const assert = require('node:assert/strict');
@@ -93,7 +94,7 @@ async function run(name, test) {
     if (simulateWsl) env.WSL_DISTRO_NAME = 'DeckTest';
     const host = spawn(binary, ['serve','--foreground','--project',project,'--state-dir',state,
       '--codex',codex,'--no-open',...(isolated?['--artifact-store',root+'/other']:[])],
-      {env, cwd:root, stdio:'ignore'});
+      {env: hostEnv(env), cwd:root, stdio:'ignore'});
     const exited = new Promise(resolve => host.once('exit', resolve).once('error', resolve));
     try {
       assert(host.pid, 'Could not launch fixture host');

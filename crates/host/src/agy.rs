@@ -38,6 +38,7 @@ pub(crate) const RUNNER: &str = "agy";
 const QUALIFICATION: &str = "deck2-antigravity-acp-lead-v1";
 const MAX_TEXT: usize = 2 * 1024 * 1024;
 const MAX_PERMISSION_IDS: usize = 4096;
+pub(crate) const TOOL_CALL_ID_LIMIT: usize = 200;
 pub(super) const CANCEL_GRACE: Duration = Duration::from_millis(500);
 
 /// Agy validates tool schemas with Go's regexp engine, which rejects
@@ -1158,7 +1159,7 @@ fn activity(
 ) -> Option<Value> {
     let id = update["toolCallId"]
         .as_str()
-        .filter(|id| valid_id(id, 200))?;
+        .filter(|id| valid_id(id, TOOL_CALL_ID_LIMIT))?;
     let status = match update["status"].as_str() {
         Some("completed") => "completed",
         Some("failed") => "failed",

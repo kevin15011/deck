@@ -1,6 +1,7 @@
-//! Source-equivalent core/session/task-continuity.ts policy. A context capacity
-//! observation cannot produce a compaction bound. Production has no qualified
-//! bound producer yet; tests inject evidence at the same launch boundary.
+//! A local correction can retain its assigned transcript if the previous
+//! attempt is compatible and has headroom. Occupancy is a scheduling hint,
+//! never a qualified compaction bound for imported tasks or overrides.
+use crate::codex_protocol::native_model_id;
 use deck2_shared::{Task, TaskAttempt};
 use serde_json::{Value, json};
 fn identity(v: &Value) -> bool {
@@ -49,6 +50,50 @@ fn automatic_predecessor_issue(
     }
 }
 
+const MAX_OCCUPANCY_PERCENT: u64 = 80;
+
+fn local_correction(x: &Value, selection: &mut Value) -> &'static str {
+    let prior = &x["predecessor"];
+    let codex = x["runnerId"] == "codex";
+    let reading = &x["occupancy"];
+    let input_evidence = &prior["input"];
+    selection["policy"] = json!({
+        "mode":"local-correction", "handoffMaxBytes":32768,
+        "maxOccupancyPercent":MAX_OCCUPANCY_PERCENT,
+    });
+    if prior["endedAt"].as_u64().zip(x["now"].as_u64()).is_none_or(|(at, now)| at > now) {
+        return "predecessor-age";
+    }
+    if codex && (!input(input_evidence)
+        || input_evidence["basis"] != "codex-last-input"
+        || input_evidence["final"] != true
+        || input_evidence["nativeThreadId"] != prior["nativeSessionId"]
+        || input_evidence["nativeTurnId"] != prior["nativeTurnId"]
+        || input_evidence["modelId"] != native_model_id(x["modelId"].as_str().unwrap_or_default()))
+    {
+        return "last-request-input-unknown";
+    }
+    // Claude and ACP already support transcript recovery without usage
+    // telemetry. Codex requires both its exact input and model capacity.
+    if codex || !reading.is_null() {
+        let Some((used, window)) = integer(&reading["used"]).zip(integer(&reading["window"])) else {
+            return "context-observation-unavailable";
+        };
+        let cap = window * MAX_OCCUPANCY_PERCENT / 100;
+        selection["effectiveCap"] = json!(cap);
+        selection["occupancy"] = reading.clone();
+        if used >= cap || (codex && input_evidence["tokens"].as_u64().unwrap() >= cap) {
+            return "effective-native-cap";
+        }
+    }
+    selection["continuity"] = json!("native");
+    match x["runnerId"].as_str() {
+        Some("agy") => "eligible-completed-agy-member",
+        Some("claude") => "eligible-completed-claude-member",
+        _ => "eligible-automatic-native",
+    }
+}
+
 pub(crate) fn select(x: &Value) -> Value {
     let request = x["request"].as_str().unwrap_or("auto");
     let justified = x["justification"]
@@ -63,10 +108,10 @@ pub(crate) fn select(x: &Value) -> Value {
     let p = &x["predecessor"];
     let b = &x["bound"];
     let i = &p["input"];
-    let local_member = x["localMemberPredecessor"].as_str().or_else(|| x["claudeMemberPredecessor"].as_str());
-    let completed_local_member = matches!(x["runnerId"].as_str(), Some("claude" | "agy"))
-        && p["state"] == "completed"
-        && local_member == Some("completed-local");
+    let local_member = x["localMemberPredecessor"].as_str();
+    let completed_local_member = p["state"] == "completed"
+        && local_member == Some("completed-local")
+        && matches!(x["runnerId"].as_str(), Some("claude" | "agy" | "codex"));
     if input(i) {
         v["input"] = i.clone();
     }
@@ -94,21 +139,19 @@ pub(crate) fn select(x: &Value) -> Value {
         "failed-predecessor"
     } else if local_member == Some("incompatible") {
         "native-binding-mismatch"
-    } else if completed_local_member && b.is_null() {
-        // A completed local native transcript remains eligible for a correction.
-        if request == "native" {
-            if justified {
-                v["continuity"] = json!("native");
+    } else if completed_local_member && b.is_null()
+        && (request == "auto" || x["runnerId"] != "codex")
+    {
+        if request == "native" && !justified {
+            "native-justification-required"
+        } else {
+            let reason = local_correction(x, &mut v);
+            if request == "native" && v["continuity"] == "native" {
                 v["override"] = json!("granted");
                 "justified-native-override"
             } else {
-                "native-justification-required"
+                reason
             }
-        } else if let Some(reason) = automatic_predecessor_issue(p, &x["now"], &v["policy"], true) {
-            reason
-        } else {
-            v["continuity"] = json!("native");
-            if x["runnerId"] == "agy" { "eligible-completed-agy-member" } else { "eligible-completed-claude-member" }
         }
     } else if !input(i)
         || i["final"] != true
@@ -167,7 +210,7 @@ pub(crate) fn predecessor(t: &Task, a: &TaskAttempt) -> Value {
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or(json!({}));
-        json!({"state":p.phase,"endedAt":p.settled_ms,"launched":p.dispatch_ms.is_some(),"nativeConfirmed":p.acknowledgment_ms.is_some(),"nativeSessionId":p.native_session,"input":state["requestInput"],"integrated":p.treatments.last().is_some_and(|t|t.disposition=="adopted"),"stopOrigin":state["stopOrigin"]})
+        json!({"state":p.phase,"endedAt":p.settled_ms,"launched":p.dispatch_ms.is_some(),"nativeConfirmed":p.acknowledgment_ms.is_some(),"nativeSessionId":p.native_session,"nativeTurnId":p.native_message,"input":state["requestInput"],"integrated":p.treatments.last().is_some_and(|t|t.disposition=="adopted"),"stopOrigin":state["stopOrigin"]})
     } else {
         t.original
             .as_ref()
@@ -182,6 +225,53 @@ pub(crate) fn config_key(a: &TaskAttempt) -> String {
             .as_bytes(),
     )
 }
+fn codex_compatible(t: &Task, prior: &TaskAttempt, next: &TaskAttempt) -> bool {
+    use crate::member_integration::Integration;
+    let (Some(old), Some(new)) = (&prior.configuration, &next.configuration) else { return false };
+    let (Some(before), Some(after)) = (&old.session_contract, &new.session_contract) else { return false };
+    Integration::for_attempt(t, prior) == Ok(Integration::Codex)
+        && Integration::for_attempt(t, next) == Ok(Integration::Codex)
+        && old.project == new.project
+        && old.native == new.native
+        && old.runner == new.runner
+        && before.members.get(&t.owner) == after.members.get(&t.owner)
+        && before.approvals == after.approvals
+        && before.grants_revoked_at == after.grants_revoked_at
+        && prior.provenance == next.provenance
+        && prior.observed_model.as_deref() == Some(native_model_id(&next.requested_model))
+}
+
+// Only a reading from this exact turn can inform the next launch. A stale
+// or invalidated observation is distinct from an optional absent reading.
+fn occupancy(prior: &TaskAttempt, runner: &str) -> Value {
+    let state = &prior.context;
+    let invalid = || json!({"unavailable":true});
+    if state.compacted || state.compacting.is_some() {
+        return invalid();
+    }
+    let Some(reading) = &state.observation else { return Value::Null };
+    let (basis, enabled) = match runner {
+        "codex" => ("codex-last-total", crate::runner_compaction::codex_enabled()),
+        "claude" => ("claude-context-usage", crate::runner_compaction::claude_enabled()),
+        "agy" => ("agy-acp-usage", crate::runner_compaction::agy_enabled()),
+        _ => return invalid(),
+    };
+    if reading.basis != basis || reading.attempt != prior.id
+        || Some(&reading.native_thread_id) != prior.native_session.as_ref()
+        || Some(&reading.native_turn_id) != prior.native_message.as_ref()
+        || reading.model_id != prior.observed_model
+    {
+        return invalid();
+    }
+    let Some(capacity) = reading.capacity.filter(|v| *v > 0) else { return invalid() };
+    let window = if enabled {
+        capacity.min(reading.compact_window.unwrap_or(crate::runner_compaction::WINDOW)).min(crate::runner_compaction::WINDOW)
+    } else {
+        capacity
+    };
+    json!({"used":reading.tokens,"window":window})
+}
+
 pub(crate) fn launch(app: &crate::server::App, t: &Task, a: &TaskAttempt) -> Result<Value, String> {
     let state: Value = a
         .structured
@@ -212,28 +302,29 @@ pub(crate) fn launch(app: &crate::server::App, t: &Task, a: &TaskAttempt) -> Res
     let runner=a.configuration.as_ref().and_then(|s|s.session_contract.as_ref()).and_then(|c|c.members.get(&t.owner)).map(|a|a.runner_id.as_str()).unwrap_or("codex");
     let version=a.configuration.as_ref().and_then(|s|s.native.as_ref()).map(|n|n.version.as_str()).unwrap_or("0.166.0");
     let bound = bound.filter(|b| b["version"] == version && b["configKey"] == config_key(a));
-    let local_member_predecessor = if matches!(runner, "claude" | "agy") {
-        t.attempts.iter().take_while(|p| p.id != a.id).last().map(|p| {
-            let compatible = if runner == "agy" {
-                crate::agy::member::compatible_predecessor(t, p, a)
-                    && crate::agy::member::has_native_state(app, t, p)
-            } else {
-                crate::claude::member::compatible_predecessor(t, p, a)
-            };
-            if !compatible {
-                "incompatible"
-            } else if p.phase == deck2_shared::Phase::Completed
-                && p.report.as_ref().is_some_and(|report| report.attempt == p.id) {
-                "completed-local"
-            } else {
-                "settled-local"
-            }
-        })
-    } else {
-        None
-    };
+    let prior = t.attempts.iter().take_while(|p| p.id != a.id).last();
+    let mut usage = Value::Null;
+    let local_member_predecessor = prior.and_then(|p| {
+        let compatible = match runner {
+            "agy" => crate::agy::member::compatible_predecessor(t, p, a)
+                && crate::agy::member::has_native_state(app, t, p),
+            "claude" => crate::claude::member::compatible_predecessor(t, p, a),
+            "codex" if bound.is_none() && state["continuity"].as_str().unwrap_or("auto") == "auto" => codex_compatible(t, p, a),
+            _ => return None,
+        };
+        if !compatible {
+            Some("incompatible")
+        } else if p.phase == deck2_shared::Phase::Completed && !p.cancel_requested
+            && p.report.as_ref().is_some_and(|r| r.attempt == p.id && !r.text.trim().is_empty())
+        {
+            usage = occupancy(p, runner);
+            Some("completed-local")
+        } else {
+            Some("settled-local")
+        }
+    });
     let selection = select(
-        &json!({"now":crate::now(),"role":role,"request":state["continuity"],"justification":state["continuityJustification"],"runnerId":runner,"modelId":a.requested_model,"bound":bound,"predecessor":predecessor(t,a),"localMemberPredecessor":local_member_predecessor}),
+        &json!({"now":crate::now(),"role":role,"request":state["continuity"],"justification":state["continuityJustification"],"runnerId":runner,"modelId":a.requested_model,"bound":bound,"predecessor":predecessor(t,a),"localMemberPredecessor":local_member_predecessor,"occupancy":usage}),
     );
     Ok(selection)
 }
@@ -259,6 +350,49 @@ pub(crate) fn observe(a: &mut TaskAttempt, observation: InputObservation) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Protects long-running local corrections, independent review and the
+    // exclusive headroom boundary across the three resumable runners.
+    #[test]
+    fn hybrid_local_correction_uses_observed_headroom() {
+        for runner in ["codex", "claude", "agy"] {
+            let mut x = json!({
+                "role":"work", "runnerId":runner, "modelId":"model", "now":9_000_000,
+                "localMemberPredecessor":"completed-local",
+                "occupancy":{"used":180000,"window":250000},
+                "predecessor":{"state":"completed","integrated":true,"endedAt":500000,
+                    "launched":true,"nativeConfirmed":true,"nativeSessionId":"thread",
+                    "nativeTurnId":"turn",
+                    "input":{"tokens":179000,"basis":"codex-last-input","nativeThreadId":"thread",
+                        "nativeTurnId":"turn","modelId":"model","final":true}}
+            });
+            assert_eq!(select(&x)["continuity"], "native", "{runner}");
+            x["role"] = json!("review");
+            assert_eq!(select(&x)["continuity"], "reseeded");
+            x["role"] = json!("work");
+            x["request"] = json!("fresh");
+            assert_eq!(select(&x)["continuity"], "reseeded");
+            x["request"] = json!("auto");
+            x["occupancy"]["used"] = json!(200000);
+            assert_eq!(select(&x)["continuity"], "reseeded");
+            x["occupancy"]["used"] = json!(199999);
+            assert_eq!(select(&x)["continuity"], "native");
+            x["predecessor"]["endedAt"] = json!(9000001);
+            assert_eq!(select(&x)["continuity"], "reseeded");
+            x["predecessor"]["endedAt"] = json!(500000);
+            x["predecessor"]["input"]["nativeTurnId"] = json!("other");
+            if runner == "codex" {
+                assert_eq!(select(&x)["continuity"], "reseeded");
+                x["predecessor"]["input"]["nativeTurnId"] = json!("turn");
+                x["modelId"] = json!("openai-codex/model");
+                assert_eq!(select(&x)["continuity"], "native", "supported Codex alias");
+                x["occupancy"] = Value::Null;
+                assert_eq!(select(&x)["continuity"], "reseeded");
+            }
+            x["localMemberPredecessor"] = json!("incompatible");
+            assert_eq!(select(&x)["continuity"], "reseeded");
+        }
+    }
+
     // Oracle: exact Deck1 selector order, including exclusive caps and override.
     #[test]
     fn original_selector_table() {
@@ -362,35 +496,35 @@ mod tests {
             ),
             (
                 "adopted Claude",
-                json!({"runnerId":"claude","claudeMemberPredecessor":"completed-local","bound":null,
+                json!({"runnerId":"claude","localMemberPredecessor":"completed-local","bound":null,
                     "predecessor":{"integrated":true,"input":null}}),
                 "eligible-completed-claude-member",
                 "native",
             ),
             (
-                "stale adopted Claude",
-                json!({"runnerId":"claude","claudeMemberPredecessor":"completed-local","bound":null,
+                "older adopted Claude",
+                json!({"runnerId":"claude","localMemberPredecessor":"completed-local","bound":null,
                     "predecessor":{"integrated":true,"input":null,"endedAt":700000}}),
-                "predecessor-age",
-                "reseeded",
+                "eligible-completed-claude-member",
+                "native",
             ),
             (
                 "unjustified explicit Claude",
-                json!({"runnerId":"claude","claudeMemberPredecessor":"completed-local","bound":null,
+                json!({"runnerId":"claude","localMemberPredecessor":"completed-local","bound":null,
                     "request":"native","predecessor":{"input":null}}),
                 "native-justification-required",
                 "reseeded",
             ),
             (
                 "explicit Claude binding mismatch",
-                json!({"runnerId":"claude","claudeMemberPredecessor":"incompatible","bound":null,
+                json!({"runnerId":"claude","localMemberPredecessor":"incompatible","bound":null,
                     "request":"native","justification":"Correction requires the transcript","predecessor":{"input":null}}),
                 "native-binding-mismatch",
                 "reseeded",
             ),
             (
                 "explicit Claude review",
-                json!({"runnerId":"claude","claudeMemberPredecessor":"completed-local","bound":null,
+                json!({"runnerId":"claude","localMemberPredecessor":"completed-local","bound":null,
                     "role":"review","request":"native","justification":"Use the transcript","predecessor":{"input":null}}),
                 "assigned-review-role",
                 "reseeded",

@@ -188,7 +188,7 @@ impl Native {
         self.resolve_prepared_model(&config).await?;
         let tool_started = Instant::now();
         let (overrides, inherited_servers) =
-            self.prepare_overrides(project, &config["mcp_servers"])?;
+            self.prepare_overrides(project, &config)?;
         let permission_policy = self.permission_policy(editing);
         let (method, params) = self.prepare_thread_params(
             project,
@@ -207,10 +207,11 @@ impl Native {
         let (_, policy, _) = permission_policy;
         Ok((
             thread,
-            format!(
-                "Delivered developer policy deck2-readonly-v1 via {method}; acknowledged read-only/{policy}/user. {} inherited MCP servers explicitly disabled and thread MCP inventory verified; plugins/hooks/apps disabled. Loading/model compliance is not observable.",
-                inherited_servers
-            ),
+            if self.connected {
+                format!("Native acknowledged the requested permission policy via {method}. MCP availability is managed by the runner.")
+            } else {
+                format!("Delivered developer policy deck2-readonly-v1 via {method}. Acknowledged read-only/{policy}/user. {inherited_servers} inherited MCP servers explicitly disabled and sandbox isolation verified.")
+            },
             r["model"]
                 .as_str()
                 .filter(|m| !m.is_empty())
@@ -462,27 +463,6 @@ impl Native {
                         "Native MCP inventory pagination limit exceeded; dispatch blocked".into(),
                     );
                 }
-            }
-        }
-        if self.connected {
-            // Full discovery makes native start a temporary copy of every MCP
-            // server (~10 s). A retained, unchanged thread keeps its verified
-            // inventory and only re-checks the Deck-owned session server.
-            let scoped = self.timing.thread_method == "retained"
-                && self.verify_retained_session_mcp(thread).await?;
-            if !scoped {
-                self.verify_session_mcp(thread).await?;
-            }
-            if self
-                .codebase
-                .as_ref()
-                .is_some_and(|b| b.spec["enabled"] == true)
-            {
-                self.capability_note = if self.admitted_mcp.contains_key("codebase-memory") {
-                    "Managed codebase-memory native transport ready; index freshness remains independently required."
-                } else {
-                    "Managed codebase-memory unavailable; use exact source read/search fallback. Unrelated conversation can continue."
-                }.into();
             }
         }
         let role_started = Instant::now();

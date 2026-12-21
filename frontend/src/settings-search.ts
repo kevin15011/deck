@@ -25,9 +25,13 @@ const index = [
   ['interface-font', 'Interface font', 'Choose the typeface for the interface.', 'typography text lettering system'],
  ]),
  ...settings('Chat', [
-  ['conversation-width', 'Conversation width', 'Choose how much space your conversation and message box use.', 'layout full width compact composer'],
+  ['conversation-width', 'Conversation width', 'Choose the width of the chat and message box in this session.', 'layout full width compact composer'],
+  ['terminal-position', 'Terminal position', 'Choose where project terminals open in this session.', 'terminal dock panel layout bottom right left side inspector'],
+  ['subscription-usage', 'Subscription usage', 'Choose which subscription usage quotas to display.', 'quota usage runners claude codex antigravity agy hide show visible display'],
  ]),
  ...settings('Agents & tools', [
+  ['runner-updates', 'Runner updates', 'Check installed versions and update supported runners.', 'codex claude code antigravity agy pi opencode native upgrade maintenance'],
+  ['context-mode-cli', 'Context Mode CLI', 'Install the standalone command independently of runner plugins.', 'npm context-mode binary update'],
   ['handy', 'Handy', 'Record in this browser and transcribe on the Deck host.', 'dictation live preview speech-to-text voice audio microphone model language Spanish español Parakeet Canary legacy cleanup'],
   ['codebase-memory', 'Codebase Memory', 'Indexes trusted projects so agents can search functions and their relationships.', 'cbm code map graph symbols mcp capabilities install update'],
   ['rtk', 'RTK', 'Compresses command output agents read, so they use fewer tokens.', 'output compression shell install update'],
@@ -50,8 +54,7 @@ const index = [
  ]),
  ...settings('Application', [
   ['deck-updates', 'Deck updates', 'Check for updates and install a verified Deck release.', 'version build download update later restart'],
-  ['web-terminals', 'Web terminals', 'Enable interactive shells for local and paired devices.', 'pty shell mobile'],
-  ['install-deck', 'Install Deck', 'Open Deck as an app on this device.', 'pwa desktop standalone shortcut'],
+  ['install-deck', 'Install Deck', 'Install Deck or create a browser shortcut.', 'pwa desktop standalone shortcut firefox zen chrome edge safari webloc dock'],
   ['browser-access', 'Browser access', 'Keep access in this browser profile for up to 180 days, including after Deck restarts.', 'remember forget authorization sign in device'],
   ['connect-phone', 'Connect phone', 'Open this Deck workspace on your phone with Tailscale.', 'remote access mobile qr pairing paired devices workspace address'],
   ['storage', 'Storage', 'See how much disk space Deck 2 uses.', 'disk logs sqlite database archive cleanup files attachments'],

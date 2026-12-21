@@ -1,3 +1,4 @@
+const hostEnv = require('./fixtures/host-env.cjs');
 // P10/P16: real keys and default packaged composition; only native/network edges are synthetic.
 const {chromium}=require('playwright'),fs=require('fs'),path=require('path'),os=require('os'),assert=require('assert/strict'),crypto=require('crypto'),{spawn,execFileSync}=require('child_process');
 const repo=path.resolve(__dirname,'..'),binary=path.resolve(process.argv[2]||'dist/deck'),out=path.resolve(process.env.DECK2_EVIDENCE_DIR||'target/keyboard51/browser');fs.mkdirSync(out,{recursive:true});
@@ -7,7 +8,7 @@ git('init','-q','-b','keyboard-unborn');
 let native=fs.readFileSync(path.join(repo,'crates/host/tests/fake_session_native.py'),'utf8').replace(" elif m=='turn/start':", " elif m=='turn/interrupt':\n  result(v,{})\n  out({'method':'turn/completed','params':{'threadId':p['threadId'],'turn':{'id':p['turnId'],'status':'interrupted'}}})\n elif m=='turn/start':").replace("  assert p['approvalPolicy']","  while (root/'prepare-gate').exists():time.sleep(.02)\n  assert p['approvalPolicy']").replace("  def tool(name,args):","  if 'Keyboard hold' in text:continue\n  def tool(name,args):");
 native=native.replace("  if 'Keyboard hold' in text:continue","  if 'Queue held Lead' in text:\n   while (root/'queue-release-gate').exists():time.sleep(.02)\n  if 'Keyboard hold' in text:continue");
 fs.writeFileSync(path.join(root,'codex'),native,{mode:0o700});
-const host=spawn(binary,['serve','--foreground','--project',project,'--state-dir',path.join(root,'state'),'--codex',path.join(root,'codex'),'--no-open'],{stdio:'ignore',env:{...process.env,HOME:root,XDG_DATA_HOME:path.join(root,'data'),XDG_CONFIG_HOME:path.join(root,'config'),CODEX_HOME:path.join(root,'native')}});
+const host=spawn(binary,['serve','--foreground','--project',project,'--state-dir',path.join(root,'state'),'--codex',path.join(root,'codex'),'--no-open'],{stdio:'ignore',env: hostEnv({...process.env,HOME:root,XDG_DATA_HOME:path.join(root,'data'),XDG_CONFIG_HOME:path.join(root,'config'),CODEX_HOME:path.join(root,'native')})});
 const wait=ms=>new Promise(r=>setTimeout(r,ms));let browser,page;
 const result={binarySha256:crypto.createHash('sha256').update(fs.readFileSync(binary)).digest('hex'),checks:[],passed:false,root,assets:process.env.DECK2_UI_ASSETS?Object.fromEntries(['app.js','app.css'].map(f=>[f,crypto.createHash('sha256').update(fs.readFileSync(path.join(process.env.DECK2_UI_ASSETS,f))).digest('hex')])):'embedded'};const start=performance.now();
 async function serveCandidateAssets(target){

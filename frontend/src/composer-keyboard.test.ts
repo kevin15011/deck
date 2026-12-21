@@ -1,5 +1,5 @@
 import {test,expect} from 'bun:test';
-import {advanceDoubleEscape,composerEnterSubmits,listenForDoubleEscape,type DoubleEscapeState} from './composer-keyboard';
+import {advanceDoubleEscape,composerEnterSubmits,dismissComposerKeyboard,listenForDoubleEscape,TOUCH_COMPOSER_QUERY,type DoubleEscapeState} from './composer-keyboard';
 const press=(state:DoubleEscapeState,now:number,extra={})=>advanceDoubleEscape(state,{key:'Escape',turn:'s:lead:1',now,...extra});
 test('two distinct Esc presses within one second interrupt once', () => {
     const first = press(undefined, 0);
@@ -50,5 +50,47 @@ test('later preventDefault, IME and turn switches cannot trigger an interrupt', 
     target.dispatchEvent(escape()); await tick();
     expect(interrupts).toBe(0);
     stop();
+});
+
+test('dismissComposerKeyboard blurs only a focused composer on touch devices', () => {
+    let blurs = 0;
+    const input = { blur() { blurs++; } } as unknown as HTMLTextAreaElement;
+    const other = {} as Element;
+    expect(dismissComposerKeyboard(input, { touch: false, activeElement: input })).toBe(false);
+    expect(dismissComposerKeyboard(input, { touch: true, activeElement: other })).toBe(false);
+    expect(dismissComposerKeyboard(input, { touch: true, activeElement: null })).toBe(false);
+    expect(dismissComposerKeyboard(null, { touch: true, activeElement: input })).toBe(false);
+    expect(blurs).toBe(0);
+    expect(dismissComposerKeyboard(input, { touch: true, activeElement: input })).toBe(true);
+    expect(blurs).toBe(1);
+});
+
+test('dismissComposerKeyboard reads TOUCH_COMPOSER_QUERY from matchMedia when touch is omitted', () => {
+    const previousWindow = globalThis.window;
+    const previousDocument = globalThis.document;
+    let blurs = 0;
+    let queried = '';
+    const input = { blur() { blurs++; } } as unknown as HTMLTextAreaElement;
+    try {
+        let matches = false;
+        globalThis.window = {
+            matchMedia: (query: string) => {
+                queried = query;
+                return { matches } as MediaQueryList;
+            },
+        } as unknown as Window & typeof globalThis;
+        globalThis.document = { activeElement: input } as unknown as Document;
+
+        expect(dismissComposerKeyboard(input)).toBe(false);
+        expect(queried).toBe(TOUCH_COMPOSER_QUERY);
+        expect(blurs).toBe(0);
+
+        matches = true;
+        expect(dismissComposerKeyboard(input)).toBe(true);
+        expect(blurs).toBe(1);
+    } finally {
+        globalThis.window = previousWindow;
+        globalThis.document = previousDocument;
+    }
 });
 

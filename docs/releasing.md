@@ -19,7 +19,17 @@ gh variable set DECK_UPDATE_PUBLIC_KEY --repo kevin15011/deck \
   --body "$(python3 scripts/release-manifest.py public-key "$key")"
 ```
 
-The release build embeds the 64-character hexadecimal public key from the Actions variable. The signer verifies that the private key matches the public key used for compilation. Builds without a publisher key leave the updater disabled. For local tests, `DECK_UPDATE_FEED_URL` and `DECK_UPDATE_PUBLIC_KEY` can override the embedded settings at runtime.
+The release build embeds the 64-character hexadecimal public key from the Actions variable. The signer verifies that the private key matches the public key used for compilation.
+
+## Update discovery
+
+A standalone source build with no settings uses the reviewed Ed25519 public key in `crates/host/src/updater/service.rs` and the official GitHub release assets `deck-update-<target>.json` and `.json.sig`. The host checks at startup and every six hours without opening Settings. Embedded hosts using `Update::open` need an explicit key.
+
+- Set `DECK_UPDATE_DISABLED=1` in the host process to prevent background and manual updater requests, even with explicit settings. This leaves saved update state intact. Unset it or set it to `0` to allow checks on the next start.
+- Runtime values override build values independently for `DECK_UPDATE_PUBLIC_KEY` and `DECK_UPDATE_FEED_URL`. A key alone selects the official feed. Any explicit URL requires an explicit key. Empty or malformed settings never select fallback trust.
+- In **Settings → Application**, download and activate a newer verified release explicitly. Activation can replace a locally modified executable with the official binary. Keep a separate copy of any development build you need.
+
+For key rotation, coordinate the source pin, Actions public variable and private signer. Distribute the new public key through a trusted build or administrator override before switching signers. Older installations that cannot verify the new signature need a trusted manual upgrade. Never provision trust from release metadata or commit the private key.
 
 ## Publish v2.0.0
 

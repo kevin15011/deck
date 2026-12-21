@@ -274,7 +274,14 @@ fn agy_resume_requires_specific_session_loss() {
     assert!(matches!(reject(-32000, "session not found"), Err(Error::Authentication)));
 }
 
-#[cfg(target_os = "macos")]
+// Exercise default selection separately from the explicit native fixture.
+#[tokio::test]
+async fn agy_member_automatic_resume_replaces_only_missing_session() {
+    let dir = fixture();
+    std::fs::write(dir.path().join("automatic-resume"), "").unwrap();
+    run_case(dir.path(), "phase2").await;
+}
+
 #[tokio::test]
 async fn agy_member_ambiguous_resume_stops_before_dispatch() {
     let dir = fixture();
@@ -455,6 +462,16 @@ async fn agy_acp_normal_entrypoint_and_restart() {
             r.phase == Phase::Completed
         })
         .await;
+        let shell = wait(|| {
+            host.receipt("agy-member-no-report").ok()?.decisions.into_iter()
+                .find(|d| d.state == DecisionState::Pending)
+        }).await;
+        assert!(shell.task.is_some());
+        assert!(shell.native.as_ref().unwrap().permission.is_none());
+        browser.request("POST", &format!("/api/decisions/{}/responses", shell.id), json!({
+            "api":API,"command_id":"review-investigation-bash","expected_revision":shell.revision,
+            "response":{"type":"deny"}
+        })).await;
         for (prompt, reason, denied) in [
             (
                 "Review src/first.ts and src/second.ts in Nested tree.",
@@ -955,9 +972,32 @@ async fn agy_member_uses_host_context_on_untrusted_project() {
     run_case(fixture().path(), "host-context-untrusted").await;
 }
 
+// Protects the full native tool ID and exact Investigate command through
+// denial, fresh review and one Bash execution in the fixture project.
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn agy_member_host_context_requires_fresh_shell_approval_in_yolo() {
+async fn agy_member_investigate_runs_project_bash_after_review() {
+    run_case(fixture().path(), "host-context-investigate").await;
+}
+
+// Protects trusted YOLO on macOS for a read-only member without granting file tools.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn agy_member_investigate_yolo_skips_shell_prompt() {
+    run_case(fixture().path(), "host-context-investigate-yolo").await;
+}
+
+// Protects Apply's single-use consent when the session is in Ask first.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn agy_member_host_context_ask_first_requires_fresh_review() {
+    run_case(fixture().path(), "host-context-ask").await;
+}
+
+// Protects trusted YOLO for Apply while retaining protected Git review.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn agy_member_host_context_yolo_reviews_only_protected_git() {
     run_case(fixture().path(), "host-context-trusted").await;
 }
 
@@ -1024,24 +1064,63 @@ async fn exercise_host_context(
         );
         return;
     }
-    let trusted = action == "host-context-trusted";
+    let investigate = action.starts_with("host-context-investigate");
+    let yolo = action == "host-context-trusted" || action == "host-context-investigate-yolo";
+    let trusted = investigate || matches!(action, "host-context-trusted" | "host-context-ask");
+    let member = if investigate { "investigate" } else { "apply-fast" };
     assert_eq!(host.store.lock().unwrap().trusted_project(&host.project).unwrap(), trusted);
     browser.request("POST", assignments, json!({
-        "api":API,"memberId":"apply-fast","expectedRevision":2,"assignment":thinking
+        "api":API,"memberId":member,"expectedRevision":2,"assignment":thinking
     })).await;
-    if trusted {
+    if yolo {
         host.store.lock().unwrap().set_approvals(SESSION, "yolo").unwrap();
     }
-    let prompt = if trusted { "host-context-delegate-yolo" } else { "host-context-delegate" };
-    browser.send("context-first", prompt, false).await;
     if trusted {
+        std::fs::write(dir.join("trusted-shell-case"), "").unwrap();
+    }
+    let prompt = if investigate {
+        std::fs::create_dir_all(dir.join("project/frontend/src")).unwrap();
+        std::fs::write(dir.join("project/frontend/src/quota.tsx"), "one\ntwo\n").unwrap();
+        std::fs::write(dir.join("project/fixture.rs"), "fn automatic_predecessor_issue() {}").unwrap();
+        if yolo { "host-context-investigate-yolo" } else { "host-context-investigate" }
+    } else if yolo {
+        "host-context-delegate-yolo"
+    } else {
+        "host-context-delegate"
+    };
+    browser.send("context-first", prompt, false).await;
+    if trusted && !(investigate && yolo) {
         let decision = wait(|| {
             host.receipt("context-first").ok()?.decisions.into_iter()
                 .find(|d| d.state == DecisionState::Pending)
         }).await;
         assert!(decision.native.as_ref().unwrap().permission.is_none());
+        if yolo {
+            let params: Value = serde_json::from_str(&decision.native.as_ref().unwrap().parameters).unwrap();
+            assert_eq!(params["_meta"]["tool_params"]["command"], "git clean -fd");
+        }
         browser.request("POST", &format!("/api/decisions/{}/responses", decision.id), json!({
             "api":API,"command_id":"deny-context-command","expected_revision":decision.revision,"response":{"type":"deny"}
+        })).await;
+    }
+    if trusted && !yolo {
+        let next = wait(|| {
+            host.receipt("context-first").ok()?.decisions.into_iter()
+                .find(|d| d.state == DecisionState::Pending)
+        }).await;
+        assert!(!dir.join("project/bash-proof.txt").exists());
+        let native = next.native.as_ref().unwrap();
+        assert!(native.permission.is_none());
+        let parameters: Value = serde_json::from_str(&native.parameters).unwrap();
+        let expected = if investigate {
+            assert_eq!(next.item, format!("{}z", "a".repeat(199)));
+            "pwd && wc -l frontend/src/quota.tsx"
+        } else {
+            "printf approved > bash-proof.txt"
+        };
+        assert_eq!(parameters["_meta"]["tool_params"]["command"], expected);
+        browser.request("POST", &format!("/api/decisions/{}/responses", next.id), json!({
+            "api":API,"command_id":"allow-context-command","expected_revision":next.revision,"response":{"type":"allow_once"}
         })).await;
     }
     let result = wait(|| {
@@ -1051,6 +1130,15 @@ async fn exercise_host_context(
             .filter(|attempt| !attempt.phase.active())
     }).await;
     assert_eq!(result.report.map(|r| r.text).as_deref(), Some("provider context"), "{}", result.detail);
+    if yolo {
+        let receipt = host.receipt("context-first").unwrap();
+        assert_eq!(receipt.decisions.len(), usize::from(!investigate));
+    }
+    if investigate {
+        assert!(!dir.join("project/bash-proof.txt").exists());
+    } else if trusted {
+        assert_eq!(std::fs::read_to_string(dir.join("project/bash-proof.txt")).unwrap(), "approved");
+    }
 }
 
 #[tokio::test]
@@ -1322,6 +1410,21 @@ async fn agy_dropped_probe_reaps_process_group() {
 
 // Uses the production HTTP/scheduler composition. The ACP process verifies the
 // wire identities and attempts a direct write independently of permission replies.
+async fn allow_inspection_shell(host: &App, browser: &Browser, root: &str) {
+    let decision = wait(|| {
+        host.receipt(root).ok()?.decisions.into_iter()
+            .find(|d| d.state == DecisionState::Pending && d.task.is_some())
+    }).await;
+    let native = decision.native.as_ref().unwrap();
+    assert!(native.permission.is_none());
+    let params: Value = serde_json::from_str(&native.parameters).unwrap();
+    assert_eq!(params["_meta"]["tool_params"]["command"], "printf fixture");
+    browser.request("POST", &format!("/api/decisions/{}/responses", decision.id), json!({
+        "api":API, "command_id":uuid::Uuid::new_v4().to_string(), "expected_revision":decision.revision,
+        "response":{"type":"allow_once"}
+    })).await;
+}
+
 async fn exercise_phase2(
     dir: &Path,
     host: &App,
@@ -1448,6 +1551,11 @@ async fn exercise_phase2(
         .send("agy-team-ask", "phase2-delegate-readonly", false)
         .await;
     receipt(host, "agy-team-ask", |r| r.phase == Phase::Completed).await;
+    if cfg!(target_os = "linux") {
+        for _ in 0..2 {
+            allow_inspection_shell(host, browser, "agy-team-ask").await;
+        }
+    }
     wait(|| {
         let reports = host.store.lock().unwrap().tasks().unwrap();
         for task in &reports {
@@ -1482,7 +1590,15 @@ async fn exercise_phase2(
     assert!(crate::claude::process_group_stopped(
         media.native_pid.unwrap() as i32
     ));
+    // The ACP fixture checks each actual allow response. Neither the
+    // initial team nor its continuation should require user intervention.
+    let assert_no_member_prompt = || {
+        let receipt = host.receipt("agy-team").unwrap();
+        assert!(!receipt.decisions.iter().any(|d| d.task.is_some() && d.state == DecisionState::Pending),
+            "Trusted YOLO member unexpectedly waited for approval");
+    };
     let reports = wait(|| {
+        assert_no_member_prompt();
         let tasks = host
             .store
             .lock()
@@ -1528,13 +1644,29 @@ async fn exercise_phase2(
             .then_some(())
     })
     .await;
+    // The isolated Linux fixture sees the task-owned profile, not the host log.
+    #[cfg(target_os = "linux")]
+    let wire_dir = {
+        let task = reports.iter().find(|t| t.owner == "investigate").unwrap();
+        host.artifact_root().unwrap().join("agy-members")
+            .join(member::state_owner(task, &task.attempts[0])).join("profile")
+    };
     #[cfg(target_os = "macos")]
-    std::fs::write(dir.join("forget-member-session"), "").unwrap();
+    let wire_dir = dir.to_owned();
+    let ambiguous = dir.join("ambiguous-resume").exists();
+    let forget = cfg!(target_os = "macos") || ambiguous || dir.join("automatic-resume").exists();
+    if forget {
+        std::fs::write(wire_dir.join("forget-member-session"), "").unwrap();
+        if ambiguous {
+            std::fs::write(wire_dir.join("ambiguous-resume"), "").unwrap();
+        }
+    }
     browser
         .send("agy-member-followup", "phase2-continue", false)
         .await;
     receipt(host, "agy-member-followup", |r| r.phase == Phase::Completed).await;
     let current = wait(|| {
+        assert_no_member_prompt();
         let tasks = host.store.lock().unwrap().tasks().unwrap();
         let task = tasks
             .into_iter()
@@ -1550,9 +1682,8 @@ async fn exercise_phase2(
     let (prior, next) = (&current.attempts[0], &current.attempts[1]);
     assert_ne!(prior.native_pid, next.native_pid);
     let selection: Value = serde_json::from_str(next.structured.as_deref().unwrap()).unwrap();
-    #[cfg(target_os = "macos")]
-    {
-        let wire = std::fs::read_to_string(dir.join("member-wire")).unwrap();
+    if forget {
+        let wire = std::fs::read_to_string(wire_dir.join("member-wire")).unwrap();
         let events = wire
             .lines()
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
@@ -1572,9 +1703,9 @@ async fn exercise_phase2(
         assert_ne!(prior.native_session, next.native_session);
         assert_eq!(selection["selection"]["continuity"], "reseeded");
         assert_eq!(selection["selection"]["reason"], "native-session-rejected");
-    }
-    #[cfg(target_os = "linux")]
-    {
+        let expected = if dir.join("automatic-resume").exists() { "none" } else { "refused" };
+        assert_eq!(selection["selection"]["override"], expected);
+    } else {
         assert_eq!(prior.native_session, next.native_session);
         assert_eq!(selection["selection"]["continuity"], "native");
     }

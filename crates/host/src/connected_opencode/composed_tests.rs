@@ -103,6 +103,10 @@ async fn ordinary_catalog_execution_and_restart_with_codex_absent() {
             String::from_utf8_lossy(&result.stderr)
         );
         assert_eq!(std::fs::read_to_string(legacy).unwrap(), profile.to_string());
+        // A status outage must not affect initial dispatch, resume or restart.
+        let stages = std::fs::read_to_string(d.path().join("fixture-stages")).unwrap();
+        assert!(!stages.contains("GET /mcp"));
+        assert!(!stages.contains("GET /experimental/tool/ids"));
         preserve_witness(d.path(), "mixed-and-restart");
         return;
     }

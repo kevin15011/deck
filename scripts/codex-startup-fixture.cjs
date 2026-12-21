@@ -1,8 +1,9 @@
+const hostEnv = require('./fixtures/host-env.cjs');
 // Matched host-overhead measurement. The native process is synthetic; no provider request.
 const fs=require('node:fs'),path=require('node:path'),assert=require('node:assert/strict'),crypto=require('node:crypto'),{spawn}=require('node:child_process');
 const binary=path.resolve(process.argv[2]),out=path.resolve(process.argv[3]),root=fs.mkdtempSync('/tmp/deck2-startup-'),project=path.join(root,'project'),state=path.join(root,'state');fs.mkdirSync(project);
 fs.copyFileSync('crates/host/tests/fake_session_native.py',path.join(root,'codex'));fs.chmodSync(path.join(root,'codex'),0o700);fs.writeFileSync(path.join(root,'startup-fixture'),'');fs.writeFileSync(path.join(root,'paginated-mcp'),'');fs.writeFileSync(path.join(root,'slow-full-mcp'),'');
-const host=spawn(binary,['serve','--foreground','--project',project,'--state-dir',state,'--codex',path.join(root,'codex'),'--no-open'],{env:{...process.env,HOME:root,CODEX_HOME:path.join(root,'native'),XDG_CONFIG_HOME:path.join(root,'config'),XDG_DATA_HOME:path.join(root,'data')},stdio:'ignore'});
+const host=spawn(binary,['serve','--foreground','--project',project,'--state-dir',state,'--codex',path.join(root,'codex'),'--no-open'],{env: hostEnv({...process.env,HOME:root,CODEX_HOME:path.join(root,'native'),XDG_CONFIG_HOME:path.join(root,'config'),XDG_DATA_HOME:path.join(root,'data')}),stdio:'ignore'});
 const wait=ms=>new Promise(r=>setTimeout(r,ms));const result={passed:false,binary_sha256:crypto.createHash('sha256').update(fs.readFileSync(binary)).digest('hex'),fixture_sha256:crypto.createHash('sha256').update(fs.readFileSync(path.join(root,'codex'))).digest('hex'),root,turns:[],browser:[]};let browser;
 (async()=>{try{
  for(let i=0;i<400&&!fs.existsSync(path.join(state,'launcher.json'));i++){assert.equal(host.exitCode,null);await wait(25);}
@@ -17,9 +18,9 @@ const wait=ms=>new Promise(r=>setTimeout(r,ms));const result={passed:false,binar
  }
  assert(result.turns.every(t=>t.thread===result.turns[0].thread));
  const wire=fs.readFileSync(path.join(root,'startup-wire'),'utf8').trim().split('\n').map(JSON.parse);result.wire=wire;result.version_probes=wire.filter(e=>e.method==='spawn'&&e.version).length;result.mcp_pages=wire.filter(e=>e.method==='mcpServerStatus/list').length;
- // Required session attestation uses the live named lookup even on a cold
- // start. The delayed, paginated inventory oracle must never be reached.
- assert.deepEqual(wire.filter(e=>e.method==='mcpServerStatus/list').map(e=>e.serverName),Array(6).fill('deck-session'));
+ // A delayed inventory must never be requested on cold or resumed sends.
+ assert.equal(result.mcp_pages,0);
+ assert.equal(wire.filter(e=>e.method==='turn/start').length,6);
  const resumed=result.turns.slice(1);const median=key=>resumed.map(t=>t[key]).sort((a,b)=>a-b)[2];result.resumed_median={preparation_ms:median('preparation_ms'),first_output_ms:median('first_output_ms')};
  if(process.env.DECK2_CHROMIUM){
   const {chromium}=require('playwright');browser=await chromium.launch({executablePath:process.env.DECK2_CHROMIUM,headless:true,args:['--no-sandbox']});const page=await browser.newPage();page.setDefaultTimeout(10000);page.on('pageerror',e=>{result.browser_errors??=[];result.browser_errors.push(e.message);});
