@@ -149,6 +149,7 @@ else:
 servers = []
 set_options = {}
 resumed = False
+replacement_session = None
 prompt_count = 0
 waiting = None
 for line in sys.stdin:
@@ -193,14 +194,16 @@ for line in sys.stdin:
             if resumed and ((root / "forget-session").exists() or forget_member):
                 log("resume-rejected", params["sessionId"])
                 resumed = False
-                if forget_member:
-                    session = "replacement-agy-fixture"
                 reason = "invalid parameters" if (member_log_root / "ambiguous-resume").exists() else "session not found"
+                if forget_member and reason == "session not found":
+                    replacement_session = "replacement-agy-fixture"
                 send(id=request_id, error={"code": -32602, "message": reason})
                 continue
             if resumed:
                 assert params["sessionId"] == session and "_meta" not in params
             else:
+                if replacement_session:
+                    session = replacement_session
                 instructions = params["_meta"]["antigravity"]["systemPrompt"]["append"]
                 if member:
                     assert "Member" in instructions or "member" in instructions
@@ -688,7 +691,8 @@ for line in sys.stdin:
                 assert auth.read_text() == "fixture account"
                 must_deny("account write", lambda: auth.write_text("tampered"))
                 state = member_profile / "continuation-fixture"
-                if resumed:
+                # Replacing a missing native session keeps the same task-owned profile.
+                if resumed or session == replacement_session:
                     assert state.read_text() == role
                 else:
                     assert not state.exists(), "new task inherited private state"
