@@ -1003,10 +1003,15 @@ async fn agy_member_host_context_yolo_reviews_only_protected_git() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
+// Protects: live role checks and path resolution across ACP and restart.
 async fn agy_member_external_path_without_consent() {
-    let fixture = fixture();
-    run_case(fixture.path(), "host-context-external").await;
-    run_case(fixture.path(), "external-reopen").await;
+    let original = fixture();
+    run_case(original.path(), "host-context-external").await;
+    run_case(original.path(), "external-reopen").await;
+    for case in ["host-context-external-yolo", "host-context-external-write", "host-context-external-write-yolo"] {
+        let workspace = fixture();
+        run_case(workspace.path(), case).await;
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1021,22 +1026,48 @@ async fn exercise_host_context(
     let profile = dir.join(".gemini/antigravity-cli");
     std::fs::create_dir_all(&profile).unwrap();
     std::fs::write(profile.join("antigravity-oauth-token"), "fixture account").unwrap();
-    if action == "host-context-external" {
+    if action.starts_with("host-context-external") {
+        let write = action.contains("-write");
+        let member = if write { "apply-fast" } else { "quality" };
+        if action.ends_with("-yolo") {
+            host.store.lock().unwrap().set_approvals(SESSION, "yolo").unwrap();
+        }
         let target = dir.join("other");
-        std::fs::create_dir(&target).unwrap();
-        std::fs::write(target.join(".git"), "gitdir: fixture").unwrap();
+        // Protects: the provider receives a real linked worktree with private
+        // Git metadata, while ordinary sibling files remain eligible for reads.
+        let primary = dir.join("primary");
+        std::fs::create_dir(&primary).unwrap();
+        for args in [
+            &["init", "--quiet", "--initial-branch=fixture"][..],
+            &["commit", "--quiet", "--allow-empty", "-m", "test: seed fixture"],
+            &["worktree", "add", "--quiet", "-b", "linked", "../other"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid"])
+                    .args(args)
+                    .current_dir(&primary)
+                    .status()
+                    .await
+                    .unwrap()
+                    .success()
+            );
+        }
+        std::fs::write(dir.join("fixture.log"), "fixture").unwrap();
         std::fs::write(target.join("readme"), "fixture").unwrap();
         browser
             .request(
                 "POST",
                 assignments,
                 json!({
-                    "api":API,"memberId":"quality","expectedRevision":2,"assignment":thinking
+                    "api":API,"memberId":member,"expectedRevision":2,"assignment":thinking
                 }),
             )
             .await;
+        let operation = if write { "external-write" } else { "external-delegate" };
+        let suffix = if action.ends_with("-yolo") { "-yolo" } else { "" };
         browser
-            .send("context-first", "external-delegate", false)
+            .send("context-first", &format!("{operation}{suffix}"), false)
             .await;
         let done = receipt(host, "context-first", |r| {
             !r.decisions.is_empty() || r.phase == Phase::Completed
@@ -1061,6 +1092,10 @@ async fn exercise_host_context(
             Some("external reviewed"),
             "{}",
             result.detail
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.join("readme")).unwrap(),
+            if write { "edited" } else { "fixture" }
         );
         return;
     }

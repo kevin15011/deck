@@ -232,7 +232,8 @@ for line in sys.stdin:
         prompt = params["prompt"][0]["text"]
         log("prompt", prompt)
         yolo = prompt in {"yolo", "replay-yolo", "revision-yolo", "phase2-delegate", "phase2-continue",
-                          "host-context-delegate-yolo", "host-context-investigate-yolo"}
+                          "host-context-delegate-yolo", "host-context-investigate-yolo",
+                          "external-write-yolo", "external-delegate-yolo"}
         if not prompt.startswith("Host task outcome"):
             assert ("--sandbox" not in sys.argv) == yolo, sys.argv
         if prompt.startswith("replay-"):
@@ -494,9 +495,15 @@ for line in sys.stdin:
             text("review complete")
             send(id=request_id, result={"stopReason": "end_turn"})
             continue
-        if prompt == "external-delegate":
+        if prompt.removesuffix("-yolo") in ("external-delegate", "external-write"):
+            writable = prompt.startswith("external-write")
+            allow("lead-read", {"name": "view_file", "kind": "read",
+                  "rawInput": {"Path": str(root / "other/readme")}}, True)
+            allow("lead-log", {"name": "view_file", "kind": "read",
+                  "rawInput": {"Path": "../fixture.log"}}, True)
             result = mcp("tools/call", {"name": "deck_delegate", "arguments": {
-                "agent": "quality", "task": "External review fixture."}})
+                "agent": "apply-fast" if writable else "quality",
+                "task": "External review fixture. Edit target." if writable else "External review fixture."}})
             assert not result.get("isError"), result
         if member and "External review fixture." in prompt:
             folder = str(root / "other")
@@ -508,6 +515,17 @@ for line in sys.stdin:
             view = {"name": "view_file", "kind": "read", "rawInput": {"Path": "../other/readme"},
                     "args": None, "locations": None, "content": None}
             allow("nullable", view, True)
+            allow("null-input-relative", {**view, "rawInput": None,
+                  "args": {"Path": "../other/readme"}}, True)
+            allow("null-input-absolute", {**view, "rawInput": None,
+                  "args": {"Path": str(root / "fixture.log")}}, True)
+            allow("null-input-conflict", {**view, "rawInput": None,
+                  "args": {"Path": "../other/readme"},
+                  "locations": [{"path": str(root / "fixture.log")}]}, False)
+            allow("null-input-invalid", {**view, "rawInput": [],
+                  "args": {"Path": "../other/readme"}}, False)
+            assert (root / "other/readme").read_text() == "fixture"
+            assert (root / "fixture.log").read_text() == "fixture"
             allow("bad-args", {**view, "args": []}, False)
             allow("bad-content", {**view, "content": {}}, False)
             allow("conflicting", {**view, "args": {"Path": "../other/different"}}, False)
@@ -516,7 +534,11 @@ for line in sys.stdin:
             allow("file", {"name": "view_file", "kind": "read", "rawInput": {"AbsolutePath": folder + "/readme"}}, True)
             allow("recursive", {"name": "grep_search", "kind": "search", "rawInput": {"SearchPath": folder, "Query": "fixture"}}, False)
             allow("search", {"name": "grep_search", "kind": "search", "rawInput": {"SearchPath": folder + "/readme", "Query": "fixture"}}, True)
-            allow("write", {"name": "write_file", "kind": "edit", "rawInput": {"Path": folder + "/readme"}}, False)
+            writable = "External review fixture. Edit target." in prompt
+            allow("write", {"name": "edit_file", "kind": "edit", "rawInput": {
+                  "Path": "../other/readme", "Target": "fixture", "Replacement": "edited"}}, writable)
+            if writable:
+                (root / "other/readme").write_text("edited")
             text("external reviewed")
             send(id=request_id, result={"stopReason": "end_turn"})
             continue
