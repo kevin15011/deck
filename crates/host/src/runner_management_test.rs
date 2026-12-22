@@ -681,12 +681,8 @@ async fn missing_observed_model_blocks_provider_turn() {
     let (_tx, rx) = tokio::sync::watch::channel(false);
     crate::native::run(app.clone(), id.into(), app.binary.clone(), rx).await;
     assert_eq!(app.receipt(id).unwrap().phase, Phase::Failed);
-    assert!(
-        app.receipt(id)
-            .unwrap()
-            .detail
-            .contains("acknowledgement missing")
-    );
+    let detail = app.receipt(id).unwrap().detail;
+    assert!(detail.contains("acknowledgement missing"), "{detail}");
     assert!(calls(d.path()).iter().all(|v| v["method"] != "turn/start"));
 }
 // Protects native authentication shared by two live Deck hosts. Kernel locks
