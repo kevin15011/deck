@@ -381,6 +381,24 @@ async fn ordinary_catalog_execution_and_restart_with_codex_absent() {
             delivered["delivered"]["outcome"]["optionId"],
             expected_option
         );
+        if id.starts_with("opencode-location") {
+            // Both automatic replies must be auditable without creating a reusable grant.
+            let receipt = app.store.lock().unwrap().get(id).unwrap().unwrap();
+            assert_eq!(receipt.decisions.len(), 1, "{id} lost its location decision");
+            let decision = &receipt.decisions[0];
+            execution::validate_approval(decision).unwrap();
+            assert_eq!(decision.state, deck2_shared::DecisionState::Settled);
+            assert!(decision.delivered_ms.is_some());
+            assert!(decision.native.as_ref().unwrap().identity.is_none());
+            assert_eq!(
+                decision.resolution.as_ref().unwrap().response,
+                if expected_option == "once" {
+                    deck2_shared::DecisionResponse::AllowOnce
+                } else {
+                    deck2_shared::DecisionResponse::Deny
+                }
+            );
+        }
     }
 
     // Lead changes clear only the execution generation, never the history.

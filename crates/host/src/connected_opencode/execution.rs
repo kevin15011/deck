@@ -699,77 +699,32 @@ async fn execute(
                             let location = tool_name == "external_directory"
                                 && (props["metadata"].get("command").is_none()
                                     || props["metadata"].get("filepath").is_some());
-                            if location {
-                                let call = calls.remove(call_id);
-                                owner.validate(app)?;
-                                if *cancel.borrow() || !owner.live(app)? {
-                                    let _ = process.reply_raw(req_id.clone(), acp_permission_outcome(options, false)).await;
-                                    continue;
-                                }
-                                let allowed = {
-                                    let store = app.store.lock().unwrap();
-                                    !native_denied
-                                        && trusted
-                                        && store.trusted_project(&app.project)?
-                                        && call.is_some_and(|(tool, path)| {
-                                            location_allowed(&store, &owner.snapshot.project, &owner.member, &props, &tool, &path, &process.permissions)
-                                        })
-                                };
-                                process.reply_raw(req_id.clone(), acp_permission_outcome(options, allowed))
-                                    .await
-                                    .map_err(|_| "OpenCode decision acknowledgment uncertain; never replay")?;
-                                continue;
-                            }
                             let mut d = decision_acp(app, &owner, &thread, &message, req_id, call_id, params, &props)?;
-                            let denied_final = native_denied;
+                            // A verified location is a one-shot prerequisite, never a session grant.
+                            // Keep native denials and explicit reviews independent of location.
+                            let denied_final = if location {
+                                let call = calls.remove(call_id);
+                                let store = app.store.lock().unwrap();
+                                native_denied || !trusted || !store.trusted_project(&app.project)?
+                                    || !call.is_some_and(|(tool, path)| {
+                                        location_allowed(&store, &owner.snapshot.project, &owner.member, &props, &tool, &path, &process.permissions)
+                                    })
+                            } else {
+                                native_denied
+                            };
+                            if location || denied_final {
+                                if let Some(native) = d.native.as_mut() {
+                                    native.identity = None;
+                                    native.always_note = None;
+                                }
+                            }
                             let review_shell = owner.requires_shell_review(&props, Path::new(&app.project));
                             let wants_auto_allow = !denied_final && !explicit_review
-                                && ((yolo && !review_shell)
+                                && (location || (yolo && !review_shell)
                                     || (owner.task.is_none()
                                         && app.store.lock().unwrap().session_grant(&d)?));
-                            let auto_allow = if wants_auto_allow {
-                                owner.validate(app)?;
-                                if *cancel.borrow() || !owner.live(app)? {
-                                    let _ = process
-                                        .reply_raw(
-                                            req_id.clone(),
-                                            acp_permission_outcome(options, false),
-                                        )
-                                        .await;
-                                    continue;
-                                }
-                                true
-                            } else {
-                                false
-                            };
-                            if denied_final || auto_allow {
-                                let response = if denied_final {
-                                    DecisionResponse::Deny
-                                } else {
-                                    DecisionResponse::AllowOnce
-                                };
-                                d.resolution = Some(deck2_shared::Resolve {
-                                    api: deck2_shared::API,
-                                    command_id: uuid::Uuid::new_v4().to_string(),
-                                    expected_revision: 1,
-                                    response,
-                                });
-                                d.state = DecisionState::Delivered;
-                                d.delivered_ms = Some(crate::now());
-                                if denied_final {
-                                    if let Some(native) = d.native.as_mut() {
-                                        native.identity = None;
-                                        native.always_note = None;
-                                    }
-                                }
-                                process.reply_raw(req_id.clone(), acp_permission_outcome(options, !denied_final))
-                                    .await
-                                    .map_err(|_| "OpenCode decision acknowledgment uncertain; never replay")?;
-                                app.change(&owner.root, |r| {
-                                    if !r.cancel_requested {
-                                        r.decisions.push(d);
-                                    }
-                                })?;
+                            if denied_final || wants_auto_allow {
+                                reply_automatic(app, &owner, &mut process, cancel, d, req_id, options, !denied_final).await?;
                             } else {
                                 let decision_id = d.id.clone();
                                 pending_items.insert(call_id.to_owned(), wire_key.clone());
@@ -954,6 +909,62 @@ async fn execute(
         }
     })?;
     Ok(())
+}
+
+async fn reply_automatic(
+    app: &App,
+    owner: &Owner,
+    process: &mut runtime::Process,
+    cancel: &watch::Receiver<bool>,
+    mut decision: Decision,
+    request: &Value,
+    options: &Value,
+    allow: bool,
+) -> Result<(), String> {
+    let outcome = acp_permission_outcome(options, allow);
+    let allowed = allow && outcome["outcome"]["outcome"] == "selected";
+    decision.resolution = Some(deck2_shared::Resolve {
+        api: deck2_shared::API,
+        command_id: uuid::Uuid::new_v4().to_string(),
+        expected_revision: decision.revision,
+        response: if allowed {
+            DecisionResponse::AllowOnce
+        } else {
+            DecisionResponse::Deny
+        },
+    });
+    // A lost reply must leave a durable intent, never a replayable grant.
+    let id = decision.id.clone();
+    decision.state = DecisionState::Dispatching;
+    decision.dispatch_ms = Some(crate::now());
+    validate_approval(&decision)?;
+    app.change(&owner.root, |r| r.decisions.push(decision))?;
+    let update = |state| {
+        app.change(&owner.root, |r| {
+            if let Some(d) = r.decisions.iter_mut().find(|d| d.id == id)
+                && d.state == DecisionState::Dispatching
+            {
+                d.state = state;
+                if d.state == DecisionState::Delivered {
+                    d.delivered_ms = Some(crate::now());
+                }
+            }
+        })
+    };
+    if allowed {
+        let live = owner.validate(app).and_then(|_| owner.live(app));
+        if *cancel.borrow() || !matches!(live, Ok(true)) {
+            update(DecisionState::Invalidated)?;
+            let _ = process.reply_raw(request.clone(), acp_permission_outcome(options, false)).await;
+            live?;
+            return Ok(());
+        }
+    }
+    if process.reply_raw(request.clone(), outcome).await.is_err() {
+        update(DecisionState::Uncertain)?;
+        return Err("OpenCode decision acknowledgment uncertain; never replay".into());
+    }
+    update(DecisionState::Delivered)
 }
 
 fn invalidate_decision(app: &App, root: &str, id: &str, reason: &str) -> Result<(), String> {
