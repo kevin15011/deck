@@ -1564,6 +1564,71 @@ mod tests {
         assert_eq!(ask(&sensitive_ask), Err(Denial::ShellSensitive));
     }
 
+    // Protects: identical harmless requests under YOLO and Ask first while
+    // retaining protected Git review and bearer, conflict and directory checks.
+    #[test]
+    fn member_shell_compares_yolo_and_ask_first_for_identical_requests() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let project = ProjectBinding {
+            root: root.display().to_string(),
+            id: "test".into(),
+            identity: None,
+        };
+        let decide = |tool: &Value, yolo: bool| {
+            member_shell(tool, &project, "item", "private-sentinel", yolo)
+        };
+        let request = |command: &str| {
+            json!({
+                "kind":"execute",
+                "name":"run_command",
+                "rawInput":{
+                    "CommandLine":command,
+                    "Cwd":".",
+                    "WaitMsBeforeAsync":0,
+                    "toolSummary":"Harmless fixture check",
+                    "IsDaemon":false,
+                    "BypassSandbox":false
+                }
+            })
+        };
+
+        for harmless in ["pwd && wc -l frontend/src/quota.tsx", "git status", "git worktree list"] {
+            let tool = request(harmless);
+            assert_eq!(decide(&tool, true), Ok(MemberShell::AllowOnce), "{harmless}");
+            assert_eq!(
+                decide(&tool, false),
+                Ok(MemberShell::Review(json!({
+                    "tool_name":"Bash",
+                    "input":{"command":harmless},
+                    "tool_use_id":"item"
+                }))),
+                "{harmless}"
+            );
+        }
+
+        for protected in ["git clean -fd", "git reset --hard"] {
+            let tool = request(protected);
+            let expected = Ok(MemberShell::Review(json!({
+                "tool_name":"Bash",
+                "input":{"command":protected},
+                "tool_use_id":"item"
+            })));
+            assert_eq!(decide(&tool, true), expected, "{protected} in yolo");
+            assert_eq!(decide(&tool, false), expected, "{protected} in ask");
+        }
+
+        for yolo in [true, false] {
+            assert_eq!(decide(&request("echo private-sentinel"), yolo), Err(Denial::ShellSensitive));
+            let mut conflict = request("pwd");
+            conflict["args"] = json!({"command":"whoami"});
+            assert_eq!(decide(&conflict, yolo), Err(Denial::ShellConflict));
+            let mut escaped = request("pwd");
+            escaped["rawInput"]["Cwd"] = json!("..");
+            assert_eq!(decide(&escaped, yolo), Err(Denial::ShellDirectory));
+        }
+    }
+
     // Shell review must preserve exact paths and reject opaque arguments.
     #[test]
     fn member_shell_reviews_project_paths_without_disclosing_tokens() {
