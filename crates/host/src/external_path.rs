@@ -574,6 +574,78 @@ mod tests {
         assert!(!dir.current(&project));
     }
 
+    // Protects sibling worktree and temporary external log access via both
+    // absolute and relative paths, while preserving protected-path, link,
+    // hardlink, and non-canonical alias rejections.
+    #[test]
+    fn external_path_sibling_worktree_and_temp_log_matrix() {
+        let tmp = external_tempdir();
+        let base = tmp.path().canonicalize().unwrap();
+        let project = ProjectBinding {
+            root: base.join("project").to_str().unwrap().into(),
+            id: "fixture".into(),
+            identity: None,
+        };
+        let worktree = base.join("sibling-worktree");
+        let logs = base.join("logs");
+        fs::create_dir(&project.root).unwrap();
+        fs::create_dir(&worktree).unwrap();
+        fs::create_dir(&logs).unwrap();
+        fs::write(worktree.join(".git"), "gitdir: fixture").unwrap();
+        let wt_file = worktree.join("change.rs");
+        let wt_new = worktree.join("added.rs");
+        let log_file = logs.join("app.log");
+        let hardlink = logs.join("app-hardlink.log");
+        fs::write(&wt_file, "before").unwrap();
+        fs::write(&log_file, "entry").unwrap();
+        fs::hard_link(&log_file, &hardlink).unwrap();
+        let symlink_log = logs.join("app-link.log");
+        symlink(&wt_file, &symlink_log).unwrap();
+
+        // Sibling worktree reads/writes/creates work with absolute and relative paths.
+        assert_eq!(
+            Target::read(&project, wt_file.to_str().unwrap()).unwrap(),
+            Target::read(&project, "../sibling-worktree/change.rs").unwrap()
+        );
+        assert_eq!(
+            Target::resolve(&project, worktree.to_str().unwrap(), Access::Read, Kind::Directory).unwrap(),
+            Target::resolve(&project, "../sibling-worktree/", Access::Read, Kind::Directory).unwrap()
+        );
+        assert_eq!(
+            Target::write(&project, wt_file.to_str().unwrap(), false).unwrap(),
+            Target::write(&project, "../sibling-worktree/change.rs", false).unwrap()
+        );
+        assert_eq!(
+            Target::write(&project, wt_new.to_str().unwrap(), true).unwrap(),
+            Target::write(&project, "../sibling-worktree/added.rs", true).unwrap()
+        );
+        assert!(Target::write(&project, wt_new.to_str().unwrap(), false).is_none());
+
+        // Temporary external log resolves cleanly, while hardlinks, symlinks,
+        // and sibling .git metadata remain blocked.
+        let tmp_log = external_tempdir();
+        let tmp_log_file = tmp_log.path().canonicalize().unwrap().join("external.log");
+        fs::write(&tmp_log_file, "ok").unwrap();
+        assert!(Target::read(&project, tmp_log_file.to_str().unwrap()).is_some());
+        for denied in [
+            worktree.join(".git"),
+            hardlink,
+            symlink_log,
+        ] {
+            assert!(Target::read(&project, denied.to_str().unwrap()).is_none(), "{denied:?}");
+            assert!(Target::write(&project, denied.to_str().unwrap(), true).is_none(), "{denied:?}");
+        }
+        assert!(Target::read(&project, "../sibling-worktree/.git").is_none());
+        #[cfg(target_os = "macos")]
+        {
+            // Symlinked /var or /tmp aliases must not bypass canonical path checks.
+            let raw_log = tmp_log.path().join("external.log");
+            if raw_log != tmp_log_file {
+                assert!(Target::read(&project, raw_log.to_str().unwrap()).is_none());
+            }
+        }
+    }
+
     #[test]
     fn agy_external_path_requires_consistent_evidence() {
         let tmp = external_tempdir();
