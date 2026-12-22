@@ -1,42 +1,39 @@
-# Skill delivery investigation (#40)
+# How to check delegated skill delivery
 
-Base candidate: `cb57bc1d84e507dba1bda44d1b8de445b4589e24`. Prior investigation commit: `e301c417`. No historical user sessions were inspected; no production code or authorization rules were changed.
+Issue #40 asks whether relevant guidance reaches the intended member. A small number of loads can be normal. Deck supplies the role instructions, skill guidance and a catalog at startup. A search returns candidate metadata. The workspace shows successful explicit packaged loads for that attempt. It does not list searches, startup instructions or guidance obtained elsewhere.
 
-## Reproduction matrix
+## Findings
 
-Run from `/Users/kevinlondono/Proyects/deck-issue-40` with the shared Cargo environment (`source /Users/kevinlondono/Proyects/deck/scripts/env.sh`, `CARGO_TARGET_DIR=/Users/kevinlondono/Proyects/deck/target`) and `PATH="/opt/homebrew/bin:$PATH"` on macOS (default `/usr/bin/python3` is 3.9.6 without `tomllib`, which `test_python::runtime()` requires).
+In the controlled matrix, both adapters presented the expected catalog and tools. Delivery records and workspace entries matched the requesting attempt before and after reopening storage. No successful load disappeared from the projection. No product change or additional forced loads are warranted by those results.
 
-All Rust tests below use **scripted, controlled fixtures**. They verify startup delivery, tool exposure, attempt-scoped tool responses, event persistence, and projection contracts; they do **not** measure autonomous model skill selection or compliance.
+Two live investigations supplied additional evidence. A Codex investigator explicitly asked to use `debugging-and-error-recovery` reported receiving it. An Antigravity investigator received no skill ID from the Lead. Its first broad search returned three candidates without the debugging guide. A subsequent search for “debugging root cause trace competing explanations” found that guide. The investigator reported loading it and `using-agent-skills` and compared the two adapter paths. This illustrates how search terms affect discovery. A report of use cannot independently prove that guidance changed a model's behavior.
 
-| Case | Command | Coverage and observed status |
-| --- | --- | --- |
-| Delegate schema example | `cargo test --locked -p deck2 --lib -- session_mcp::tests::codex_advertises_admitted_new_task_roles` | **Passed** (part of 5-test baseline: 0.49s test run, 1m12s build/lock). Checks `deck_delegate` `agent.examples == ["apply-deep"]` only (does not construct lead instructions). |
-| Lead roster and instructions | `cargo test --locked -p deck2 --lib -- session_mcp::tests::lead_roster_and_delegate_inventory_follow_admitted_assignments` | **Passed** (0.49s baseline run). Constructs lead instructions for Codex, Claude, and Agy across assigned-role sets and verifies single skill index. |
-| Packaged role startup | `cargo test --locked -p deck2 --lib -- session_roles::tests::packaged_role_prompts_are_bounded_and_reference_available_skills` | **Passed** (0.49s baseline run). Verifies packaged role prompt budgets, single index, and absence of hardcoded routing maps. |
-| Search then explicit load (existing fixture) | `cargo test --locked -p deck2 --lib -- session_mcp::tests::selected_skill_delivery_is_attempt_scoped_and_revoked_live` | **Failed on macOS** (`{"error":"Attempt authority revoked"}` at `session_mcp/tests.rs:1004`). Fixture passes non-canonical `/var/folders/...` tempdir to `Store::open_memory`, rejected by `projects::identity` (`canonical != path`). Fixture portability issue, not a skill-delivery defect. |
-| Projection and retry (existing fixture) | `cargo test --locked -p deck2 --lib -- session_mcp::tests::packaged_skill_projection_keeps_receipts_and_retries_distinct` | **Failed on macOS** (`left: Null, right: false` at `session_mcp/tests.rs:1292`). Same non-canonical tempdir root rejection via `Store::open`. |
-| Read-only quality skill load (existing fixture) | `cargo test --locked -p deck2 --lib -- session_tasks::tests::readonly_quality_consumes_scoped_skill_without_native_approval` | **Failed on macOS** (`Recorded project root was replaced or is not canonical` at `session_tasks/tests.rs:332`). Same non-canonical tempdir root rejection. |
-| UI display | `bun test frontend/src/skills-loaded.test.tsx` | Prior record: Passed (2 tests, 142 ms). Not re-run in this slice (frontend untouched). |
-| Cross-runner conformance: Codex member (`quality`, `apply-fast` × `named`, `discovered`, `routine`) | `cargo test --locked -p deck2 --lib -- skill_conformance_tests::codex_member_skill_delivery_conformance` | **Passed** (part of 2-test run: 1.05s test execution, 3m02s build/lock). Exercises real `codex_member::run` with scripted peer (`CODEX_PEER`). Verifies startup (`packaged + MEMBER_POLICY + capability_note`), single index, no preloaded skill body headings, `tools/list`, `:read-only` vs `:workspace`, live search-only barrier (raw query excluded, 0 deliveries, `skillsLoaded` null), rejected invalid/unknown loads, attempt-scoped delivery events, no forced loading on `routine`, live & reopened `project_workspace` isolation, Lead receipt clean, and `inspect_events`. |
-| Cross-runner conformance: Agy member (`quality`, `apply-fast` × `named`, `discovered`, `routine`) | `cargo test --locked -p deck2 --lib -- skill_conformance_tests::agy_member_skill_delivery_conformance` | **Passed** (isolated subprocess with `env_clear()`, `HOME=dir`, `PATH=<dir>:/usr/bin:/bin`). Exercises real `agy::member::run` (macOS `spawn_host_context_member`) with scripted peer (`AGY_PEER`). Verifies exact startup (`packaged + MEMBER_POLICY`), single index, no preloaded skill body headings, `deck<32hex>` HTTP MCP alias, `tools/list`, live search-only barrier, rejected invalid/unknown loads, attempt-scoped delivery events, no forced loading on `routine`, live & reopened `project_workspace` isolation, Lead receipt clean, and `inspect_events`. |
+## Reproduce the checks
 
-## Conformance harness iterations (scripted fixture evidence)
+Use the project's pinned toolchain, Python 3.11 or newer and the standard browser assets. On macOS use a short canonical temporary directory as in CI. The Antigravity fixture targets the macOS host-context launch. Linux uses a different isolated home and mount layout.
 
-1. `task-111` (exit 101, 59.44s build, 0.08s tests): Both new tests failed on macOS default Python 3.9 (`ModuleNotFoundError: No module named 'tomllib'`); `readonly_quality` failed on non-canonical tempdir root.
-2. `task-117` (exit 101, 1m54s build/lock, 0.47s tests, `PATH="/opt/homebrew/bin:$PATH"`): `agy` failed with `Antigravity member preparation lease revoked` (harness called `agy::member::run` without transitioning attempt `Accepted -> Preparing`); `codex` failed with `Native restriction hooks was not effective` (`CODEX_PEER` did not echo `--disable`/`--enable` CLI flags).
-3. `task-123` (exit 101, 2m15s build/lock, 1.07s tests): `agy` completed all 6 cells then failed sentinel substring check (`# Verification` matched `## Verification` in role prompt); `codex` failed with `Native agent scheduling was not disabled` (`CODEX_PEER` reported `agents.enabled: true`).
-4. `task-129` (exit 101, 2m18s build/lock, 1.03s tests): `agy` **passed**. `codex` completed all 6 cells then failed startup assertion because the harness expected `packaged` alone, whereas `native/member.rs` appends `MEMBER_POLICY` and `native/prepare.rs` appends `capability_note`.
-5. `task-139` (exit 0, 3m02s build/lock, 1.05s tests): **Both `codex_member_skill_delivery_conformance` and `agy_member_skill_delivery_conformance` passed** (12/12 matrix cells verified live and after DB reopen).
+```sh
+bun run build
+cargo test --locked -p deck2 --lib -- skill_conformance_tests:: \
+  selected_skill_delivery_is_attempt_scoped_and_revoked_live \
+  packaged_skill_projection_keeps_receipts_and_retries_distinct \
+  readonly_quality_consumes_scoped_skill_without_native_approval \
+  lead_roster_and_delegate_inventory_follow_admitted_assignments
+bun test frontend/src/skills-loaded.test.tsx
+```
 
-## Observations, distinctions, and limits
+The two conformance tests use the actual Codex and Antigravity member adapters with scripted peers for the read-only `quality` and writable `apply-fast` roles. Each adapter runs the following three scenarios per role, for 12 cases on macOS.
 
-- **Startup delivery matches across both adapters.** Both `codex_member::run` (`native/member.rs` + `native/prepare.rs`) and `agy::member::run` (`agy_member.rs`) deliver `Role::packaged_instructions(role) + "\n\n" + member_guidance::MEMBER_POLICY` (with Codex additionally appending its capability/hook note), one complete `## Packaged skills` index of all 24 packaged skills, `session_skills::GUIDANCE`, and zero preloaded skill body headings.
-- **Scripted vs autonomous distinction.** In the new conformance harness, Python peers deterministically follow prompt tags (`case=named|discovered|routine`) and test error paths. That proves Deck's wire contracts, authority scoping, search-vs-delivery separation, and projection durability—it does **not** explain whether real LLM runners autonomously decide to search/load skills or follow the loaded text.
-- **Search vs projection separation holds live.** During the `discovered` barrier, `session_events` contains `instruction:search:v1:*` (candidate IDs only, raw query absent) and zero `instruction:delivery:*` rows, and `project_workspace` leaves `skillsLoaded` null. Only accepted `deck_skill_load` calls populate `instruction:delivery:v2:*` and `skillsLoaded`; invalid resource paths (`../config.toml`) and unknown skill IDs return `isError: true` with zero persisted deliveries.
-- **No forced loading on routine tasks.** Completing `routine` with zero skill calls succeeds with `Phase::Completed`, zero search/delivery events, and null `skillsLoaded`.
-- **No production defect proven.** For `codex_member::run` and `agy::member::run`, startup, MCP exposure, attempt-scoped delivery, and projection all behaved as specified. No production fixes or authorization changes were made.
-- **Unverified scope / limits:**
-  - `claude::member::run` and `connected_opencode` member adapters were not exercised by this conformance harness.
-  - `agy_member_skill_delivery_conformance` exercised the macOS host-context spawn path; the Linux `bwrap` sandbox path was not run here.
-  - Three pre-existing Rust fixtures fail on macOS due to non-canonical `/var/folders/...` tempdirs hitting `projects::identity`; they were left untouched to keep this slice scoped.
-  - Autonomous model skill discovery and application remain unmeasured (require controlled live-model evals, separate from hermetic conformance tests).
+| Assignment | Expected record for the member attempt |
+| --- | --- |
+| Lead names `deck-verification` | The peer receives the packaged body directly. A single matching delivery appears without a search. |
+| Lead requests systematic debugging without naming an ID | Search alone leaves the loaded list empty. An invalid resource and an unknown ID are rejected. The subsequent successful load shows only `debugging-and-error-recovery`. |
+| Routine completion | No search or load is required. The attempt has no delivery and no loaded entry. |
+
+The peers compare the received content with the reported SHA-256 digest. The harness checks the digest against the package, captures the live projection and reopens the database to check ownership again. The Lead receipt must remain free of member deliveries.
+
+## Limits and next diagnostic step
+
+These tests establish the delivery path for fresh attempts. They do not measure autonomous selection rates or cover Claude, OpenCode or Linux Antigravity. Antigravity sends the startup instructions on session creation. A resume request reuses the native session without resending that block. The Codex writable-member elicitation fallback also differs from the normal read-only tool configuration. Neither difference established a missed delivery in this sample.
+
+For a suspected omission, compare the assignment, startup catalog, search candidates, successful tool response, stored delivery and workspace entry for the exact same task and attempt. Record the first mismatch. Keep prompt contents, tool credentials and private files out of the report.

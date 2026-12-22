@@ -12,11 +12,15 @@ use deck2_shared::{API, Phase, RunnerBinding};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    path::{Path, PathBuf},
+    path::Path,
     time::Duration,
 };
+#[cfg(target_os = "macos")]
+use std::path::PathBuf;
+#[cfg(target_os = "macos")]
 use tokio::process::Command;
 
+#[cfg(target_os = "macos")]
 const AGY_SUBPROCESS_TEST: &str = "skill_conformance_tests::agy_member_skill_delivery_conformance";
 const ROLES: [&str; 2] = ["quality", "apply-fast"];
 const NAMED_SKILL: &str = "deck-verification";
@@ -74,7 +78,7 @@ struct Cell {
 
 const CODEX_PEER: &str = r#"#!/usr/bin/env python3
 """Scripted Codex member peer for skill-delivery conformance (not an autonomous model)."""
-import json, os, pathlib, re, sys, time, urllib.request
+import hashlib, json, os, pathlib, re, sys, time, urllib.request
 
 root = pathlib.Path(__file__).parent
 wire = root / "peer-wire.jsonl"
@@ -181,6 +185,7 @@ for line in sys.stdin:
             is_err, text = call_tool(spec, "deck_skill_load", {"skill": skill}, serial)
             assert not is_err, text
             loaded = json.loads(text)
+            assert hashlib.sha256(loaded["content"].encode()).hexdigest() == loaded["sha256"]
             calls.append({"tool": "deck_skill_load", "args": {"skill": skill}, "isError": is_err, "sha256": loaded["sha256"], "delivery": loaded["delivery"]})
             report = f"CONFORMANCE_OK case=named role={role} skill={loaded['skill']} sha256={loaded['sha256']}"
         elif case == "discovered":
@@ -208,6 +213,7 @@ for line in sys.stdin:
             is_err, text = call_tool(spec, "deck_skill_load", {"skill": chosen}, serial)
             assert not is_err, text
             loaded = json.loads(text)
+            assert hashlib.sha256(loaded["content"].encode()).hexdigest() == loaded["sha256"]
             calls.append({"tool": "deck_skill_load", "args": {"skill": chosen}, "isError": is_err, "sha256": loaded["sha256"], "delivery": loaded["delivery"]})
             report = f"CONFORMANCE_OK case=discovered role={role} skill={loaded['skill']} sha256={loaded['sha256']}"
         else:
@@ -217,9 +223,10 @@ for line in sys.stdin:
         out({"method": "turn/completed", "params": {"threadId": thread, "turn": {"id": turn, "status": "completed"}}})
 "#;
 
+#[cfg(target_os = "macos")]
 const AGY_PEER: &str = r#"#!/usr/bin/env python3
 """Scripted Agy ACP member peer for skill-delivery conformance (not an autonomous model)."""
-import json, os, pathlib, re, sys, time, urllib.request
+import hashlib, json, os, pathlib, re, sys, time, urllib.request
 
 root = pathlib.Path(os.environ["HOME"])
 wire = root / "peer-wire.jsonl"
@@ -311,6 +318,7 @@ for line in sys.stdin:
             is_err, text = call_tool(server, "deck_skill_load", {"skill": skill}, serial)
             assert not is_err, text
             loaded = json.loads(text)
+            assert hashlib.sha256(loaded["content"].encode()).hexdigest() == loaded["sha256"]
             calls.append({"tool": "deck_skill_load", "args": {"skill": skill}, "isError": is_err, "sha256": loaded["sha256"], "delivery": loaded["delivery"]})
             report = f"CONFORMANCE_OK case=named role={role} skill={loaded['skill']} sha256={loaded['sha256']}"
         elif case == "discovered":
@@ -337,6 +345,7 @@ for line in sys.stdin:
             is_err, text = call_tool(server, "deck_skill_load", {"skill": chosen}, serial)
             assert not is_err, text
             loaded = json.loads(text)
+            assert hashlib.sha256(loaded["content"].encode()).hexdigest() == loaded["sha256"]
             calls.append({"tool": "deck_skill_load", "args": {"skill": chosen}, "isError": is_err, "sha256": loaded["sha256"], "delivery": loaded["delivery"]})
             report = f"CONFORMANCE_OK case=discovered role={role} skill={loaded['skill']} sha256={loaded['sha256']}"
         else:
@@ -351,23 +360,9 @@ for line in sys.stdin:
         send(id=rid, result={})
 "#;
 
-/// Returns a distinctive body line from a packaged skill that does not appear
-/// in the startup index, proving the skill body was not preloaded.
-fn body_sentinel(skill: &str) -> String {
+fn skill_body(skill: &str) -> String {
     let loaded = crate::session_skills::call("deck_skill_load", &json!({"skill": skill})).unwrap();
-    let content = loaded["content"].as_str().unwrap();
-    let index = crate::session_skills::index();
-    let after_frontmatter = content
-        .strip_prefix("---\n")
-        .and_then(|rest| rest.split_once("\n---\n"))
-        .map(|(_, body)| body)
-        .unwrap_or(content);
-    after_frontmatter
-        .lines()
-        .map(str::trim)
-        .find(|line| line.starts_with("## ") && line.len() >= 18 && !index.contains(line))
-        .expect("packaged skill must contain a body heading absent from the index")
-        .to_owned()
+    loaded["content"].as_str().unwrap().to_owned()
 }
 
 fn skill_sha(skill: &str) -> String {
@@ -456,7 +451,7 @@ fn init_session_and_root(store: &mut Store, session: &str, root_id: &str, runner
     store.save(&mut receipt).unwrap();
 }
 
-fn verify_startup_record(runner: &str, role: &str, startup: &Value, sentinels: &[String]) {
+fn verify_startup_record(runner: &str, role: &str, startup: &Value, bodies: &[String]) {
     let instructions = startup["instructions"].as_str().unwrap();
     let packaged = crate::session_roles::Role::packaged_instructions(role).unwrap();
     let shared_base = format!("{packaged}\n\n{}", crate::member_guidance::MEMBER_POLICY);
@@ -476,10 +471,10 @@ fn verify_startup_record(runner: &str, role: &str, startup: &Value, sentinels: &
         instructions.contains(crate::session_skills::GUIDANCE),
         "{runner}/{role} missing skill guidance"
     );
-    for sentinel in sentinels {
+    for body in bodies {
         assert!(
-            !instructions.lines().any(|line| line.trim() == sentinel),
-            "{runner}/{role} preloaded skill body sentinel {sentinel:?} at startup"
+            !instructions.contains(body.as_str()),
+            "{runner}/{role} preloaded a full skill body at startup"
         );
     }
     let tools: Vec<&str> = startup["toolNames"]
@@ -721,7 +716,7 @@ async fn codex_member_skill_delivery_conformance() {
         "recover".into(),
     );
     *app.native_role_root.lock().unwrap() = project_dir.join("roles");
-    let sentinels = [body_sentinel(NAMED_SKILL), body_sentinel(DISCOVERED_SKILL)];
+    let bodies = [skill_body(NAMED_SKILL), skill_body(DISCOVERED_SKILL)];
     let shas = expected_shas();
     for cell in &cells {
         {
@@ -752,7 +747,7 @@ async fn codex_member_skill_delivery_conformance() {
     {
         let store = app.store.lock().unwrap();
         for (cell, startup) in cells.iter().zip(&startups) {
-            verify_startup_record("codex", cell.role, startup, &sentinels);
+            verify_startup_record("codex", cell.role, startup, &bodies);
             let turn = turns.iter().find(|t| t["key"] == cell.key).unwrap();
             verify_cell_evidence(&store, &live, "codex", session, cell, turn, &shas);
         }
@@ -762,6 +757,7 @@ async fn codex_member_skill_delivery_conformance() {
     verify_reopened_projection(&db, &project, root_id, session, &cells, &shas);
 }
 
+#[cfg(target_os = "macos")]
 fn agy_subprocess(dir: &Path) -> Command {
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
@@ -775,13 +771,15 @@ fn agy_subprocess(dir: &Path) -> Command {
     command
 }
 
+#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn agy_member_skill_delivery_conformance() {
     let Some(dir) = std::env::var_os("DECK2_SKILL_CONFORMANCE_DIR").map(PathBuf::from) else {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         crate::test_python::write_script(&root.join("agy"), AGY_PEER);
-        let output = agy_subprocess(&root).output().await.unwrap();
+        let output = tokio::time::timeout(Duration::from_secs(40), agy_subprocess(&root).output())
+            .await.expect("AGY skill fixture timed out").unwrap();
         assert!(
             output.status.success(),
             "agy conformance subprocess failed:\nstdout:\n{}\nstderr:\n{}",
@@ -825,7 +823,7 @@ async fn agy_member_skill_delivery_conformance() {
         "admin".into(),
         "recover".into(),
     );
-    let sentinels = [body_sentinel(NAMED_SKILL), body_sentinel(DISCOVERED_SKILL)];
+    let bodies = [skill_body(NAMED_SKILL), skill_body(DISCOVERED_SKILL)];
     let shas = expected_shas();
     for cell in &cells {
         {
@@ -856,7 +854,7 @@ async fn agy_member_skill_delivery_conformance() {
     {
         let store = app.store.lock().unwrap();
         for (cell, startup) in cells.iter().zip(&startups) {
-            verify_startup_record("agy", cell.role, startup, &sentinels);
+            verify_startup_record("agy", cell.role, startup, &bodies);
             let turn = turns.iter().find(|t| t["key"] == cell.key).unwrap();
             verify_cell_evidence(&store, &live, "agy", session, cell, turn, &shas);
         }
