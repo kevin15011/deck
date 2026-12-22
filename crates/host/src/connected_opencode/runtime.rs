@@ -1,44 +1,199 @@
-//! Ordinary native process owner. The caller retains the bridge and reservation
-//! until this process group is drained; HTTP failures never retry an input.
+//! Bounded OpenCode 2.x ACP stdio process owner. The caller retains the MCP
+//! bridge and storage reservation until this process group is drained;
+//! transport failures never retry an input.
 use super::*;
-use std::path::Path;
-use std::process::Stdio;
-use tokio::process::Child;
-use tokio::{io::{AsyncBufReadExt, AsyncReadExt, BufReader}, process::Command};
+use std::{
+    collections::BTreeSet,
+    path::Path,
+    process::Stdio,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::{Child, ChildStdin, ChildStdout, Command},
+    time::timeout,
+};
 
 pub const HELPER_LIMITS: &str = "Deck-managed CBM freshness and RTK automatic rewriting are not qualified on this OpenCode route. Use exact native source tools and ordinary commands. Personal native integrations remain under their native policy; do not claim managed helper availability.";
+pub(super) const STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
+pub(super) const CANCEL_GRACE: Duration = Duration::from_millis(500);
+
+pub(super) struct McpServers {
+    pub servers: Vec<Value>,
+    pub external_permissions: BTreeSet<String>,
+    pub restricted_prefixes: Vec<String>,
+}
+
+impl McpServers {
+    pub(super) fn new(
+        bridge: &Value,
+        external: &Value,
+        tool_runtime: &Path,
+    ) -> Result<Self, String> {
+        let auth = bridge["http_headers"]["Authorization"]
+            .as_str()
+            .filter(|v| v.starts_with("Bearer "))
+            .ok_or("OpenCode MCP credential missing")?;
+        let url = bridge["url"]
+            .as_str()
+            .filter(|v| v.starts_with("http://127.0.0.1:"))
+            .ok_or("OpenCode MCP endpoint invalid")?;
+        let mut servers = vec![json!({
+            "type": "http",
+            "name": "deck",
+            "url": url,
+            "headers": [{"name": "Authorization", "value": auth}],
+        })];
+        let mut external_permissions = BTreeSet::new();
+        let mut restricted_prefixes = Vec::new();
+        for (label, spec) in external.as_object().into_iter().flatten() {
+            if spec["enabled"] != true {
+                continue;
+            }
+            let mut env = spec["env"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .map(|(k, v)| json!({"name": k, "value": v}))
+                .collect::<Vec<_>>();
+            if label == "deck-codebase-memory" {
+                env.push(json!({"name": "CBM_RUNTIME_DIR", "value": tool_runtime}));
+            }
+            let args = spec["args"].as_array().cloned().unwrap_or_default();
+            servers.push(json!({
+                "name": label,
+                "command": spec["command"],
+                "args": args,
+                "env": env,
+            }));
+            if let Some(tools) = spec["enabled_tools"].as_array() {
+                restricted_prefixes.push(format!("{label}_"));
+                external_permissions.extend(
+                    tools
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(|tool| format!("{label}_{tool}")),
+                );
+            }
+        }
+        Ok(Self {
+            servers,
+            external_permissions,
+            restricted_prefixes,
+        })
+    }
+
+    pub(super) fn blocks_external(&self, tool_name: &str) -> bool {
+        self.restricted_prefixes
+            .iter()
+            .any(|prefix| tool_name.starts_with(prefix))
+            && !self.external_permissions.contains(tool_name)
+    }
+}
 
 pub struct Process {
     child: Child,
     pid: u32,
-    pub client: Client,
-    pub events: tokio::sync::mpsc::Receiver<Result<Value, String>>,
-    reader: tokio::task::JoinHandle<()>,
-    output: tokio::task::JoinHandle<()>,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    partial: Vec<u8>,
+    next_id: u64,
     drained: bool,
     pub permissions: Vec<Value>,
+    pub version: semver::Version,
+    pub capabilities: Value,
     reservation: Option<std::fs::File>,
     tool_runtime: Option<tempfile::TempDir>,
 }
+
 impl Drop for Process {
     fn drop(&mut self) {
         if !self.drained {
             // If settlement is uncertain, keep the rendezvous with the storage
             // reservation instead of deleting files a descendant may still use.
-            if let Some(dir)=self.tool_runtime.take(){let _=dir.keep();}
+            if let Some(dir) = self.tool_runtime.take() {
+                let _ = dir.keep();
+            }
             unsafe {
                 libc::kill(-(self.pid as i32), libc::SIGKILL);
             }
         }
-        self.reader.abort();
-        self.output.abort();
     }
 }
-fn fail(_: Failure) -> String {
-    "OpenCode native transport failed; dispatch acknowledgment/effect may be uncertain".into()
+
+fn fail(error: Failure) -> String {
+    match error {
+        Failure::Authentication => {
+            "OpenCode authentication is required on the Deck host; refresh readiness after signing in."
+        }
+        Failure::MissingSession => "native-session-not-found",
+        Failure::Timeout => "OpenCode ACP request timed out; effect may be uncertain",
+        Failure::Protocol | Failure::InvalidBody | Failure::BodyLimit => {
+            "OpenCode returned an incompatible ACP message"
+        }
+        Failure::Rejected => "OpenCode rejected the ACP request",
+        _ => "OpenCode ACP transport failed; dispatch acknowledgment/effect may be uncertain",
+    }
+    .into()
 }
+
+fn session_id_from_open_result(resume: Option<&str>, result: &Value) -> Result<String, Failure> {
+    let id = match (resume, result.get("sessionId")) {
+        (Some(saved), None) => {
+            if !result["configOptions"].is_array() {
+                return Err(Failure::Protocol);
+            }
+            saved
+        }
+        (Some(saved), Some(raw)) => raw
+            .as_str()
+            .filter(|id| valid_opencode_id(id, 256) && *id == saved)
+            .ok_or(Failure::Protocol)?,
+        (None, Some(raw)) => raw
+            .as_str()
+            .filter(|id| valid_opencode_id(id, 256))
+            .ok_or(Failure::Protocol)?,
+        (None, None) => return Err(Failure::Protocol),
+    };
+    Ok(id.to_owned())
+}
+
+fn unique_config_option<'a>(options: &'a [Value], id: &str) -> Result<&'a Value, String> {
+    let mut matches = options.iter().filter(|opt| opt["id"] == id);
+    match (matches.next(), matches.next()) {
+        (Some(opt), None) => Ok(opt),
+        (None, _) => Err(format!("OpenCode did not return configOption '{id}'")),
+        (Some(_), Some(_)) => Err(format!("OpenCode returned duplicate configOption '{id}'")),
+    }
+}
+
+fn confirm_config_value(options: &[Value], id: &str, expected: &str) -> Result<(), String> {
+    let opt = unique_config_option(options, id)?;
+    if opt["currentValue"].as_str() != Some(expected) {
+        return Err(format!(
+            "OpenCode did not confirm the requested {id} via configOptions"
+        ));
+    }
+    Ok(())
+}
+
+fn unique_effort_config_id(options: &[Value]) -> Result<String, String> {
+    let mut matches = options.iter().filter_map(|opt| {
+        opt["id"]
+            .as_str()
+            .filter(|id| matches!(*id, "effort" | "thought_level"))
+    });
+    match (matches.next(), matches.next()) {
+        (Some(id), None) => Ok(id.to_owned()),
+        (None, _) => Err("OpenCode does not advertise reasoning effort for this model".into()),
+        (Some(_), Some(_)) => {
+            Err("OpenCode returned duplicate reasoning effort configOptions".into())
+        }
+    }
+}
+
 impl Process {
-        pub async fn start(
+    pub async fn start(
         binary: &Path,
         project: &str,
         config: Value,
@@ -48,25 +203,19 @@ impl Process {
         tool_runtime: tempfile::TempDir,
         track: impl FnOnce(u32) -> Result<(), String>,
     ) -> Result<Self, String> {
-        let version = crate::native::command_probe(binary, &["--version"]).await?;
-        if String::from_utf8_lossy(&version).trim() != "1.19.1" {
-            return Err("Unsupported ordinary OpenCode version; requires 1.19.1".into());
-        }
+        let version = source::probe_v2_version(binary).await?;
         let scope = std::env::temp_dir().join(format!("deck2-opencode-scopes-{}", unsafe {
             libc::geteuid()
         }));
         let reservation = crate::managed_tools::Directory::open_root(&scope)?
             .lock_mode(storage, false)
             .map_err(|_| "Another Deck attempt owns this OpenCode storage")?;
-        let password = crate::server::secret();
         let mut cmd = Command::new(binary);
-        cmd.args(["serve", "--hostname", "127.0.0.1", "--port", "0"])
+        cmd.args(["acp"])
             .current_dir(project)
             .env("OPENCODE_CONFIG_CONTENT", config.to_string())
-            .env("OPENCODE_SERVER_PASSWORD", &password)
-            .env("OPENCODE_SERVER_USERNAME", "opencode")
             .env("OPENCODE_DISABLE_AUTOUPDATE", "true")
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
@@ -74,7 +223,13 @@ impl Process {
             cmd.env("OPENCODE_DISABLE_PROJECT_CONFIG", "true")
                 .env("OPENCODE_DISABLE_EXTERNAL_SKILLS", "true");
         }
-        source::isolate_legacy_profile(&mut cmd, tool_runtime.path(), Path::new(project), trusted, context.omit)?;
+        source::isolate_legacy_profile(
+            &mut cmd,
+            tool_runtime.path(),
+            Path::new(project),
+            trusted,
+            context.omit,
+        )?;
         for (k, _) in std::env::vars_os() {
             if k.to_string_lossy().starts_with("DECK_SESSION_START_") {
                 cmd.env_remove(k);
@@ -82,141 +237,35 @@ impl Process {
         }
         crate::platform::child::own(cmd.as_std_mut(), libc::SIGKILL)
             .map_err(|_| "Cannot establish native ownership")?;
-        let mut child = crate::platform::child::spawn_async(&mut cmd)
-            .map_err(|_| "Cannot start OpenCode")?;
+        let mut child =
+            crate::platform::child::spawn_async(&mut cmd).map_err(|_| "Cannot start OpenCode")?;
         let pid = child.id().ok_or("Native process identity unavailable")?;
-        // Own cleanup before any fallible handshake, including source tracking.
-        let (tx, events) = tokio::sync::mpsc::channel(128);
-        let mut lines = BufReader::new(
-            child
-                .stdout
-                .take()
-                .ok_or("Native stdout unavailable")?
-                .take(65537),
-        )
-        .lines();
-        let empty = Client::new(
-            std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1),
-            password.clone(),
-        )
-        .map_err(fail)?;
+        let stdin = child.stdin.take().ok_or("Native stdin unavailable")?;
+        let stdout = BufReader::new(child.stdout.take().ok_or("Native stdout unavailable")?);
         let mut process = Self {
             child,
             pid,
-            client: empty,
-            events,
-            reader: tokio::spawn(async {}),
-            output: tokio::spawn(async {}),
+            stdin,
+            stdout,
+            partial: Vec::new(),
+            next_id: 0,
             drained: false,
             permissions: vec![],
+            version,
+            capabilities: Value::Null,
             reservation: Some(reservation),
             tool_runtime: Some(tool_runtime),
         };
         let prepared: Result<(), String> = async {
             track(pid)?;
-            let endpoint = tokio::time::timeout(Duration::from_secs(15), async {
-                let mut bytes = 0;
-                loop {
-                    let line = lines
-                        .next_line()
-                        .await
-                        .map_err(|_| "Native startup pipe failed")?
-                        .ok_or("Native startup ended")?;
-                    bytes += line.len();
-                    if bytes > 65536 {
-                        return Err("Native startup output limit".to_string());
-                    }
-                    if let Some(url) = line
-                        .split_whitespace()
-                        .find(|s| s.starts_with("http://127.0.0.1:"))
-                    {
-                        return url
-                            .trim_end_matches('/')
-                            .strip_prefix("http://")
-                            .ok_or("Native endpoint invalid".to_string())?
-                            .parse::<std::net::SocketAddrV4>()
-                            .map_err(|_| "Native endpoint invalid".into());
-                    }
-                }
-            })
-            .await
-            .map_err(|_| "Native startup timed out")??;
-            process.client = Client::new(endpoint, password).map_err(fail)?;
-            let health = process
-                .client
-                .request(reqwest::Method::GET, "/global/health", None)
+            let capabilities = timeout(STARTUP_TIMEOUT, process.initialize())
                 .await
+                .map_err(|_| fail(Failure::Timeout))?
                 .map_err(fail)?;
-            if health["healthy"] != true {
-                return Err("OpenCode health attestation failed".into());
+            if capabilities["agentCapabilities"]["mcpCapabilities"]["http"] != true {
+                return Err("OpenCode ACP does not advertise HTTP MCP bridge support".into());
             }
-            process.output = tokio::spawn(async move {
-                let mut output = lines.into_inner().into_inner().into_inner();
-                let _ = tokio::io::copy(&mut output, &mut tokio::io::sink()).await;
-            });
-            let subscription = process
-                .client
-                .client
-                .get(format!("{}/event", process.client.base))
-                .basic_auth("opencode", Some(&process.client.password))
-                .send();
-            let response = tokio::time::timeout(Duration::from_secs(600), subscription)
-                .await
-                .map_err(|_| "Native event subscription timed out")?
-                .map_err(|_| "Native events unavailable")?;
-            if !response.status().is_success() {
-                return Err("Native event authentication failed".into());
-            }
-            process.reader = tokio::spawn(async move {
-                use futures_util::StreamExt;
-                let mut stream = response.bytes_stream();
-                let mut buffer = Vec::new();
-                let mut data = String::new();
-                while let Some(chunk) = stream.next().await {
-                    let chunk = match chunk {
-                        Ok(c) => c,
-                        Err(_) => {
-                            let _ = tx.send(Err("Native event connection ended".into())).await;
-                            return;
-                        }
-                    };
-                    buffer.extend_from_slice(&chunk);
-                    if buffer.len() > 2 * MAX_EVENT {
-                        let _ = tx.send(Err("Native event buffer limit".into())).await;
-                        return;
-                    }
-                    while let Some(at) = buffer.iter().position(|b| *b == b'\n') {
-                        let line = buffer.drain(..=at).collect::<Vec<_>>();
-                        let line = match std::str::from_utf8(&line) {
-                            Ok(s) => s.trim_end_matches(['\r', '\n']),
-                            Err(_) => {
-                                let _ = tx.send(Err("Native event encoding invalid".into())).await;
-                                return;
-                            }
-                        };
-                        if line.is_empty() {
-                            if !data.is_empty() {
-                                let event = serde_json::from_str(&data)
-                                    .map_err(|_| "Native event JSON invalid".into());
-                                if tx.send(event).await.is_err() {
-                                    return;
-                                }
-                                data.clear();
-                            }
-                        } else if let Some(value) = line.strip_prefix("data:") {
-                            if !data.is_empty() {
-                                data.push('\n');
-                            }
-                            data.push_str(value.strip_prefix(' ').unwrap_or(value));
-                            if data.len() > MAX_EVENT {
-                                let _ = tx.send(Err("Native event size limit".into())).await;
-                                return;
-                            }
-                        }
-                    }
-                }
-                let _ = tx.send(Err("Native event stream ended".into())).await;
-            });
+            process.capabilities = capabilities;
             Ok(())
         }
         .await;
@@ -226,12 +275,13 @@ impl Process {
         }
         Ok(process)
     }
+
     pub async fn stop(&mut self) -> Result<(), String> {
         unsafe {
             libc::kill(-(self.pid as i32), libc::SIGKILL);
         }
         let result = async {
-            tokio::time::timeout(Duration::from_secs(3), self.child.wait())
+            timeout(Duration::from_secs(3), self.child.wait())
                 .await
                 .map_err(|_| "Native process drain timed out")?
                 .map_err(|_| "Native wait failed")?;
@@ -250,135 +300,254 @@ impl Process {
         } else {
             self.drained = true;
             self.reservation.take();
-            if let Some(dir)=self.tool_runtime.take(){dir.close().map_err(|_|"Tool runtime cleanup failed")?;}
+            if let Some(dir) = self.tool_runtime.take() {
+                dir.close().map_err(|_| "Tool runtime cleanup failed")?;
+            }
         }
-        self.reader.abort();
-        self.output.abort();
         result
     }
-    pub async fn attest(
-        &mut self,
-        config: &Value,
-        agent: &str,
-        trusted: bool,
-        yolo: bool,
-        context: &source::context_mode::Launch,
-    ) -> Result<(), String> {
-        let actual = self
-            .client
-            .request(reqwest::Method::GET, "/config", None)
+
+    async fn send_json(&mut self, message: Value) -> Result<(), Failure> {
+        let mut bytes = serde_json::to_vec(&message).map_err(|_| Failure::Protocol)?;
+        let limit = if message["method"] == "session/prompt" {
+            MAX_PROMPT_FRAME
+        } else {
+            MAX_FRAME
+        };
+        if bytes.len() >= limit {
+            return Err(Failure::BodyLimit);
+        }
+        bytes.push(b'\n');
+        let budget = Duration::from_secs(2 + (bytes.len() / MAX_FRAME) as u64);
+        timeout(budget, self.stdin.write_all(&bytes))
             .await
-            .map_err(fail)?;
-        if actual["mcp"]["deck"] != config["mcp"]["deck"]
-            || actual["share"] != "disabled"
-            || actual["autoupdate"] != false
-        {
-            return Err("OpenCode effective configuration mismatch".into());
-        }
-        for plugin in config["plugin"].as_array().into_iter().flatten() {
-            if !actual["plugin"]
-                .as_array()
-                .is_some_and(|a| a.contains(plugin))
-            {
-                return Err("OpenCode native plugin attestation failed".into());
-            }
-        }
-        for path in config["skills"]["paths"].as_array().into_iter().flatten() {
-            if !actual["skills"]["paths"]
-                .as_array()
-                .is_some_and(|a| a.contains(path))
-            {
-                return Err("Native global skills unavailable".into());
-            }
-        }
-        // The effective endpoint is part of launch policy. Server health and
-        // experimental tool discovery are not required to send a prompt.
-        let mut declarations = source::context_mode::ContextModeDeclarations::default();
-        declarations.observe(&actual);
-        if declarations.conflict()
-            || (context.omit && (!declarations.plugins.is_empty() || !declarations.servers.is_empty()))
-        {
-            return Err("OpenCode could not isolate conflicting or excluded Context Mode registrations".into());
-        }
-        let agents = self
-            .client
-            .request(reqwest::Method::GET, "/agent", None)
-            .await
-            .map_err(fail)?;
-        let selected = agents
-            .as_array()
-            .and_then(|a| a.iter().find(|v| v["name"] == agent))
-            .ok_or("OpenCode selected agent missing")?;
-        if selected["prompt"] != config["agent"][agent]["prompt"] {
-            return Err("OpenCode selected agent policy mismatch".into());
-        }
-        let rules = selected["permission"]
-            .as_array()
-            .ok_or("Native agent permission inventory missing")?;
-        if rules.len() > 4096
-            || rules.iter().any(|r| {
-                !r["permission"].is_string()
-                    || !r["pattern"].is_string()
-                    || !matches!(r["action"].as_str(), Some("allow" | "deny" | "ask"))
-            })
-        {
-            return Err("Native permission inventory invalid".into());
-        }
-        self.permissions = session_permissions(rules, agent, trusted, yolo);
-        Ok(())
+            .map_err(|_| Failure::Timeout)?
+            .map_err(|_| Failure::Transport)
     }
-    pub async fn session(&self, resume: Option<&str>, project: &str) -> Result<String, String> {
-        if let Some(id) = resume {
-            let v = self.client.lookup(id).await.map_err(|e| {
-                if e == Failure::MissingSession {
-                    "native-session-not-found".into()
-                } else {
-                    fail(e)
-                }
-            })?;
-            if v["directory"] != project {
-                return Err("OpenCode native session belongs to another project".into());
-            }
-            self.client
-                .request(
-                    reqwest::Method::PATCH,
-                    &format!("/session/{id}"),
-                    Some(json!({"permission":self.permissions})),
-                )
+
+    pub(super) async fn read_frame(&mut self) -> Result<Value, Failure> {
+        // Retain partial frames when a select branch interrupts this future.
+        loop {
+            let bytes = self
+                .stdout
+                .fill_buf()
                 .await
-                .map_err(fail)?;
-            return Ok(id.into());
+                .map_err(|_| Failure::Transport)?;
+            if bytes.is_empty() {
+                return Err(Failure::Transport);
+            }
+            let end = bytes.iter().position(|byte| *byte == b'\n');
+            let count = end.map_or(bytes.len(), |end| end + 1);
+            if self.partial.len() + count > MAX_FRAME {
+                return Err(Failure::BodyLimit);
+            }
+            self.partial.extend_from_slice(&bytes[..count]);
+            self.stdout.consume(count);
+            if end.is_some() {
+                let parsed: Value =
+                    serde_json::from_slice(&self.partial).map_err(|_| Failure::Protocol)?;
+                self.partial.clear();
+                return if parsed["jsonrpc"] == "2.0" {
+                    Ok(parsed)
+                } else {
+                    Err(Failure::Protocol)
+                };
+            }
         }
-        let v = self
-            .client
-            .request(
-                reqwest::Method::POST,
-                "/session",
-                Some(json!({"title":"Deck","permission":self.permissions})),
-            )
-            .await
-            .map_err(fail)?;
-        let id = v["id"].as_str().ok_or("Native session identity missing")?;
-        Invocation {
-            session: id.into(),
-            message: "validation".into(),
-            agent: "validation".into(),
-        }
-        .validate()?;
-        if v["directory"] != project {
-            return Err("OpenCode native session project mismatch".into());
-        }
-        Ok(id.into())
     }
-    pub async fn abort(&self, session: &str) {
-        let _ = tokio::time::timeout(
-            Duration::from_secs(2),
-            self.client.request(
-                reqwest::Method::POST,
-                &format!("/session/{session}/abort"),
-                Some(json!({})),
+
+    pub(super) async fn send_request(
+        &mut self,
+        method: &str,
+        params: Value,
+    ) -> Result<u64, Failure> {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.send_json(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
+            .await?;
+        Ok(id)
+    }
+
+    pub(super) async fn reply_raw(&mut self, id: Value, result: Value) -> Result<(), Failure> {
+        self.send_json(json!({"jsonrpc":"2.0","id":id,"result":result}))
+            .await
+    }
+
+    pub(super) async fn reject_raw(
+        &mut self,
+        id: Value,
+        code: i64,
+        message: &str,
+    ) -> Result<(), Failure> {
+        self.send_json(json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}}))
+            .await
+    }
+
+    pub(super) async fn call(&mut self, method: &str, params: Value) -> Result<Value, Failure> {
+        let id = self.send_request(method, params).await?;
+        loop {
+            let message = self.read_frame().await?;
+            if let Some(method) = message["method"].as_str() {
+                if let Some(req_id) = message.get("id") {
+                    if method == ACP_PERMISSION_METHOD {
+                        self.reply_raw(req_id.clone(), json!({"outcome":{"outcome":"cancelled"}}))
+                            .await?;
+                    } else {
+                        self.reject_raw(req_id.clone(), -32601, "Method not supported")
+                            .await?;
+                    }
+                }
+            } else {
+                return acp_response(&message, id);
+            }
+        }
+    }
+
+    async fn initialize(&mut self) -> Result<Value, Failure> {
+        let result = self
+            .call(
+                "initialize",
+                json!({
+                    "protocolVersion": 1,
+                    "clientCapabilities": {
+                        "fs": {"readTextFile": false, "writeTextFile": false},
+                        "terminal": false
+                    }
+                }),
+            )
+            .await?;
+        if result["protocolVersion"] != 1 {
+            return Err(Failure::Protocol);
+        }
+        Ok(result)
+    }
+
+    pub(super) async fn open_session(
+        &mut self,
+        resume: Option<&str>,
+        project: &str,
+        mcp_servers: &[Value],
+    ) -> Result<String, Failure> {
+        let mut params = json!({"cwd": project, "mcpServers": mcp_servers});
+        let result = if let Some(saved) = resume {
+            if !valid_opencode_id(saved, 256) {
+                return Err(Failure::Protocol);
+            }
+            params["sessionId"] = json!(saved);
+            timeout(STARTUP_TIMEOUT, self.call("session/resume", params))
+                .await
+                .map_err(|_| Failure::Timeout)??
+        } else {
+            timeout(STARTUP_TIMEOUT, self.call("session/new", params))
+                .await
+                .map_err(|_| Failure::Timeout)??
+        };
+        session_id_from_open_result(resume, &result)
+    }
+
+    async fn set_config_option(
+        &mut self,
+        session_id: &str,
+        config_id: &str,
+        value: &str,
+        label: &str,
+    ) -> Result<Vec<Value>, String> {
+        let result = timeout(
+            STARTUP_TIMEOUT,
+            self.call(
+                "session/set_config_option",
+                json!({
+                    "sessionId": session_id,
+                    "configId": config_id,
+                    "value": value,
+                }),
             ),
         )
+        .await
+        .map_err(|_| fail(Failure::Timeout))?
+        .map_err(|_| format!("OpenCode rejected the requested {label}"))?;
+        if let Some(returned) = result.get("sessionId")
+            && returned.as_str() != Some(session_id)
+        {
+            return Err(fail(Failure::Protocol));
+        }
+        result["configOptions"]
+            .as_array()
+            .cloned()
+            .ok_or_else(|| {
+                format!("OpenCode did not return configOptions for {label} confirmation")
+            })
+    }
+
+    /// Select the exact agent mode and confirm mode, model (and effort when
+    /// requested) via ACP `session/set_config_option` and `configOptions`
+    /// before sending input. Fails closed on missing, mismatched, or duplicate
+    /// options and never substitutes silently.
+    pub(super) async fn configure_session(
+        &mut self,
+        session_id: &str,
+        mode: &str,
+        selection: &Selection,
+    ) -> Result<(), String> {
+        if !valid_opencode_id(mode, 256) {
+            return Err("OpenCode agent mode is invalid".into());
+        }
+        let mode_options = self
+            .set_config_option(session_id, "mode", mode, "agent mode")
+            .await?;
+        confirm_config_value(&mode_options, "mode", mode)?;
+
+        let model_id = format!("{}/{}", selection.provider, selection.model);
+        let mut final_options = self
+            .set_config_option(session_id, "model", &model_id, "model selection")
+            .await?;
+        confirm_config_value(&final_options, "mode", mode)?;
+        confirm_config_value(&final_options, "model", &model_id)?;
+
+        if let Some(effort) = selection.variant.as_deref() {
+            let config_id = unique_effort_config_id(&final_options)?;
+            final_options = self
+                .set_config_option(session_id, &config_id, effort, "reasoning effort")
+                .await?;
+            confirm_config_value(&final_options, "mode", mode)?;
+            confirm_config_value(&final_options, "model", &model_id)?;
+            if unique_effort_config_id(&final_options)? != config_id {
+                return Err("OpenCode changed reasoning effort configOption unexpectedly".into());
+            }
+            confirm_config_value(&final_options, &config_id, effort)?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn send_cancel(&mut self, session_id: &str) -> Result<(), Failure> {
+        self.send_json(json!({
+            "jsonrpc": "2.0",
+            "method": "session/cancel",
+            "params": {"sessionId": session_id}
+        }))
+        .await
+    }
+
+    pub(super) async fn cancel_and_drain(&mut self, session_id: &str, request_id: u64) {
+        let _ = timeout(CANCEL_GRACE, async {
+            self.send_cancel(session_id).await?;
+            loop {
+                let message = self.read_frame().await?;
+                if let Some(method) = message["method"].as_str() {
+                    if let Some(id) = message.get("id") {
+                        if method == ACP_PERMISSION_METHOD {
+                            self.reply_raw(id.clone(), json!({"outcome":{"outcome":"cancelled"}}))
+                                .await?;
+                        } else {
+                            self.reject_raw(id.clone(), -32601, "Method not supported")
+                                .await?;
+                        }
+                    }
+                } else if message["id"] == request_id {
+                    return Ok::<(), Failure>(());
+                }
+            }
+        })
         .await;
     }
 }
@@ -393,9 +562,46 @@ const MEMBER_READS: [&str; 6] = [
     "deck_deck_skill_load",
 ];
 
-// Compose the policy only after OpenCode has loaded its files and plugins.
-// The same policy is sent on both session creation and native resume.
-fn session_permissions(rules: &[Value], agent: &str, trusted: bool, yolo: bool) -> Vec<Value> {
+// Extract native permission rules from launch config for host-side enforcement.
+pub(super) fn permission_rules_from_config(config: &Value, agent: &str) -> Vec<Value> {
+    let mut rules = Vec::new();
+    for map in [
+        config["permission"].as_object(),
+        config["agent"][agent]["permission"].as_object(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for (permission, entry) in map {
+            match entry {
+                Value::String(action) if matches!(action.as_str(), "allow" | "deny" | "ask") => {
+                    rules.push(json!({"permission": permission, "pattern": "*", "action": action}));
+                }
+                Value::Object(patterns) => {
+                    for (pattern, action) in patterns {
+                        if let Some(action) = action
+                            .as_str()
+                            .filter(|a| matches!(*a, "allow" | "deny" | "ask"))
+                        {
+                            rules.push(json!({"permission": permission, "pattern": pattern, "action": action}));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    rules
+}
+
+// Compose the policy only after OpenCode configuration has been loaded.
+// The same policy is applied on both session creation and native resume.
+pub(super) fn session_permissions(
+    rules: &[Value],
+    agent: &str,
+    trusted: bool,
+    yolo: bool,
+) -> Vec<Value> {
     let readonly = matches!(agent, "investigate" | "quality");
     let mut permissions =
         vec![json!({"permission":"*","pattern":"*","action":if yolo{"allow"}else{"ask"}})];
@@ -457,17 +663,111 @@ fn session_permissions(rules: &[Value], agent: &str, trusted: bool, yolo: bool) 
     permissions
 }
 
+// OpenCode 2.x accepts an ordered permissions array. Never round-trip it
+// through a JSON object: a later wildcard can override a specific action.
+pub(super) fn native_permission_config(rules: &[Value]) -> Value {
+    Value::Array(rules.iter().map(|rule| {
+        let action = match rule["permission"].as_str().unwrap_or_default() {
+            "bash" => "shell",
+            "task" => "subagent",
+            action => action,
+        };
+        json!({"action":action,"resource":rule["pattern"],"effect":rule["action"]})
+    }).collect())
+}
+
+// A native ask can narrow an allow, but it must never re-enable a denied
+// capability. If matching a wildcard is ambiguous, route it through Deck.
+pub(super) fn apply_limits(permissions: &mut Vec<Value>, limits: &[Value]) {
+    for rule in permissions.iter_mut().filter(|r| r["action"] == "allow") {
+        let key = rule["permission"].as_str().unwrap_or_default();
+        if limits.iter().any(|limit| {
+            let target = limit["permission"].as_str().unwrap_or_default();
+            limit["action"] == "ask" && (super::execution::glob(target, key)
+                || super::execution::glob(key, target)
+                || (target.contains('*') && key.contains('*')))
+        }) {
+            rule["action"] = json!("ask");
+        }
+    }
+    permissions.extend(limits.iter().filter(|r| r["action"] == "deny").cloned());
+}
+
+fn configuration_limits(sources: &Value, member: &str) -> Result<Vec<Value>, String> {
+    const INVALID: &str = "Cannot verify OpenCode native permission sources";
+    let mut limits = Vec::new();
+    for source in sources.as_array().ok_or(INVALID)? {
+        let info = match source["type"].as_str() {
+            Some("directory") if source.get("info").is_none() => continue,
+            Some("directory" | "document") => source.get("info").filter(|v| v.is_object()).ok_or(INVALID)?,
+            _ => return Err(INVALID.into()),
+        };
+        if info.get("agents").is_some_and(|v| !v.is_object())
+            || info["agents"].get(member).is_some_and(|v| !v.is_object()) {
+            return Err(INVALID.into());
+        }
+        for section in [info, &info["agents"][member]] {
+            let Some(entries) = section.get("permissions") else { continue };
+            for entry in entries.as_array().ok_or(INVALID)? {
+                let permission = match entry["action"].as_str().filter(|s| !s.is_empty()).ok_or(INVALID)? {
+                    "shell" => "bash",
+                    "subagent" => "task",
+                    key => key,
+                };
+                let pattern = entry["resource"].as_str().filter(|s| !s.is_empty()).ok_or(INVALID)?;
+                match entry["effect"].as_str() {
+                    Some("allow") => continue,
+                    Some("deny" | "ask") => limits.push(json!({
+                        "permission":permission,"pattern":pattern,"action":entry["effect"]
+                    })),
+                    _ => return Err(INVALID.into()),
+                }
+            }
+        }
+    }
+    Ok(limits)
+}
+
+// Ask the installed CLI for its normalized documents, including the native
+// global, project, explicit and environment sources. Never log their contents.
+pub(super) async fn native_limits(
+    binary: &Path, project: &str, member: &str, trusted: bool, omit: bool,
+) -> Result<Vec<Value>, String> {
+    let temp = tempfile::Builder::new().prefix("d2oc-policy-").tempdir_in("/tmp")
+        .map_err(|_| "OpenCode policy runtime unavailable")?;
+    let mut cmd = Command::new(binary);
+    cmd.args(["debug", "config", "--standalone"]).current_dir(project)
+        .env("OPENCODE_DISABLE_AUTOUPDATE", "true").env_remove("CODEX_REMOTE");
+    if !trusted {
+        cmd.env("OPENCODE_DISABLE_PROJECT_CONFIG", "true")
+            .env("OPENCODE_DISABLE_EXTERNAL_SKILLS", "true");
+    }
+    source::isolate_legacy_profile(&mut cmd, temp.path(), Path::new(project), trusted, omit)?;
+    let bytes = crate::native::read_command_probe(cmd, true, false).await
+        .map_err(|_| "OpenCode native policy inspection failed")?;
+    let sources = serde_json::from_slice(&bytes).map_err(|_| "Invalid OpenCode native policy")?;
+    configuration_limits(&sources, member)
+}
+
 fn role_permissions(config: &Value, member: &str, trusted: bool) -> Value {
     let readonly = matches!(member, "investigate" | "quality");
     let mut permissions = json!({"task":"deny"});
     if readonly {
         // The session allowlist above denies all other operations. Keep native
         // wildcards visible for attestation instead of replacing them here.
-        permissions = if trusted {
-            json!({"task":"deny","edit":"deny"})
-        } else {
-            json!({"*":"deny","read":"allow","glob":"allow","grep":"allow","list":"allow"})
-        };
+        permissions = json!({"task":"deny","edit":"deny"});
+        if !trusted {
+            permissions["*"] = json!("deny");
+            let native_rules = permission_rules_from_config(config, member);
+            for tool in ["read", "glob", "grep", "list"] {
+                if !native_rules.iter().any(|rule| {
+                    super::execution::glob(rule["permission"].as_str().unwrap_or(""), tool)
+                        && rule["action"] == "deny"
+                }) {
+                    permissions[tool] = json!("ask");
+                }
+            }
+        }
     }
     // OpenCode asks for location independently of the tool. Never install
     // a wildcard allow or replace an explicit native directory policy.
@@ -498,7 +798,6 @@ fn preserve_default(policy: &mut Value) {
 pub fn launch_config(
     role: &crate::session_roles::Role,
     member: &str,
-    bridge: &Value,
     trusted: bool,
     yolo: bool,
     context: &source::context_mode::Launch,
@@ -511,12 +810,14 @@ pub fn launch_config(
         return Err("Invalid OpenCode environment configuration".into());
     }
     source::remove_legacy_registrations(&mut config);
-    let remote = json!({"type":"remote","url":bridge["url"],"headers":bridge["http_headers"],"oauth":false,"enabled":true});
     if let Some(policy) = config.get_mut("permission") {
         preserve_default(policy);
     }
-    if let Some(policy) = config.get_mut("agent").and_then(|a| a.get_mut(member))
-        .and_then(|a| a.get_mut("permission")) {
+    if let Some(policy) = config
+        .get_mut("agent")
+        .and_then(|a| a.get_mut(member))
+        .and_then(|a| a.get_mut("permission"))
+    {
         preserve_default(policy);
     }
     let permissions = role_permissions(&config, member, trusted);
@@ -553,7 +854,7 @@ pub fn launch_config(
     );
     source::merge(
         &mut config,
-        json!({"share":"disabled","autoupdate":false,"mcp":{"deck":remote},"agent":{member:{"mode":"primary","prompt":instructions,"permission":permissions}},"permission":{"task":"deny"}}),
+        json!({"share":"disabled","autoupdate":false,"agent":{member:{"mode":"primary","prompt":instructions,"permission":permissions}},"permission":{"task":"deny"}}),
     );
     if !trusted {
         let home = std::env::var_os("HOME").ok_or("Native home unavailable")?;
@@ -576,19 +877,86 @@ mod cleanup_tests {
     // Protects pre-spawn cleanup, complementing the composed failed-handshake
     // test. Oracle: an executable refusal leaves no owned tool rendezvous.
     #[tokio::test]
-    async fn opencode_failed_start_before_spawn_releases_tool_runtime(){
-        let fixture=tempfile::tempdir().unwrap();
-        let runtime=tempfile::Builder::new().prefix("d2oc-tool-").tempdir_in("/tmp").unwrap();
-        let path=runtime.path().to_owned();
-        let result=Process::start(&fixture.path().join("missing"),fixture.path().to_str().unwrap(),json!({}),false,&source::context_mode::Launch::default(),"unused",runtime,|_|Ok(())).await;
+    async fn opencode_failed_start_before_spawn_releases_tool_runtime() {
+        let fixture = tempfile::tempdir().unwrap();
+        let runtime = tempfile::Builder::new()
+            .prefix("d2oc-tool-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let path = runtime.path().to_owned();
+        let result = Process::start(
+            &fixture.path().join("missing"),
+            fixture.path().to_str().unwrap(),
+            json!({}),
+            false,
+            &source::context_mode::Launch::default(),
+            "unused",
+            runtime,
+            |_| Ok(()),
+        )
+        .await;
         assert!(result.is_err());
-        assert!(!path.exists(),"pre-spawn refusal leaked {}",path.display());
+        assert!(!path.exists(), "pre-spawn refusal leaked {}", path.display());
     }
 }
 
 #[cfg(test)]
 mod member_permissions {
     use super::*;
+
+    // Protects: restrictions from actual OpenCode source documents apply
+    // to the chosen role, including shell aliases, without changing others.
+    #[test]
+    fn native_documents_constrain_opencode_launch() {
+        let docs = json!([
+            {"type":"directory","path":"config"},
+            {"type":"document","info":{
+                "permissions":[{"action":"shell","resource":"*","effect":"ask"}],
+                "agents":{"quality":{"permissions":[{"action":"read","resource":"private*","effect":"deny"}]}}
+            }}
+        ]);
+        let limits = configuration_limits(&docs, "quality").unwrap();
+        assert_eq!(limits.len(), 2);
+        assert_eq!(configuration_limits(&docs,"lead").unwrap().len(), 1);
+        let mut rules = session_permissions(&[], "quality", true, true);
+        apply_limits(&mut rules, &limits);
+        let native = native_permission_config(&rules);
+        let entries = native.as_array().unwrap();
+        assert!(entries.iter().any(|r| r["action"] == "shell" && r["effect"] == "ask"));
+        assert!(entries.iter().any(|r| r["action"] == "read" && r["effect"] == "deny" && r["resource"] == "private*"));
+        assert!(configuration_limits(&json!([{"type":"document","info":{"permissions":[{}]}}]),"lead").is_err());
+    }
+
+    // Protects: a later agent-wide denial must override a more specific
+    // global allow in the actual native configuration sent over ACP.
+    #[test]
+    fn opencode_ordered_policy_retains_late_denials() {
+        let config = json!({"permission":{"edit":"allow"},"agent":{"apply-fast":{"permission":{"*":"deny"}}}});
+        let rules = permission_rules_from_config(&config, "apply-fast");
+        for yolo in [true, false] {
+            let native = native_permission_config(&session_permissions(&rules, "apply-fast", true, yolo));
+            let actions = native.as_array().expect("ordered native rules");
+            let effective = actions.iter().rev().find(|r| r["action"] == "*" || r["action"] == "edit").unwrap();
+            assert_eq!(effective["effect"], "deny");
+        }
+    }
+
+    // Protects: a resumption belongs to the requested session, and ambiguous
+    // or changed roles cannot authorize a prompt. ACP 2.6.7 omits the ID.
+    #[test]
+    fn opencode_rejects_ambiguous_role_or_session_confirmation() {
+        let saved = Some("ses_saved");
+        let result = json!({"configOptions":[]});
+        assert_eq!(session_id_from_open_result(saved, &result).unwrap(), "ses_saved");
+        assert!(session_id_from_open_result(None, &result).is_err());
+        for invalid in [json!({"sessionId":"ses_other"}), json!({}), json!({"sessionId":null})] {
+            assert!(session_id_from_open_result(saved, &invalid).is_err());
+        }
+        let role = json!({"id":"mode","currentValue":"quality"});
+        assert!(confirm_config_value(&[], "mode", "quality").is_err());
+        assert!(confirm_config_value(&[role.clone()], "mode", "lead").is_err());
+        assert!(confirm_config_value(&[role.clone(), role], "mode", "quality").is_err());
+    }
 
     #[test]
     fn yolo_member_shell_routes_through_host_without_overriding_denials() {
@@ -598,10 +966,18 @@ mod member_permissions {
         ];
         for role in ["investigate", "quality", "apply-fast", "apply-deep", "architect"] {
             let policy = session_permissions(&rules, role, true, true);
-            let action = |command| policy.iter().rev().find(|r| {
-                super::super::execution::glob(r["permission"].as_str().unwrap(), "bash")
-                    && super::super::execution::glob(r["pattern"].as_str().unwrap(), command)
-            }).unwrap()["action"].as_str().unwrap();
+            let action = |command| {
+                policy
+                    .iter()
+                    .rev()
+                    .find(|r| {
+                        super::super::execution::glob(r["permission"].as_str().unwrap(), "bash")
+                            && super::super::execution::glob(r["pattern"].as_str().unwrap(), command)
+                    })
+                    .unwrap()["action"]
+                    .as_str()
+                    .unwrap()
+            };
             assert_eq!(action("protected-file"), "deny");
             assert_eq!(action("git clean -fd"), "ask", "{role}");
         }
@@ -613,16 +989,37 @@ mod member_permissions {
         let key = "deck_deck_project_inspect";
         for role in ["quality", "investigate", "apply-deep"] {
             let defaults = role_permissions(&json!({}), role, true);
-            for (pattern, action) in [("deck_*", "deny"), (key, "ask"), ("*", "deny"), ("other", "deny")] {
-                let mut rules = vec![json!({"permission":pattern,"pattern":"*","action":action})];
+            for (pattern, action) in [
+                ("deck_*", "deny"),
+                (key, "ask"),
+                ("*", "deny"),
+                ("other", "deny"),
+            ] {
+                let mut rules =
+                    vec![json!({"permission":pattern,"pattern":"*","action":action})];
                 for (name, action) in defaults.as_object().unwrap() {
                     rules.push(json!({"permission":name,"pattern":"*","action":action}));
                 }
                 let session = session_permissions(&rules, role, true, false);
-                let effective = |name| session.iter().rev().find(|rule|
-                    super::super::execution::glob(rule["permission"].as_str().unwrap(), name)
-                ).unwrap()["action"].as_str().unwrap();
-                assert_eq!(effective(key), if pattern == "other" { "allow" } else { action }, "{role} {pattern}");
+                let effective = |name| {
+                    session
+                        .iter()
+                        .rev()
+                        .find(|rule| {
+                            super::super::execution::glob(
+                                rule["permission"].as_str().unwrap(),
+                                name,
+                            )
+                        })
+                        .unwrap()["action"]
+                        .as_str()
+                        .unwrap()
+                };
+                assert_eq!(
+                    effective(key),
+                    if pattern == "other" { "allow" } else { action },
+                    "{role} {pattern}"
+                );
                 if role != "apply-deep" {
                     assert_eq!(effective("bash"), if pattern == "*" { "deny" } else { "ask" });
                     assert_eq!(effective("edit"), "deny");
@@ -642,12 +1039,20 @@ mod member_permissions {
             assert_eq!(policy["*"], "deny");
             for trusted in [true, false] {
                 let policy = session_permissions(&[], role, trusted, false);
-                let allowed = |tool: &str| policy.iter().any(|r| r["permission"] == tool && r["action"] == "allow");
+                let allowed = |tool: &str| {
+                    policy
+                        .iter()
+                        .any(|r| r["permission"] == tool && r["action"] == "allow")
+                };
                 assert_eq!(allowed(key), trusted);
                 assert_eq!(allowed("deck_deck_git_inspect"), trusted);
                 assert!(!allowed("bash"));
                 if role != "apply-fast" {
-                    let bash = policy.iter().rev().find(|r| matches!(r["permission"].as_str(), Some("*" | "bash"))).unwrap();
+                    let bash = policy
+                        .iter()
+                        .rev()
+                        .find(|r| matches!(r["permission"].as_str(), Some("*" | "bash")))
+                        .unwrap();
                     assert_eq!(bash["action"], if trusted { "ask" } else { "deny" });
                 }
                 assert!(!allowed("deck_deck_preview_expose"));

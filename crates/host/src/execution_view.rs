@@ -133,6 +133,9 @@ fn decision_in_project(d: &Decision, project: Option<&ProjectBinding>) -> Value 
             crate::codex_protocol::action_view(&n.method, &n.parameters)
         }
         Some(NativeTransport::OpencodeHttp) => {
+            crate::connected_opencode::execution::legacy_action_view(&n.method, &n.parameters)
+        }
+        Some(NativeTransport::OpencodeAcp) => {
             crate::connected_opencode::execution::action_view(&n.method, &n.parameters)
         }
         Some(NativeTransport::DeckMcp) => crate::session_mcp::action_view(&n.parameters),
@@ -178,7 +181,7 @@ fn decision_in_project(d: &Decision, project: Option<&ProjectBinding>) -> Value 
         vec!["answers", "dismiss"]
     } else {
         let mut responses=vec!["allow_once"];
-        if permission_policy.is_some() || n.transport==Some(NativeTransport::OpencodeHttp) && n.identity.is_some() {responses.push("allow_session");}
+        if permission_policy.is_some() || matches!(n.transport, Some(NativeTransport::OpencodeHttp | NativeTransport::OpencodeAcp)) && n.identity.is_some() {responses.push("allow_session");}
         if persistent_grant.is_some() {responses.push("allow_always");}
         responses.push("deny");
         responses

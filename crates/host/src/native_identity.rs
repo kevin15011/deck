@@ -63,13 +63,13 @@ fn digest(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 pub(crate) fn validate_binding(b: &NativeBinding) -> Result<(), String> {
-    let protocol = match b.runner {
-        NativeRunner::Codex => "app-server",
-        NativeRunner::Opencode => "http-sse",
-        NativeRunner::Claude => "stream-json",
-        NativeRunner::Agy => "acp",
+    let valid_protocol = match b.runner {
+        NativeRunner::Codex => b.protocol == "app-server",
+        NativeRunner::Opencode => matches!(b.protocol.as_str(), "acp" | "http-sse"),
+        NativeRunner::Claude => b.protocol == "stream-json",
+        NativeRunner::Agy => b.protocol == "acp",
     };
-    if b.protocol != protocol
+    if !valid_protocol
         || b.version.is_empty()
         || b.version.len() > 128
         || !std::path::Path::new(&b.executable.path).is_absolute()
@@ -155,6 +155,8 @@ pub(crate) fn inspect(conn: &Connection) -> Result<(), String> {
                     Some(NativeTransport::AgyAcp) if n.method == crate::agy_approval::METHOD => {}
                     Some(NativeTransport::OpencodeHttp)
                         if matches!(n.method.as_str(), "permission.asked" | "question.asked") => {}
+                    Some(NativeTransport::OpencodeAcp)
+                        if n.method == crate::connected_opencode::ACP_PERMISSION_METHOD => {}
                     // Unknown legacy methods stay unknown, never acquire a transport.
                     None if !crate::codex_protocol::native_method(&n.method)
                         && n.method != "deck/approve"

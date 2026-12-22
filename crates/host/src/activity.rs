@@ -403,6 +403,82 @@ pub(crate) fn opencode_step(event: &Value, thread: &str, turn: &str) -> Option<V
         json!({"method":if complete{"item/completed"}else{"item/started"},"params":{"threadId":thread,"turnId":turn,"item":item}}),
     )
 }
+/// Normalize an ACP tool update already accepted by OpenCode's exact-session filter.
+pub(crate) fn opencode_acp_step(
+    tools: &mut HashMap<String, String>,
+    thread: &str,
+    turn: &str,
+    update: &Value,
+) -> Option<Value> {
+    let kind = update["sessionUpdate"].as_str()?;
+    if !matches!(kind, "tool_call" | "tool_call_update") {
+        return None;
+    }
+    let id = update["toolCallId"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))?;
+    let status = match update["status"].as_str() {
+        Some("completed") => "completed",
+        Some("failed" | "error") => "failed",
+        Some("cancelled") => "cancelled",
+        _ => "running",
+    };
+    let name: String = update["title"]
+        .as_str()
+        .or_else(|| update["name"].as_str())
+        .or_else(|| tools.get(id).map(String::as_str))
+        .unwrap_or("OpenCode tool")
+        .chars()
+        .take(128)
+        .collect();
+    if status == "running" {
+        if kind != "tool_call" && tools.contains_key(id) {
+            return None;
+        }
+        if tools.len() < 256 {
+            tools.insert(id.into(), name.clone());
+        }
+    } else {
+        tools.remove(id);
+    }
+    let mut item = json!({
+        "id": id,
+        "type": "dynamicToolCall",
+        "tool": name,
+        "status": status,
+    });
+    if let Some(input) = update.get("rawInput").filter(|v| !v.is_null()) {
+        item["arguments"] = input.clone();
+    }
+    if let Some(output) = update.get("rawOutput").filter(|v| !v.is_null()) {
+        item["output"] = output.clone();
+    }
+    if matches!(update["kind"].as_str(), Some("execute")) || name == "bash" {
+        item["type"] = json!("commandExecution");
+        if let Some(cmd) = update["rawInput"]["command"].as_str() {
+            item["command"] = json!(cmd);
+        }
+    } else if matches!(update["kind"].as_str(), Some("edit")) {
+        item["type"] = json!("fileChange");
+        if let Some(locations) = update["locations"].as_array() {
+            item["changes"] = json!(
+                locations
+                    .iter()
+                    .filter_map(|l| l["path"].as_str())
+                    .map(|path| json!({"path": path}))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+    Some(json!({
+        "method": if status == "running" { "item/started" } else { "item/completed" },
+        "params": {
+            "threadId": thread,
+            "turnId": turn,
+            "item": item,
+        }
+    }))
+}
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Page {

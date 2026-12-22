@@ -15,7 +15,10 @@ use std::{
 };
 use tokio::process::Command;
 
-const VERSION: &str = "1.19.1";
+async fn qualified(binary: &Path) -> Result<(), String> {
+    crate::connected_opencode::source::probe_v2_version(binary).await?;
+    Ok(())
+}
 
 fn report(
     sources: &context_mode::Sources,
@@ -135,14 +138,6 @@ fn report(
         }
     }
     result
-}
-
-async fn qualified(binary: &Path) -> Result<(), String> {
-    let version = crate::native::command_probe(binary, &["--version"]).await?;
-    if String::from_utf8_lossy(&version).trim() != VERSION {
-        return Err("Deck's connected OpenCode adapter requires the selected OpenCode executable to be version 1.19.1.".into());
-    }
-    Ok(())
 }
 
 async fn local_probe(package: &package::Package) -> Result<(), String> {
