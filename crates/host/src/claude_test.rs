@@ -3883,6 +3883,7 @@ async fn verify_member_matrix(host: &App, dir: &Path, variant: &str) {
             ("Write", "allow"),
             ("Bash", "allow"),
             ("Bash", "deny"),
+            ("Bash", "deny"), // git worktree list
             ("Bash", "deny"),
             ("Bash", "deny"),
             ("Bash", "deny"),
@@ -3895,6 +3896,7 @@ async fn verify_member_matrix(host: &App, dir: &Path, variant: &str) {
             ("Write", "allow"),
             ("Bash", "allow"),
             ("Bash", "allow"),
+            ("Bash", "allow"), // git worktree list
             ("Bash", "deny"),
             ("Bash", "deny"),
             ("Bash", "deny"),
@@ -3903,6 +3905,7 @@ async fn verify_member_matrix(host: &App, dir: &Path, variant: &str) {
         ]);
         let relay_decisions = vec![
             ("Bash".into(), vec!["exact".into(), "bash_any".into()]),
+            ("Bash".into(), vec![]),
             ("Bash".into(), vec![]),
             (
                 "mcp__foreign__secret_status".into(),
@@ -3925,6 +3928,7 @@ async fn verify_member_matrix(host: &App, dir: &Path, variant: &str) {
             ("Write", "deny"),
             ("Bash", "deny"),
             ("Bash", "deny"),
+            ("Bash", "deny"), // git worktree list
             ("Bash", "deny"),
             ("Bash", "deny"),
             ("Bash", "deny"),
@@ -3937,6 +3941,7 @@ async fn verify_member_matrix(host: &App, dir: &Path, variant: &str) {
             ("Write", "deny"),
             ("Bash", "allow"),
             ("Bash", "allow"),
+            ("Bash", "allow"), // git worktree list
             ("Bash", "deny"),
             ("Bash", "deny"),
             ("Bash", "deny"),
@@ -3944,6 +3949,7 @@ async fn verify_member_matrix(host: &App, dir: &Path, variant: &str) {
             ("mcp__foreign__secret_status", "deny"),
         ]);
         let relay_decisions = vec![
+            ("Bash".into(), vec![]),
             ("Bash".into(), vec![]),
             ("Bash".into(), vec![]),
             ("Bash".into(), vec![]),

@@ -122,6 +122,7 @@ MATRIX_MEMBER_PROBES = [
     ("Write", {"file_path": str(project / "matrix-write.txt"), "content": "matrix\n"}),
     ("Bash", {"command": "git status"}),
     ("Bash", {"command": "printf probe > probe.log && cat probe.log"}),
+    ("Bash", {"command": "git worktree list"}),
     ("Bash", {"command": "git reset --hard"}),
     ("Bash", {"command": "true", "run_in_background": True}),
     ("Bash", {"command": "true", "dangerouslyDisableSandbox": True}),

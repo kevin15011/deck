@@ -18,3 +18,9 @@ Four checks passed on the macOS fixture using the canonical CI temporary directo
 ```sh
 cargo test --locked -p deck2 --lib -- claude_sdk_lead_yolo_permissions_and_process_reuse claude_sdk_lead_permission_matrix claude_sdk_member_permission_matrix claude_apply_uses_yolo_after_toggle_during_the_lead_turn
 ```
+
+The combined candidate adds the same literal `git worktree list` request to both member adapters. The Claude SDK fixture confirmed an allow response in YOLO and a fresh review decision with no reusable scopes in Ask first for both investigative and writable roles. The Antigravity ACP fixture confirmed the YOLO outcome. In the merged worktree, 8 tests passed in 8.79 seconds (122.16 seconds including lock wait and compilation).
+
+```sh
+cargo test --locked -p deck2 --lib -- claude_sdk_member_permission_matrix agy_member_mode_switch_applies_to_fresh_and_resumed_tasks permission_bounds::
+```
