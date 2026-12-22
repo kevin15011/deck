@@ -1,0 +1,3 @@
+- [x] Trace the received policy and identify prompt origin.
+- [x] Compare fresh and resumed tasks under YOLO and Ask first.
+- [x] Correct confirmed divergences and verify mandatory protections.

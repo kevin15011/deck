@@ -1,0 +1,3 @@
+# Verify the admitted policy at the ACP boundary
+
+Trace the admitted Lead contract through member dispatch and resume to the ACP request and Deck decision. Compare an identical harmless request under both policies. Identify the origin of the prompt by recording the request, effective policy, selected option and persisted user decision. Use controlled peers and disposable trusted fixtures without real credentials. Never enable blanket permission skipping. Retain scope, cancellation, denial and identity checks on all paths. Limit the fix to confirmed divergences and keep it reversible without changing stored grants.
