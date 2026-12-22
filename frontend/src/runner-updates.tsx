@@ -154,7 +154,7 @@ export function RunnerUpdates({target, connected, revision, prepare, inspect}: {
     {row.checked_ms!=null&&' · Last checked '+new Date(row.checked_ms).toLocaleString()}
    </>}</p>
    {row&&(!row.id||row.method==='unknown')&&status==='unknown'&&!row.blocked&&<p>{row.id?'Use the installer that manages this copy.':'No installation detected.'}</p>}
-   {status==='qualification'&&<p>Deck requires OpenCode 1.19.1.</p>}
+   {status==='qualification'&&<p>Deck requires OpenCode 2.x. If you use 1.x, upgrade with your installer or run <code>opencode upgrade</code>. Verify with <code>opencode --version</code>, then refresh readiness in Deck.</p>}
    {row?.operation?.detail&&<p>{row.operation.detail}</p>}
    {row?.operation?.output&&<pre aria-label="Updater output" tabIndex={0}>{row.operation.output}</pre>}
    {manual?.target===id&&manual.revision===revision&&<p className="settings-path" role="status">{manual.text}</p>}

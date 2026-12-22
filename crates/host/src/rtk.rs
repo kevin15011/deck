@@ -373,6 +373,69 @@ async fn execute(
 }
 
 #[cfg(target_os = "linux")]
+#[repr(C)]
+struct Rules {
+    handled: u64,
+}
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct Beneath {
+    allowed: u64,
+    parent: i32,
+}
+
+#[cfg(target_os = "linux")]
+fn restrict_writes(paths: &[std::ffi::CString]) -> std::io::Result<()> {
+    // Landlock ABI 3 confines helper writes to the private snapshot directory.
+    let check = |n: libc::c_long| {
+        if n < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(n as i32)
+        }
+    };
+    let abi = check(unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, 0, 0, 1) })?;
+    if abi < 3 {
+        return Err(std::io::Error::from_raw_os_error(libc::ENOSYS));
+    }
+    let mask = [1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+        .iter()
+        .fold(0, |m, i| m | (1 << i));
+    let rules = Rules { handled: mask };
+    let fd = check(unsafe {
+        libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            &rules,
+            std::mem::size_of::<Rules>(),
+            0,
+        )
+    })?;
+    let result = (|| {
+        for path in paths {
+            let parent = check(unsafe {
+                libc::open(path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) as libc::c_long
+            })?;
+            let rule = Beneath {
+                allowed: mask,
+                parent,
+            };
+            let r = check(unsafe { libc::syscall(libc::SYS_landlock_add_rule, fd, 1, &rule, 0) });
+            unsafe {
+                libc::close(parent);
+            }
+            r?;
+        }
+        check(unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) as libc::c_long })?;
+        check(unsafe { libc::syscall(libc::SYS_landlock_restrict_self, fd, 0) })?;
+        Ok(())
+    })();
+    unsafe {
+        libc::close(fd);
+    }
+    result
+}
+
+#[cfg(target_os = "linux")]
 async fn execute(
     file: std::fs::File,
     d: Directory,
@@ -421,7 +484,7 @@ async fn execute(
             if libc::fcntl(fd, libc::F_SETFD, 0) < 0 || libc::fcntl(dirfd, libc::F_SETFD, 0) < 0 {
                 return Err(std::io::Error::last_os_error());
             }
-            crate::opencode::restrict_writes(std::slice::from_ref(&guard))
+            restrict_writes(std::slice::from_ref(&guard))
         });
     }
     let (mut child, mut owner, pid) = {
