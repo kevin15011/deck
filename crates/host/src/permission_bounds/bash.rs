@@ -198,17 +198,35 @@ pub(super) fn visible_protected_git(command: &str, root: &Path, cwd: &Path) -> b
     }
     // A single literal Git listing is read-only. Leave compound commands and
     // protected Git in quoted arguments subject to the conservative scan.
-    let listing = tokenize(command).and_then(|tokens| {
-        let words: Option<Vec<_>> = tokens.iter().map(|token| match token {
-            Token::Word(word) => Some(word.as_str()),
-            Token::Separator(_) => None,
-        }).collect();
-        let words = words?;
-        let head = words.iter().position(|word| *word != "rtk")?;
-        let ["git", args @ ..] = &words[head..] else { return None };
-        git_words(args, root, cwd).map(|args| args.first() == Some(&verb) && git_reusable(args))
-    });
-    listing != Some(true)
+    literal_git(command, root, cwd, |args| {
+        args.first() == Some(&verb) && git_reusable(args)
+    }) != Some(true)
+}
+
+pub(super) fn worktree_listing(command: &str, root: &Path, cwd: &Path) -> bool {
+    literal_git(command, root, cwd, |args| {
+        matches!(args,
+            ["worktree", "list"]
+            | ["worktree", "list", "--porcelain"]
+            | ["worktree", "list", "--porcelain", "-z"]
+        )
+    }) == Some(true)
+}
+
+fn literal_git(
+    command: &str,
+    root: &Path,
+    cwd: &Path,
+    check: impl FnOnce(&[&str]) -> bool,
+) -> Option<bool> {
+    let tokens = tokenize(command)?;
+    let words = tokens.iter().map(|token| match token {
+        Token::Word(word) => Some(word.as_str()),
+        Token::Separator(_) => None,
+    }).collect::<Option<Vec<_>>>()?;
+    let head = words.iter().position(|word| *word != "rtk")?;
+    let ["git", args @ ..] = &words[head..] else { return None };
+    Some(check(git_words(args, root, cwd)?))
 }
 
 pub(super) fn git_words<'a>(args: &'a [&str], root: &Path, cwd: &Path) -> Option<&'a [&'a str]> {
@@ -429,6 +447,24 @@ fn git_reusable(words: &[&str]) -> bool {
 mod tests {
     use super::reusable;
     use std::path::Path;
+
+    // Protects: an exception for one YOLO invocation must not affect reusable grants.
+    #[test]
+    fn only_literal_worktree_listings_skip_protected_git_review() {
+        let root = std::env::current_dir().unwrap();
+        let review = |command| super::visible_protected_git(command, &root, &root);
+        for cmd in ["git worktree list", "rtk git worktree list --porcelain",
+                    "git -C . worktree list --porcelain -z"] {
+            assert!(super::worktree_listing(cmd, &root, &root), "{cmd}");
+            assert!(review(cmd), "must retain fresh review outside YOLO: {cmd}");
+        }
+        for cmd in ["git worktree remove ../topic", "git worktree prune",
+                    "git worktree list && git clean -fd", "git worktree list; git reset --hard",
+                    "git worktree list $(git stash clear)", "git worktree list --unknown"] {
+            assert!(!super::worktree_listing(cmd, &root, &root), "{cmd}");
+            assert!(review(cmd), "{cmd}");
+        }
+    }
 
     #[test]
     fn macos_host_dispatch_requires_fresh_permission() {

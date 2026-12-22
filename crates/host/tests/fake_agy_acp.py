@@ -232,7 +232,8 @@ for line in sys.stdin:
         prompt = params["prompt"][0]["text"]
         log("prompt", prompt)
         yolo = prompt in {"yolo", "replay-yolo", "revision-yolo", "phase2-delegate", "phase2-continue",
-                          "host-context-delegate-yolo", "host-context-investigate-yolo"}
+                          "host-context-delegate-yolo", "host-context-investigate-yolo",
+                          "policy-matrix-yolo-resume", "policy-matrix-yolo-fresh"}
         if not prompt.startswith("Host task outcome"):
             assert ("--sandbox" not in sys.argv) == yolo, sys.argv
         if prompt.startswith("replay-"):
@@ -492,6 +493,49 @@ for line in sys.stdin:
             allow("blocked-recursive", {"name": "grep_search", "kind": "search", "rawInput": {"SearchPath": str(root / "other"), "Query": "fixture", "Includes": [".env"]}}, False)
             allow("blocked-state", {**tool, "rawInput": {"Path": str(root / "runtime/state.db")}}, False)
             text("review complete")
+            send(id=request_id, result={"stopReason": "end_turn"})
+            continue
+        if prompt in {"policy-matrix-ask", "policy-matrix-yolo-resume",
+                      "policy-matrix-yolo-fresh", "policy-matrix-ask-resume"}:
+            step = prompt.removeprefix("policy-matrix-")
+            args = {"agent": "investigate", "task": f"Policy matrix fixture {step}."}
+            if step.endswith("-resume"):
+                args["continueTaskId"] = (root / "policy-matrix-task").read_text(encoding="utf-8")
+                args["continuity"] = "native"
+                args["continuityJustification"] = f"Continue policy matrix for {step}"
+            result = mcp("tools/call", {"name": "deck_delegate", "arguments": args})
+            assert not result.get("isError"), result
+            if step == "ask":
+                task = json.loads(result["content"][0]["text"])["taskId"]
+                (root / "policy-matrix-task").write_text(task, encoding="utf-8")
+        if member and "Policy matrix fixture " in prompt:
+            step = next(
+                s for s in ("ask", "yolo-resume", "yolo-fresh", "ask-resume")
+                if f"Policy matrix fixture {s}." in prompt
+            )
+            expect_resume = step.endswith("-resume")
+            assert resumed == expect_resume, (step, resumed)
+            cwd = root / "project"
+            script = "pwd && wc -l frontend/src/quota.tsx"
+            args = {"CommandLine": script, "Cwd": str(cwd), "WaitMsBeforeAsync": 0,
+                    "toolSummary": "Check quota lines", "IsDaemon": False,
+                    "BypassSandbox": False}
+            allow(f"{step}-harmless", {"name": "run_command", "kind": "execute",
+                  "rawInput": args, "args": args}, True)
+            output = subprocess.check_output(["/bin/bash", "--noprofile", "--norc", "-c", script],
+                                             cwd=cwd, env={}, timeout=3, text=True)
+            folder, result = output.splitlines()
+            assert Path(folder).samefile(cwd)
+            assert result.split() == ["2", "frontend/src/quota.tsx"]
+            if step.startswith("yolo-"):
+                allow(f"{step}-git-status", {"name": "run_command", "kind": "execute",
+                      "rawInput": {"CommandLine": "git status", "Cwd": str(cwd)}}, True)
+                allow(f"{step}-worktree-list", {"name": "run_command", "kind": "execute",
+                      "rawInput": {"CommandLine": "git worktree list", "Cwd": str(cwd)}}, True)
+                # Request permission for protected Git without executing it.
+                allow(f"{step}-git-clean", {"name": "run_command", "kind": "execute",
+                      "rawInput": {"CommandLine": "git clean -fd", "Cwd": str(cwd)}}, False)
+            text("policy matrix ok")
             send(id=request_id, result={"stopReason": "end_turn"})
             continue
         if prompt == "external-delegate":
