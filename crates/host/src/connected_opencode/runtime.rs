@@ -1070,14 +1070,13 @@ mod member_permissions {
         let store = crate::Store::open_memory(dir.path().to_str().unwrap()).unwrap();
         let lead_role = crate::session_roles::Role::opencode(dir.path(), "lead").unwrap();
         let member_role = crate::session_roles::Role::opencode(dir.path(), "apply-deep").unwrap();
-        let bridge = json!({"url": "http://127.0.0.1:0/mcp", "http_headers": {}});
         let context = source::context_mode::Launch::default();
         let mut lead_prompts = std::collections::BTreeSet::new();
         let mut member_prompts = std::collections::BTreeSet::new();
         for mode in [Mode::Teacher, Mode::Pragmatic, Mode::ExtremeSaver] {
             apply_for_test(&store, mode);
-            let lead_cfg = launch_config(&lead_role, "lead", &bridge, true, false, &context).unwrap();
-            let member_cfg = launch_config(&member_role, "apply-deep", &bridge, true, false, &context).unwrap();
+            let lead_cfg = launch_config(&lead_role, "lead", true, false, &context).unwrap();
+            let member_cfg = launch_config(&member_role, "apply-deep", true, false, &context).unwrap();
             let lead_prompt = lead_cfg["agent"]["lead"]["prompt"].as_str().unwrap().to_owned();
             let member_prompt = member_cfg["agent"]["apply-deep"]["prompt"].as_str().unwrap().to_owned();
             assert!(lead_prompt.contains(&mode.instructions()), "missing style for {mode:?}");

@@ -2075,11 +2075,10 @@ async fn lead_personality_preserves_controlled_member_execution() {
             let lead_role = crate::session_roles::Role::opencode(dir.path(), "lead").unwrap();
             let member_role =
                 crate::session_roles::Role::opencode(dir.path(), "apply-deep").unwrap();
-            let bridge = json!({"url":"http://127.0.0.1:0/mcp","http_headers":{}});
             let context = crate::connected_opencode::source::context_mode::Launch::default();
             opencode_leads.insert(
                 crate::connected_opencode::runtime::launch_config(
-                    &lead_role, "lead", &bridge, true, false, &context,
+                    &lead_role, "lead", true, false, &context,
                 )
                 .unwrap()["agent"]["lead"]["prompt"]
                     .as_str()
@@ -2090,7 +2089,6 @@ async fn lead_personality_preserves_controlled_member_execution() {
                 crate::connected_opencode::runtime::launch_config(
                     &member_role,
                     "apply-deep",
-                    &bridge,
                     true,
                     false,
                     &context,
