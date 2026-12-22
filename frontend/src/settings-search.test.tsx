@@ -626,3 +626,32 @@ test('searches and persists subscription usage checkboxes in Chat including empt
   expect(await page.evaluate(() => localStorage.getItem('deck2.quota-runners'))).toBe('["codex"]');
  } finally { await page.close(); }
 });
+
+test('Lead personality saves every mode and restores the host choice after reload', async () => {
+ const page = await mount();
+ let mode = 'pragmatic';
+ const saved: string[] = [];
+ await page.route('**/api/lead/personality', async route => {
+  if (route.request().method() === 'POST') {
+   mode = route.request().postDataJSON().mode;
+   saved.push(mode);
+  }
+  await route.fulfill({json:{api:API, mode}});
+ });
+ async function open() {
+  await searchBox(page).fill('Lead personality');
+  await result(page, 'Lead personality').click();
+ }
+ try {
+  await open();
+  for (const [label, value] of [['Teacher','teacher'],['Pragmatic','pragmatic'],['Extreme saver','extreme_saver']]) {
+   await page.locator(`input[type=radio][value=${value}]`).check();
+   await page.waitForFunction(() => !document.querySelector('fieldset[disabled] input[name]'));
+   expect(saved.at(-1)).toBe(value);
+  }
+  await page.reload();
+  await open();
+  await page.locator('input[type=radio][value=extreme_saver]').waitFor();
+  expect(await page.locator('input[type=radio][value=extreme_saver]').isChecked()).toBe(true);
+ } finally { await page.close(); }
+});

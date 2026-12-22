@@ -1990,3 +1990,249 @@ fn health2_lead_reader_loss_preserves_seven_admissions_and_member_consent() {
         }
     }
 }
+
+// Oracle: issue #38. A controlled member transport must receive identical role
+// instructions, task scope/context, live follow-up guidance, follow-up handoff,
+// and report handling for every Lead presentation preference, while every Lead
+// adapter (Codex, Claude, Antigravity, OpenCode) and reuse key reflects the mode.
+#[tokio::test]
+async fn lead_personality_preserves_controlled_member_execution() {
+    use crate::lead_personality::{Mode, apply_for_test, lock_for_test};
+    let _guard = lock_for_test();
+    let mut baseline = None;
+    let mut followup_baseline = None;
+    let mut codex_leads = std::collections::BTreeSet::new();
+    let mut claude_leads = std::collections::BTreeSet::new();
+    let mut agy_leads = std::collections::BTreeSet::new();
+    let mut opencode_leads = std::collections::BTreeSet::new();
+    let mut opencode_members = std::collections::BTreeSet::new();
+
+    for mode in [Mode::Teacher, Mode::Pragmatic, Mode::ExtremeSaver] {
+        let (dir, app, owners) = parallel_fixture(&["style"]);
+        let binary = dir.path().join("codex");
+        let base_script = include_str!("../../tests/fake_session_native.py");
+        let script = base_script
+            .replace("codex-cli 0.166.0", "codex-cli 0.170.0")
+            .replace(
+                "v=json.loads(line);m=v.get('method');p=v.get('params',{})",
+                "v=json.loads(line);m=v.get('method');p=v.get('params',{})\n if m in ['thread/start','thread/resume','turn/start','turn/steer']:\n  with (root/'style-wire').open('a') as f:f.write(json.dumps(v)+'\\n')",
+            )
+            .replace(
+                "    for _ in range(1200):\n     if (root/('release-'+key)).exists():break\n     time.sleep(.025)\n    else:raise RuntimeError('Waiting policy fixture release deadline')",
+                "    import select\n    for _ in range(1200):\n     if (root/('release-'+key)).exists():break\n     ready,_,_=select.select([sys.stdin],[],[],.025)\n     if ready:\n      extra=sys.stdin.readline()\n      if extra:\n       ev=json.loads(extra)\n       if ev.get('method')=='turn/steer':\n        with (root/'style-wire').open('a') as f:f.write(json.dumps(ev)+'\\n')\n        result(ev,{'turnId':ev['params']['expectedTurnId']})\n    else:raise RuntimeError('Waiting policy fixture release deadline')",
+            );
+        assert!(script.contains("codex-cli 0.170.0") && script.contains("select.select"));
+        std::fs::write(&binary, &script).unwrap();
+        let new_hash = digest(&std::fs::read(&binary).unwrap());
+        let (task, attempt) = &owners[0];
+        let receipt_snapshot = {
+            let store = app.store.lock().unwrap();
+            apply_for_test(&store, mode);
+            let mut t = store.task(task).unwrap();
+            t.attempts[0].provenance.executable = new_hash.clone();
+            let config = t.attempts[0].configuration.as_mut().unwrap();
+            config.codex_executable = Some(new_hash.clone());
+            config.runner.as_mut().unwrap().executable = new_hash;
+            store.save_task(&t).unwrap();
+            let receipt = store.get("parallel-root").unwrap().unwrap();
+            let contract = receipt
+                .configuration
+                .as_ref()
+                .unwrap()
+                .session_contract
+                .as_ref()
+                .unwrap();
+            codex_leads.insert(crate::session_roles::lead_instructions(
+                "Lead fixture",
+                contract,
+            ));
+            claude_leads.insert(crate::claude::lead_instructions(contract).unwrap());
+            agy_leads.insert(crate::agy::lead_instructions(contract).unwrap());
+            receipt
+        };
+        // Verify reuse key rotation when ONLY the personality mode changes on the
+        // exact same fixture app, binary, and receipt.
+        if mode == Mode::Teacher {
+            let mut keys = std::collections::BTreeSet::new();
+            for candidate_mode in [Mode::Teacher, Mode::Pragmatic, Mode::ExtremeSaver] {
+                {
+                    let store = app.store.lock().unwrap();
+                    apply_for_test(&store, candidate_mode);
+                }
+                keys.insert(
+                    crate::native::reuse::key(&app, &binary, &receipt_snapshot, true).unwrap(),
+                );
+            }
+            assert_eq!(
+                keys.len(),
+                3,
+                "Codex reuse key must rotate when only Lead personality changes"
+            );
+            let store = app.store.lock().unwrap();
+            apply_for_test(&store, mode);
+        }
+        {
+            let lead_role = crate::session_roles::Role::opencode(dir.path(), "lead").unwrap();
+            let member_role =
+                crate::session_roles::Role::opencode(dir.path(), "apply-deep").unwrap();
+            let context = crate::connected_opencode::source::context_mode::Launch::default();
+            opencode_leads.insert(
+                crate::connected_opencode::runtime::launch_config(
+                    &lead_role, "lead", true, false, &context,
+                )
+                .unwrap()["agent"]["lead"]["prompt"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            );
+            opencode_members.insert(
+                crate::connected_opencode::runtime::launch_config(
+                    &member_role,
+                    "apply-deep",
+                    true,
+                    false,
+                    &context,
+                )
+                .unwrap()["agent"]["apply-deep"]["prompt"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            );
+        }
+
+        app.start_task(task, attempt).unwrap();
+        let (thread_id, turn_id, logical_task) =
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let ready = dir.path().join("ready-style").exists();
+                    let (phase, detail, guidance_open, session, message, logical) = {
+                        let store = app.store.lock().unwrap();
+                        let t = store.task(task).unwrap();
+                        let a = &t.attempts[0];
+                        (
+                            a.phase.clone(),
+                            a.detail.clone(),
+                            a.guidance_open,
+                            a.native_session.clone(),
+                            a.native_message.clone(),
+                            t.logical_id().to_owned(),
+                        )
+                    };
+                    if !phase.active() {
+                        panic!("member settled before becoming steerable ({mode:?}): phase={phase:?} detail={detail:?} ready={ready} guidance_open={guidance_open} session={session:?} message={message:?}");
+                    }
+                    if ready
+                        && guidance_open
+                        && let (Some(thread), Some(turn)) = (session, message)
+                    {
+                        break (thread, turn, logical);
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                let store = app.store.lock().unwrap();
+                let t = store.task(task).unwrap();
+                let a = &t.attempts[0];
+                let ready = dir.path().join("ready-style").exists();
+                let wire = std::fs::read_to_string(dir.path().join("style-wire")).unwrap_or_default();
+                panic!("member must become steerable while running ({mode:?}): phase={:?} detail={:?} ready={ready} guidance_open={} session={:?} message={:?} wire={wire:?}", a.phase, a.detail, a.guidance_open, a.native_session, a.native_message);
+            });
+
+        let guidance_args = json!({
+            "taskId": logical_task,
+            "attemptId": attempt,
+            "threadId": thread_id,
+            "expectedTurnId": turn_id,
+            "commandId": uuid::Uuid::new_v4().to_string(),
+            "text": "Keep the existing scope and cite exact source lines in your final report.",
+        });
+        let admission = {
+            let store = app.store.lock().unwrap();
+            let lead = store.get("parallel-root").unwrap().unwrap();
+            crate::member_guidance::admit(&store, &lead, &guidance_args).unwrap()
+        };
+        let guided = crate::member_guidance::wait(&app, admission).await.unwrap();
+        assert_eq!(guided["status"], "accepted", "{guided}");
+
+        std::fs::write(dir.path().join("release-style"), "").unwrap();
+        member_settled(&app, task).await;
+
+        let wire = std::fs::read_to_string(dir.path().join("style-wire")).unwrap();
+        let messages: Vec<Value> = wire
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let instructions = messages
+            .iter()
+            .find(|v| v["method"] == "thread/start")
+            .unwrap()["params"]["developerInstructions"]
+            .clone();
+        let input = messages
+            .iter()
+            .find(|v| v["method"] == "turn/start")
+            .unwrap()["params"]["input"][0]["text"]
+            .as_str()
+            .unwrap();
+        let steer = messages
+            .iter()
+            .find(|v| v["method"] == "turn/steer")
+            .expect("controlled runner must receive turn/steer guidance")["params"]["input"][0]
+            ["text"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        // Historical envelopes contain fresh task IDs/times. Compare the entire
+        // active assignment, including role policy, scope, context and deliverables.
+        let assignment = input
+            .split_once("ACTIVE TASK ASSIGNMENT")
+            .unwrap()
+            .1
+            .to_string();
+        assert!(!instructions.as_str().unwrap().contains("Lead user-facing communication"));
+        assert!(!assignment.contains("Lead user-facing communication"));
+        assert!(!steer.contains("Lead user-facing communication"));
+
+        let store = app.store.lock().unwrap();
+        let mut t = store.task(task).unwrap();
+        let a = &t.attempts[0];
+        assert_eq!(a.phase, Phase::Completed, "{}", a.detail);
+        let observed = (instructions, assignment, steer, a.report.as_ref().unwrap().text.clone());
+        if let Some(expected) = &baseline {
+            assert_eq!(&observed, expected);
+        } else {
+            baseline = Some(observed);
+        }
+
+        // Verify follow-up attempt handoff also stays identical across all modes.
+        let mut followup = a.clone();
+        followup.id = "followup-attempt-2".into();
+        followup.prompt = "Continue the verified slice and report remaining caveats.".into();
+        t.attempts.push(followup);
+        let followup_prompt = handoff(&t, t.attempts.last().unwrap(), true).unwrap();
+        let followup_assignment = followup_prompt
+            .split_once("ACTIVE TASK ASSIGNMENT")
+            .unwrap()
+            .1
+            .to_string();
+        assert!(!followup_assignment.contains("Lead user-facing communication"));
+        if let Some(expected) = &followup_baseline {
+            assert_eq!(&followup_assignment, expected);
+        } else {
+            followup_baseline = Some(followup_assignment);
+        }
+    }
+    assert_eq!(codex_leads.len(), 3, "Codex Lead must reflect all three modes");
+    assert_eq!(claude_leads.len(), 3, "Claude Lead must reflect all three modes");
+    assert_eq!(agy_leads.len(), 3, "Antigravity Lead must reflect all three modes");
+    assert_eq!(opencode_leads.len(), 3, "OpenCode Lead must reflect all three modes");
+    assert_eq!(opencode_members.len(), 1, "OpenCode member must be unaffected");
+    assert!(
+        !opencode_members
+            .iter()
+            .next()
+            .unwrap()
+            .contains("Lead user-facing communication")
+    );
+}

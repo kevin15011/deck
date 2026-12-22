@@ -14,7 +14,7 @@ pub(crate) const CONFIG_CHANGED: &str = "Native execution configuration changed 
 pub(crate) fn lead_instructions(body: &str, contract: &deck2_shared::SessionContract) -> String {
     use std::fmt::Write as _;
 
-    let mut instructions = format!("{body}\n\n{}\n\n", crate::session_contract::POLICY);
+    let mut instructions = format!("{body}\n\n{}{}\n\n", crate::session_contract::POLICY, crate::lead_personality::instructions());
     let mut members = crate::session_contract::configured_member_ids(contract).peekable();
     if members.peek().is_none() {
         instructions.push_str("No members are assigned for new tasks.");

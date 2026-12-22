@@ -673,6 +673,73 @@ mod tests {
         assert!(classify("Grep", json!({"path":tree,"pattern":"needle"})).is_none());
     }
 
+    // Protects Claude native_permit parity for sibling worktrees and temp logs:
+    // read-only roles can Read and single-file Grep external files via absolute
+    // or relative paths, cannot Edit/Write, and protected targets stay denied.
+    #[test]
+    fn claude_native_permit_external_matrix_respects_role_and_protections() {
+        let tmp = crate::external_path::external_tempdir();
+        let base = tmp.path().canonicalize().unwrap();
+        let root = base.join("project");
+        let worktree = base.join("sibling-worktree");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&worktree).unwrap();
+        std::fs::write(worktree.join(".git"), "gitdir: fixture").unwrap();
+        let inside = root.join("local.rs");
+        let wt_file = worktree.join("remote.rs");
+        let wt_new = worktree.join("created.rs");
+        let hardlink = worktree.join("remote-hardlink.rs");
+        std::fs::write(&inside, "needle").unwrap();
+        std::fs::write(&wt_file, "needle").unwrap();
+        std::os::unix::fs::symlink(&wt_file, worktree.join("link.rs")).unwrap();
+        let log_dir = crate::external_path::external_tempdir();
+        let log_file = log_dir.path().canonicalize().unwrap().join("external.log");
+        std::fs::write(&log_file, "needle").unwrap();
+        let store = Store::open_memory(root.to_str().unwrap()).unwrap();
+        let project = ProjectBinding {
+            id: "fixture".into(),
+            root: root.to_str().unwrap().into(),
+            identity: None,
+        };
+        let read = |path: &str| json!({"type":"permission","tool":"Read","input":{"file_path":path}});
+        let grep = |path: &str| json!({"type":"permission","tool":"Grep","input":{"path":path,"pattern":"needle"}});
+        let edit = |path: &str| json!({"type":"workspace_write","tool":"Edit","file_path":path});
+        let write = |path: &str| json!({"type":"workspace_write","tool":"Write","file_path":path});
+
+        for path in [
+            "local.rs",
+            inside.to_str().unwrap(),
+            "../sibling-worktree/remote.rs",
+            wt_file.to_str().unwrap(),
+            log_file.to_str().unwrap(),
+        ] {
+            assert!(native_permit(&store, &read(path), &project, false).is_some(), "read {path}");
+            assert!(native_permit(&store, &grep(path), &project, false).is_some(), "grep {path}");
+        }
+        // Writable roles can edit existing files and create new files inside and outside.
+        for path in [
+            "local.rs",
+            "../sibling-worktree/remote.rs",
+            wt_file.to_str().unwrap(),
+        ] {
+            assert!(native_permit(&store, &edit(path), &project, false).is_none(), "ro edit {path}");
+            assert!(native_permit(&store, &edit(path), &project, true).is_some(), "rw edit {path}");
+        }
+        assert!(native_permit(&store, &write("../sibling-worktree/created.rs"), &project, false).is_none());
+        assert!(native_permit(&store, &write(wt_new.to_str().unwrap()), &project, true).is_some());
+        // Protected targets, symlinks, and hardlinks stay denied for all roles.
+        std::fs::hard_link(&wt_file, &hardlink).unwrap();
+        for denied in [
+            "../sibling-worktree/.git",
+            worktree.join(".git").to_str().unwrap(),
+            worktree.join("link.rs").to_str().unwrap(),
+            hardlink.to_str().unwrap(),
+        ] {
+            assert!(native_permit(&store, &read(denied), &project, true).is_none(), "read {denied}");
+            assert!(native_permit(&store, &edit(denied), &project, true).is_none(), "edit {denied}");
+        }
+    }
+
     #[test]
     fn replacing_a_grep_target_changes_the_persisted_grant_identity() {
         let dir = tempfile::tempdir().unwrap();

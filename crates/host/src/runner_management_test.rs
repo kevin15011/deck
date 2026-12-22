@@ -681,12 +681,8 @@ async fn missing_observed_model_blocks_provider_turn() {
     let (_tx, rx) = tokio::sync::watch::channel(false);
     crate::native::run(app.clone(), id.into(), app.binary.clone(), rx).await;
     assert_eq!(app.receipt(id).unwrap().phase, Phase::Failed);
-    assert!(
-        app.receipt(id)
-            .unwrap()
-            .detail
-            .contains("acknowledgement missing")
-    );
+    let detail = app.receipt(id).unwrap().detail;
+    assert!(detail.contains("acknowledgement missing"), "{detail}");
     assert!(calls(d.path()).iter().all(|v| v["method"] != "turn/start"));
 }
 // Protects native authentication shared by two live Deck hosts. Kernel locks
@@ -1643,4 +1639,34 @@ fn settled_scope_releases_inherited_description() {
     assert!(first.scope_lock(true).is_ok());
     drop(shared_copy);
     drop(inherited);
+}
+
+// Protects: a catalog can contain free models with no signed-in account.
+// Report only credential presence. Never publish the native integration list
+// or infer that a particular selected model will authenticate successfully.
+#[tokio::test]
+async fn opencode_observation_separates_version_credentials_and_readiness() {
+    let dir = tempfile::tempdir().unwrap();
+    let binary = dir.path().join("opencode");
+    let fixture = |version: &str, response: &str| {
+        std::fs::write(&binary, format!(
+            "#!/bin/sh\ncase \"$*\" in\n--version) echo '{version}';;\n'auth list --format json --standalone') echo '{response}';;\n*) exit 1;;\nesac\n"
+        )).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    fixture("1.19.5", "[]");
+    let old = observe_installation(&binary, "opencode").await.unwrap();
+    assert_eq!(old["state"], "unsupported_version");
+    assert!(old["detail"].as_str().unwrap().contains("2.x"));
+    for (response, expected) in [
+        ("[]", json!(false)),
+        (r#"[{"name":"private-fixture"}]"#, json!(true)),
+        ("invalid private-fixture", Value::Null),
+    ] {
+        fixture("2.6.7", response);
+        let status = observe_installation(&binary, "opencode").await.unwrap();
+        assert_eq!(status["authenticated"], expected);
+        assert_eq!(status["ready"], false);
+        assert!(!status.to_string().contains("private-fixture"));
+    }
 }

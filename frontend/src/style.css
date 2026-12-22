@@ -1211,7 +1211,11 @@ details > pre { border: 1px solid var(--border); padding: .75rem; background: va
 .quota-window { margin-top:16px; }
 .quota-window-label { margin-bottom:8px; }
 .quota-track { height:8px; border-radius:4px; background:var(--tint); outline:1px solid var(--quota-status-color, var(--border)); overflow:hidden; }
-.quota-track > span { display:block; height:100%; background:var(--quota-status-color, var(--quota-fill)); }
+.quota-track > span { display:block; height:100%; background:var(--runner-quota-fill, var(--quota-status-color, var(--quota-fill))); }
+.quota-claude { --runner-quota-fill:light-dark(#b64b09, #e87832); }
+.quota-codex { --runner-quota-fill:#fff; }
+.quota-codex .quota-track { background:#626975; }
+.quota-agy { --runner-quota-fill:var(--quota-fill); }
 :root { --quota-fill:#6aa5ff; }
 :root[data-theme=light], :root[data-theme=catppuccin-latte], :root[data-theme=solarized-light], :root[data-theme=github-light] { --quota-fill:#1d60c4; }
 [data-quota-tone=warning] { --quota-status-color:light-dark(#806500, #f1ce51); }

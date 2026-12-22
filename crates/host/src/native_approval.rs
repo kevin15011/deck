@@ -25,6 +25,9 @@ pub fn validate_native(d: &Decision) -> Result<(), String> {
     match n.transport {
         Some(NativeTransport::CodexJsonRpc) => crate::codex_protocol::validate_legacy_native(d),
         Some(NativeTransport::OpencodeHttp) => {
+            crate::connected_opencode::execution::validate_legacy_approval(d)
+        }
+        Some(NativeTransport::OpencodeAcp) => {
             crate::connected_opencode::execution::validate_approval(d)
         }
         Some(NativeTransport::ClaudeSdk) => crate::claude::approval::validate(d),

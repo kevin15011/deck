@@ -56,6 +56,7 @@ pub mod rtk;
 pub mod runner_management;
 pub mod runner_updates;
 mod runner_compaction;
+mod lead_personality;
 mod agy;
 mod agy_acp;
 mod agy_approval;
@@ -1412,6 +1413,10 @@ impl Store {
 #[cfg(test)]
 #[path = "persistence_test.rs"]
 mod persistence_tests;
+
+#[cfg(test)]
+#[path = "skill_conformance_test.rs"]
+mod skill_conformance_tests;
 
 // Notification integration fixtures need an internally consistent timeline even
 // when the host wall clock steps backwards. Production time remains unchanged.

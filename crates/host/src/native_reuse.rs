@@ -121,7 +121,7 @@ struct Idle {
 // Bind launch inputs and disk configuration independently of native's in-memory
 // config cache. Account material is never read: inode/change metadata invalidates
 // a process, and account/read remains mandatory on every attempt.
-pub(super) fn key(
+pub(crate) fn key(
     app: &App,
     binary: &Path,
     receipt: &deck2_shared::Receipt,
@@ -154,6 +154,7 @@ pub(super) fn key(
         receipt.configuration,
         crate::runner_compaction::codex_override(crate::runner_compaction::codex_enabled())
     );
+    inputs.push_str(&crate::lead_personality::instructions());
     inputs.push_str(&format!("{user_config:?}:{}", user_config_key(&user_config)?));
     inputs.push_str(&crate::external_tools::context_mode::lifecycle::codex_runtime(&home));
     inputs.push_str(if crate::external_tools::context_mode::lifecycle::enabled("codex") {

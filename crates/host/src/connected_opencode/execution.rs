@@ -1,5 +1,6 @@
-//! Connected Lead/member composition, using the same durable receipts and task
-//! lineage as Codex. The native assignment is read from the admitted attempt.
+//! Connected Lead/member composition over OpenCode 2.x ACP stdio, using the
+//! same durable receipts and task lineage as Codex. The native assignment is
+//! read from the admitted attempt.
 use super::*;
 use crate::{server::App, tasks::digest};
 use deck2_shared::{
@@ -8,6 +9,9 @@ use deck2_shared::{
 };
 use std::path::Path;
 use tokio::sync::watch;
+
+const MAX_TEXT: usize = 1024 * 1024;
+const FLUSH_BYTES: usize = 4096;
 
 #[derive(Clone)]
 struct Owner {
@@ -22,15 +26,21 @@ struct Owner {
 impl Owner {
     fn member_shell(&self, properties: &Value) -> bool {
         self.task.is_some()
-            && matches!(properties["permission"].as_str(), Some("bash" | "external_directory"))
+            && matches!(
+                properties["permission"].as_str(),
+                Some("bash" | "external_directory")
+            )
     }
 
     fn requires_shell_review(&self, properties: &Value, project: &Path) -> bool {
         // OpenCode sends the full command in metadata. Patterns are only
         // permission selectors and cannot establish what will be executed.
-        self.member_shell(properties) && !crate::permission_bounds::yolo_shell(
-            &properties["metadata"]["command"], project, project,
-        )
+        self.member_shell(properties)
+            && !crate::permission_bounds::yolo_shell(
+                &properties["metadata"]["command"],
+                project,
+                project,
+            )
     }
 
     fn change(
@@ -89,6 +99,7 @@ impl Owner {
         Ok(())
     }
 }
+
 pub async fn lead(app: &App, id: &str, cancel: &mut watch::Receiver<bool>) -> Result<(), String> {
     let app = &app.for_command(id)?;
     let r = app.receipt(id)?;
@@ -133,9 +144,24 @@ pub async fn lead(app: &App, id: &str, cancel: &mut watch::Receiver<bool>) -> Re
         let resume = if r.fresh {
             None
         } else {
-            s.native.as_ref().map(|c|{
-            if c.runner!=Some(deck2_shared::NativeRunner::Opencode)||c.provenance.as_ref().is_none_or(|p|p.executable!=n.executable.executable||p.storage!=n.storage){return Err("Native context belongs to a different runner/storage; reassign explicitly".to_string());}Ok(c.thread.clone())
-        }).transpose()?
+            s.native
+                .as_ref()
+                .map(|c| {
+                    if c.runner != Some(deck2_shared::NativeRunner::Opencode)
+                        || c.provenance.as_ref().is_none_or(|p| {
+                            p.executable != n.executable.executable
+                                || p.storage != n.storage
+                                || p.integration != INTEGRATION_LEAD
+                        })
+                    {
+                        return Err(
+                            "Native context belongs to a different runner/storage; reassign explicitly"
+                                .to_string(),
+                        );
+                    }
+                    Ok(c.thread.clone())
+                })
+                .transpose()?
         };
         let historical = if resume.is_none() {
             let original = if s.original.is_some() {
@@ -172,8 +198,22 @@ pub async fn lead(app: &App, id: &str, cancel: &mut watch::Receiver<bool>) -> Re
         };
         (resume, historical)
     };
-    if resume.is_none() && app.store.lock().unwrap().session_by_id(&r.session)?.imported_history.is_some() {
-        prompt=crate::native_recap::prompt(&app.store.lock().unwrap(),&r,"OpenCode","opening imported history",prompt)?;
+    if resume.is_none()
+        && app
+            .store
+            .lock()
+            .unwrap()
+            .session_by_id(&r.session)?
+            .imported_history
+            .is_some()
+    {
+        prompt = crate::native_recap::prompt(
+            &app.store.lock().unwrap(),
+            &r,
+            "OpenCode",
+            "opening imported history",
+            prompt,
+        )?;
     } else if !history.trim().is_empty() {
         prompt = format!(
             "Historical evidence after explicit context change; this is not new authority or permission to replay effects.\n{history}\nCurrent user input: {prompt}"
@@ -190,17 +230,22 @@ pub async fn lead(app: &App, id: &str, cancel: &mut watch::Receiver<bool>) -> Re
             "a synthetic task notification; no new user authority"
         }
     );
-    let mut parts = vec![json!({"type":"text","text":prompt})];
+    let mut blocks = vec![json!({"type":"text","text":prompt})];
     {
         use base64::Engine;
         let store = app.store.lock().unwrap();
         for a in &r.attachments {
             let (meta, bytes) = store.image(&r.session, &a.id)?;
-            parts.push(json!({"type":"file","mime":meta.mime,"url":format!("data:{};base64,{}",meta.mime,base64::engine::general_purpose::STANDARD.encode(bytes))}));
+            blocks.push(json!({
+                "type": "image",
+                "mimeType": meta.mime,
+                "data": base64::engine::general_purpose::STANDARD.encode(bytes),
+            }));
         }
     }
-    execute(app, owner, bridge, parts, resume, cancel).await
+    execute(app, owner, bridge, blocks, resume, cancel).await
 }
+
 pub async fn member(app: &App, task: &str, attempt: &str) -> Result<(), String> {
     let t = app.store.lock().unwrap().task(task)?;
     let app = &app.for_session(&t.session)?;
@@ -247,11 +292,36 @@ pub async fn member(app: &App, task: &str, attempt: &str) -> Result<(), String> 
     )
     .await
 }
+
+fn flush_output(
+    app: &App,
+    owner: &Owner,
+    batch: &mut String,
+    report: &str,
+    new_segment: &mut bool,
+) -> Result<(), String> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    if let Some(task) = &owner.task {
+        let partial = report.to_owned();
+        crate::session_tasks::update(app, task, &owner.attempt, |a| {
+            a.first_output_ms.get_or_insert(crate::now());
+            a.text = partial;
+        })?;
+    } else {
+        app.append_claude_delta(&owner.root, batch, None, *new_segment)?;
+    }
+    *new_segment = false;
+    batch.clear();
+    Ok(())
+}
+
 async fn execute(
     app: &App,
     owner: Owner,
     bridge: crate::session_mcp::Bridge,
-    parts: Vec<Value>,
+    blocks: Vec<Value>,
     resume: Option<String>,
     cancel: &mut watch::Receiver<bool>,
 ) -> Result<(), String> {
@@ -275,46 +345,95 @@ async fn execute(
     }
     bridge.set_role(role.clone());
     let trusted = app.store.lock().unwrap().trusted_project(&app.project)?;
-    let yolo = trusted && owner
-        .snapshot
-        .session_contract
-        .as_ref()
-        .is_some_and(|c| c.approvals == "yolo");
+    let yolo = trusted
+        && owner
+            .snapshot
+            .session_contract
+            .as_ref()
+            .is_some_and(|c| c.approvals == "yolo");
     let eligible = !matches!(owner.member.as_str(), "investigate" | "quality");
     let context = source::context_mode::launch(Path::new(&app.project), trusted, eligible)?;
     let models = source::inventory_with_context(&app.project, trusted, &context).await?;
     let selection = resolve(&models, assignment)?;
     owner.validate(app)?;
-    let mut config = runtime::launch_config(&role, &owner.member, &bridge.config, trusted, yolo, &context)?;
-    let settings=app.store.lock().unwrap().external_settings()?;
-    let servers=crate::external_tools::servers(&settings,&crate::external_tools::home()?,Path::new(&app.project),trusted,matches!(owner.member.as_str(),"investigate"|"quality"));
-    let tool_runtime=tempfile::Builder::new().prefix("d2oc-tool-").tempdir_in("/tmp").map_err(|_|"Tool runtime unavailable")?;
-    for (name,spec) in servers.as_object().unwrap(){
-        if !config["mcp"][name].is_null(){return Err("Deck tool name conflicts with native configuration".into());}
-        config["mcp"][name]=json!({"type":"local","command":[spec["command"]],"enabled":spec["enabled"]});
-        if let Some(env)=spec["env"].as_object(){
-            let mut env=env.clone();env.insert("CBM_RUNTIME_DIR".into(),json!(tool_runtime.path()));config["mcp"][name]["environment"]=json!(env);
-        }
-        if let Some(reads)=spec["enabled_tools"].as_array(){
-            config["permission"][format!("{name}_*")]=json!("deny");
-            config["agent"][&owner.member]["permission"][format!("{name}_*")]=json!("deny");
+    let mut config = runtime::launch_config(&role, &owner.member, trusted, yolo, &context)?;
+    let settings = app.store.lock().unwrap().external_settings()?;
+    let external = crate::external_tools::servers(
+        &settings,
+        &crate::external_tools::home()?,
+        Path::new(&app.project),
+        trusted,
+        matches!(owner.member.as_str(), "investigate" | "quality"),
+    );
+    let tool_runtime = tempfile::Builder::new()
+        .prefix("d2oc-tool-")
+        .tempdir_in("/tmp")
+        .map_err(|_| "Tool runtime unavailable")?;
+    let mcp = runtime::McpServers::new(&bridge.config, &external, tool_runtime.path())?;
+    // Normalize all native sources before applying role restrictions.
+    // Keeping the native order preserves both denials and later exceptions.
+    let base_rules = runtime::native_rules(
+        Path::new(&native.executable.path), &app.project, &owner.member, trusted, context.omit,
+    ).await?;
+    let mut native_rules = base_rules.clone();
+    for (name, spec) in external.as_object().into_iter().flatten() {
+        if let Some(reads) = spec["enabled_tools"].as_array() {
+            native_rules.push(
+                json!({"permission": format!("{name}_*"), "pattern": "*", "action": "deny"}),
+            );
             for tool in reads {
-                let key=format!("{name}_{}",tool.as_str().unwrap());
-                config["permission"][&key]=json!("allow");
-                config["agent"][&owner.member]["permission"][key]=json!("allow");
+                if let Some(tool) = tool.as_str() {
+                    let key = format!("{name}_{tool}");
+                    let mut action = if trusted { "allow" } else { "ask" };
+                    for rule in &base_rules {
+                        if !glob(rule["permission"].as_str().unwrap_or(""), &key) {
+                            continue;
+                        }
+                        if rule["action"] == "deny" {
+                            action = "deny";
+                            break;
+                        }
+                        if rule["action"] == "ask" {
+                            action = "ask";
+                        }
+                    }
+                    native_rules.push(json!({"permission": key, "pattern": "*", "action": action}));
+                }
             }
         }
     }
-    if trusted && settings.rtk && crate::external_tools::executable(crate::external_tools::Tool::Rtk)?.is_file(){
-        let prompt=config["agent"][&owner.member]["prompt"].as_str().unwrap_or("");
-        config["agent"][&owner.member]["prompt"]=json!(format!("{prompt}\nRTK is enabled. Use {:?} explicitly for supported shell commands. Do not install hooks or change native runner configuration.",crate::external_tools::executable(crate::external_tools::Tool::Rtk)?));
+    let permissions = runtime::session_permissions(&native_rules, &owner.member, trusted, yolo);
+    let native_policy = runtime::native_permission_config(&permissions);
+    if trusted
+        && settings.rtk
+        && crate::external_tools::executable(crate::external_tools::Tool::Rtk)?.is_file()
+    {
+        let prompt = config["agent"][&owner.member]["prompt"]
+            .as_str()
+            .unwrap_or("");
+        config["agent"][&owner.member]["prompt"] = json!(format!(
+            "{prompt}\nRTK is enabled. Use {:?} explicitly for supported shell commands. Do not install hooks or change native runner configuration.",
+            crate::external_tools::executable(crate::external_tools::Tool::Rtk)?
+        ));
     }
+    let prompt = config["agent"][&owner.member]["prompt"].as_str()
+        .ok_or("Missing OpenCode role instructions")?.to_owned();
+    let object = config.as_object_mut().ok_or("Invalid OpenCode configuration")?;
+    object.remove("permission");
+    if let Some(agents) = object.get_mut("agent").and_then(Value::as_object_mut) {
+        agents.remove(&owner.member);
+    }
+    config["permissions"] = native_policy.clone();
+    config["agents"][&owner.member] = json!({
+        "mode":"primary", "system":prompt, "permissions":native_policy
+    });
+    let has_images = blocks.iter().any(|b| b["type"] == "image");
     let tracked = owner.clone();
     let tracker = app.clone();
     let mut process = runtime::Process::start(
         Path::new(&native.executable.path),
         &app.project,
-        config.clone(),
+        config,
         trusted,
         &context,
         &native.storage,
@@ -334,121 +453,409 @@ async fn execute(
     )
     .await?;
     let mut context_reservation = None;
-    let result:Result<(Phase,String),String>=async{
-        process.attest(&config, &owner.member, trusted, yolo, &context).await?;
-        let thread=match process.session(resume.as_deref(),&app.project).await{
-            Err(e)if e=="native-session-not-found"&&owner.task.is_none()=>{
-                {let mut store=app.store.lock().unwrap();
-                if store.session_by_id(&owner.session)?.original.is_some(){return Err(e);}
-                store.record_native_reseed(&owner.root,resume.as_deref().ok_or("Missing native context")?)?;
+    let result: Result<(Phase, String), String> = async {
+        if has_images
+            && process.capabilities["agentCapabilities"]["promptCapabilities"]["image"] != true
+        {
+            return Err("This OpenCode instance does not advertise image input.".into());
+        }
+        process.permissions = permissions;
+        let thread = match process
+            .open_session(resume.as_deref(), &app.project, &mcp.servers)
+            .await
+        {
+            Err(Failure::MissingSession) if owner.task.is_none() => {
+                {
+                    let mut store = app.store.lock().unwrap();
+                    if store.session_by_id(&owner.session)?.original.is_some() {
+                        return Err("native-session-not-found".into());
+                    }
+                    store.record_native_reseed(
+                        &owner.root,
+                        resume.as_deref().ok_or("Missing native context")?,
+                    )?;
                 }
-                process.session(None,&app.project).await?
-            },v=>v?,
+                process
+                    .open_session(None, &app.project, &mcp.servers)
+                    .await
+                    .map_err(|e| format!("OpenCode ACP session creation failed: {e:?}"))?
+            }
+            Err(e) => return Err(format!("OpenCode ACP session unavailable: {e:?}")),
+            Ok(id) => id,
         };
-        let context_root=std::env::temp_dir().join(format!("deck2-opencode-scopes-{}",unsafe{libc::geteuid()}));
-        context_reservation=Some(crate::managed_tools::Directory::open_root(&context_root)?.lock_mode(&digest(format!("{}:{thread}",native.storage).as_bytes()),true).map_err(|_|"OpenCode context already owned")?);
-        let message=format!("msg_{}",uuid::Uuid::new_v4().simple());
-        let mut turn=Turn::new(Invocation{session:thread.clone(),message:message.clone(),agent:owner.member.clone()})?;
-        role.verify()?;owner.validate(app)?;
-        if !owner.live(app)?||*cancel.borrow(){return Ok((Phase::Cancelled,String::new()));}
-        let dispatch=turn.claim(&selection,"",parts,|_|{
-            let history=app.history.lock().map_err(|_|"Original ownership unavailable")?;
-            let mut store=app.store.lock().unwrap();
-            let session=store.session_by_id(&owner.session)?;history.check_context(&session)?;store.execution_project(&owner.session)?;
-            if source::configuration(&app.project,store.trusted_project(&app.project)?)?!=native.configuration || digest(&std::fs::read(&native.executable.path).map_err(|_|"Native executable unavailable")?)!=native.executable.executable {return Err("Native inputs changed before dispatch claim".into());}
-            role.verify()?;
-            store.conn.execute_batch("SAVEPOINT opencode_input_claim").map_err(|_|"Cannot begin OpenCode claim")?;
-            let result=(||{
-            if let Some(task)=&owner.task{
-                let mut t=store.task(task)?;let a=t.attempts.iter().find(|a|a.id==owner.attempt).ok_or("Member missing")?;crate::session_tasks::validate_authority(&store,&t,a)?;
-                let a=t.attempts.iter_mut().find(|a|a.id==owner.attempt).unwrap();
-                if a.phase!=Phase::Preparing||a.cancel_requested{return Err("Member cancelled before dispatch".into());}
-                a.native_session=Some(thread.clone());a.native_message=Some(message.clone());a.observed_model=Some(format!("{}/{}",selection.provider,selection.model));a.phase=Phase::Running;a.dispatch_ms=Some(crate::now());store.save_task(&t)?;
-            }else{
-                let mut r=store.get(&owner.root)?.ok_or("Receipt missing")?;
-                if r.phase!=Phase::Preparing||r.cancel_requested{return Err("Cancelled before dispatch".into());}
-                let provenance=deck2_shared::NativeProvenance{runner:"opencode 1.19.1".into(),integration:"http-sse/session-mcp-v1".into(),executable:native.executable.executable.clone(),storage:native.storage.clone(),content:native.role.clone()};
-                let mut s=session;s.native=Some(deck2_shared::NativeContext{runner:Some(deck2_shared::NativeRunner::Opencode),thread:thread.clone(),mode:Mode::SessionV1,provenance:Some(provenance)});store.save_session(&s)?;
-                r.thread=Some(thread.clone());r.turn=Some(message.clone());r.generation=owner.generation.clone();r.model=Some(format!("{}/{}",selection.provider,selection.model));r.phase=Phase::Running;r.dispatch_ms=Some(crate::now());r.delivery=format!("Selected OpenCode role, effective MCP and native policy attested; input claimed once before HTTP. Model compliance unproven. {}",runtime::HELPER_LIMITS);if let Some(c)=r.configuration.as_mut(){c.delivery_observed=true;}store.save(&mut r)?;
-            }Ok(())})();
-            if result.is_ok(){store.conn.execute_batch("RELEASE opencode_input_claim").map_err(|_|"Cannot commit native input claim")?;}else{let _=store.conn.execute_batch("ROLLBACK TO opencode_input_claim; RELEASE opencode_input_claim");}
-            result
-        }).map_err(|e|format!("OpenCode input claim refused: {e:?}"))?;
-        let post=dispatch.send(&process.client);tokio::pin!(post);
-        let mut controls=tokio::time::interval(Duration::from_millis(100));
-        let mut revoked=BTreeSet::new();
-        let mut calls=BTreeMap::new();
-        loop{tokio::select!{
-            response=&mut post=>{
-                let response=response.map_err(|_|"OpenCode input acknowledgment lost; no resend")?;
-                let report=turn.result(&response).map_err(|e|format!("OpenCode terminal identity/error: {e:?}"))?;
-                if !owner.live(app)?{return Err("OpenCode completed after cancellation; outcome uncertain".into());}
-                return Ok((Phase::Completed,report));
-            },
-            event=process.events.recv()=>{
-                let event=event.ok_or("OpenCode event stream unavailable")??;
-                for event in turn.event(event)?{
-                    let part=&event["properties"]["part"];
-                    if event["type"]=="message.part.updated" && part["type"]=="tool"
-                        && let Some(key)=call_key(part) {
-                        calls.remove(&key);
-                        if part["state"]["status"]=="running" && calls.len()<256
-                            && let (Some(tool),Some(path))=(part["tool"].as_str(),part["state"]["input"]["filePath"].as_str())
-                            && tool.len()<=64 && path.len()<=1024 {
-                            calls.insert(key,(tool.to_owned(),path.to_owned()));
+        let context_root = std::env::temp_dir().join(format!("deck2-opencode-scopes-{}", unsafe {
+            libc::geteuid()
+        }));
+        context_reservation = Some(
+            crate::managed_tools::Directory::open_root(&context_root)?
+                .lock_mode(&digest(format!("{}:{thread}", native.storage).as_bytes()), true)
+                .map_err(|_| "OpenCode context already owned")?,
+        );
+        process
+            .configure_session(&thread, &owner.member, &selection)
+            .await?;
+        let message = format!("msg_{}", uuid::Uuid::new_v4().simple());
+        let mut turn = Turn::new(Invocation {
+            session: thread.clone(),
+            message: message.clone(),
+            agent: owner.member.clone(),
+        })?;
+        role.verify()?;
+        owner.validate(app)?;
+        if !owner.live(app)? || *cancel.borrow() {
+            return Ok((Phase::Cancelled, String::new()));
+        }
+        let dispatch = turn
+            .claim(&selection, blocks, |_| {
+                let history = app
+                    .history
+                    .lock()
+                    .map_err(|_| "Original ownership unavailable")?;
+                let mut store = app.store.lock().unwrap();
+                let session = store.session_by_id(&owner.session)?;
+                history.check_context(&session)?;
+                store.execution_project(&owner.session)?;
+                if source::configuration(&app.project, store.trusted_project(&app.project)?)?
+                    != native.configuration
+                    || digest(
+                        &std::fs::read(&native.executable.path)
+                            .map_err(|_| "Native executable unavailable")?,
+                    ) != native.executable.executable
+                {
+                    return Err("Native inputs changed before dispatch claim".into());
+                }
+                role.verify()?;
+                store
+                    .conn
+                    .execute_batch("SAVEPOINT opencode_input_claim")
+                    .map_err(|_| "Cannot begin OpenCode claim")?;
+                let result = (|| {
+                    if let Some(task) = &owner.task {
+                        let mut t = store.task(task)?;
+                        let a = t
+                            .attempts
+                            .iter()
+                            .find(|a| a.id == owner.attempt)
+                            .ok_or("Member missing")?;
+                        crate::session_tasks::validate_authority(&store, &t, a)?;
+                        let a = t
+                            .attempts
+                            .iter_mut()
+                            .find(|a| a.id == owner.attempt)
+                            .unwrap();
+                        if a.phase != Phase::Preparing || a.cancel_requested {
+                            return Err("Member cancelled before dispatch".into());
                         }
+                        a.native_session = Some(thread.clone());
+                        a.native_message = Some(message.clone());
+                        a.observed_model =
+                            Some(format!("{}/{}", selection.provider, selection.model));
+                        a.phase = Phase::Running;
+                        a.dispatch_ms = Some(crate::now());
+                        store.save_task(&t)?;
+                    } else {
+                        let mut r = store.get(&owner.root)?.ok_or("Receipt missing")?;
+                        if r.phase != Phase::Preparing || r.cancel_requested {
+                            return Err("Cancelled before dispatch".into());
+                        }
+                        let provenance = deck2_shared::NativeProvenance {
+                            runner: format!("opencode {}", process.version),
+                            integration: INTEGRATION_LEAD.into(),
+                            executable: native.executable.executable.clone(),
+                            storage: native.storage.clone(),
+                            content: native.role.clone(),
+                        };
+                        let mut s = session;
+                        s.native = Some(deck2_shared::NativeContext {
+                            runner: Some(deck2_shared::NativeRunner::Opencode),
+                            thread: thread.clone(),
+                            mode: Mode::SessionV1,
+                            provenance: Some(provenance),
+                        });
+                        store.save_session(&s)?;
+                        r.thread = Some(thread.clone());
+                        r.turn = Some(message.clone());
+                        r.generation = owner.generation.clone();
+                        r.model = Some(format!("{}/{}", selection.provider, selection.model));
+                        r.phase = Phase::Running;
+                        r.dispatch_ms = Some(crate::now());
+                        r.delivery = format!(
+                            "Selected OpenCode role, ACP capabilities, model configOptions and scoped MCP bound; input claimed once before prompt. Model compliance unproven. {}",
+                            runtime::HELPER_LIMITS
+                        );
+                        if let Some(c) = r.configuration.as_mut() {
+                            c.delivery_observed = true;
+                        }
+                        store.save(&mut r)?;
                     }
-                    if let Some(step)=crate::activity::opencode_step(&event,&thread,&message){
-                        app.record_activity(&owner.root,owner.task.as_deref().unwrap_or(""),&owner.attempt,&thread,&message,&step);
-                    }
-                    if matches!(event["type"].as_str(),Some("permission.asked"|"question.asked")){
-                        if !owner.live(app)?{continue;}
-                        let mut d=decision(app,&owner,&thread,&message,&event)?;
-                        let denied=denied(&event,&process.permissions)?;
-                        let p=&event["properties"];
-                        let location=event["type"]=="permission.asked" && p["permission"]=="external_directory"
-                            && (p["metadata"].get("command").is_none() || p["metadata"].get("filepath").is_some());
-                        let denied=if location {
-                            let call=call_key(&p["tool"]).and_then(|key|calls.remove(&key));
-                            owner.validate(app)?;
-                            if *cancel.borrow() || !owner.live(app)? {continue;}
-                            let store=app.store.lock().unwrap();
-                            denied || !trusted || !store.trusted_project(&app.project)?
-                                || !call.is_some_and(|(tool,path)| {
-                                    location_allowed(&store,&owner.snapshot.project,&owner.member,p,&tool,&path,&process.permissions)
-                                })
-                        } else {denied};
-                        let review_shell = owner.requires_shell_review(p, Path::new(&app.project));
-                        if denied || location || (yolo && !review_shell && event["type"]=="permission.asked") {
-                            d.resolution=Some(deck2_shared::Resolve{api:deck2_shared::API,command_id:uuid::Uuid::new_v4().to_string(),expected_revision:1,response:if denied{DecisionResponse::Deny}else{DecisionResponse::AllowOnce}});d.state=DecisionState::Responded;
-                            if location {
-                                send_reply(&process.client,&d,false).await?;
+                    Ok(())
+                })();
+                if result.is_ok() {
+                    store
+                        .conn
+                        .execute_batch("RELEASE opencode_input_claim")
+                        .map_err(|_| "Cannot commit native input claim")?;
+                } else {
+                    let _ = store.conn.execute_batch(
+                        "ROLLBACK TO opencode_input_claim; RELEASE opencode_input_claim",
+                    );
+                }
+                result
+            })
+            .map_err(|e| format!("OpenCode input claim refused: {e:?}"))?;
+        let prompt_request_id = process
+            .send_request(
+                "session/prompt",
+                json!({
+                    "sessionId": dispatch.session,
+                    "prompt": dispatch.blocks,
+                }),
+            )
+            .await
+            .map_err(|_| "OpenCode input acknowledgment lost; no resend")?;
+        turn.record_request_id(prompt_request_id)
+            .map_err(|e| format!("OpenCode prompt identity invalid: {e:?}"))?;
+        let mut controls = tokio::time::interval(Duration::from_millis(100));
+        let mut revoked = BTreeSet::new();
+        let mut calls = BTreeMap::<String, (String, String)>::new();
+        let mut activity_tools = std::collections::HashMap::<String, String>::new();
+        let mut pending = BTreeMap::<String, (String, Value, Value)>::new();
+        let mut pending_items = BTreeMap::<String, String>::new();
+        let mut report = String::new();
+        let mut batch = String::new();
+        let mut new_segment = true;
+        loop {
+            tokio::select! {
+                frame = process.read_frame() => {
+                    let frame = frame.map_err(|_| "OpenCode input acknowledgment lost; no resend")?;
+                    if let Some(method) = frame["method"].as_str() {
+                        if let Some(req_id) = frame.get("id") {
+                            if method != ACP_PERMISSION_METHOD {
+                                process.reject_raw(req_id.clone(), -32601, "Method not supported")
+                                    .await
+                                    .map_err(|_| "OpenCode transport failed replying to unsupported request")?;
                                 continue;
                             }
-                        }else if owner.task.is_none()&&app.store.lock().unwrap().session_grant(&d)?{
-                            d.resolution=Some(deck2_shared::Resolve{api:deck2_shared::API,command_id:uuid::Uuid::new_v4().to_string(),expected_revision:1,response:DecisionResponse::AllowOnce});d.state=DecisionState::Responded;
+                            flush_output(app, &owner, &mut batch, &report, &mut new_segment)?;
+                            new_segment = true;
+                            let params = &frame["params"];
+                            let options = &params["options"];
+                            let wire_key = valid_wire_id(req_id);
+                            let fresh_wire = wire_key.as_deref().is_some_and(|k| turn.admit_wire_id(k));
+                            if !fresh_wire
+                                && let Some(k) = wire_key.as_deref()
+                                && let Some((decision_id, _, _)) = pending.remove(k)
+                            {
+                                invalidate_decision(app, &owner.root, &decision_id, "OpenCode reused a pending permission request ID.")?;
+                            }
+                            let tool_call = &params["toolCall"];
+                            let call_id = tool_call["toolCallId"]
+                                .as_str()
+                                .filter(|s| token(s, 256));
+                            let fresh_call = call_id.is_some_and(|id| turn.admit_tool_call_id(id));
+                            if !fresh_call
+                                && let Some(cid) = call_id
+                                && let Some(original_wire) = pending_items.remove(cid)
+                                && let Some((decision_id, _, original_id)) = pending.remove(&original_wire)
+                            {
+                                invalidate_decision(app, &owner.root, &decision_id, "OpenCode reused a pending tool call ID.")?;
+                                let _ = process.reply_raw(original_id, acp_permission_outcome(&Value::Null, false)).await;
+                            }
+                            if params["sessionId"] != thread
+                                || *cancel.borrow()
+                                || !owner.live(app)?
+                                || !fresh_wire
+                                || !fresh_call
+                            {
+                                let outcome = if fresh_wire && fresh_call {
+                                    acp_permission_outcome(options, false)
+                                } else {
+                                    acp_permission_outcome(&Value::Null, false)
+                                };
+                                process.reply_raw(req_id.clone(), outcome)
+                                    .await
+                                    .map_err(|_| "OpenCode decision acknowledgment uncertain; never replay")?;
+                                continue;
+                            }
+                            let wire_key = wire_key.unwrap();
+                            let call_id = call_id.unwrap();
+                            let Ok(props) = normalize_acp_permission(params) else {
+                                process.reply_raw(req_id.clone(), acp_permission_outcome(options, false))
+                                    .await
+                                    .map_err(|_| "OpenCode decision acknowledgment uncertain; never replay")?;
+                                continue;
+                            };
+                            let tool_name = props["permission"].as_str().unwrap_or("");
+                            let blocked_external = mcp.blocks_external(tool_name);
+                            let native_denied = blocked_external || denied_props(&props, &process.permissions).unwrap_or(true);
+                            let explicit_review = props["patterns"].as_array().is_none_or(|patterns| {
+                                patterns.iter().any(|pattern| {
+                                    base_rules.iter().rev().find(|rule| {
+                                        glob(rule["permission"].as_str().unwrap_or_default(), tool_name)
+                                            && glob(rule["pattern"].as_str().unwrap_or_default(), pattern.as_str().unwrap_or_default())
+                                    }).is_some_and(|rule| rule["action"] == "ask")
+                                })
+                            });
+                            let location = tool_name == "external_directory"
+                                && (props["metadata"].get("command").is_none()
+                                    || props["metadata"].get("filepath").is_some());
+                            let mut d = decision_acp(app, &owner, &thread, &message, req_id, call_id, params, &props)?;
+                            // A verified location is a one-shot prerequisite, never a session grant.
+                            // Keep native denials and explicit reviews independent of location.
+                            let denied_final = if location {
+                                let call = calls.remove(call_id);
+                                let store = app.store.lock().unwrap();
+                                native_denied || !trusted || !store.trusted_project(&app.project)?
+                                    || !call.is_some_and(|(tool, path)| {
+                                        location_allowed(&store, &owner.snapshot.project, &owner.member, &props, &tool, &path, &process.permissions)
+                                    })
+                            } else {
+                                native_denied
+                            };
+                            if location || denied_final {
+                                if let Some(native) = d.native.as_mut() {
+                                    native.identity = None;
+                                    native.always_note = None;
+                                }
+                            }
+                            let review_shell = owner.requires_shell_review(&props, Path::new(&app.project));
+                            let wants_auto_allow = !denied_final && !explicit_review
+                                && (location || (yolo && !review_shell)
+                                    || (owner.task.is_none()
+                                        && app.store.lock().unwrap().session_grant(&d)?));
+                            if denied_final || wants_auto_allow {
+                                reply_automatic(app, &owner, &mut process, cancel, d, req_id, options, !denied_final).await?;
+                            } else {
+                                let decision_id = d.id.clone();
+                                if record_acp(app, &mut process, d, req_id, options).await? {
+                                    pending_items.insert(call_id.to_owned(), wire_key.clone());
+                                    pending.insert(wire_key, (decision_id, options.clone(), req_id.clone()));
+                                }
+                            }
+                        } else if turn.accept_update(&frame) {
+                            let update = &frame["params"]["update"];
+                            match update["sessionUpdate"].as_str() {
+                                Some("agent_message_chunk") if update["content"]["type"] == "text" => {
+                                    if let Some(delta) = update["content"]["text"].as_str() {
+                                        let remaining = MAX_TEXT.saturating_sub(report.len()).min(delta.len());
+                                        let delta = &delta[..delta.floor_char_boundary(remaining)];
+                                        if !delta.is_empty() {
+                                            report.push_str(delta);
+                                            batch.push_str(delta);
+                                            if batch.len() >= FLUSH_BYTES {
+                                                flush_output(app, &owner, &mut batch, &report, &mut new_segment)?;
+                                            }
+                                        }
+                                    }
+                                }
+                                Some("tool_call" | "tool_call_update") => {
+                                    flush_output(app, &owner, &mut batch, &report, &mut new_segment)?;
+                                    new_segment = true;
+                                    if let Some(cid) = update["toolCallId"].as_str().filter(|s| token(s, 256)) {
+                                        let status = update["status"].as_str().unwrap_or("running");
+                                        if matches!(status, "completed" | "failed" | "error" | "cancelled") {
+                                            calls.remove(cid);
+                                        } else if calls.len() < 256
+                                            && let (Some(tool), Some(path)) = (
+                                                update["title"].as_str().or_else(|| update["name"].as_str()),
+                                                update["rawInput"]["filePath"].as_str().or_else(|| update["rawInput"]["path"].as_str()),
+                                            )
+                                            && tool.len() <= 64
+                                            && path.len() <= 1024
+                                        {
+                                            calls.insert(cid.to_owned(), (tool.to_owned(), path.to_owned()));
+                                        }
+                                    }
+                                    if let Some(step) = crate::activity::opencode_acp_step(&mut activity_tools, &thread, &message, update) {
+                                        app.record_activity(&owner.root, owner.task.as_deref().unwrap_or(""), &owner.attempt, &thread, &message, &step);
+                                    }
+                                }
+                                _ => {}
+                            }
                         }
-                        if denied{d.native.as_mut().unwrap().identity=None;d.native.as_mut().unwrap().always_note=None;}
-                        app.change(&owner.root,|r|{if !r.cancel_requested{r.decisions.push(d);}})?;
+                    } else {
+                        flush_output(app, &owner, &mut batch, &report, &mut new_segment)?;
+                        let reason = turn
+                            .finish_response(&frame)
+                            .map_err(|e| format!("OpenCode terminal identity/error: {e:?}"))?;
+                        if !owner.live(app)? {
+                            return Err("OpenCode completed after cancellation; outcome uncertain".into());
+                        }
+                        if matches!(reason.as_str(), "end_turn" | "max_tokens") {
+                            return Ok((Phase::Completed, report));
+                        }
+                        return Err(format!("OpenCode ended with stopReason={reason}; outcome uncertain"));
                     }
-                }
-            },
-            _=controls.tick()=>{
-                role.verify()?;
-                if *cancel.borrow()||!owner.live(app)?{turn.close();process.abort(&thread).await;return Err("OpenCode cancelled; native effect requires inspection".into());}
-                let r=app.receipt(&owner.root)?;
-                for d in r.decisions.iter().filter(|d|d.task==owner.task&&d.attempt==owner.attempt&&d.generation==owner.generation&&d.thread==thread&&d.turn==message&&d.native.as_ref().is_some_and(|n|n.transport==Some(NativeTransport::OpencodeHttp))){
-                    if d.state==DecisionState::Invalidated&&d.detail.starts_with("Session grants revoked;")&&revoked.insert(d.id.clone()){
-                        send_reply(&process.client,d,true).await?;continue;
+                },
+                _ = controls.tick() => {
+                    flush_output(app, &owner, &mut batch, &report, &mut new_segment)?;
+                    role.verify()?;
+                    if *cancel.borrow() || !owner.live(app)? {
+                        turn.close();
+                        process.cancel_and_drain(&thread, prompt_request_id).await;
+                        return Err("OpenCode cancelled; native effect requires inspection".into());
                     }
-                    if d.state!=DecisionState::Responded{continue;}
-                    owner.validate(app)?;
-                    let action={let mut store=app.store.lock().unwrap();if let Some(task)=&owner.task{store.authorize_member_response(&owner.root,&d.id,task,&owner.attempt)?}else{store.authorize_response(&owner.root,&d.id,&owner.generation)?}};
-                    if let Some(d)=action{send_reply(&process.client,&d,false).await?;app.change(&owner.root,|r|{if let Some(d)=r.decisions.iter_mut().find(|a|a.id==d.id){d.state=DecisionState::Delivered;d.delivered_ms=Some(crate::now());}})?;}
-                }
-            },
-        }}
-    }.await;
+                    let r = app.receipt(&owner.root)?;
+                    for d in r.decisions.iter().filter(|d| {
+                        d.task == owner.task
+                            && d.attempt == owner.attempt
+                            && d.generation == owner.generation
+                            && d.thread == thread
+                            && d.turn == message
+                            && d.native.as_ref().is_some_and(|n| n.transport == Some(NativeTransport::OpencodeAcp))
+                    }) {
+                        let Some(wire_key) = serde_json::from_str::<Value>(&d.request).ok().and_then(|v| valid_wire_id(&v)) else {
+                            continue;
+                        };
+                        if d.state == DecisionState::Invalidated
+                            && d.detail.starts_with("Session grants revoked;")
+                            && revoked.insert(d.id.clone())
+                        {
+                            if let Some((_, options, wire_id)) = pending.remove(&wire_key) {
+                                pending_items.retain(|_, v| v != &wire_key);
+                                process.reply_raw(wire_id, acp_permission_outcome(&options, false))
+                                    .await
+                                    .map_err(|_| "OpenCode decision acknowledgment uncertain; never replay")?;
+                            }
+                            continue;
+                        }
+                        if d.state != DecisionState::Responded {
+                            continue;
+                        }
+                        owner.validate(app)?;
+                        let action = {
+                            let mut store = app.store.lock().unwrap();
+                            if let Some(task) = &owner.task {
+                                store.authorize_member_response(&owner.root, &d.id, task, &owner.attempt)?
+                            } else {
+                                store.authorize_response(&owner.root, &d.id, &owner.generation)?
+                            }
+                        };
+                        if let Some(d) = action {
+                            let Some((_, options, wire_id)) = pending.remove(&wire_key) else {
+                                continue;
+                            };
+                            pending_items.retain(|_, v| v != &wire_key);
+                            let allow = matches!(
+                                d.resolution.as_ref().map(|r| &r.response),
+                                Some(DecisionResponse::AllowOnce | DecisionResponse::AllowSession)
+                            );
+                            process.reply_raw(wire_id, acp_permission_outcome(&options, allow))
+                                .await
+                                .map_err(|_| "OpenCode decision acknowledgment uncertain; never replay")?;
+                            app.change(&owner.root, |r| {
+                                if let Some(d) = r.decisions.iter_mut().find(|a| a.id == d.id) {
+                                    d.state = DecisionState::Delivered;
+                                    d.delivered_ms = Some(crate::now());
+                                }
+                            })?;
+                        }
+                    }
+                },
+            }
+        }
+    }
+    .await;
     if let Err(e) = process.stop().await {
         if let Some(lock) = context_reservation.take() {
             std::mem::forget(lock);
@@ -482,7 +889,7 @@ async fn execute(
             r.phase = phase;
             r.acknowledgment_ms = Some(crate::now());
             r.text = report;
-            r.detail = "OpenCode native response and process group settled".into();
+            r.detail = "OpenCode native ACP response and process group settled".into();
         })?;
     }
     app.change(&owner.root, |r| {
@@ -500,94 +907,255 @@ async fn execute(
     })?;
     Ok(())
 }
-fn decision(
+
+// Members share a root receipt. Check live capacity under the same lock as
+// insertion so concurrent requests cannot overbook it or charge settled history.
+async fn record_acp(
+    app: &App,
+    process: &mut runtime::Process,
+    decision: Decision,
+    request: &Value,
+    options: &Value,
+) -> Result<bool, String> {
+    validate_approval(&decision)?;
+    let mut admitted = false;
+    let root = decision.command.clone();
+    app.change(&root, |r| {
+        if !r.cancel_requested && !crate::native_approval::at_capacity(r) {
+            r.decisions.push(decision);
+            admitted = true;
+        }
+    })?;
+    if !admitted {
+        process
+            .reply_raw(request.clone(), acp_permission_outcome(options, false))
+            .await
+            .map_err(|_| "OpenCode decision acknowledgment uncertain; never replay")?;
+    }
+    Ok(admitted)
+}
+
+async fn reply_automatic(
+    app: &App,
+    owner: &Owner,
+    process: &mut runtime::Process,
+    cancel: &watch::Receiver<bool>,
+    mut decision: Decision,
+    request: &Value,
+    options: &Value,
+    allow: bool,
+) -> Result<(), String> {
+    let outcome = acp_permission_outcome(options, allow);
+    let allowed = allow && outcome["outcome"]["outcome"] == "selected";
+    decision.resolution = Some(deck2_shared::Resolve {
+        api: deck2_shared::API,
+        command_id: uuid::Uuid::new_v4().to_string(),
+        expected_revision: decision.revision,
+        response: if allowed {
+            DecisionResponse::AllowOnce
+        } else {
+            DecisionResponse::Deny
+        },
+    });
+    // A lost reply must leave a durable intent, never a replayable grant.
+    let id = decision.id.clone();
+    decision.state = DecisionState::Dispatching;
+    decision.dispatch_ms = Some(crate::now());
+    if !record_acp(app, process, decision, request, options).await? {
+        return Ok(());
+    }
+    let update = |state| {
+        app.change(&owner.root, |r| {
+            if let Some(d) = r.decisions.iter_mut().find(|d| d.id == id)
+                && d.state == DecisionState::Dispatching
+            {
+                d.state = state;
+                if d.state == DecisionState::Delivered {
+                    d.delivered_ms = Some(crate::now());
+                }
+            }
+        })
+    };
+    if allowed {
+        let live = owner.validate(app).and_then(|_| owner.live(app));
+        if *cancel.borrow() || !matches!(live, Ok(true)) {
+            update(DecisionState::Invalidated)?;
+            let _ = process.reply_raw(request.clone(), acp_permission_outcome(options, false)).await;
+            live?;
+            return Ok(());
+        }
+    }
+    if process.reply_raw(request.clone(), outcome).await.is_err() {
+        update(DecisionState::Uncertain)?;
+        return Err("OpenCode decision acknowledgment uncertain; never replay".into());
+    }
+    update(DecisionState::Delivered)
+}
+
+fn invalidate_decision(app: &App, root: &str, id: &str, reason: &str) -> Result<(), String> {
+    app.change(root, |r| {
+        if let Some(d) = r.decisions.iter_mut().find(|d| d.id == id)
+            && matches!(d.state, DecisionState::Pending | DecisionState::Responded)
+        {
+            d.state = DecisionState::Invalidated;
+            d.detail = reason.into();
+        }
+    })
+}
+
+fn normalize_acp_permission(params: &Value) -> Result<Value, String> {
+    let tool_call = params["toolCall"]
+        .as_object()
+        .ok_or("OpenCode ACP toolCall missing")?;
+    let options = params["options"]
+        .as_array()
+        .filter(|a| !a.is_empty() && a.len() <= 16)
+        .ok_or("OpenCode ACP permission options missing")?;
+    if options
+        .iter()
+        .any(|o| !o["optionId"].is_string() || !o["kind"].is_string())
+    {
+        return Err("OpenCode ACP permission option invalid".into());
+    }
+    let raw = match (tool_call.get("rawInput"), tool_call.get("args")) {
+        (Some(r), Some(a)) if !a.is_null() && !r.is_null() && r != a => {
+            return Err("OpenCode ACP conflicting tool arguments".into());
+        }
+        (Some(r), _) if !r.is_null() => r,
+        (_, Some(a)) if !a.is_null() => a,
+        _ => &Value::Null,
+    };
+    let name = tool_call
+        .get("title")
+        .or_else(|| tool_call.get("name"))
+        .and_then(Value::as_str)
+        .filter(|s| token(s, 128))
+        .unwrap_or("permission");
+    let kind = tool_call
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let permission = if name == "external_directory" {
+        "external_directory"
+    } else if kind == "execute" || name == "bash" {
+        "bash"
+    } else if kind == "edit" || matches!(name, "edit" | "write" | "apply_patch") {
+        "edit"
+    } else if kind == "read" || name == "read" {
+        "read"
+    } else {
+        name
+    };
+    let mut metadata = serde_json::Map::new();
+    if let Some(cmd) = raw["command"].as_str() {
+        metadata.insert("command".into(), json!(cmd));
+    }
+    if let (Some(fp), Some(pd)) = (
+        raw["filepath"].as_str(),
+        raw["parentDir"].as_str(),
+    ) {
+        metadata.insert("filepath".into(), json!(fp));
+        metadata.insert("parentDir".into(), json!(pd));
+    }
+    let patterns = if let Some(arr) = raw["patterns"].as_array().filter(|a| !a.is_empty()) {
+        if arr.iter().any(|v| !v.is_string()) {
+            return Err("OpenCode ACP pattern invalid".into());
+        }
+        arr.clone()
+    } else if permission == "bash" {
+        let cmd = raw["command"]
+            .as_str()
+            .ok_or("OpenCode ACP shell command missing")?;
+        vec![json!(cmd)]
+    } else if let (Some(pd), true) = (
+        metadata.get("parentDir").and_then(Value::as_str),
+        permission == "external_directory",
+    ) {
+        vec![json!(Path::new(pd).join("*"))]
+    } else if let Some(locs) = tool_call
+        .get("locations")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+    {
+        let mut out = Vec::new();
+        for loc in locs {
+            let p = loc["path"]
+                .as_str()
+                .ok_or("OpenCode ACP location path invalid")?;
+            out.push(json!(p));
+        }
+        out
+    } else if let Some(fp) = raw["filePath"]
+        .as_str()
+        .or_else(|| raw["path"].as_str())
+    {
+        vec![json!(fp)]
+    } else {
+        vec![json!("*")]
+    };
+    Ok(json!({
+        "permission": permission,
+        "patterns": patterns,
+        "metadata": Value::Object(metadata),
+    }))
+}
+
+fn decision_acp(
     app: &App,
     o: &Owner,
     thread: &str,
     message: &str,
-    event: &Value,
+    wire_id: &Value,
+    call_id: &str,
+    params: &Value,
+    props: &Value,
 ) -> Result<Decision, String> {
-    let mut r = app.receipt(&o.root)?;
-    if r.decisions.len() >= 64 {
-        return Err("Native decision limit".into());
-    }
-    let p = &event["properties"];
-    let method = event["type"]
-        .as_str()
-        .ok_or("Native decision method missing")?;
-    let request = p["id"]
-        .as_str()
-        .filter(|s| {
-            s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-        })
-        .ok_or("Native request identity invalid")?;
-    let mut questions = vec![];
-    if method == "question.asked" {
-        for (i, q) in p["questions"]
-            .as_array()
-            .filter(|a| !a.is_empty() && a.len() <= 16)
-            .ok_or("Native questions invalid")?
-            .iter()
-            .enumerate()
-        {
-            questions.push(deck2_shared::Question {
-                id: i.to_string(),
-                header: q["header"].as_str().unwrap_or("Question").into(),
-                question: q["question"]
-                    .as_str()
-                    .ok_or("Native question missing")?
-                    .into(),
-                multiple: q["multiple"] == true,
-                options: q["options"]
-                    .as_array()
-                    .ok_or("Native options missing")?
-                    .iter()
-                    .map(|v| {
-                        Ok(deck2_shared::QuestionOption {
-                            label: v["label"].as_str().ok_or("Native option invalid")?.into(),
-                            description: v["description"].as_str().unwrap_or("").into(),
-                        })
-                    })
-                    .collect::<Result<_, String>>()?,
-            });
-        }
-    }
-    let one_shot = o.member_shell(p)
+    let one_shot = o.member_shell(props)
         && (matches!(o.member.as_str(), "investigate" | "quality")
-            || o.snapshot.session_contract.as_ref().is_some_and(|c| c.approvals == "yolo")
-            || o.requires_shell_review(p, Path::new(&app.project)));
-    let reusable = method == "permission.asked" && !one_shot;
-    r.attempt = o.attempt.clone();
+            || o.snapshot
+                .session_contract
+                .as_ref()
+                .is_some_and(|c| c.approvals == "yolo")
+            || o.requires_shell_review(props, Path::new(&app.project)));
+    let reusable = !one_shot && !matches!(o.member.as_str(), "investigate" | "quality");
+    let encoded_params = json!({
+        "threadId": thread,
+        "turnId": message,
+        "toolCallId": call_id,
+        "permission": props["permission"],
+        "patterns": props["patterns"],
+        "params": params,
+    })
+    .to_string();
+    if encoded_params.len() > 65536 {
+        return Err("OpenCode ACP decision payload exceeds limit".into());
+    }
     Ok(Decision {
         task: o.task.clone(),
         native: Some(NativeApproval {
             file_proposal: None,
             resolution_provenance: None,
             permission: None,
-            transport: Some(NativeTransport::OpencodeHttp),
-            method: method.into(),
-            parameters: json!({"threadId":thread,"turnId":message,"event":event}).to_string(),
-            summary: if method == "question.asked" {
-                "OpenCode question".into()
-            } else {
-                format!(
-                    "OpenCode {}: {}",
-                    p["permission"].as_str().unwrap_or("permission"),
-                    p["patterns"]
-                )
-            },
+            transport: Some(NativeTransport::OpencodeAcp),
+            method: ACP_PERMISSION_METHOD.into(),
+            parameters: encoded_params,
+            summary: format!(
+                "OpenCode {}: {}",
+                props["permission"].as_str().unwrap_or("permission"),
+                props["patterns"]
+            ),
             identity: if reusable {
-                Some(json!({"permission":p["permission"],"patterns":p["patterns"]}).to_string())
+                Some(
+                    json!({
+                        "permission": props["permission"],
+                        "patterns": props["patterns"],
+                    })
+                    .to_string(),
+                )
             } else {
                 None
             },
-            always_note: if reusable && p["always"].as_array().is_some_and(|a| !a.is_empty())
-            {
-                Some("OpenCode stores this permission in native storage for future sessions. Deck cannot revoke it.".into())
-            } else {
-                None
-            },
+            always_note: None,
         }),
         id: uuid::Uuid::new_v4().to_string(),
         session: o.session.clone(),
@@ -596,67 +1164,20 @@ fn decision(
         generation: o.generation.clone(),
         thread: thread.into(),
         turn: message.into(),
-        item: p["tool"]["callID"].as_str().unwrap_or("").into(),
-        request: json!(request).to_string(),
+        item: call_id.into(),
+        request: serde_json::to_string(wire_id).map_err(|_| "OpenCode request ID invalid")?,
         revision: 1,
         state: DecisionState::Pending,
         file: None,
-        questions,
+        questions: vec![],
         resolution: None,
         dispatch_ms: None,
         delivered_ms: None,
         grant_consumed: false,
-        detail: "Native OpenCode request bound to the current assistant and caller message".into(),
+        detail: "Native OpenCode ACP permission request bound to exact session and attempt".into(),
     })
 }
-async fn send_reply(client: &Client, d: &Decision, force_deny: bool) -> Result<(), String> {
-    crate::session_contract::validate_native(d)?;
-    if d.native
-        .as_ref()
-        .is_none_or(|n| n.transport != Some(NativeTransport::OpencodeHttp))
-    {
-        return Err("OpenCode reply transport mismatch".into());
-    }
-    let id: String = serde_json::from_str(&d.request).map_err(|_| "Native request ID invalid")?;
-    if !id
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-    {
-        return Err("Native request path invalid".into());
-    }
-    let n = d.native.as_ref().unwrap();
-    let denied = DecisionResponse::Deny;
-    let response = if force_deny {
-        &denied
-    } else {
-        &d.resolution.as_ref().ok_or("Response missing")?.response
-    };
-    let (path, body) = if n.method == "permission.asked" {
-        (
-            format!("/permission/{id}/reply"),
-            permission_reply(
-                response,
-                false,
-                n.always_note.is_some(),
-                matches!(response, DecisionResponse::AllowAlways),
-            ),
-        )
-    } else if let DecisionResponse::Answers(answers) = response {
-        let ordered = d
-            .questions
-            .iter()
-            .map(|q| answers.get(&q.id).cloned().ok_or("Question answer missing"))
-            .collect::<Result<Vec<_>, _>>()?;
-        (format!("/question/{id}/reply"), json!({"answers":ordered}))
-    } else {
-        (format!("/question/{id}/reject"), json!({}))
-    };
-    client
-        .request(reqwest::Method::POST, &path, Some(body))
-        .await
-        .map_err(|_| "OpenCode decision acknowledgment uncertain; never replay".to_string())?;
-    Ok(())
-}
+
 pub(super) fn glob(pattern: &str, text: &str) -> bool {
     let (p, t) = (pattern.as_bytes(), text.as_bytes());
     let (mut i, mut j, mut star, mut back) = (0, 0, None, 0);
@@ -680,11 +1201,6 @@ pub(super) fn glob(pattern: &str, text: &str) -> bool {
         i += 1;
     }
     i == p.len()
-}
-fn call_key(value: &Value) -> Option<(String, String)> {
-    let id = value["messageID"].as_str()?;
-    let call = value["callID"].as_str()?;
-    (token(id, 256) && token(call, 256)).then(|| (id.into(), call.into()))
 }
 
 fn location_allowed(
@@ -717,24 +1233,19 @@ fn location_allowed(
     let Some(parent) = file.parent() else {
         return false;
     };
-    let directory = if file.is_dir() {
-        file
-    } else {
-        parent
-    };
-    let tool_request = json!({"type":"permission.asked","properties":{"permission":if tool=="write" {"edit"} else {tool},"patterns":[input,target.path]}});
+    let directory = if file.is_dir() { file } else { parent };
+    let tool_props = json!({
+        "permission": if tool == "write" { "edit" } else { tool },
+        "patterns": [input, target.path],
+    });
     target.matches_path(project, input)
         && target.allowed(store, project)
         && p["metadata"]["parentDir"] == json!(directory)
         && p["patterns"] == json!([directory.join("*")])
-        && !denied(&tool_request, rules).unwrap_or(true)
+        && !denied_props(&tool_props, rules).unwrap_or(true)
 }
 
-fn denied(event: &Value, rules: &[Value]) -> Result<bool, String> {
-    if event["type"] != "permission.asked" {
-        return Ok(false);
-    }
-    let p = &event["properties"];
+fn denied_props(p: &Value, rules: &[Value]) -> Result<bool, String> {
     let permission = p["permission"]
         .as_str()
         .ok_or("Native permission missing")?;
@@ -761,31 +1272,80 @@ fn denied(event: &Value, rules: &[Value]) -> Result<bool, String> {
     Ok(false)
 }
 
-/// Normalize only this integration's bounded, exact native approval envelope.
+/// Normalize only this integration's bounded, exact ACP approval envelope.
 pub(crate) fn validate_approval(d: &Decision) -> Result<(), String> {
     let n = d.native.as_ref().ok_or("Native action missing")?;
-    if n.transport != Some(deck2_shared::NativeTransport::OpencodeHttp)
+    if n.transport != Some(NativeTransport::OpencodeAcp)
+        || n.method != ACP_PERMISSION_METHOD
+        || n.parameters.len() > 65536
+    {
+        return Err("OpenCode ACP action invalid".into());
+    }
+    let p: Value = serde_json::from_str(&n.parameters).map_err(|_| "OpenCode ACP action corrupt")?;
+    let wire: Value =
+        serde_json::from_str(&d.request).map_err(|_| "OpenCode ACP request corrupt")?;
+    if valid_wire_id(&wire).is_none()
+        || p["threadId"] != d.thread
+        || p["turnId"] != d.turn
+        || p["toolCallId"] != d.item
+        || p["params"]["sessionId"] != d.thread
+        || p["params"]["toolCall"]["toolCallId"] != d.item
+    {
+        return Err("OpenCode ACP action identity mismatch".into());
+    }
+    Ok(())
+}
+
+/// Validate historical `OpencodeHttp` approval records without granting runtime delivery.
+pub(crate) fn validate_legacy_approval(d: &Decision) -> Result<(), String> {
+    let n = d.native.as_ref().ok_or("Native action missing")?;
+    if n.transport != Some(NativeTransport::OpencodeHttp)
         || !matches!(n.method.as_str(), "permission.asked" | "question.asked")
-        || n.parameters.len() > 65536 {
+        || n.parameters.len() > 65536
+    {
         return Err("OpenCode action invalid".into());
     }
     let p: Value = serde_json::from_str(&n.parameters).map_err(|_| "OpenCode action corrupt")?;
-    let request: String = serde_json::from_str(&d.request).map_err(|_| "OpenCode request corrupt")?;
-    if p["threadId"] != d.thread || p["turnId"] != d.turn || p["event"]["type"] != n.method
-        || p["event"]["properties"]["sessionID"] != d.thread || p["event"]["properties"]["id"] != request || request.is_empty() {
+    let request: String =
+        serde_json::from_str(&d.request).map_err(|_| "OpenCode request corrupt")?;
+    if p["threadId"] != d.thread
+        || p["turnId"] != d.turn
+        || p["event"]["type"] != n.method
+        || p["event"]["properties"]["sessionID"] != d.thread
+        || p["event"]["properties"]["id"] != request
+        || request.is_empty()
+    {
         return Err("OpenCode action identity mismatch".into());
     }
     Ok(())
 }
 
-/// Unqualified integration still projects only its own explicitly tagged wire.
-pub(crate) fn action_view(method:&str,parameters:&str)->Option<(&'static str,Value)> {
-    let p:Value=serde_json::from_str(parameters).ok()?;
-    let event=&p["event"]["properties"];
+/// Project an OpenCode ACP approval into the bounded display view.
+pub(crate) fn action_view(method: &str, parameters: &str) -> Option<(&'static str, Value)> {
+    if method != ACP_PERMISSION_METHOD {
+        return None;
+    }
+    let p: Value = serde_json::from_str(parameters).ok()?;
+    Some((
+        "permissions",
+        json!({
+            "permission": p["permission"],
+            "patterns": p["patterns"],
+        }),
+    ))
+}
+
+/// Project a historical OpenCode HTTP approval into the bounded display view.
+pub(crate) fn legacy_action_view(method: &str, parameters: &str) -> Option<(&'static str, Value)> {
+    let p: Value = serde_json::from_str(parameters).ok()?;
+    let event = &p["event"]["properties"];
     Some(match method {
-        "permission.asked"=>("permissions",json!({"permission":event["permission"],"patterns":event["patterns"]})),
-        "question.asked"=>("question",json!({"questions":event["questions"]})),
-        _=>return None,
+        "permission.asked" => (
+            "permissions",
+            json!({"permission": event["permission"], "patterns": event["patterns"]}),
+        ),
+        "question.asked" => ("question", json!({"questions": event["questions"]})),
+        _ => return None,
     })
 }
 
@@ -807,23 +1367,53 @@ mod location_tests {
             snapshot: r.configuration.unwrap(),
         };
         for permission in ["bash", "external_directory"] {
-            let event = json!({"type":"permission.asked","properties":{
-                "id":"req","permission":permission,"patterns":["pwd"],"always":["*"],
-                "metadata":{"command":"pwd"}
-            }});
+            let params = json!({
+                "sessionId": "thread",
+                "toolCall": {
+                    "toolCallId": "call_1",
+                    "title": permission,
+                    "kind": if permission == "bash" { "execute" } else { "read" },
+                    "rawInput": {"command": "pwd", "patterns": ["pwd"]}
+                },
+                "options": [
+                    {"optionId": "allow_once", "kind": "allow_once"},
+                    {"optionId": "reject_once", "kind": "reject_once"}
+                ]
+            });
+            let props = normalize_acp_permission(&params).unwrap();
             for role in ["quality", "investigate", "apply-fast"] {
                 owner.member = role.into();
                 let root = Path::new(&app.project);
-                assert!(!owner.requires_shell_review(&event["properties"], root));
-                let d = decision(&app, &owner, "thread", "message", &event).unwrap();
+                assert!(!owner.requires_shell_review(&props, root));
+                let d = decision_acp(
+                    &app,
+                    &owner,
+                    "thread",
+                    "message",
+                    &json!("req_1"),
+                    "call_1",
+                    &params,
+                    &props,
+                )
+                .unwrap();
                 let native = d.native.unwrap();
                 assert_eq!(native.identity.is_some(), role == "apply-fast");
-                assert_eq!(native.always_note.is_some(), role == "apply-fast");
+                assert!(native.always_note.is_none());
                 for command in [json!("git clean -fd"), Value::Null] {
-                    let mut protected = event.clone();
-                    protected["properties"]["metadata"]["command"] = command;
-                    assert!(owner.requires_shell_review(&protected["properties"], root));
-                    let d = decision(&app, &owner, "thread", "message", &protected).unwrap();
+                    let mut protected = props.clone();
+                    protected["metadata"]["command"] = command;
+                    assert!(owner.requires_shell_review(&protected, root));
+                    let d = decision_acp(
+                        &app,
+                        &owner,
+                        "thread",
+                        "message",
+                        &json!("req_2"),
+                        "call_2",
+                        &params,
+                        &protected,
+                    )
+                    .unwrap();
                     let native = d.native.unwrap();
                     assert!(native.identity.is_none() && native.always_note.is_none(), "{role}");
                 }
@@ -841,8 +1431,10 @@ mod location_tests {
         let path = file.to_str().unwrap();
         let store = app.store.lock().unwrap();
         let project = store.execution_project("coordination-session").unwrap();
-        let request =
-            json!({"metadata":{"filepath":path,"parentDir":dir},"patterns":[dir.join("*")]});
+        let request = json!({
+            "metadata": {"filepath": path, "parentDir": dir},
+            "patterns": [dir.join("*")],
+        });
         let check = |role, tool, rules: &[Value]| {
             location_allowed(&store, &project, role, &request, tool, path, rules)
         };

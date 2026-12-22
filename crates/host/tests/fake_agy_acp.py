@@ -231,8 +231,14 @@ for line in sys.stdin:
         assert params["sessionId"] == session
         prompt = params["prompt"][0]["text"]
         log("prompt", prompt)
+        if prompt == "resumed" and not member:
+            for block in params["prompt"][1:]:
+                if block["type"] == "text":
+                    log("presentation", block["text"])
         yolo = prompt in {"yolo", "replay-yolo", "revision-yolo", "phase2-delegate", "phase2-continue",
-                          "host-context-delegate-yolo", "host-context-investigate-yolo"}
+                          "host-context-delegate-yolo", "host-context-investigate-yolo",
+                          "policy-matrix-yolo-resume", "policy-matrix-yolo-fresh",
+                          "external-write-yolo", "external-delegate-yolo"}
         if not prompt.startswith("Host task outcome"):
             assert ("--sandbox" not in sys.argv) == yolo, sys.argv
         if prompt.startswith("replay-"):
@@ -444,7 +450,7 @@ for line in sys.stdin:
             else:
                 credential_file.write_text(json.dumps(servers[0]))
         if prompt == "phase2-media":
-            image, = params["prompt"][1:]
+            image, = [b for b in params["prompt"][1:] if b["type"] == "image"]
             assert image["type"] == "image" and image["mimeType"] == "image/png"
             log("image", hashlib.sha256(base64.b64decode(image["data"], validate=True)).hexdigest())
             cbm, docs = sorted(servers[1:], key=lambda spec: spec["name"])
@@ -494,9 +500,58 @@ for line in sys.stdin:
             text("review complete")
             send(id=request_id, result={"stopReason": "end_turn"})
             continue
-        if prompt == "external-delegate":
+        if prompt in {"policy-matrix-ask", "policy-matrix-yolo-resume",
+                      "policy-matrix-yolo-fresh", "policy-matrix-ask-resume"}:
+            step = prompt.removeprefix("policy-matrix-")
+            args = {"agent": "investigate", "task": f"Policy matrix fixture {step}."}
+            if step.endswith("-resume"):
+                args["continueTaskId"] = (root / "policy-matrix-task").read_text(encoding="utf-8")
+                args["continuity"] = "native"
+                args["continuityJustification"] = f"Continue policy matrix for {step}"
+            result = mcp("tools/call", {"name": "deck_delegate", "arguments": args})
+            assert not result.get("isError"), result
+            if step == "ask":
+                task = json.loads(result["content"][0]["text"])["taskId"]
+                (root / "policy-matrix-task").write_text(task, encoding="utf-8")
+        if member and "Policy matrix fixture " in prompt:
+            step = next(
+                s for s in ("ask", "yolo-resume", "yolo-fresh", "ask-resume")
+                if f"Policy matrix fixture {s}." in prompt
+            )
+            expect_resume = step.endswith("-resume")
+            assert resumed == expect_resume, (step, resumed)
+            cwd = root / "project"
+            script = "pwd && wc -l frontend/src/quota.tsx"
+            args = {"CommandLine": script, "Cwd": str(cwd), "WaitMsBeforeAsync": 0,
+                    "toolSummary": "Check quota lines", "IsDaemon": False,
+                    "BypassSandbox": False}
+            allow(f"{step}-harmless", {"name": "run_command", "kind": "execute",
+                  "rawInput": args, "args": args}, True)
+            output = subprocess.check_output(["/bin/bash", "--noprofile", "--norc", "-c", script],
+                                             cwd=cwd, env={}, timeout=3, text=True)
+            folder, result = output.splitlines()
+            assert Path(folder).samefile(cwd)
+            assert result.split() == ["2", "frontend/src/quota.tsx"]
+            if step.startswith("yolo-"):
+                allow(f"{step}-git-status", {"name": "run_command", "kind": "execute",
+                      "rawInput": {"CommandLine": "git status", "Cwd": str(cwd)}}, True)
+                allow(f"{step}-worktree-list", {"name": "run_command", "kind": "execute",
+                      "rawInput": {"CommandLine": "git worktree list", "Cwd": str(cwd)}}, True)
+                # Request permission for protected Git without executing it.
+                allow(f"{step}-git-clean", {"name": "run_command", "kind": "execute",
+                      "rawInput": {"CommandLine": "git clean -fd", "Cwd": str(cwd)}}, False)
+            text("policy matrix ok")
+            send(id=request_id, result={"stopReason": "end_turn"})
+            continue
+        if prompt.removesuffix("-yolo") in ("external-delegate", "external-write"):
+            writable = prompt.startswith("external-write")
+            allow("lead-read", {"name": "view_file", "kind": "read",
+                  "rawInput": {"Path": str(root / "other/readme")}}, True)
+            allow("lead-log", {"name": "view_file", "kind": "read",
+                  "rawInput": {"Path": "../fixture.log"}}, True)
             result = mcp("tools/call", {"name": "deck_delegate", "arguments": {
-                "agent": "quality", "task": "External review fixture."}})
+                "agent": "apply-fast" if writable else "quality",
+                "task": "External review fixture. Edit target." if writable else "External review fixture."}})
             assert not result.get("isError"), result
         if member and "External review fixture." in prompt:
             folder = str(root / "other")
@@ -508,6 +563,17 @@ for line in sys.stdin:
             view = {"name": "view_file", "kind": "read", "rawInput": {"Path": "../other/readme"},
                     "args": None, "locations": None, "content": None}
             allow("nullable", view, True)
+            allow("null-input-relative", {**view, "rawInput": None,
+                  "args": {"Path": "../other/readme"}}, True)
+            allow("null-input-absolute", {**view, "rawInput": None,
+                  "args": {"Path": str(root / "fixture.log")}}, True)
+            allow("null-input-conflict", {**view, "rawInput": None,
+                  "args": {"Path": "../other/readme"},
+                  "locations": [{"path": str(root / "fixture.log")}]}, False)
+            allow("null-input-invalid", {**view, "rawInput": [],
+                  "args": {"Path": "../other/readme"}}, False)
+            assert (root / "other/readme").read_text() == "fixture"
+            assert (root / "fixture.log").read_text() == "fixture"
             allow("bad-args", {**view, "args": []}, False)
             allow("bad-content", {**view, "content": {}}, False)
             allow("conflicting", {**view, "args": {"Path": "../other/different"}}, False)
@@ -516,7 +582,11 @@ for line in sys.stdin:
             allow("file", {"name": "view_file", "kind": "read", "rawInput": {"AbsolutePath": folder + "/readme"}}, True)
             allow("recursive", {"name": "grep_search", "kind": "search", "rawInput": {"SearchPath": folder, "Query": "fixture"}}, False)
             allow("search", {"name": "grep_search", "kind": "search", "rawInput": {"SearchPath": folder + "/readme", "Query": "fixture"}}, True)
-            allow("write", {"name": "write_file", "kind": "edit", "rawInput": {"Path": folder + "/readme"}}, False)
+            writable = "External review fixture. Edit target." in prompt
+            allow("write", {"name": "edit_file", "kind": "edit", "rawInput": {
+                  "Path": "../other/readme", "Target": "fixture", "Replacement": "edited"}}, writable)
+            if writable:
+                (root / "other/readme").write_text("edited")
             text("external reviewed")
             send(id=request_id, result={"stopReason": "end_turn"})
             continue

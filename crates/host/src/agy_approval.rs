@@ -90,12 +90,15 @@ pub(super) fn member_workspace_permission(
         return can_write && workspace_write(tool, project);
     }
     let root = Path::new(&project.root);
+    let grep_search = tool["kind"] == "search" && tool["name"] == "grep_search";
     valid_read(tool, |path: &str, read_file| {
         displayable_path(path, Some(root)).is_some()
             && root.join(path).canonicalize().is_ok_and(|target| {
                 target.starts_with(root)
                     && if read_file {
                         target.is_file()
+                    } else if grep_search {
+                        target.is_file() || target.is_dir()
                     } else {
                         target.is_dir()
                     }
@@ -113,6 +116,14 @@ const PATH_FIELDS: &[&str] = &[
     "file_path",
 ];
 
+// Some ACP peers serialize an absent rawInput as null. A malformed
+// non-null value must still fail schema validation, even with valid args.
+fn native_input(tool: &Value) -> Option<&Value> {
+    tool.get("rawInput")
+        .filter(|value| !value.is_null())
+        .or_else(|| tool.get("args").filter(|value| !value.is_null()))
+}
+
 fn valid_read(tool: &Value, check: impl Fn(&str, bool) -> bool) -> bool {
     let kind = tool["kind"].as_str().unwrap_or_default();
     let name = tool["name"].as_str();
@@ -126,7 +137,7 @@ fn valid_read(tool: &Value, check: impl Fn(&str, bool) -> bool) -> bool {
     if !read_file && !list && !search {
         return false;
     }
-    let raw = tool.get("rawInput").or_else(|| tool.get("args"));
+    let raw = native_input(tool);
     let Some(fields) = raw.and_then(|raw| review_fields(kind, raw)) else {
         return false;
     };
@@ -253,9 +264,7 @@ pub(super) fn external_target(
     can_write: bool,
     bearer: &str,
 ) -> Option<crate::external_path::Target> {
-    let raw = tool
-        .get("rawInput")
-        .or_else(|| tool.get("args"))?
+    let raw = native_input(tool)?
         .as_object()?;
     let mut paths = PATH_FIELDS.iter().filter_map(|key| raw.get(*key));
     let path = paths.next()?.as_str()?;
@@ -272,9 +281,7 @@ pub(super) fn external_target(
 }
 
 fn consistent_input(tool: &Value, path: &str, same: impl Fn(&Value) -> bool) -> Option<()> {
-    let raw = tool
-        .get("rawInput")
-        .or_else(|| tool.get("args"))?
+    let raw = native_input(tool)?
         .as_object()?;
     if PATH_FIELDS
         .iter()
@@ -375,9 +382,7 @@ pub(super) fn member_file_read(
     project: &ProjectBinding,
     bearer: &str,
 ) -> Result<Option<crate::external_path::Target>, Denial> {
-    let raw = tool
-        .get("rawInput")
-        .or_else(|| tool.get("args"))
+    let raw = native_input(tool)
         .ok_or(Denial::Schema)?;
     let fields = review_fields("read", raw).ok_or(Denial::Schema)?;
     let mut paths = PATH_FIELDS.iter().filter_map(|key| fields.get(*key));
@@ -437,12 +442,10 @@ fn classify_external(
     path: &str,
 ) -> Option<crate::external_path::Target> {
     use crate::external_path::{Access, Kind, Target};
-    let raw = tool
-        .get("rawInput")
-        .or_else(|| tool.get("args"))?
+    let raw = native_input(tool)?
         .as_object()?;
     if tool["kind"] == "edit" {
-        if !can_write || tool.get("rawInput").is_none() {
+        if !can_write || tool["rawInput"].is_null() {
             return None;
         }
         let create = external_edit(tool["name"].as_str()?, &tool["rawInput"])?;
@@ -1564,6 +1567,71 @@ mod tests {
         assert_eq!(ask(&sensitive_ask), Err(Denial::ShellSensitive));
     }
 
+    // Protects: identical harmless requests under YOLO and Ask first while
+    // retaining protected Git review and bearer, conflict and directory checks.
+    #[test]
+    fn member_shell_compares_yolo_and_ask_first_for_identical_requests() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let project = ProjectBinding {
+            root: root.display().to_string(),
+            id: "test".into(),
+            identity: None,
+        };
+        let decide = |tool: &Value, yolo: bool| {
+            member_shell(tool, &project, "item", "private-sentinel", yolo)
+        };
+        let request = |command: &str| {
+            json!({
+                "kind":"execute",
+                "name":"run_command",
+                "rawInput":{
+                    "CommandLine":command,
+                    "Cwd":".",
+                    "WaitMsBeforeAsync":0,
+                    "toolSummary":"Harmless fixture check",
+                    "IsDaemon":false,
+                    "BypassSandbox":false
+                }
+            })
+        };
+
+        for harmless in ["pwd && wc -l frontend/src/quota.tsx", "git status", "git worktree list"] {
+            let tool = request(harmless);
+            assert_eq!(decide(&tool, true), Ok(MemberShell::AllowOnce), "{harmless}");
+            assert_eq!(
+                decide(&tool, false),
+                Ok(MemberShell::Review(json!({
+                    "tool_name":"Bash",
+                    "input":{"command":harmless},
+                    "tool_use_id":"item"
+                }))),
+                "{harmless}"
+            );
+        }
+
+        for protected in ["git clean -fd", "git reset --hard"] {
+            let tool = request(protected);
+            let expected = Ok(MemberShell::Review(json!({
+                "tool_name":"Bash",
+                "input":{"command":protected},
+                "tool_use_id":"item"
+            })));
+            assert_eq!(decide(&tool, true), expected, "{protected} in yolo");
+            assert_eq!(decide(&tool, false), expected, "{protected} in ask");
+        }
+
+        for yolo in [true, false] {
+            assert_eq!(decide(&request("echo private-sentinel"), yolo), Err(Denial::ShellSensitive));
+            let mut conflict = request("pwd");
+            conflict["args"] = json!({"command":"whoami"});
+            assert_eq!(decide(&conflict, yolo), Err(Denial::ShellConflict));
+            let mut escaped = request("pwd");
+            escaped["rawInput"]["Cwd"] = json!("..");
+            assert_eq!(decide(&escaped, yolo), Err(Denial::ShellDirectory));
+        }
+    }
+
     // Shell review must preserve exact paths and reject opaque arguments.
     #[test]
     fn member_shell_reviews_project_paths_without_disclosing_tokens() {
@@ -1648,6 +1716,98 @@ mod tests {
             }
             std::fs::remove_file(root.join("link")).unwrap();
         }
+    }
+
+    // Protects single-file grep_search parity inside and outside the project root,
+    // plus args fallback when ACP serializes absent rawInput as null. Fails if
+    // read-only/dir-only constraints or malformed/conflicting envelopes relax.
+    #[test]
+    fn member_read_search_parity_and_null_raw_input_fallback() {
+        let tmp = crate::external_path::external_tempdir();
+        let base = tmp.path().canonicalize().unwrap();
+        let root = base.join("project");
+        let sibling = base.join("sibling-worktree");
+        let logs = base.join("external-logs");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+        std::fs::create_dir(&logs).unwrap();
+        std::fs::write(sibling.join(".git"), "gitdir: fixture").unwrap();
+        let inside_file = root.join("src/app.rs");
+        let sibling_file = sibling.join("lib.rs");
+        let log_file = logs.join("run.log");
+        std::fs::write(&inside_file, "needle").unwrap();
+        std::fs::write(&sibling_file, "needle").unwrap();
+        std::fs::write(&log_file, "needle").unwrap();
+        std::os::unix::fs::symlink(&sibling_file, root.join("escape.rs")).unwrap();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        std::fs::write(root.join(".git/config"), "private").unwrap();
+        let project = ProjectBinding {
+            root: root.to_str().unwrap().into(),
+            id: "fixture".into(),
+            identity: None,
+        };
+        let allow_read = |tool: &Value| {
+            if matches!(tool["name"].as_str(), Some("read_file" | "view_file")) {
+                member_file_read(tool, &project, "unused-bearer").is_ok()
+            } else {
+                member_workspace_permission(tool, &project, false)
+                    || external_target(tool, &project, false, "unused-bearer").is_some()
+            }
+        };
+
+        // Single-file grep_search succeeds both inside and outside the project root.
+        for path in [
+            "src/app.rs".to_owned(),
+            inside_file.display().to_string(),
+            "../sibling-worktree/lib.rs".to_owned(),
+            sibling_file.display().to_string(),
+            "../external-logs/run.log".to_owned(),
+            log_file.display().to_string(),
+        ] {
+            let grep = json!({"name":"grep_search","kind":"search","rawInput":{"SearchPath":path,"Query":"needle"}});
+            assert!(allow_read(&grep), "grep_search should allow {path}");
+        }
+        // Directory grep_search works inside root but stays rejected outside.
+        assert!(allow_read(&json!({"name":"grep_search","kind":"search","rawInput":{"SearchPath":"src","Query":"needle"}})));
+        assert!(!allow_read(&json!({"name":"grep_search","kind":"search","rawInput":{"SearchPath":sibling,"Query":"needle"}})));
+        // Dir-only and file-only native tools keep their target-type restrictions.
+        for name in ["list_dir", "find_by_name", "glob", "search_files"] {
+            assert!(!allow_read(&json!({"name":name,"kind":if name == "list_dir" {"read"} else {"search"},"rawInput":{"SearchPath":"src/app.rs","Query":"needle"}})), "{name}");
+        }
+        assert!(!allow_read(&json!({"name":"list_dir","kind":"read","rawInput":{"DirectoryPath":"src/app.rs"}})));
+        assert!(!allow_read(&json!({"name":"read_file","kind":"read","rawInput":{"Path":"src"}})));
+        // Symlink escape and protected .git metadata stay denied.
+        for bad in ["escape.rs", ".git/config", "../sibling-worktree/.git"] {
+            assert!(!allow_read(&json!({"name":"grep_search","kind":"search","rawInput":{"SearchPath":bad,"Query":"needle"}})), "{bad}");
+            assert!(!allow_read(&json!({"name":"read_file","kind":"read","rawInput":{"Path":bad}})), "{bad}");
+        }
+
+        // Absent rawInput serialized as null falls back to valid args for reads/lists/grep.
+        for tool in [
+            json!({"name":"read_file","kind":"read","rawInput":null,"args":{"Path":"src/app.rs"}}),
+            json!({"name":"read_file","kind":"read","rawInput":null,"args":{"Path":sibling_file}}),
+            json!({"name":"read_file","kind":"read","rawInput":null,"args":{"Path":"../external-logs/run.log"}}),
+            json!({"name":"list_dir","kind":"read","rawInput":null,"args":{"DirectoryPath":sibling}}),
+            json!({"name":"grep_search","kind":"search","rawInput":null,"args":{"SearchPath":log_file,"Query":"needle"}}),
+        ] {
+            assert!(allow_read(&tool), "null rawInput fallback should allow {tool}");
+        }
+        // Fail closed for missing both, malformed non-null rawInput, conflicts, and edits.
+        for denied in [
+            json!({"name":"read_file","kind":"read","rawInput":null,"args":null}),
+            json!({"name":"read_file","kind":"read","rawInput":[],"args":{"Path":sibling_file}}),
+            json!({"name":"read_file","kind":"read","rawInput":null,"args":{"Path":sibling_file},"locations":[{"path":log_file}]}),
+            json!({"name":"list_dir","kind":"read","rawInput":null,"args":null}),
+            json!({"name":"grep_search","kind":"search","rawInput":null,"args":{"SearchPath":sibling,"Query":"needle"}}),
+        ] {
+            assert!(!allow_read(&denied), "should deny {denied}");
+        }
+        let null_edit = json!({"name":"edit_file","kind":"edit","rawInput":null,"args":{"Path":sibling_file,"Target":"needle","Replacement":"after"}});
+        assert!(!member_workspace_permission(&null_edit, &project, true));
+        assert!(external_target(&null_edit, &project, true, "unused-bearer").is_none());
+        // External Cwd for member shell remains rejected.
+        let ext_shell = json!({"name":"run_command","kind":"execute","rawInput":{"CommandLine":"ls","Cwd":sibling}});
+        assert_eq!(member_shell(&ext_shell, &project, "item", "unused-bearer", true), Err(Denial::ShellDirectory));
     }
 
     #[test]

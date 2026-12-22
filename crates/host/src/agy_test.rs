@@ -688,6 +688,11 @@ async fn agy_acp_normal_entrypoint_and_restart() {
     std::fs::rename(dir.join("agy.next"), &agy).unwrap();
     let before_update = context.provenance.unwrap().executable;
 
+    // Protects: changing communication style on a resumed Lead must
+    // preserve the native session and leave the original input unchanged.
+    browser.request(
+        "POST", "/api/lead/personality", json!({"api":API, "mode":"teacher"})
+    ).await;
     browser.send("agy-second", "resumed", false).await;
     let second = receipt(&host, "agy-second", |r| r.phase == Phase::Completed).await;
     let resumed = host
@@ -699,6 +704,10 @@ async fn agy_acp_normal_entrypoint_and_restart() {
         .native
         .unwrap();
     assert_eq!(resumed.thread, context.thread);
+    let expected = crate::lead_personality::Mode::Teacher.instructions();
+    assert!(wire(&dir, "presentation").iter().any(|v| {
+        v.as_str().is_some_and(|s| s.ends_with(&expected))
+    }));
     assert_ne!(resumed.provenance.unwrap().executable, before_update);
     assert_eq!(first.thread, second.thread);
     assert_ne!(first.native_pid, second.native_pid);
@@ -1001,12 +1010,25 @@ async fn agy_member_host_context_yolo_reviews_only_protected_git() {
     run_case(fixture().path(), "host-context-trusted").await;
 }
 
+// Protects: approval-mode propagation via HTTP /approvals across fresh and
+// resumed (session/resume) Antigravity member tasks on identical requests.
 #[cfg(target_os = "macos")]
 #[tokio::test]
+async fn agy_member_mode_switch_applies_to_fresh_and_resumed_tasks() {
+    run_case(fixture().path(), "host-context-policy-matrix").await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+// Protects: live role checks and path resolution across ACP and restart.
 async fn agy_member_external_path_without_consent() {
-    let fixture = fixture();
-    run_case(fixture.path(), "host-context-external").await;
-    run_case(fixture.path(), "external-reopen").await;
+    let original = fixture();
+    run_case(original.path(), "host-context-external").await;
+    run_case(original.path(), "external-reopen").await;
+    for case in ["host-context-external-yolo", "host-context-external-write", "host-context-external-write-yolo"] {
+        let workspace = fixture();
+        run_case(workspace.path(), case).await;
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1021,22 +1043,52 @@ async fn exercise_host_context(
     let profile = dir.join(".gemini/antigravity-cli");
     std::fs::create_dir_all(&profile).unwrap();
     std::fs::write(profile.join("antigravity-oauth-token"), "fixture account").unwrap();
-    if action == "host-context-external" {
+    if action == "host-context-policy-matrix" {
+        exercise_policy_matrix(dir, host, browser, assignments, thinking).await;
+        return;
+    }
+    if action.starts_with("host-context-external") {
+        let write = action.contains("-write");
+        let member = if write { "apply-fast" } else { "quality" };
+        if action.ends_with("-yolo") {
+            host.store.lock().unwrap().set_approvals(SESSION, "yolo").unwrap();
+        }
         let target = dir.join("other");
-        std::fs::create_dir(&target).unwrap();
-        std::fs::write(target.join(".git"), "gitdir: fixture").unwrap();
+        // Protects: the provider receives a real linked worktree with private
+        // Git metadata, while ordinary sibling files remain eligible for reads.
+        let primary = dir.join("primary");
+        std::fs::create_dir(&primary).unwrap();
+        for args in [
+            &["init", "--quiet", "--initial-branch=fixture"][..],
+            &["commit", "--quiet", "--allow-empty", "-m", "test: seed fixture"],
+            &["worktree", "add", "--quiet", "-b", "linked", "../other"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid"])
+                    .args(args)
+                    .current_dir(&primary)
+                    .status()
+                    .await
+                    .unwrap()
+                    .success()
+            );
+        }
+        std::fs::write(dir.join("fixture.log"), "fixture").unwrap();
         std::fs::write(target.join("readme"), "fixture").unwrap();
         browser
             .request(
                 "POST",
                 assignments,
                 json!({
-                    "api":API,"memberId":"quality","expectedRevision":2,"assignment":thinking
+                    "api":API,"memberId":member,"expectedRevision":2,"assignment":thinking
                 }),
             )
             .await;
+        let operation = if write { "external-write" } else { "external-delegate" };
+        let suffix = if action.ends_with("-yolo") { "-yolo" } else { "" };
         browser
-            .send("context-first", "external-delegate", false)
+            .send("context-first", &format!("{operation}{suffix}"), false)
             .await;
         let done = receipt(host, "context-first", |r| {
             !r.decisions.is_empty() || r.phase == Phase::Completed
@@ -1061,6 +1113,10 @@ async fn exercise_host_context(
             Some("external reviewed"),
             "{}",
             result.detail
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.join("readme")).unwrap(),
+            if write { "edited" } else { "fixture" }
         );
         return;
     }
@@ -1138,6 +1194,191 @@ async fn exercise_host_context(
         assert!(!dir.join("project/bash-proof.txt").exists());
     } else if trusted {
         assert_eq!(std::fs::read_to_string(dir.join("project/bash-proof.txt")).unwrap(), "approved");
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn exercise_policy_matrix(
+    dir: &Path,
+    host: &App,
+    browser: &Browser,
+    assignments: &str,
+    thinking: &Value,
+) {
+    std::fs::create_dir_all(dir.join("project/frontend/src")).unwrap();
+    std::fs::write(dir.join("project/frontend/src/quota.tsx"), "one\ntwo\n").unwrap();
+    browser
+        .request(
+            "POST",
+            assignments,
+            json!({
+                "api":API,"memberId":"investigate","expectedRevision":2,"assignment":thinking
+            }),
+        )
+        .await;
+
+    let idle = || async {
+        wait(|| {
+            host.store
+                .lock()
+                .unwrap()
+                .all()
+                .unwrap()
+                .iter()
+                .all(|r| !r.phase.active() && r.phase != Phase::Queued)
+                .then_some(())
+        })
+        .await;
+    };
+    let set_mode = |mode: &'static str| async move {
+        let updated = browser
+            .request(
+                "POST",
+                &format!("/api/sessions/{SESSION}/approvals"),
+                json!({"api":API,"mode":mode}),
+            )
+            .await;
+        assert_eq!(updated["contract"]["approvals"], mode);
+    };
+    let respond = async |root: &str, expected_cmd: &str, response_type: &str, cmd_id: &str| {
+        let decision = wait(|| {
+            host.receipt(root)
+                .ok()?
+                .decisions
+                .into_iter()
+                .find(|d| d.state == DecisionState::Pending && d.task.is_some())
+        })
+        .await;
+        let native = decision.native.as_ref().unwrap();
+        assert_eq!(native.method, "deck/approve");
+        assert_eq!(
+            native.transport,
+            Some(deck2_shared::NativeTransport::DeckMcp)
+        );
+        assert!(native.permission.is_none());
+        let params: Value = serde_json::from_str(&native.parameters).unwrap();
+        assert_eq!(params["_meta"]["tool_params"]["command"], expected_cmd);
+        browser
+            .request(
+                "POST",
+                &format!("/api/decisions/{}/responses", decision.id),
+                json!({
+                    "api":API,"command_id":cmd_id,"expected_revision":decision.revision,
+                    "response":{"type":response_type}
+                }),
+            )
+            .await;
+    };
+    let settled_attempt = async |root: &str| {
+        wait(|| {
+            host.store
+                .lock()
+                .unwrap()
+                .tasks()
+                .unwrap()
+                .into_iter()
+                .find_map(|task| {
+                    task.attempts
+                        .into_iter()
+                        .find(|a| {
+                            a.authority.as_ref().is_some_and(|auth| auth.root == root)
+                                && !a.phase.active()
+                        })
+                })
+        })
+        .await
+    };
+    let harmless = "pwd && wc -l frontend/src/quota.tsx";
+
+    // 1. Fresh task under Ask first (relay): Deck prompts for harmless command.
+    browser
+        .send("pm-ask-fresh", "policy-matrix-ask", false)
+        .await;
+    respond("pm-ask-fresh", harmless, "allow_once", "pm-allow-ask").await;
+    let first = settled_attempt("pm-ask-fresh").await;
+    assert_eq!(first.report.as_ref().map(|r| r.text.as_str()), Some("policy matrix ok"), "{}", first.detail);
+    assert_eq!(
+        first.configuration.as_ref().unwrap().session_contract.as_ref().unwrap().approvals,
+        "relay"
+    );
+    assert_eq!(host.receipt("pm-ask-fresh").unwrap().decisions.len(), 1);
+    idle().await;
+
+    // 2. Switch to YOLO via HTTP and resume the same task: harmless command and
+    //    git status proceed without prompts; protected Git still prompts.
+    set_mode("yolo").await;
+    browser
+        .send("pm-yolo-resume", "policy-matrix-yolo-resume", false)
+        .await;
+    respond("pm-yolo-resume", "git clean -fd", "deny", "pm-deny-clean-resume").await;
+    let resumed_yolo = settled_attempt("pm-yolo-resume").await;
+    assert_eq!(resumed_yolo.report.as_ref().map(|r| r.text.as_str()), Some("policy matrix ok"), "{}", resumed_yolo.detail);
+    assert_eq!(resumed_yolo.native_session, first.native_session);
+    assert_eq!(
+        resumed_yolo.configuration.as_ref().unwrap().session_contract.as_ref().unwrap().approvals,
+        "yolo"
+    );
+    assert_eq!(host.receipt("pm-yolo-resume").unwrap().decisions.len(), 1);
+    idle().await;
+
+    // 3. Fresh task under YOLO: identical behavior (zero prompts for harmless
+    //    command and git status; one Deck Decision for git clean -fd).
+    browser
+        .send("pm-yolo-fresh", "policy-matrix-yolo-fresh", false)
+        .await;
+    respond("pm-yolo-fresh", "git clean -fd", "deny", "pm-deny-clean-fresh").await;
+    let fresh_yolo = settled_attempt("pm-yolo-fresh").await;
+    assert_eq!(fresh_yolo.report.as_ref().map(|r| r.text.as_str()), Some("policy matrix ok"), "{}", fresh_yolo.detail);
+    assert_eq!(
+        fresh_yolo.configuration.as_ref().unwrap().session_contract.as_ref().unwrap().approvals,
+        "yolo"
+    );
+    assert_eq!(host.receipt("pm-yolo-fresh").unwrap().decisions.len(), 1);
+    idle().await;
+
+    // 4. Switch back to Ask first via HTTP and resume again: prompt returns.
+    set_mode("relay").await;
+    browser
+        .send("pm-ask-resume", "policy-matrix-ask-resume", false)
+        .await;
+    respond("pm-ask-resume", harmless, "allow_once", "pm-allow-ask-resume").await;
+    let resumed_ask = settled_attempt("pm-ask-resume").await;
+    assert_eq!(resumed_ask.report.as_ref().map(|r| r.text.as_str()), Some("policy matrix ok"), "{}", resumed_ask.detail);
+    assert_eq!(resumed_ask.native_session, first.native_session);
+    assert_eq!(
+        resumed_ask.configuration.as_ref().unwrap().session_contract.as_ref().unwrap().approvals,
+        "relay"
+    );
+    assert_eq!(host.receipt("pm-ask-resume").unwrap().decisions.len(), 1);
+    idle().await;
+
+    // Confirm exact ACP session lifecycle and outcomes recorded by the peer.
+    let member_wire: Vec<Value> = std::fs::read_to_string(dir.join("member-wire"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect();
+    let count = |kind: &str| member_wire.iter().filter(|e| e[0] == kind).count();
+    assert_eq!(count("session/new"), 2, "{member_wire:?}");
+    assert_eq!(count("session/resume"), 2, "{member_wire:?}");
+    let outcomes: Vec<&Value> = member_wire
+        .iter()
+        .filter(|e| e[0] == "permission-outcome")
+        .map(|e| &e[1])
+        .collect();
+    for expected in [
+        json!(["ask-harmless", true]),
+        json!(["yolo-resume-harmless", true]),
+        json!(["yolo-resume-git-status", true]),
+        json!(["yolo-resume-worktree-list", true]),
+        json!(["yolo-resume-git-clean", false]),
+        json!(["yolo-fresh-harmless", true]),
+        json!(["yolo-fresh-git-status", true]),
+        json!(["yolo-fresh-worktree-list", true]),
+        json!(["yolo-fresh-git-clean", false]),
+        json!(["ask-resume-harmless", true]),
+    ] {
+        assert!(outcomes.contains(&&expected), "missing {expected} in {outcomes:?}");
     }
 }
 

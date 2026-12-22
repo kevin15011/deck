@@ -356,7 +356,7 @@ impl Store {
         if d.native.is_some() && d.questions.is_empty() {
             self.bind_permission(d)?;
             if response.response == DecisionResponse::AllowSession
-                && d.native.as_ref().is_some_and(|n| n.transport != Some(deck2_shared::NativeTransport::OpencodeHttp) && n.permission.is_none()) {
+                && d.native.as_ref().is_some_and(|n| !matches!(n.transport, Some(deck2_shared::NativeTransport::OpencodeHttp | deck2_shared::NativeTransport::OpencodeAcp)) && n.permission.is_none()) {
                 return Err("Complete actor and material evidence required for session consent".into());
             }
         }

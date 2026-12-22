@@ -17,7 +17,9 @@ pub(crate) fn claude_bash_requires_fresh_review(command: &str, root: &Path) -> b
 // Called after the adapter verifies project trust, task authority and YOLO.
 pub(crate) fn yolo_shell(command: &Value, root: &Path, cwd: &Path) -> bool {
     command.as_str().is_some_and(|text| {
-        !text.trim().is_empty() && !protected_git_requires_fresh_review(text, root, cwd)
+        !text.trim().is_empty()
+            && (!protected_git_requires_fresh_review(text, root, cwd)
+                || bash::worktree_listing(text, root, cwd))
     })
 }
 
@@ -926,6 +928,10 @@ mod tests {
             bash_bounds(&scope)
         };
         let any = |command: &str| bounds(command).into_iter().find(|(kind, _)| *kind == "bash_any");
+        // Protects: the YOLO listing exception must never create or match reusable Ask first grants.
+        assert!(yolo_shell(&json!("git worktree list"), &root, &root));
+        assert!(bounds("git worktree list").is_empty());
+        assert!(!yolo_shell(&json!("git worktree list && git clean -fd"), &root, &root));
         let grant = any("echo ready").expect("offer Any for a plain command");
         // Any Bash use (user decision): commands the classifier cannot auto-allow
         // still offer Any, and only Any; visible protected Git never does.

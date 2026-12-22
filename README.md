@@ -6,6 +6,8 @@ Deck runs a Developer Team across Codex, Claude Code, Antigravity CLI, and OpenC
 
 [Releases](https://github.com/kevin15011/deck/releases) · [Product catalog](docs/product-catalog.md) · [Deck 1 migration](docs/migration-parity.md)
 
+OpenCode sessions require 2.x. See [upgrading and verifying OpenCode](docs/opencode-v2-parity.md).
+
 ## What you can do
 
 | Capability | How it works |

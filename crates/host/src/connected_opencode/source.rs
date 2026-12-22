@@ -551,13 +551,13 @@ pub fn bind(
         executable,
         ownership: "external_unknown".into(),
         model: None,
-        qualification: "deck2-opencode-1.19.1-http-sse-v1".into(),
+        qualification: QUALIFICATION.into(),
         catalog: None,
     };
     snapshot.native = Some(NativeBinding {
         runner: NativeRunner::Opencode,
-        protocol: "http-sse".into(),
-        version: "1.19.1".into(),
+        protocol: PROTOCOL.into(),
+        version: VERSION_FAMILY.into(),
         executable: binding.clone(),
         storage: storage()?,
         configuration: configuration(&snapshot.project.root, trusted)?,
@@ -565,6 +565,13 @@ pub fn bind(
     });
     snapshot.runner = Some(binding);
     Ok(())
+}
+
+pub(crate) async fn probe_v2_version(binary: &Path) -> Result<semver::Version, String> {
+    let raw = crate::native::command_probe(binary, &["--version"]).await?;
+    let text = std::str::from_utf8(&raw)
+        .map_err(|_| format!("Invalid OpenCode version output. {UPGRADE_HINT}"))?;
+    require_v2_version(text)
 }
 
 pub async fn inventory(project: &str, trusted: bool) -> Result<Vec<Model>, String> {
@@ -580,14 +587,13 @@ pub(super) async fn inventory_with_context(
     let path = executable()?;
     let role = crate::session_roles::Role::opencode(&root()?, "lead")?;
     let before = configuration(project, trusted)?;
-    let version = crate::native::command_probe(&path, &["--version"]).await?;
-    if String::from_utf8_lossy(&version).trim() != "1.19.1" {
-        return Err("Unsupported ordinary OpenCode version".into());
-    }
+    let _version = probe_v2_version(&path).await?;
     let runtime = tempfile::Builder::new().prefix("d2oc-inventory-").tempdir_in("/tmp")
         .map_err(|_| "OpenCode discovery runtime unavailable")?;
     let mut command = tokio::process::Command::new(path);
-    command.args(["models", "--verbose"]).current_dir(project).env_remove("CODEX_REMOTE");
+    // The default 2.x command auto-starts a persistent background service.
+    command.args(["models", "--standalone"]).current_dir(project)
+        .env("OPENCODE_DISABLE_AUTOUPDATE", "true").env_remove("CODEX_REMOTE");
     if !trusted {
         command.env("OPENCODE_DISABLE_PROJECT_CONFIG", "true")
             .env("OPENCODE_DISABLE_EXTERNAL_SKILLS", "true");
