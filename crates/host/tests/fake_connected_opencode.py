@@ -184,30 +184,31 @@ def handle_prompt(req_id, params):
             target = pathlib.Path((root / 'external-file').read_text())
             if 'LOCATION_PRIVATE' in text:
                 target = target.parent / '.gitconfig'
-            send({
-                'jsonrpc': '2.0',
-                'method': 'session/update',
-                'params': {
-                    'sessionId': sid,
-                    'update': {
-                        'sessionUpdate': 'tool_call',
-                        'toolCallId': f'call_loc_{req_id}',
-                        'title': 'read',
-                        'kind': 'read',
-                        'status': 'in_progress',
-                        'rawInput': {'filePath': str(target)},
+            for index in range(65 if 'LOCATION_BATCH' in current else 1):
+                send({
+                    'jsonrpc': '2.0',
+                    'method': 'session/update',
+                    'params': {
+                        'sessionId': sid,
+                        'update': {
+                            'sessionUpdate': 'tool_call',
+                            'toolCallId': f'call_loc_{req_id}_{index}',
+                            'title': 'read',
+                            'kind': 'read',
+                            'status': 'in_progress',
+                            'rawInput': {'filePath': str(target)},
+                        },
                     },
-                },
-            })
-            request_permission(sid, {
-                'toolCallId': f'call_loc_{req_id}',
-                'title': 'external_directory',
-                'kind': 'read',
-                'rawInput': {
-                    'filepath': str(target),
-                    'parentDir': str(target.parent),
-                },
-            })
+                })
+                request_permission(sid, {
+                    'toolCallId': f'call_loc_{req_id}_{index}',
+                    'title': 'external_directory',
+                    'kind': 'read',
+                    'rawInput': {
+                        'filepath': str(target),
+                        'parentDir': str(target.parent),
+                    },
+                })
         else:
             cmd = 'protected-file' if 'NATIVE_DENY' in text else 'fixture-command'
             request_permission(sid, {

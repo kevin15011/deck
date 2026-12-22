@@ -727,13 +727,10 @@ async fn execute(
                                 reply_automatic(app, &owner, &mut process, cancel, d, req_id, options, !denied_final).await?;
                             } else {
                                 let decision_id = d.id.clone();
-                                pending_items.insert(call_id.to_owned(), wire_key.clone());
-                                pending.insert(wire_key, (decision_id, options.clone(), req_id.clone()));
-                                app.change(&owner.root, |r| {
-                                    if !r.cancel_requested {
-                                        r.decisions.push(d);
-                                    }
-                                })?;
+                                if record_acp(app, &mut process, d, req_id, options).await? {
+                                    pending_items.insert(call_id.to_owned(), wire_key.clone());
+                                    pending.insert(wire_key, (decision_id, options.clone(), req_id.clone()));
+                                }
                             }
                         } else if turn.accept_update(&frame) {
                             let update = &frame["params"]["update"];
@@ -911,6 +908,33 @@ async fn execute(
     Ok(())
 }
 
+// Members share a root receipt. Check live capacity under the same lock as
+// insertion so concurrent requests cannot overbook it or charge settled history.
+async fn record_acp(
+    app: &App,
+    process: &mut runtime::Process,
+    decision: Decision,
+    request: &Value,
+    options: &Value,
+) -> Result<bool, String> {
+    validate_approval(&decision)?;
+    let mut admitted = false;
+    let root = decision.command.clone();
+    app.change(&root, |r| {
+        if !r.cancel_requested && !crate::native_approval::at_capacity(r) {
+            r.decisions.push(decision);
+            admitted = true;
+        }
+    })?;
+    if !admitted {
+        process
+            .reply_raw(request.clone(), acp_permission_outcome(options, false))
+            .await
+            .map_err(|_| "OpenCode decision acknowledgment uncertain; never replay")?;
+    }
+    Ok(admitted)
+}
+
 async fn reply_automatic(
     app: &App,
     owner: &Owner,
@@ -937,8 +961,9 @@ async fn reply_automatic(
     let id = decision.id.clone();
     decision.state = DecisionState::Dispatching;
     decision.dispatch_ms = Some(crate::now());
-    validate_approval(&decision)?;
-    app.change(&owner.root, |r| r.decisions.push(decision))?;
+    if !record_acp(app, process, decision, request, options).await? {
+        return Ok(());
+    }
     let update = |state| {
         app.change(&owner.root, |r| {
             if let Some(d) = r.decisions.iter_mut().find(|d| d.id == id)
@@ -1085,10 +1110,6 @@ fn decision_acp(
     params: &Value,
     props: &Value,
 ) -> Result<Decision, String> {
-    let r = app.receipt(&o.root)?;
-    if r.decisions.len() >= 64 {
-        return Err("Native decision limit".into());
-    }
     let one_shot = o.member_shell(props)
         && (matches!(o.member.as_str(), "investigate" | "quality")
             || o.snapshot
