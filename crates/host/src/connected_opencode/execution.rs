@@ -370,7 +370,11 @@ async fn execute(
         .tempdir_in("/tmp")
         .map_err(|_| "Tool runtime unavailable")?;
     let mcp = runtime::McpServers::new(&bridge.config, &external, tool_runtime.path())?;
-    let base_rules = runtime::permission_rules_from_config(&config, &owner.member);
+    // Normalize all native sources before applying role restrictions.
+    // Keeping the native order preserves both denials and later exceptions.
+    let base_rules = runtime::native_rules(
+        Path::new(&native.executable.path), &app.project, &owner.member, trusted, context.omit,
+    ).await?;
     let mut native_rules = base_rules.clone();
     for (name, spec) in external.as_object().into_iter().flatten() {
         if let Some(reads) = spec["enabled_tools"].as_array() {
@@ -398,11 +402,7 @@ async fn execute(
             }
         }
     }
-    let limits = runtime::native_limits(
-        Path::new(&native.executable.path), &app.project, &owner.member, trusted, context.omit,
-    ).await?;
-    let mut permissions = runtime::session_permissions(&native_rules, &owner.member, trusted, yolo);
-    runtime::apply_limits(&mut permissions, &limits);
+    let permissions = runtime::session_permissions(&native_rules, &owner.member, trusted, yolo);
     let native_policy = runtime::native_permission_config(&permissions);
     if trusted
         && settings.rtk
@@ -688,12 +688,13 @@ async fn execute(
                             let tool_name = props["permission"].as_str().unwrap_or("");
                             let blocked_external = mcp.blocks_external(tool_name);
                             let native_denied = blocked_external || denied_props(&props, &process.permissions).unwrap_or(true);
-                            let explicit_review = limits.iter().any(|rule| {
-                                rule["action"] == "ask"
-                                    && glob(rule["permission"].as_str().unwrap_or_default(), tool_name)
-                                    && props["patterns"].as_array().is_none_or(|patterns| patterns.iter().any(|p| {
-                                        glob(rule["pattern"].as_str().unwrap_or_default(), p.as_str().unwrap_or_default())
-                                    }))
+                            let explicit_review = props["patterns"].as_array().is_none_or(|patterns| {
+                                patterns.iter().any(|pattern| {
+                                    base_rules.iter().rev().find(|rule| {
+                                        glob(rule["permission"].as_str().unwrap_or_default(), tool_name)
+                                            && glob(rule["pattern"].as_str().unwrap_or_default(), pattern.as_str().unwrap_or_default())
+                                    }).is_some_and(|rule| rule["action"] == "ask")
+                                })
                             });
                             let location = tool_name == "external_directory"
                                 && (props["metadata"].get("command").is_none()

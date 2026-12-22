@@ -631,7 +631,7 @@ pub(super) fn session_permissions(
                 if super::execution::glob(rule["permission"].as_str().unwrap_or(""), tool) {
                     let mut selected = rule.clone();
                     selected["permission"] = json!(tool);
-                    if tool == "bash" && selected["action"] == "allow" {
+                    if matches!(tool, "bash" | "external_directory") && selected["action"] == "allow" {
                         selected["action"] = json!("ask");
                     }
                     permissions.push(selected);
@@ -676,26 +676,10 @@ pub(super) fn native_permission_config(rules: &[Value]) -> Value {
     }).collect())
 }
 
-// A native ask can narrow an allow, but it must never re-enable a denied
-// capability. If matching a wildcard is ambiguous, route it through Deck.
-pub(super) fn apply_limits(permissions: &mut Vec<Value>, limits: &[Value]) {
-    for rule in permissions.iter_mut().filter(|r| r["action"] == "allow") {
-        let key = rule["permission"].as_str().unwrap_or_default();
-        if limits.iter().any(|limit| {
-            let target = limit["permission"].as_str().unwrap_or_default();
-            limit["action"] == "ask" && (super::execution::glob(target, key)
-                || super::execution::glob(key, target)
-                || (target.contains('*') && key.contains('*')))
-        }) {
-            rule["action"] = json!("ask");
-        }
-    }
-    permissions.extend(limits.iter().filter(|r| r["action"] == "deny").cloned());
-}
-
-fn configuration_limits(sources: &Value, member: &str) -> Result<Vec<Value>, String> {
+fn configuration_rules(sources: &Value, member: &str) -> Result<Vec<Value>, String> {
     const INVALID: &str = "Cannot verify OpenCode native permission sources";
-    let mut limits = Vec::new();
+    let mut global = Vec::new();
+    let mut selected = Vec::new();
     for source in sources.as_array().ok_or(INVALID)? {
         let info = match source["type"].as_str() {
             Some("directory") if source.get("info").is_none() => continue,
@@ -706,7 +690,7 @@ fn configuration_limits(sources: &Value, member: &str) -> Result<Vec<Value>, Str
             || info["agents"].get(member).is_some_and(|v| !v.is_object()) {
             return Err(INVALID.into());
         }
-        for section in [info, &info["agents"][member]] {
+        for (section, limits) in [(info, &mut global), (&info["agents"][member], &mut selected)] {
             let Some(entries) = section.get("permissions") else { continue };
             for entry in entries.as_array().ok_or(INVALID)? {
                 let permission = match entry["action"].as_str().filter(|s| !s.is_empty()).ok_or(INVALID)? {
@@ -716,8 +700,7 @@ fn configuration_limits(sources: &Value, member: &str) -> Result<Vec<Value>, Str
                 };
                 let pattern = entry["resource"].as_str().filter(|s| !s.is_empty()).ok_or(INVALID)?;
                 match entry["effect"].as_str() {
-                    Some("allow") => continue,
-                    Some("deny" | "ask") => limits.push(json!({
+                    Some("allow" | "deny" | "ask") => limits.push(json!({
                         "permission":permission,"pattern":pattern,"action":entry["effect"]
                     })),
                     _ => return Err(INVALID.into()),
@@ -725,12 +708,13 @@ fn configuration_limits(sources: &Value, member: &str) -> Result<Vec<Value>, Str
             }
         }
     }
-    Ok(limits)
+    global.extend(selected);
+    Ok(global)
 }
 
 // Ask the installed CLI for its normalized documents, including the native
 // global, project, explicit and environment sources. Never log their contents.
-pub(super) async fn native_limits(
+pub(super) async fn native_rules(
     binary: &Path, project: &str, member: &str, trusted: bool, omit: bool,
 ) -> Result<Vec<Value>, String> {
     let temp = tempfile::Builder::new().prefix("d2oc-policy-").tempdir_in("/tmp")
@@ -746,7 +730,7 @@ pub(super) async fn native_limits(
     let bytes = crate::native::read_command_probe(cmd, true, false).await
         .map_err(|_| "OpenCode native policy inspection failed")?;
     let sources = serde_json::from_slice(&bytes).map_err(|_| "Invalid OpenCode native policy")?;
-    configuration_limits(&sources, member)
+    configuration_rules(&sources, member)
 }
 
 fn role_permissions(config: &Value, member: &str, trusted: bool) -> Value {
@@ -904,6 +888,29 @@ mod cleanup_tests {
 mod member_permissions {
     use super::*;
 
+    // Protects: ordered native exceptions survive on both new and resumed
+    // launches, but they cannot grant a read-only member direct shell access.
+    #[test]
+    fn opencode_native_exceptions_respect_order_and_role() {
+        for (first, second, expected) in [
+            (("*", "deny"), ("shell", "ask"), "ask"),
+            (("*", "deny"), ("shell", "allow"), "ask"),
+            (("shell", "allow"), ("*", "deny"), "deny"),
+        ] {
+            let docs = json!([{"type":"document","info":{"permissions":[
+                {"action":first.0,"resource":"*","effect":first.1},
+                {"action":second.0,"resource":"*","effect":second.1}
+            ]}}]);
+            let limits = configuration_rules(&docs, "quality").unwrap();
+            let rules = session_permissions(&limits, "quality", true, true);
+            let wire = native_permission_config(&rules);
+            let action = |key: &str| wire.as_array().unwrap().iter().rev()
+                .find(|r| r["action"] == "*" || r["action"] == key).unwrap()["effect"].clone();
+            assert_eq!(action("shell"), expected);
+            assert_eq!(action("edit"), "deny");
+        }
+    }
+
     // Protects: restrictions from actual OpenCode source documents apply
     // to the chosen role, including shell aliases, without changing others.
     #[test]
@@ -915,16 +922,15 @@ mod member_permissions {
                 "agents":{"quality":{"permissions":[{"action":"read","resource":"private*","effect":"deny"}]}}
             }}
         ]);
-        let limits = configuration_limits(&docs, "quality").unwrap();
+        let limits = configuration_rules(&docs, "quality").unwrap();
         assert_eq!(limits.len(), 2);
-        assert_eq!(configuration_limits(&docs,"lead").unwrap().len(), 1);
-        let mut rules = session_permissions(&[], "quality", true, true);
-        apply_limits(&mut rules, &limits);
+        assert_eq!(configuration_rules(&docs,"lead").unwrap().len(), 1);
+        let rules = session_permissions(&limits, "quality", true, true);
         let native = native_permission_config(&rules);
         let entries = native.as_array().unwrap();
         assert!(entries.iter().any(|r| r["action"] == "shell" && r["effect"] == "ask"));
         assert!(entries.iter().any(|r| r["action"] == "read" && r["effect"] == "deny" && r["resource"] == "private*"));
-        assert!(configuration_limits(&json!([{"type":"document","info":{"permissions":[{}]}}]),"lead").is_err());
+        assert!(configuration_rules(&json!([{"type":"document","info":{"permissions":[{}]}}]),"lead").is_err());
     }
 
     // Protects: a later agent-wide denial must override a more specific
@@ -1030,7 +1036,7 @@ mod member_permissions {
 
     // Deck must not prompt for trusted inspection or relax a native restriction.
     #[test]
-    fn trusted_inspection_survives_readonly_default_but_respects_native_limits() {
+    fn trusted_inspection_survives_readonly_default_but_respects_native_rules() {
         let key = "deck_deck_project_inspect";
         for role in ["investigate", "quality", "apply-fast"] {
             let mut policy = json!("deny");
