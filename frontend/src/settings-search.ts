@@ -30,6 +30,7 @@ const index = [
   ['subscription-usage', 'Subscription usage', 'Choose which subscription usage quotas to display.', 'quota usage runners claude codex antigravity agy hide show visible display'],
  ]),
  ...settings('Agents & tools', [
+  ['lead-personality', 'Lead personality', 'Choose how the Lead communicates with you.', 'teacher pragmatic extreme saver guide brevity output tokens'],
   ['runner-updates', 'Runner updates', 'Check installed versions and update supported runners.', 'codex claude code antigravity agy pi opencode native upgrade maintenance'],
   ['context-mode-cli', 'Context Mode CLI', 'Install the standalone command independently of runner plugins.', 'npm context-mode binary update'],
   ['handy', 'Handy', 'Record in this browser and transcribe on the Deck host.', 'dictation live preview speech-to-text voice audio microphone model language Spanish español Parakeet Canary legacy cleanup'],

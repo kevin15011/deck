@@ -231,6 +231,10 @@ for line in sys.stdin:
         assert params["sessionId"] == session
         prompt = params["prompt"][0]["text"]
         log("prompt", prompt)
+        if prompt == "resumed" and not member:
+            for block in params["prompt"][1:]:
+                if block["type"] == "text":
+                    log("presentation", block["text"])
         yolo = prompt in {"yolo", "replay-yolo", "revision-yolo", "phase2-delegate", "phase2-continue",
                           "host-context-delegate-yolo", "host-context-investigate-yolo",
                           "policy-matrix-yolo-resume", "policy-matrix-yolo-fresh",
@@ -446,7 +450,7 @@ for line in sys.stdin:
             else:
                 credential_file.write_text(json.dumps(servers[0]))
         if prompt == "phase2-media":
-            image, = params["prompt"][1:]
+            image, = [b for b in params["prompt"][1:] if b["type"] == "image"]
             assert image["type"] == "image" and image["mimeType"] == "image/png"
             log("image", hashlib.sha256(base64.b64decode(image["data"], validate=True)).hexdigest())
             cbm, docs = sorted(servers[1:], key=lambda spec: spec["name"])

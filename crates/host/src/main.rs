@@ -522,6 +522,7 @@ async fn run(cli: Cli, deferred: &mut Option<DeferredRestart>) -> Result<(), Str
             drop(startup);
             let mut store = Store::open(&p.join("state.db"), project.as_deref().unwrap_or(""))?;
             store.init_runner_compaction()?;
+            store.init_lead_personality()?;
             // Reuse this state's browser origin so scoped drafts survive restart.
             // Never silently move to another port if it is occupied.
             let address = if p.join("launcher.json").exists() {

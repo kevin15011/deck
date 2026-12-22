@@ -905,7 +905,12 @@ async fn intrinsic_result_recording_preserves_exact_once_report_contract() {
     let report: Value =
         serde_json::from_str(report["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     let args = json!({"taskId":task,"attempt":attempt,"commandId":"intrinsic-integrate","state":"integrated","note":"Reviewed exact evidence","evidenceSeqs":report["evidenceSeqs"]});
-    for _ in 0..2 {
+    let _personality_guard = crate::lead_personality::lock_for_test();
+    for mode in [crate::lead_personality::Mode::Teacher, crate::lead_personality::Mode::Pragmatic, crate::lead_personality::Mode::ExtremeSaver] {
+        {
+            let store = app.store.lock().unwrap();
+            crate::lead_personality::apply_for_test(&store, mode);
+        }
         let r = call(bridge.config.clone(), "deck_task_integrate", args.clone()).await;
         assert_eq!(r["result"]["isError"], false, "{r}");
     }

@@ -688,6 +688,11 @@ async fn agy_acp_normal_entrypoint_and_restart() {
     std::fs::rename(dir.join("agy.next"), &agy).unwrap();
     let before_update = context.provenance.unwrap().executable;
 
+    // Protects: changing communication style on a resumed Lead must
+    // preserve the native session and leave the original input unchanged.
+    browser.request(
+        "POST", "/api/lead/personality", json!({"api":API, "mode":"teacher"})
+    ).await;
     browser.send("agy-second", "resumed", false).await;
     let second = receipt(&host, "agy-second", |r| r.phase == Phase::Completed).await;
     let resumed = host
@@ -699,6 +704,10 @@ async fn agy_acp_normal_entrypoint_and_restart() {
         .native
         .unwrap();
     assert_eq!(resumed.thread, context.thread);
+    let expected = crate::lead_personality::Mode::Teacher.instructions();
+    assert!(wire(&dir, "presentation").iter().any(|v| {
+        v.as_str().is_some_and(|s| s.ends_with(&expected))
+    }));
     assert_ne!(resumed.provenance.unwrap().executable, before_update);
     assert_eq!(first.thread, second.thread);
     assert_ne!(first.native_pid, second.native_pid);
