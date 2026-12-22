@@ -77,8 +77,8 @@ impl Integration {
                     .as_ref()
                     .ok_or("Admitted OpenCode binding missing")?;
                 (
-                    "opencode 1.19.1",
-                    "http-sse/session-mcp-member-v1",
+                    "opencode 2.x",
+                    crate::connected_opencode::INTEGRATION_MEMBER,
                     n.executable.executable.clone(),
                     n.storage.clone(),
                 )
@@ -149,8 +149,11 @@ impl Integration {
             Self::Agy => crate::agy::member::matches_attempt(s, &t.owner, &a.provenance),
             Self::OpenCode => {
                 crate::connected_opencode::admitted(s)
-                    && a.provenance.runner == "opencode 1.19.1"
-                    && a.provenance.integration == "http-sse/session-mcp-member-v1"
+                    && a.provenance
+                        .runner
+                        .strip_prefix("opencode ")
+                        .is_some_and(crate::connected_opencode::supported_version_label)
+                    && a.provenance.integration == crate::connected_opencode::INTEGRATION_MEMBER
                     && s.native
                         .as_ref()
                         .is_some_and(|n| n.executable.executable == a.provenance.executable)

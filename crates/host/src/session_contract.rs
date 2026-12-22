@@ -343,18 +343,20 @@ pub fn routes() -> Router<App> {
 impl Store {
     pub fn session_grant(&self, decision: &Decision) -> Result<bool, String> {
         // OpenCode retains its own exact contract; no cross-transport matching.
-        if decision.native.as_ref().is_some_and(|n| n.transport == Some(deck2_shared::NativeTransport::OpencodeHttp)) {
-            return self.legacy_opencode_grant(decision);
+        if decision.native.as_ref().is_some_and(|n| matches!(n.transport, Some(deck2_shared::NativeTransport::OpencodeHttp | deck2_shared::NativeTransport::OpencodeAcp))) {
+            return self.opencode_grant(decision);
         }
         Ok(self.grant_source(decision)?.is_some())
     }
-    fn legacy_opencode_grant(&self, decision:&Decision)->Result<bool,String> {
-        let Some(identity)=decision.native.as_ref().and_then(|n|n.identity.as_ref()) else{return Ok(false)};
+    fn opencode_grant(&self, decision:&Decision)->Result<bool,String> {
+        let Some(native)=decision.native.as_ref() else{return Ok(false)};
+        let Some(transport)=native.transport else{return Ok(false)};
+        let Some(identity)=native.identity.as_ref() else{return Ok(false)};
         let c=self.session_by_id(&decision.session)?.contract.ok_or("Contract missing")?;
         let r=self.get(&decision.command)?.ok_or("Origin missing")?;
         let Some(admitted)=r.configuration.as_ref().and_then(|s|s.session_contract.as_ref()) else{return Ok(false)};
         if admitted.generation!=c.generation || admitted.grants_revoked_at!=c.grants_revoked_at {return Ok(false);}
-        Ok(self.all()?.iter().filter(|r| r.session==decision.session && r.configuration.as_ref().and_then(|s|s.session_contract.as_ref()).is_some_and(|a|a.generation==c.generation && a.grants_revoked_at==c.grants_revoked_at)).flat_map(|r|&r.decisions).any(|d|d.task==decision.task && matches!(d.state,DecisionState::Delivered|DecisionState::Settled) && d.delivered_ms.is_some() && d.resolution.as_ref().is_some_and(|r|r.response==DecisionResponse::AllowSession) && d.native.as_ref().is_some_and(|n|n.transport==Some(deck2_shared::NativeTransport::OpencodeHttp) && n.identity.as_ref()==Some(identity))))
+        Ok(self.all()?.iter().filter(|r| r.session==decision.session && r.configuration.as_ref().and_then(|s|s.session_contract.as_ref()).is_some_and(|a|a.generation==c.generation && a.grants_revoked_at==c.grants_revoked_at)).flat_map(|r|&r.decisions).any(|d|d.task==decision.task && matches!(d.state,DecisionState::Delivered|DecisionState::Settled) && d.delivered_ms.is_some() && d.resolution.as_ref().is_some_and(|r|r.response==DecisionResponse::AllowSession) && d.native.as_ref().is_some_and(|n|n.transport==Some(transport) && n.identity.as_ref()==Some(identity))))
     }
     pub fn revoke_session_grants(&mut self, id: &str) -> Result<(), String> {
         let mut session = self.session_by_id(id)?;

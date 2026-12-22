@@ -1259,6 +1259,36 @@ async fn observe_installation(binary: &Path, target: &str) -> Result<Value, Stri
     if version.is_empty() || version.len() > 160 || version.chars().any(char::is_control) {
         return Err("Invalid bounded version response".into());
     }
+    if target == "opencode" {
+        if let Err(reason) = crate::connected_opencode::require_v2_version(version) {
+            return Ok(json!({
+                "target":target, "executable":binary, "version":version, "at_ms":now(),
+                "authenticated":null, "models":[], "qualified":false, "ready":false,
+                "state":"unsupported_version", "detail":reason
+            }));
+        }
+        // A valid catalog can include public models with no stored account.
+        // Discard integration metadata and never equate it with model access.
+        let mut command = tokio::process::Command::new(binary);
+        command.args(["auth", "list", "--format", "json", "--standalone"])
+            .env_remove("CODEX_REMOTE")
+            .env("OPENCODE_DISABLE_PROJECT_CONFIG", "true")
+            .env("OPENCODE_DISABLE_AUTOUPDATE", "true");
+        let accounts = crate::native::read_command_probe(command, true, false).await
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Vec<serde_json::Map<String, Value>>>(&bytes).ok())
+            .map(|entries| !entries.is_empty());
+        let detail = match accounts {
+            Some(true) => "OpenCode reports configured integrations. Select a model to verify access.",
+            Some(false) => "No authenticated integrations. Public models may still be available.",
+            None => "OpenCode account status unavailable. Check your native sign-in.",
+        };
+        return Ok(json!({
+            "target":target, "executable":binary, "version":version, "at_ms":now(),
+            "authenticated":accounts, "models":[], "qualified":true, "ready":false,
+            "state":"readiness_check_required", "detail":detail
+        }));
+    }
     if target == crate::agy::RUNNER {
         let readiness = crate::agy_readiness::probe(binary).await;
         let (ready, state, models) = match readiness {

@@ -797,6 +797,7 @@ pub enum NativeRunner {
 pub enum NativeTransport {
     CodexJsonRpc,
     OpencodeHttp,
+    OpencodeAcp,
     DeckMcp,
     ClaudeSdk,
     AgyAcp,

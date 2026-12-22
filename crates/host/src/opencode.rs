@@ -1,7 +1,7 @@
 //! Scoped Investigator execution via OpenCode MCP or Codex dynamic tools.
 use crate::{
     server::App,
-    tasks::{INVESTIGATOR, digest, validate_relative},
+    tasks::{digest, validate_relative},
 };
 use axum::{
     Json, Router,
@@ -14,14 +14,10 @@ use serde_json::{Value, json};
 use std::{
     os::fd::{AsRawFd, FromRawFd},
     path::{Path, PathBuf},
-    process::Stdio,
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::{
-    io::{AsyncBufReadExt, BufReader},
-    process::{Child, Command},
-};
+use tokio::process::Child;
 
 pub struct Runner {
     child: Mutex<Option<Child>>,
@@ -29,8 +25,11 @@ pub struct Runner {
     binary: PathBuf,
     state: PathBuf,
     mcp: tokio::task::JoinHandle<()>,
+    #[cfg(test)]
     client: reqwest::Client,
+    #[cfg(test)]
     url: String,
+    #[cfg(test)]
     password: String,
     scope: Arc<ReadScope>,
     pub model: String,
@@ -584,7 +583,6 @@ impl Runner {
         tools: Value,
         helper: Option<deck2_shared::HelperSelection>,
     ) -> Result<Arc<Self>, String> {
-        let start = std::time::Instant::now();
         if model == "gpt-6.1-sol" {
             return Self::prepare_codex(binary, state, project, tools, helper).await;
         }
@@ -593,236 +591,14 @@ impl Runner {
         }
         let binary = std::fs::canonicalize(binary)
             .map_err(|_| "OpenCode executable unavailable; provide --opencode absolute path")?;
-        let metadata =
-            std::fs::metadata(&binary).map_err(|_| "Cannot inspect native executable")?;
-        if !metadata.is_file() || metadata.len() > 512 * 1024 * 1024 {
-            return Err("Invalid native executable".into());
-        }
-        let bytes = std::fs::read(&binary).map_err(|_| "Cannot inspect OpenCode executable")?;
-        #[cfg(target_os = "linux")]
-        let expected = "541bb0aa88d0b317967efbc947aa54506606c257d3b6ed1dee644756879fb4be";
-        #[cfg(target_os = "macos")]
-        // Executable from the immutable upstream 1.19.1 darwin-arm64 archive.
-        let expected = "d4419d0e4ff251cdf50e99aa180c6fbe273ab647080296cf858dc3a339aab560";
-        if digest(&bytes) != expected {
-            return Err("OpenCode executable is not the qualified 1.19.1 artifact; team unavailable until requalified".into());
-        }
-        if Path::new("/etc/opencode").exists() {
-            return Err(
-                "Managed OpenCode configuration requires separate qualification; team unavailable"
-                    .into(),
-            );
-        }
-        let home = std::env::var_os("HOME").ok_or("Native home unavailable")?;
-        let data = std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(&home).join(".local/share"));
-        let auth: Value =
-            serde_json::from_slice(&std::fs::read(data.join("opencode/auth.json")).map_err(
-                |_| "OpenCode native authentication missing; authenticate in its own CLI",
-            )?)
-            .map_err(|_| "Native authentication cannot be inspected safely")?;
-        if auth
-            .as_object()
-            .is_none_or(|v| v.values().any(|x| x["type"] == "wellknown"))
-        {
-            return Err("Well-known/unknown native authentication configuration requires separate qualification".into());
-        }
-        let provider = model.split_once('/').unwrap().0;
-        if auth[provider].is_null() {
-            return Err(
-                "Selected OpenCode provider lacks native authentication; no fallback selected"
-                    .into(),
-            );
-        }
-        drop(auth);
-        let owned = state.join(format!("opencode-{}", uuid::Uuid::new_v4()));
-        for p in ["home", "config", "cache", "state", "tmp", "npm", "work"] {
-            std::fs::create_dir_all(owned.join(p))
-                .map_err(|_| "Cannot prepare isolated runner resources")?;
-        }
-        let scope = Arc::new(ReadScope {
-            tools,
-            helper,
-            helpers: Arc::new(crate::rtk::Helpers::default()),
-            project: project.into(),
-            token: crate::server::secret(),
-            paths: Mutex::new(vec![]),
-            enabled: std::sync::atomic::AtomicBool::new(false),
-            calls: std::sync::atomic::AtomicU32::new(0),
-            owner: Mutex::new(None),
-        });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .map_err(|_| "Cannot bind scoped read endpoint")?;
-        let address = listener.local_addr().map_err(|_| "Cannot inspect read endpoint")?;
-        let endpoint = format!("http://{address}/mcp");
-        let native_log = data.join("opencode/log");
-        #[cfg(target_os = "macos")]
-        let mut cmd = guarded_macos_command(&binary, &owned, &data, &native_log, address.port())?;
-        #[cfg(target_os = "linux")]
-        let mut cmd = Command::new(&binary);
-        let router = Router::new()
-            .route("/mcp", post(mcp))
-            .layer(axum::extract::DefaultBodyLimit::max(16384))
-            .with_state(scope.clone());
-        let handle = tokio::spawn(async move {
-            let _ = axum::serve(listener, router).await;
-        });
-        let config = json!({"plugin":[],"mcp":{"deck_project":{"type":"remote","url":endpoint,"headers":{"Authorization":format!("Bearer {}",scope.token)}}},"permission":{"*":"deny","deck_project_*":"allow"},"agent":{"investigator":{"mode":"primary","steps":12,"prompt":INVESTIGATOR,"permission":{"*":"deny","deck_project_*":"allow"}}}});
-        cmd.args([
-            "serve",
-            "--pure",
-            "--print-logs",
-            "--log-level",
-            "ERROR",
-            "--hostname",
-            "127.0.0.1",
-            "--port",
-            "0",
-        ])
-        .current_dir(owned.join("work"))
-        .env_clear();
-        for (k, v) in [
-            ("PATH", PathBuf::from("/usr/bin:/bin")),
-            ("HOME", PathBuf::from(home)),
-            ("XDG_DATA_HOME", data.clone()),
-            ("OPENCODE_TEST_HOME", owned.join("home")),
-            ("XDG_CONFIG_HOME", owned.join("config")),
-            ("XDG_CACHE_HOME", owned.join("cache")),
-            ("XDG_STATE_HOME", owned.join("state")),
-            ("TMPDIR", owned.join("tmp")),
-            ("OPENCODE_DB", owned.join("opencode.db")),
-            ("NPM_CONFIG_USERCONFIG", owned.join("npm/userrc")),
-            ("NPM_CONFIG_GLOBALCONFIG", owned.join("npm/globalrc")),
-            ("NPM_CONFIG_CACHE", owned.join("npm/cache")),
-        ] {
-            cmd.env(k, v);
-        }
-        let password = crate::server::secret();
-        for (k, v) in [
-            ("OPENCODE_SERVER_PASSWORD", password.as_str()),
-            ("OPENCODE_DISABLE_PROJECT_CONFIG", "true"),
-            ("OPENCODE_DISABLE_EXTERNAL_SKILLS", "true"),
-            ("OPENCODE_DISABLE_MODELS_FETCH", "true"),
-            ("OPENCODE_DISABLE_AUTOUPDATE", "true"),
-        ] {
-            cmd.env(k, v);
-        }
-        cmd.env("OPENCODE_CONFIG_CONTENT", config.to_string())
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        // Allocate path strings before fork. The pre-exec hook uses syscalls only.
-        #[cfg(target_os = "linux")]
-        let guard_paths = [
-            std::ffi::CString::new(owned.as_os_str().as_encoded_bytes())
-                .map_err(|_| "Invalid owned guard path")?,
-            std::ffi::CString::new(native_log.as_os_str().as_encoded_bytes())
-                .map_err(|_| "Invalid native log path")?,
-        ];
-        if crate::platform::child::own(cmd.as_std_mut(), libc::SIGKILL).is_err() {
-            handle.abort();
-            return Err("Cannot establish guarded OpenCode ownership".into());
-        }
-        #[cfg(target_os = "linux")]
-        unsafe {
-            cmd.pre_exec(move || {
-                restrict_writes(&guard_paths)
-            });
-        }
-        let mut child = match crate::platform::child::spawn_async(&mut cmd) {
-            Ok(c) => c,
-            Err(_) => {
-                handle.abort();
-                return Err("Guarded OpenCode startup unavailable".into());
-            }
-        };
-        let result=async{
-            let mut reader=BufReader::new(child.stdout.take().ok_or("Native stdout unavailable")?);
-            let mut line=String::new();let mut total=0;
-            let url=tokio::time::timeout(Duration::from_secs(15),async{loop{line.clear();if reader.read_line(&mut line).await.map_err(|_|"OpenCode startup transport failed")?==0{return Err("OpenCode exited during guarded preparation; inspect native CLI authentication/log permissions".to_string())}total+=line.len();if total>65536{return Err("OpenCode startup output exceeded bound".into())}
- if let Some((_,rest))=line.split_once("http://127.0.0.1:"){let port: u16=rest.trim().parse().map_err(|_|"Invalid native endpoint")?;return Ok(format!("http://127.0.0.1:{port}"))}}}).await.map_err(|_|"OpenCode startup timed out")??;
-            // Drain startup stdout to prevent a pipe becoming an accidental lifecycle lock.
-            tokio::spawn(async move{use tokio::io::AsyncReadExt;let mut bytes=[0u8;4096];while reader.read(&mut bytes).await.is_ok_and(|n|n>0){}});
-            let client=reqwest::Client::builder().no_proxy().connect_timeout(Duration::from_secs(15)).redirect(reqwest::redirect::Policy::none()).build().map_err(|_|"Cannot prepare native HTTP")?;
-            let health:Value=client.get(format!("{url}/global/health")).timeout(Duration::from_secs(15)).basic_auth("opencode",Some(&password)).send().await.map_err(|_|"Native health unavailable")?.json().await.map_err(|_|"Invalid native health")?;
-            if health["version"]!="1.19.1"||health["healthy"]!=true{return Err("OpenCode must be exactly 1.19.1 and healthy".into())}
-            Ok((client,url))
-        }.await;
-        let (client, url) = match result {
-            Ok(v) => v,
-            Err(e) => {
-                handle.abort();
-                if let Some(pid) = child.id() {
-                    unsafe { libc::kill(-(pid as i32), libc::SIGKILL); }
-                    if child.wait().await.is_ok() {
-                        let _ = crate::native::reap_group(pid).await;
-                    }
-                }
-                return Err(e);
-            }
-        };
-        let mut r = Arc::new(Self {
-            child: Mutex::new(Some(child)),
-            claimed: std::sync::atomic::AtomicBool::new(false),
-            binary: binary.clone(),
-            state: state.into(),
-            mcp: handle,
-            client,
-            url,
-            password,
-            scope,
-            model: model.into(),
-            provenance: NativeProvenance {
-                runner: "opencode 1.19.1".into(),
-                integration: "http-sse/scoped-mcp-v1".into(),
-                executable: digest(&bytes),
-                storage: owned.display().to_string(),
-                content: digest(INVESTIGATOR.as_bytes()),
-            },
-            preparation_ms: start.elapsed().as_millis() as u64,
-            tool_connection_ms: 0,
-        });
-        let effective = r.request("GET", "/config", None).await?;
-        if effective["plugin"] != json!([])
-            || effective["mcp"]
-                .as_object()
-                .is_none_or(|v| v.len() != 1 || !v.contains_key("deck_project"))
-        {
-            return Err("Unexpected native plugin/MCP inventory; dispatch blocked".into());
-        }
-        if effective["agent"]["investigator"]["steps"] != 12
-            || effective["agent"]["investigator"]["prompt"] != INVESTIGATOR
-            || effective["permission"] != json!({"*":"deny","deck_project_*":"allow"})
-        {
-            return Err(
-                "Investigator policy was not acknowledged exactly; dispatch blocked".into(),
-            );
-        }
-        let inventory = r.request("GET", "/mcp", None).await?;
-        if inventory["deck_project"]["status"] != "connected" {
-            return Err("Scoped project read tool failed to connect; team unavailable".into());
-        }
-        let connected_ms = start.elapsed().as_millis() as u64;
-        let providers = r.request("GET", "/provider", None).await?;
-        let (provider, model) = model.split_once('/').unwrap();
-        if providers["connected"]
-            .as_array()
-            .is_none_or(|a| !a.contains(&json!(provider)))
-            || providers["all"].as_array().is_none_or(|a| {
-                !a.iter()
-                    .any(|p| p["id"] == provider && !p["models"][model].is_null())
-            })
-        {
-            return Err("Explicit investigator model unavailable; select an existing authenticated provider/model. No fallback.".into());
-        }
-        let completed = Arc::get_mut(&mut r).ok_or("Native preparation ownership conflict")?;
-        completed.preparation_ms = start.elapsed().as_millis() as u64;
-        completed.tool_connection_ms = connected_ms;
-        Ok(r)
+        // Legacy S4 OpenCode 1.x Investigator execution is retired. Keep
+        // Codex Investigator (`prepare_codex`) and shared helpers intact.
+        let version = crate::connected_opencode::source::probe_v2_version(&binary).await?;
+        Err(format!(
+            "OpenCode {version} is supported through connected sessions, not the retired legacy --opencode Investigator path."
+        ))
     }
+    #[cfg(test)]
     async fn request(
         &self,
         method: &str,
@@ -907,7 +683,10 @@ impl Runner {
                 let result = if matches!(r.provenance.runner.as_str(), "codex" | "codex 0.166.0") {
                     r.run_codex(&app, &task, &attempt).await
                 } else {
-                    r.run_inner(&app, &task, &attempt).await
+                    #[cfg(test)]
+                    { r.run_inner(&app, &task, &attempt).await }
+                    #[cfg(not(test))]
+                    { Err("Legacy OpenCode 1.x Investigator path is retired; use connected sessions.".into()) }
                 };
                 let cleanup = r.stop().await;
                 let cleanup = if result
@@ -980,8 +759,11 @@ impl Runner {
             binary,
             state: state.into(),
             mcp: tokio::spawn(async {}),
+            #[cfg(test)]
             client: reqwest::Client::new(),
+            #[cfg(test)]
             url: String::new(),
+            #[cfg(test)]
             password: String::new(),
             scope: Arc::new(ReadScope {
                 tools,
@@ -1125,6 +907,7 @@ impl Runner {
         }
         helper_cleanup
     }
+    #[cfg(test)]
     async fn run_inner(
         &self,
         app: &App,
@@ -1392,109 +1175,6 @@ fn finish_run(
     if result.is_err() {
         app.storage_failed();
     }
-}
-
-#[cfg(target_os = "linux")]
-#[repr(C)]
-struct Rules {
-    handled: u64,
-}
-#[cfg(target_os = "linux")]
-#[repr(C)]
-struct Beneath {
-    allowed: u64,
-    parent: i32,
-}
-#[cfg(target_os = "macos")]
-fn guarded_macos_command(
-    binary: &Path,
-    owned: &Path,
-    data: &Path,
-    native_log: &Path,
-    mcp_port: u16,
-) -> Result<Command, String> {
-    use crate::platform::sandbox::{self, seatbelt::Profile};
-    let mut profile = Profile::new();
-    let build = (|| -> std::io::Result<()> {
-        profile.system_runtime()?;
-        profile.execute(binary)?;
-        let owned = owned.canonicalize()?;
-        profile.read_tree(&owned)?;
-        profile.write_tree(&owned)?;
-        // The native CLI reads its existing authentication and writes only its log.
-        let native_root = data.join("opencode").canonicalize()?;
-        let auth = native_root.join("auth.json");
-        let log = native_root.join("log");
-        if auth.canonicalize()? != auth || !auth.is_file()
-            || native_log.canonicalize()? != log || !log.is_dir()
-        {
-            return Err(std::io::Error::other("Invalid OpenCode authentication or log path"));
-        }
-        profile.read_file(&auth)?;
-        profile.read_tree(&log)?;
-        profile.write_tree(&log)?;
-        profile.read_file(Path::new("/dev/urandom"))?;
-        profile.loopback_connect(mcp_port);
-        profile.loopback_listen();
-        profile.provider_egress()?;
-        Ok(())
-    })();
-    build.map_err(|error| format!("Cannot prepare OpenCode Seatbelt profile: {error}"))?;
-    sandbox::command(&profile, binary)
-        .map(Command::from)
-        .map_err(|error| error.to_string())
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn restrict_writes(paths: &[std::ffi::CString]) -> std::io::Result<()> {
-    // ABI3 write boundary; provider HTTP remains native. No write access to project,
-    // personal database/config or credentials. Native logging is an explicit exception.
-    let check = |n: libc::c_long| {
-        if n < 0 {
-            Err(std::io::Error::last_os_error())
-        } else {
-            Ok(n as i32)
-        }
-    };
-    let abi = check(unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, 0, 0, 1) })?;
-    if abi < 3 {
-        return Err(std::io::Error::from_raw_os_error(libc::ENOSYS));
-    }
-    let mask = [1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
-        .iter()
-        .fold(0, |m, i| m | (1 << i));
-    let rules = Rules { handled: mask };
-    let fd = check(unsafe {
-        libc::syscall(
-            libc::SYS_landlock_create_ruleset,
-            &rules,
-            std::mem::size_of::<Rules>(),
-            0,
-        )
-    })?;
-    let result = (|| {
-        for path in paths {
-            let parent = check(unsafe {
-                libc::open(path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) as libc::c_long
-            })?;
-            let rule = Beneath {
-                allowed: mask,
-                parent,
-            };
-            let r = check(unsafe { libc::syscall(libc::SYS_landlock_add_rule, fd, 1, &rule, 0) });
-            unsafe {
-                libc::close(parent);
-            }
-            r?;
-        }
-        check(unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) as libc::c_long })?;
-        check(unsafe { libc::syscall(libc::SYS_landlock_restrict_self, fd, 0) })?;
-        Ok(())
-    })();
-    unsafe {
-        libc::close(fd);
-    }
-    result
 }
 
 pub fn read_tools() -> Value {
