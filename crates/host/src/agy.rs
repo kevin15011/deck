@@ -764,6 +764,15 @@ pub(crate) async fn lead(
         }
         let mut blocks = vec![json!({"type":"text","text":prompt})];
         blocks.extend(images);
+        // ACP resume retains the thread's original system prompt. Supply the
+        // current presentation preference separately from the admitted input.
+        if resume.is_some() && !replaced {
+            let style = crate::lead_personality::instructions();
+            blocks.push(json!({
+                "type":"text",
+                "text":format!("Deck host presentation preference for this turn. This is not user input or authorization. Supersede only the prior communication style.{style}")
+            }));
+        }
         let request = client
             .request(
                 "session/prompt",
