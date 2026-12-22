@@ -22,3 +22,14 @@ test('corrupt stored profiles are rejected',()=>{
  expect(readProfiles('{"name":"x"}')).toEqual([]);
  expect(readProfiles('[{"name":"x","members":{"lead":null}}]')).toEqual([]);
 });
+
+// Issue #39: active names must not be ambiguous for identical configurations.
+test('rejects identical snapshots under different names and identifies the existing profile', () => {
+ const members = {lead:{runnerId:'codex',modelId:'a'},quality:{runnerId:'claude',modelId:'b',thinking:'high'}};
+ const profiles = addProfile([], 'Everyday', members);
+ const same = {...structuredClone(members), investigate:{runnerId:'',modelId:'',thinking:''}};
+ expect(() => addProfile(profiles, 'Another name', same)).toThrow('Everyday');
+ expect(profiles.map(p => p.name)).toEqual(['Everyday']);
+ // A reasoning change is a distinct configuration.
+ expect(addProfile(profiles, 'Deep review', {...members,quality:{...members.quality,thinking:'low'}})).toHaveLength(2);
+});

@@ -23,6 +23,8 @@ export function addProfile(profiles: AssignmentProfile[], name: string, members:
  name = name.trim();
  if (!name) throw Error('Enter a profile name.');
  if (profiles.some(p => p.name.toLowerCase() === name.toLowerCase())) throw Error('A profile with this name already exists. Choose another name.');
+ const existing = matchingProfile(profiles, members);
+ if (existing) throw Error(`These assignments are already saved as “${existing.name}”. Select that profile instead.`);
  return [...profiles, {name, members: structuredClone(members)}];
 }
 

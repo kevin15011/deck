@@ -207,6 +207,10 @@ async function run() {
             await modal.getByRole('button', {name: 'Save profile', exact: true}).click();
         };
         await saveProfile('Everyday');
+        await saveProfile('Everyday copy');
+        await modal.getByRole('alert').filter({hasText: 'Everyday'}).waitFor();
+        assert.equal(await modal.getByLabel('Saved profile', {exact: true}).locator('option').count(), 2, 'duplicate snapshot is not saved');
+        assert.equal(await modal.getByLabel('Saved profile', {exact: true}).inputValue(), 'Everyday');
         await save.click();
         await modal.waitFor({state: 'hidden'});
         await openAssignments();
