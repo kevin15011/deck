@@ -196,10 +196,55 @@ async function run() {
         assert.deepEqual(contract.members.architect, {runnerId: 'agy', modelId: 'google-test', thinking: 'high'});
 
         await openAssignments();
+        // Issue #39: named snapshots include Lead and every configured member.
+        const roles = ['Lead', 'investigate', 'architect', 'apply-fast', 'apply-deep', 'quality'];
+        for (const role of roles) {
+            await modal.getByLabel('Runner for ' + role, {exact: true}).selectOption('agy');
+            await reasoning(role).selectOption('high');
+        }
+        const saveProfile = async name => {
+            await modal.getByLabel('Profile name', {exact: true}).fill(name);
+            await modal.getByRole('button', {name: 'Save profile', exact: true}).click();
+        };
+        await saveProfile('Everyday');
+        await saveProfile('Everyday copy');
+        await modal.getByRole('alert').filter({hasText: 'Everyday'}).waitFor();
+        assert.equal(await modal.getByLabel('Saved profile', {exact: true}).locator('option').count(), 2, 'duplicate snapshot is not saved');
+        assert.equal(await modal.getByLabel('Saved profile', {exact: true}).inputValue(), 'Everyday');
+        await save.click();
+        await modal.waitFor({state: 'hidden'});
+        await openAssignments();
+        for (const role of roles) {
+            await modal.getByLabel('Runner for ' + role, {exact: true}).selectOption('codex');
+            await model(role).selectOption('b');
+            await reasoning(role).selectOption('low');
+        }
+        await saveProfile('Deep review');
+        await save.click();
+        await modal.waitFor({state: 'hidden'});
+        await page.reload();
+        await openAssignments();
+        assert.match(await modal.getByRole('status').innerText(), /Active profile: Deep review/);
+        const storedProfiles = await page.evaluate(() => localStorage.getItem('deck2.session.assignment-profiles'));
+        for (const name of ['Everyday', 'Deep review', 'Everyday']) {
+            await modal.getByLabel('Saved profile', {exact: true}).selectOption(name);
+            for (const role of roles) assert.equal(await model(role).inputValue(), name === 'Everyday' ? 'google-test' : 'b');
+            await save.click();
+            await modal.waitFor({state: 'hidden'});
+            for (const role of roles) assert.equal(contract.members[role === 'Lead' ? 'lead' : role].modelId, name === 'Everyday' ? 'google-test' : 'b');
+            await openAssignments();
+            assert.match(await modal.getByRole('status').innerText(), new RegExp('Active profile: ' + name));
+        }
+        assert.equal(await page.evaluate(() => localStorage.getItem('deck2.session.assignment-profiles')), storedProfiles, 'switching never overwrites profiles');
         await page.setViewportSize({width: 320, height: 780});
         assert(await modal.evaluate(node => node.scrollWidth <= node.clientWidth));
         await modal.getByRole('button', {name: 'Done', exact: true}).click();
         await modal.waitFor({state: 'hidden'});
+
+        if (process.env.DECK2_ASSIGNMENT_PROFILES_ONLY === '1') {
+            console.log('Assignment profiles: save, all roles, switch/back, active profile, reload persistence and 320px layout passed');
+            return;
+        }
 
         await page.setViewportSize({width: 1280, height: 900});
         const createModal = page.getByRole('dialog', {name: 'New session'});

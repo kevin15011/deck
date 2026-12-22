@@ -6,6 +6,7 @@ import {gsap} from 'gsap';
 import {API,request,hostRequest,type ProjectBinding,load,save as persist,HttpError,sessionContract,workspace,type Session,type SessionContract,type MemberAssignment as Assignment} from './api';
 import {transitionPreview,transitionCommand,transitionedSession,type TransitionCommand} from './session-transition';
 import {lastAssignmentsKey,memberIds,restoreAssignments} from './last-assignments';
+import {profilesKey,readProfiles,addProfile,matchingProfile} from './assignment-profiles';
 interface RunnerOption {runnerId:string;label:string;available:boolean;reasonCode?:string;reason?:string;models:{modelId:string;label:string;thinkingLevels:string[]}[]}
 export function AssignmentFields({ runners, value, onChange, role, disabled = false }: { runners: RunnerOption[]; value: Assignment; onChange: (assignment: Assignment) => void; role?: string; disabled?: boolean }) {
     const runner = runners.find(item => item.runnerId === value.runnerId), model = runner?.models.find(item => item.modelId === value.modelId);
@@ -38,6 +39,9 @@ function AssignmentRows({ session, runners, onAssigned, onPending, onClose, pend
     const [edits, setEdits] = useState<Record<string, AssignmentEdit>>({});
     const [failure, setFailure] = useState<{member: string; message: string}>();
     const saving = useRef(false);
+    const [profiles, setProfiles] = useState(() => readProfiles(load(profilesKey)));
+    const [profileName, setProfileName] = useState('');
+    const [profileError, setProfileError] = useState('');
 
     const revision = saved?.revision ?? 0;
     if (!pending && session.contract && session.contract.revision > revision) {
@@ -51,6 +55,30 @@ function AssignmentRows({ session, runners, onAssigned, onPending, onClose, pend
         runner.models.some(model => model.modelId === modelId && (!thinking || model.thinkingLevels.includes(thinking))));
     const canSave = !pending && !loading && dirty.length > 0 &&
         dirty.every(member => !conflicting(member) && valid(edits[member].value));
+
+    const draftMembers = Object.fromEntries(memberIds.map(member => [member, edits[member]?.value ?? current(member)]));
+    const activeProfile = matchingProfile(profiles, saved?.members ?? {});
+    const draftProfile = matchingProfile(profiles, draftMembers);
+
+    function saveProfile() {
+        try {
+            const next = addProfile(readProfiles(load(profilesKey)), profileName, draftMembers);
+            persist(profilesKey, JSON.stringify(next));
+            setProfiles(next);
+            setProfileName('');
+            setProfileError('');
+        } catch (cause) { setProfileError(String(cause instanceof Error ? cause.message : cause)); }
+    }
+
+    function chooseProfile(name: string) {
+        const profile = profiles.find(item => item.name === name);
+        if (!profile) return;
+        setEdits(Object.fromEntries(memberIds.filter(member => !sameAssignment(profile.members[member] ?? unassigned, current(member)))
+            .map(member => [member, {baseline: current(member), value: {...(profile.members[member] ?? unassigned)}}])));
+        setFailure(undefined);
+        setProfileError(memberIds.some(member => !sameAssignment(profile.members[member] ?? unassigned, current(member)) && !valid(profile.members[member] ?? unassigned))
+            ? 'This profile includes unassigned roles or unavailable models. Choose available assignments for those roles before saving.' : '');
+    }
 
     function reconcile(latest: SessionContract) {
         setSaved(latest);
@@ -128,6 +156,18 @@ function AssignmentRows({ session, runners, onAssigned, onPending, onClose, pend
     }
 
     return <>
+        <fieldset disabled={pending || loading}>
+            <legend>Model profiles</legend>
+            <label>Saved profile<select aria-label="Saved profile" value={draftProfile?.name ?? ''} onChange={event => chooseProfile(event.target.value)}>
+                <option value="">Custom assignments</option>
+                {profiles.map(profile => <option key={profile.name} value={profile.name}>{profile.name}</option>)}
+            </select></label>
+            <p role="status">Active profile: {activeProfile?.name ?? 'Custom assignments'}{dirty.length > 0 ? ' · Unsaved assignment changes' : ''}</p>
+            <label>Profile name<input value={profileName} onChange={event => setProfileName(event.target.value)}/></label>
+            <button type="button" onClick={saveProfile}>Save profile</button>
+            <p className="muted">Profiles are saved in this browser. Select a profile, then Save to apply its assignments.</p>
+            {profileError && <p role="alert">{profileError}</p>}
+        </fieldset>
         {loading ? <p role="status">Loading available models…</p> : <div className="assignment-rows">{memberIds.map(member => {
             const latest = current(member);
             const draft = edits[member];
