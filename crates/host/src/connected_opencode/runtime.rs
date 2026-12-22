@@ -541,8 +541,13 @@ pub fn launch_config(
         plugins.push(json!(plugin));
         config["plugin"] = json!(plugins);
     }
+    let personality = if member == "lead" {
+        crate::lead_personality::instructions()
+    } else {
+        String::new()
+    };
     let instructions = format!(
-        "{}\n\n{}\n\n{HELPER_LIMITS}",
+        "{}\n\n{}{personality}\n\n{HELPER_LIMITS}",
         role.instructions,
         crate::session_contract::POLICY
     );
@@ -648,5 +653,34 @@ mod member_permissions {
                 assert!(!allowed("deck_deck_preview_expose"));
             }
         }
+    }
+
+    // Oracle: issue #38. Connected OpenCode Lead must carry the selected
+    // presentation style while member prompts stay byte-for-byte identical.
+    #[test]
+    fn lead_personality_applies_only_to_opencode_lead() {
+        use crate::lead_personality::{Mode, apply_for_test, lock_for_test};
+        let _guard = lock_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::Store::open_memory(dir.path().to_str().unwrap()).unwrap();
+        let lead_role = crate::session_roles::Role::opencode(dir.path(), "lead").unwrap();
+        let member_role = crate::session_roles::Role::opencode(dir.path(), "apply-deep").unwrap();
+        let bridge = json!({"url": "http://127.0.0.1:0/mcp", "http_headers": {}});
+        let context = source::context_mode::Launch::default();
+        let mut lead_prompts = std::collections::BTreeSet::new();
+        let mut member_prompts = std::collections::BTreeSet::new();
+        for mode in [Mode::Teacher, Mode::Pragmatic, Mode::ExtremeSaver] {
+            apply_for_test(&store, mode);
+            let lead_cfg = launch_config(&lead_role, "lead", &bridge, true, false, &context).unwrap();
+            let member_cfg = launch_config(&member_role, "apply-deep", &bridge, true, false, &context).unwrap();
+            let lead_prompt = lead_cfg["agent"]["lead"]["prompt"].as_str().unwrap().to_owned();
+            let member_prompt = member_cfg["agent"]["apply-deep"]["prompt"].as_str().unwrap().to_owned();
+            assert!(lead_prompt.contains(&mode.instructions()), "missing style for {mode:?}");
+            assert!(!member_prompt.contains("Lead user-facing communication"), "leaked into member for {mode:?}");
+            lead_prompts.insert(lead_prompt);
+            member_prompts.insert(member_prompt);
+        }
+        assert_eq!(lead_prompts.len(), 3);
+        assert_eq!(member_prompts.len(), 1);
     }
 }

@@ -316,6 +316,7 @@ pub(super) fn routes() -> Router<App> {
             "/api/runners/auto-compact/{runner}",
             post(crate::runner_compaction::change),
         )
+        .route("/api/lead/personality", get(crate::lead_personality::inspect).post(crate::lead_personality::change))
         .route("/api/tools", get(crate::external_tools::inspect))
         .route("/api/tools/{tool}", post(crate::external_tools::change))
         .route(

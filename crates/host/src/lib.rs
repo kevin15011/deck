@@ -56,6 +56,7 @@ pub mod rtk;
 pub mod runner_management;
 pub mod runner_updates;
 mod runner_compaction;
+mod lead_personality;
 mod agy;
 mod agy_acp;
 mod agy_approval;
