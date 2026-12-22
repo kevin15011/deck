@@ -289,6 +289,13 @@ impl Native {
         } else {
             INSTRUCTIONS
         };
+        // The presence of explicit instructions also selects a fixed model.
+        // Presentation must leave that signal and member dispatch unchanged.
+        let style = if !self.connected && !self.session_member && self.scoped_tools.is_none() {
+            crate::lead_personality::instructions()
+        } else {
+            String::new()
+        };
         let hook_note = if !self.connected {
             ""
         } else if self
@@ -303,7 +310,7 @@ impl Native {
         if self.shared.is_some() {
             overrides.insert("thread_unload_delay_secs".into(), json!(0));
         }
-        let mut params = json!({"cwd":project,"permissions":permissions,"approvalPolicy":policy,"approvalsReviewer":"user","environments":[{"environmentId":"local","cwd":project}],"config":overrides,"developerInstructions":format!("{instructions}\n\n{}\n{hook_note}",self.capability_note)});
+        let mut params = json!({"cwd":project,"permissions":permissions,"approvalPolicy":policy,"approvalsReviewer":"user","environments":[{"environmentId":"local","cwd":project}],"config":overrides,"developerInstructions":format!("{instructions}{style}\n\n{}\n{hook_note}",self.capability_note)});
         if self.team || self.developer {
             if resume.is_some() {
                 return Err(

@@ -267,12 +267,6 @@ pub(super) fn configure_native_run(
                 .configuration
                 .as_ref()
                 .is_some_and(|s| s.investigator.is_some()));
-    if !connected {
-        let body = native.instructions.take().unwrap_or_else(|| {
-            if team { crate::tasks::LEAD } else if editing { super::EDIT_INSTRUCTIONS } else { super::INSTRUCTIONS }.into()
-        });
-        native.instructions = Some(format!("{body}{}", crate::lead_personality::instructions()));
-    }
     native.team = team;
     Ok(NativeRunModes {
         connected,
