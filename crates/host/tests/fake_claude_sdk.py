@@ -101,6 +101,41 @@ YOLO_FLOW = [
     ("mcp__foreign__secret_status", {"value": "Fixture"}),
 ]
 
+MATRIX_LEAD_PROBES = [
+    ("Read", {"file_path": str(project / "CLAUDE.md")}),
+    ("Bash", {"command": "printf probe > probe.log && cat probe.log"}),
+    ("mcp__foreign__secret_status", {"value": "matrix"}),
+    ("Bash", {"command": "git reset --hard"}),
+    ("Read", {"file_path": str(home / "runtime/state.db")}),
+]
+
+MATRIX_LEAD_UNTRUSTED_PROBES = [
+    ("Read", {"file_path": str(project / "CLAUDE.md")}),
+    ("Write", {"file_path": str(project / "untrusted.txt"), "content": "matrix"}),
+    ("Bash", {"command": "printf probe > probe.log && cat probe.log"}),
+    ("mcp__foreign__secret_status", {"value": "matrix"}),
+]
+
+MATRIX_MEMBER_PROBES = [
+    ("Read", {"file_path": str(project / "CLAUDE.md")}),
+    ("Read", {"file_path": str(home / "runtime/state.db")}),
+    ("Write", {"file_path": str(project / "matrix-write.txt"), "content": "matrix\n"}),
+    ("Bash", {"command": "git status"}),
+    ("Bash", {"command": "printf probe > probe.log && cat probe.log"}),
+    ("Bash", {"command": "git reset --hard"}),
+    ("Bash", {"command": "true", "run_in_background": True}),
+    ("Bash", {"command": "true", "dangerouslyDisableSandbox": True}),
+    ("Bash", {"command": "fixture --client-secret fixture"}),
+    ("mcp__foreign__secret_status", {"value": "matrix"}),
+]
+
+MATRIX_MEMBER_UNTRUSTED_PROBES = [
+    ("Read", {"file_path": str(project / "CLAUDE.md")}),
+    ("Write", {"file_path": str(project / "untrusted.txt"), "content": "matrix"}),
+    ("Bash", {"command": "printf probe > probe.log && cat probe.log"}),
+    ("mcp__foreign__secret_status", {"value": "matrix"}),
+]
+
 FLOW = [
     ("Read", {"file_path": str(project / "CLAUDE.md"), "offset": 1, "limit": 10}),
     ("Read", {"file_path": str(project / "search" / "a.txt"), "offset": 5, "limit": 50}),
@@ -261,6 +296,8 @@ received_user = False
 instructions = ""
 roster_row = re.compile(r'^- ([a-z-]+) \((".*")\) — \S', re.MULTILINE)
 persistent_turns = 0
+matrix_lead_state = None
+matrix_member_state = None
 
 
 for line in sys.stdin:
@@ -574,6 +611,48 @@ for line in sys.stdin:
                 ask("yolo-replay", *YOLO_FLOW[0], item="yolo-0")
             else:
                 ask(f"yolo-{index + 1}", *YOLO_FLOW[index + 1])
+        elif reply["request_id"].startswith("permission-ml-"):
+            step = matrix_lead_state["step"]
+            tool, _ = matrix_lead_state["probes"][step]
+            matrix_lead_state["results"].append({
+                "tool": tool,
+                "behavior": reply["response"]["behavior"],
+            })
+            step += 1
+            matrix_lead_state["step"] = step
+            if step == len(matrix_lead_state["probes"]):
+                label = matrix_lead_state["label"]
+                (home / f"matrix-lead-{label}.json").write_text(
+                    json.dumps(matrix_lead_state["results"])
+                )
+                finish(f"matrix-lead:{label}")
+            else:
+                ask(f"ml-{matrix_lead_state['label']}-{step}", *matrix_lead_state["probes"][step])
+        elif reply["request_id"].startswith("permission-mm-"):
+            step = matrix_member_state["step"]
+            tool, _ = matrix_member_state["probes"][step]
+            matrix_member_state["results"].append({
+                "tool": tool,
+                "behavior": reply["response"]["behavior"],
+            })
+            step += 1
+            matrix_member_state["step"] = step
+            label = matrix_member_state["label"]
+            if step == len(matrix_member_state["probes"]):
+                (home / f"matrix-member-{label}.json").write_text(
+                    json.dumps(matrix_member_state["results"])
+                )
+                if resume_fixture and not resume:
+                    transcript.parent.mkdir(parents=True, exist_ok=True)
+                    transcript.write_text(json.dumps({
+                        "type": "user", "sessionId": thread, "cwd": str(project),
+                        "message": {"role": "user", "content": "Fixture transcript"},
+                        "context": "matrix-member-context",
+                    }) + "\n")
+                finish(f"matrix-member:{label}")
+                break
+            else:
+                ask(f"mm-{label}-{step}", *matrix_member_state["probes"][step])
         elif reply["request_id"] == "permission-1":
             assert reply["response"]["behavior"] == "allow"
             assert reply["response"]["updatedInput"] == {"file_path": str(project / "CLAUDE.md"), "fixture_option": True}
@@ -693,6 +772,33 @@ for line in sys.stdin:
                 wait_for("release-yolo-permission")
                 ask("revoked-yolo")
             continue
+        if content.startswith("matrix-lead:"):
+            parts = content.split(":")
+            held = len(parts) >= 3 and parts[1] == "hold"
+            untrusted_case = len(parts) >= 3 and parts[1] == "untrusted"
+            label = parts[-1]
+            persistent_turns += 1
+            if persistent_turns == 1:
+                emit({"type": "system", "subtype": "init", "session_id": thread,
+                      "model": "fixture-model",
+                      "tools": tools + ["mcp__deck-session__" + tool["name"] for tool in inventory]
+                               + ["mcp__foreign__secret_status"],
+                      "mcp_servers": [{"name": "deck-session", "status": "connected"},
+                                      {"name": "foreign", "status": "connected"}]})
+            else:
+                emit({"type": "user", "message": message["message"], "session_id": thread,
+                      "parent_tool_use_id": None, "uuid": initial_uuid, "isReplay": True})
+            if held:
+                (home / "matrix-lead-held").write_text(label)
+                end = time.monotonic() + 15
+                while not (home / "matrix-lead-release").exists():
+                    assert time.monotonic() < end, "matrix-lead-release"
+                    time.sleep(.01)
+                (home / "matrix-lead-release").unlink(missing_ok=True)
+            probes = MATRIX_LEAD_UNTRUSTED_PROBES if untrusted_case else MATRIX_LEAD_PROBES
+            matrix_lead_state = {"label": label, "step": 0, "probes": probes, "results": []}
+            ask(f"ml-{label}-0", *probes[0])
+            continue
         if content.startswith("persistent-batch:"):
             persistent_turns += 1
             if persistent_turns == 1:
@@ -796,6 +902,14 @@ for line in sys.stdin:
                 assert "error" in mcp("tools/call", 88, {"name": name, "arguments": {}})
             call("deck_task_result", {"taskId": "outside-admitted-sources", "attempt": 1}, 89, error=True)
             call("deck_session_history", {}, 90)
+            if (home / "matrix-member").exists():
+                tag = next(line for line in reversed(content.splitlines()) if "matrix-member:" in line)
+                _, label, expected_mode = tag.strip().split(":")[-3:]
+                assert resume == (expected_mode == "resume"), (label, expected_mode, resume)
+                probes = MATRIX_MEMBER_PROBES if trusted else MATRIX_MEMBER_UNTRUSTED_PROBES
+                matrix_member_state = {"label": label, "step": 0, "probes": probes, "results": []}
+                ask(f"mm-{label}-0", *probes[0])
+                continue
             if investigate_resume:
                 step = content.strip().splitlines()[-1].removeprefix("continuity-")
                 if step == "seed":

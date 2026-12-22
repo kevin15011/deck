@@ -1223,6 +1223,39 @@ async fn claude_sdk_lead_yolo_permissions_and_process_reuse() {
     }
 }
 
+// Protects the comparative Claude Lead permission matrix across fresh, reused
+// and resumed launches, mode-switch boundaries (queued vs in-flight), and
+// untrusted YOLO isolation. Oracle: fake SDK reply log + Deck Decision ledger.
+#[tokio::test]
+async fn claude_sdk_lead_permission_matrix() {
+    if BRIDGE.is_empty() {
+        return;
+    }
+    let dir = sdk_entrypoint_fixture();
+    run_sdk_case(dir.path(), "lead-matrix").await;
+    let untrusted = sdk_entrypoint_fixture();
+    run_sdk_case(untrusted.path(), "lead-matrix-untrusted").await;
+}
+
+// Protects the comparative Claude member permission matrix across writable
+// (apply-fast) and read-only (investigate) roles, fresh and resumed attempts,
+// relay vs YOLO, untrusted isolation, and mandatory protections (protected Git,
+// background/sandbox overrides, sensitive Bash, role write/MCP boundaries).
+#[tokio::test]
+async fn claude_sdk_member_permission_matrix() {
+    if BRIDGE.is_empty() {
+        return;
+    }
+    for action in [
+        "member-matrix-apply",
+        "member-matrix-investigate",
+        "member-matrix-untrusted",
+    ] {
+        let dir = sdk_entrypoint_fixture();
+        run_sdk_case(dir.path(), action).await;
+    }
+}
+
 // The real router, SDK bundle and receipt/queue store run with a fake native
 // process. Assert prompt separation across attempts and actual stream identity.
 #[tokio::test]
@@ -1327,6 +1360,18 @@ async fn claude_sdk_normal_entrypoint_streams_stops_and_resumes_once() {
     }
     if action == "steering" {
         verify_steering(&host, &dir).await;
+        return;
+    }
+    if action == "lead-matrix" {
+        verify_lead_matrix(&host, &dir).await;
+        return;
+    }
+    if action == "lead-matrix-untrusted" {
+        verify_lead_matrix_untrusted(&host, &dir).await;
+        return;
+    }
+    if let Some(role) = action.strip_prefix("member-matrix-") {
+        verify_member_matrix(&host, &dir, role).await;
         return;
     }
     if action == "restart" {
@@ -3230,6 +3275,699 @@ async fn verify_guidance(host: &App, dir: &Path, runner: &str) {
         assert_eq!(rows, [("lead", delivery, text)]);
     }
     assert!(host.receipt("drives-lead").unwrap().decisions.is_empty(), "guidance resolves no decision");
+    std::fs::write(dir.join("drive-stop"), "").unwrap();
+    wait_for(host, "drives-lead", |r| r.phase == Phase::Completed).await;
+}
+
+async fn collect_denied_decisions(
+    host: &App,
+    browser: &Browser,
+    receipt_id: &str,
+    seen: &mut HashSet<String>,
+    done: impl Fn(&Receipt) -> bool,
+) -> (Receipt, Vec<(String, Vec<String>, Option<String>)>) {
+    let mut recorded = Vec::new();
+    let receipt = timeout(Duration::from_secs(15), async {
+        loop {
+            let receipt = host.receipt(receipt_id).unwrap();
+            let pending: Vec<deck2_shared::Decision> = receipt
+                .decisions
+                .iter()
+                .filter(|d| d.state == DecisionState::Pending && !seen.contains(&d.id))
+                .cloned()
+                .collect();
+            for d in pending {
+                seen.insert(d.id.clone());
+                let details = crate::execution_view::decision(&d)["details"].clone();
+                let tool = details["tool"].as_str().unwrap_or("?").to_owned();
+                let scopes = crate::permission_policy::view(&d)
+                    .and_then(|v| v["options"].as_array().cloned())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|o| o["kind"].as_str().map(str::to_owned))
+                    .collect();
+                recorded.push((tool, scopes, d.task.clone()));
+                browser
+                    .request(
+                        "POST",
+                        &format!("/api/decisions/{}/responses", d.id),
+                        json!({
+                            "api": API,
+                            "command_id": Uuid::new_v4().to_string(),
+                            "expected_revision": d.revision,
+                            "response": {"type": "deny"},
+                        }),
+                    )
+                    .await;
+            }
+            if done(&receipt) {
+                return receipt;
+            }
+            assert!(
+                receipt.phase.active() || receipt.phase == Phase::Queued,
+                "Unexpected settlement for {receipt_id}: {:?} {}",
+                receipt.phase,
+                receipt.detail
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("Matrix receipt {receipt_id} did not settle"));
+    (receipt, recorded)
+}
+
+fn matrix_results(dir: &Path, name: &str) -> Vec<(String, String)> {
+    let rows: Vec<Value> =
+        serde_json::from_str(&std::fs::read_to_string(dir.join(name)).unwrap()).unwrap();
+    rows.into_iter()
+        .map(|row| {
+            (
+                row["tool"].as_str().unwrap().to_owned(),
+                row["behavior"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+fn str_pairs(rows: &[(&str, &str)]) -> Vec<(String, String)> {
+    rows.iter()
+        .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+        .collect()
+}
+
+fn lead_relay_expected_decisions() -> Vec<(String, Vec<String>, Option<String>)> {
+    vec![
+        (
+            "Bash".into(),
+            vec!["exact".into(), "bash_any".into()],
+            None,
+        ),
+        (
+            "mcp__foreign__secret_status".into(),
+            vec!["exact".into(), "mcp_tool_any".into()],
+            None,
+        ),
+        ("Bash".into(), vec![], None),
+    ]
+}
+
+async fn verify_lead_matrix(host: &App, dir: &Path) {
+    host.store
+        .lock()
+        .unwrap()
+        .select_project_folder_with_trust(host.project.as_str(), true)
+        .unwrap();
+    std::fs::write(dir.join("unexpected-mcp"), "").unwrap();
+    let browser = Browser::open(host).await;
+    browser
+        .request(
+            "POST",
+            "/api/sessions",
+            json!({
+                "api": API, "id": SESSION, "title": "Claude Lead permission matrix",
+                "members": {"lead": {"runnerId": RUNNER, "modelId": "default"}}
+            }),
+        )
+        .await;
+
+    let yolo_replies = str_pairs(&[
+        ("Read", "allow"),
+        ("Bash", "allow"),
+        ("mcp__foreign__secret_status", "allow"),
+        ("Bash", "allow"),
+        ("Read", "deny"),
+    ]);
+    let relay_replies = str_pairs(&[
+        ("Read", "allow"),
+        ("Bash", "deny"),
+        ("mcp__foreign__secret_status", "deny"),
+        ("Bash", "deny"),
+        ("Read", "deny"),
+    ]);
+
+    let mut thread = None;
+    for (mode, label, reused) in [
+        ("yolo", "fresh-yolo", false),
+        ("yolo", "reused-yolo", true),
+        ("relay", "resumed-relay", false),
+        ("relay", "reused-relay", true),
+    ] {
+        host.store
+            .lock()
+            .unwrap()
+            .set_approvals(SESSION, mode)
+            .unwrap();
+        browser
+            .request(
+                "POST",
+                "/api/commands",
+                send_command(label, &format!("matrix-lead:{label}")),
+            )
+            .await;
+        let mut seen = HashSet::new();
+        let (receipt, decisions) =
+            collect_denied_decisions(host, &browser, label, &mut seen, |r| {
+                r.phase == Phase::Completed
+            })
+            .await;
+        assert_eq!(receipt.phase, Phase::Completed, "{label}: {}", receipt.detail);
+        assert_eq!(
+            receipt
+                .configuration
+                .as_ref()
+                .unwrap()
+                .session_contract
+                .as_ref()
+                .unwrap()
+                .approvals,
+            mode,
+            "{label} effective approvals"
+        );
+        assert_eq!(
+            receipt.startup_timing.as_ref().unwrap().process_reused,
+            reused,
+            "{label} process_reused"
+        );
+        if let Some(expected) = &thread {
+            assert_eq!(receipt.thread.as_ref(), Some(expected), "{label} thread");
+        } else {
+            thread = receipt.thread.clone();
+        }
+        let replies = matrix_results(dir, &format!("matrix-lead-{label}.json"));
+        if mode == "yolo" {
+            assert_eq!(replies, yolo_replies, "{label} replies");
+            assert!(decisions.is_empty(), "{label} decisions: {decisions:?}");
+        } else {
+            assert_eq!(replies, relay_replies, "{label} replies");
+            assert_eq!(decisions, lead_relay_expected_decisions(), "{label} decisions");
+        }
+    }
+
+    // Mode-switch boundary: toggling while a turn is running keeps that turn on
+    // its admitted contract and applies the new mode to the next queued turn.
+    for (initial_mode, flipped_mode, held_label, queued_label) in [
+        ("relay", "yolo", "held-relay", "queued-yolo"),
+        ("yolo", "relay", "held-yolo", "queued-relay"),
+    ] {
+        let _ = std::fs::remove_file(dir.join("matrix-lead-held"));
+        let _ = std::fs::remove_file(dir.join("matrix-lead-release"));
+        host.store
+            .lock()
+            .unwrap()
+            .set_approvals(SESSION, initial_mode)
+            .unwrap();
+        browser
+            .request(
+                "POST",
+                "/api/commands",
+                send_command(held_label, &format!("matrix-lead:hold:{held_label}")),
+            )
+            .await;
+        timeout(Duration::from_secs(10), async {
+            while std::fs::read_to_string(dir.join("matrix-lead-held")).ok().as_deref()
+                != Some(held_label)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{held_label} never reached hold marker"));
+
+        host.store
+            .lock()
+            .unwrap()
+            .set_approvals(SESSION, flipped_mode)
+            .unwrap();
+        let mut queued_cmd = send_command(queued_label, &format!("matrix-lead:{queued_label}"));
+        queued_cmd["queue"] = json!(true);
+        let queued = browser.request("POST", "/api/commands", queued_cmd).await;
+        assert_eq!(queued["phase"], "queued", "{queued_label}");
+        std::fs::write(dir.join("matrix-lead-release"), "").unwrap();
+
+        let mut seen = HashSet::new();
+        let (held, held_decisions) =
+            collect_denied_decisions(host, &browser, held_label, &mut seen, |r| {
+                r.phase == Phase::Completed
+            })
+            .await;
+        assert_eq!(
+            held.configuration
+                .as_ref()
+                .unwrap()
+                .session_contract
+                .as_ref()
+                .unwrap()
+                .approvals,
+            initial_mode,
+            "{held_label} must keep its admitted contract"
+        );
+        let held_replies = matrix_results(dir, &format!("matrix-lead-{held_label}.json"));
+        if initial_mode == "relay" {
+            assert_eq!(held_replies, relay_replies, "{held_label}");
+            assert_eq!(held_decisions, lead_relay_expected_decisions(), "{held_label}");
+        } else {
+            assert_eq!(held_replies, yolo_replies, "{held_label}");
+            assert!(held_decisions.is_empty(), "{held_label}");
+        }
+
+        let mut next_seen = HashSet::new();
+        let (next, next_decisions) =
+            collect_denied_decisions(host, &browser, queued_label, &mut next_seen, |r| {
+                r.phase == Phase::Completed
+            })
+            .await;
+        assert_eq!(
+            next.configuration
+                .as_ref()
+                .unwrap()
+                .session_contract
+                .as_ref()
+                .unwrap()
+                .approvals,
+            flipped_mode,
+            "{queued_label} must pick up flipped mode at claim_next"
+        );
+        assert!(
+            !next.startup_timing.as_ref().unwrap().process_reused,
+            "{queued_label} must not reuse process launched in {initial_mode}"
+        );
+        assert_eq!(next.thread.as_ref(), thread.as_ref(), "{queued_label} thread");
+        let next_replies = matrix_results(dir, &format!("matrix-lead-{queued_label}.json"));
+        if flipped_mode == "yolo" {
+            assert_eq!(next_replies, yolo_replies, "{queued_label}");
+            assert!(next_decisions.is_empty(), "{queued_label}");
+        } else {
+            assert_eq!(next_replies, relay_replies, "{queued_label}");
+            assert_eq!(next_decisions, lead_relay_expected_decisions(), "{queued_label}");
+        }
+    }
+}
+
+async fn verify_lead_matrix_untrusted(host: &App, dir: &Path) {
+    host.store
+        .lock()
+        .unwrap()
+        .select_project_folder_with_trust(host.project.as_str(), false)
+        .unwrap();
+    std::fs::write(dir.join("unexpected-mcp"), "").unwrap();
+    let browser = Browser::open(host).await;
+    browser
+        .request(
+            "POST",
+            "/api/sessions",
+            json!({
+                "api": API, "id": SESSION, "title": "Claude Lead untrusted YOLO",
+                "members": {"lead": {"runnerId": RUNNER, "modelId": "default"}}
+            }),
+        )
+        .await;
+    host.store
+        .lock()
+        .unwrap()
+        .set_approvals(SESSION, "yolo")
+        .unwrap();
+    browser
+        .request(
+            "POST",
+            "/api/commands",
+            send_command("untrusted-yolo", "matrix-lead:untrusted:untrusted-yolo"),
+        )
+        .await;
+    let mut seen = HashSet::new();
+    let (receipt, decisions) =
+        collect_denied_decisions(host, &browser, "untrusted-yolo", &mut seen, |r| {
+            r.phase == Phase::Completed
+        })
+        .await;
+    assert_eq!(receipt.phase, Phase::Completed, "{}", receipt.detail);
+    assert_eq!(
+        matrix_results(dir, "matrix-lead-untrusted-yolo.json"),
+        str_pairs(&[
+            ("Read", "deny"),
+            ("Write", "deny"),
+            ("Bash", "deny"),
+            ("mcp__foreign__secret_status", "deny"),
+        ])
+    );
+    assert_eq!(
+        decisions,
+        vec![(
+            "mcp__foreign__secret_status".into(),
+            vec!["exact".into(), "mcp_tool_any".into()],
+            None,
+        )]
+    );
+}
+
+async fn run_member_matrix_step(
+    host: &App,
+    browser: &Browser,
+    dir: &Path,
+    role: &str,
+    mode: &str,
+    label: &str,
+    continue_task: Option<&str>,
+    expected_index: usize,
+    expect_resume: bool,
+    seen: &mut HashSet<String>,
+    serial: &mut usize,
+) -> (
+    String,
+    deck2_shared::TaskAttempt,
+    Vec<(String, String)>,
+    Vec<(String, Vec<String>, Option<String>)>,
+) {
+    host.store
+        .lock()
+        .unwrap()
+        .set_approvals(SESSION, mode)
+        .unwrap();
+    let prompt_mode = if expect_resume { "resume" } else { "fresh" };
+    let mut args = json!({
+        "agent": role,
+        "task": format!("matrix-member:{label}:{prompt_mode}"),
+    });
+    if let Some(task_id) = continue_task {
+        args["continueTaskId"] = json!(task_id);
+    }
+    let delegated = driven(&drive(dir, serial, "deck_delegate", args).await).unwrap();
+    let task_id = delegated["taskId"].as_str().unwrap().to_owned();
+    let mut decisions = Vec::new();
+    let settled = timeout(Duration::from_secs(15), async {
+        loop {
+            let receipt = host.receipt("drives-lead").unwrap();
+            let pending: Vec<deck2_shared::Decision> = receipt
+                .decisions
+                .iter()
+                .filter(|d| d.state == DecisionState::Pending && !seen.contains(&d.id))
+                .cloned()
+                .collect();
+            for d in pending {
+                seen.insert(d.id.clone());
+                let tool = crate::execution_view::decision(&d)["details"]["tool"]
+                    .as_str()
+                    .unwrap_or("?")
+                    .to_owned();
+                let scopes = crate::permission_policy::view(&d)
+                    .and_then(|v| v["options"].as_array().cloned())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|o| o["kind"].as_str().map(str::to_owned))
+                    .collect::<Vec<_>>();
+                decisions.push((tool, scopes, d.task.clone()));
+                browser
+                    .request(
+                        "POST",
+                        &format!("/api/decisions/{}/responses", d.id),
+                        json!({
+                            "api": API,
+                            "command_id": Uuid::new_v4().to_string(),
+                            "expected_revision": d.revision,
+                            "response": {"type": "deny"},
+                        }),
+                    )
+                    .await;
+            }
+            let task = host.store.lock().unwrap().task(&task_id).unwrap();
+            if let Some(attempt) = task.attempts.get(expected_index)
+                && !attempt.phase.active()
+                && attempt.phase != Phase::Queued
+            {
+                return attempt.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{label} did not settle"));
+    assert_eq!(settled.phase, Phase::Completed, "{label}: {}", settled.detail);
+    assert_eq!(
+        settled
+            .configuration
+            .as_ref()
+            .unwrap()
+            .session_contract
+            .as_ref()
+            .unwrap()
+            .approvals,
+        mode,
+        "{label} effective approvals"
+    );
+    assert!(
+        decisions
+            .iter()
+            .all(|(_, _, task)| task.as_deref() == Some(task_id.as_str())),
+        "{label} decision attribution: {decisions:?}"
+    );
+    let replies = matrix_results(dir, &format!("matrix-member-{label}.json"));
+    (task_id, settled, replies, decisions)
+}
+
+async fn verify_member_matrix(host: &App, dir: &Path, variant: &str) {
+    let trusted = variant != "untrusted";
+    let role = if variant == "investigate" {
+        "investigate"
+    } else {
+        "apply-fast"
+    };
+    host.store
+        .lock()
+        .unwrap()
+        .select_project_folder_with_trust(host.project.as_str(), trusted)
+        .unwrap();
+    std::fs::write(dir.join("unexpected-mcp"), "").unwrap();
+    std::fs::write(dir.join("matrix-member"), "").unwrap();
+    if trusted {
+        std::fs::write(dir.join("resume-fixture"), "").unwrap();
+        if role == "investigate" {
+            std::fs::write(dir.join("investigate-resume-fixture"), "").unwrap();
+        }
+    }
+    let browser = Browser::open(host).await;
+    let mut members = json!({"lead": {"runnerId": RUNNER, "modelId": "default"}});
+    members[role] = json!({"runnerId": RUNNER, "modelId": "sonnet", "thinking": "high"});
+    browser
+        .request(
+            "POST",
+            "/api/sessions",
+            json!({"api": API, "id": SESSION, "title": "Claude member matrix", "members": members}),
+        )
+        .await;
+
+    browser
+        .request(
+            "POST",
+            "/api/commands",
+            send_command("drives-lead", "Drive Lead tools"),
+        )
+        .await;
+    wait_for(host, "drives-lead", |r| r.phase == Phase::Running).await;
+    timeout(Duration::from_secs(8), async {
+        while !dir.join("drive-lead").is_file() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Lead fixture is not driving tools");
+
+    let mut serial = 0;
+    let mut seen = HashSet::new();
+
+    if !trusted {
+        let (_task_id, _attempt, replies, decisions) = run_member_matrix_step(
+            host,
+            &browser,
+            dir,
+            role,
+            "yolo",
+            "untrusted-yolo",
+            None,
+            0,
+            false,
+            &mut seen,
+            &mut serial,
+        )
+        .await;
+        assert_eq!(
+            replies,
+            str_pairs(&[
+                ("Read", "deny"),
+                ("Write", "deny"),
+                ("Bash", "deny"),
+                ("mcp__foreign__secret_status", "deny"),
+            ])
+        );
+        assert_eq!(
+            decisions
+                .into_iter()
+                .map(|(tool, scopes, _)| (tool, scopes))
+                .collect::<Vec<_>>(),
+            vec![(
+                "mcp__foreign__secret_status".into(),
+                vec!["exact".into(), "mcp_tool_any".into()],
+            )]
+        );
+        std::fs::write(dir.join("drive-stop"), "").unwrap();
+        wait_for(host, "drives-lead", |r| r.phase == Phase::Completed).await;
+        return;
+    }
+
+    let (task_id, first, r1, d1) = run_member_matrix_step(
+        host,
+        &browser,
+        dir,
+        role,
+        "relay",
+        &format!("{role}-fresh-relay"),
+        None,
+        0,
+        false,
+        &mut seen,
+        &mut serial,
+    )
+    .await;
+    let first_thread = first.native_session.clone().unwrap();
+    let (_, second, r2, d2) = run_member_matrix_step(
+        host,
+        &browser,
+        dir,
+        role,
+        "yolo",
+        &format!("{role}-resumed-yolo"),
+        Some(&task_id),
+        1,
+        true,
+        &mut seen,
+        &mut serial,
+    )
+    .await;
+    assert_eq!(second.native_session.as_deref(), Some(first_thread.as_str()));
+    let (_, third, r3, d3) = run_member_matrix_step(
+        host,
+        &browser,
+        dir,
+        role,
+        "relay",
+        &format!("{role}-resumed-relay"),
+        Some(&task_id),
+        2,
+        true,
+        &mut seen,
+        &mut serial,
+    )
+    .await;
+    assert_eq!(third.native_session.as_deref(), Some(first_thread.as_str()));
+    let (_, _fourth, r4, d4) = run_member_matrix_step(
+        host,
+        &browser,
+        dir,
+        role,
+        "yolo",
+        &format!("{role}-fresh-yolo"),
+        None,
+        0,
+        false,
+        &mut seen,
+        &mut serial,
+    )
+    .await;
+
+    let strip = |ds: Vec<(String, Vec<String>, Option<String>)>| -> Vec<(String, Vec<String>)> {
+        ds.into_iter().map(|(t, s, _)| (t, s)).collect()
+    };
+    if role == "apply-fast" {
+        let relay_replies = str_pairs(&[
+            ("Read", "allow"),
+            ("Read", "deny"),
+            ("Write", "allow"),
+            ("Bash", "allow"),
+            ("Bash", "deny"),
+            ("Bash", "deny"),
+            ("Bash", "deny"),
+            ("Bash", "deny"),
+            ("Bash", "deny"),
+            ("mcp__foreign__secret_status", "deny"),
+        ]);
+        let yolo_replies = str_pairs(&[
+            ("Read", "allow"),
+            ("Read", "deny"),
+            ("Write", "allow"),
+            ("Bash", "allow"),
+            ("Bash", "allow"),
+            ("Bash", "deny"),
+            ("Bash", "deny"),
+            ("Bash", "deny"),
+            ("Bash", "deny"),
+            ("mcp__foreign__secret_status", "allow"),
+        ]);
+        let relay_decisions = vec![
+            ("Bash".into(), vec!["exact".into(), "bash_any".into()]),
+            ("Bash".into(), vec![]),
+            (
+                "mcp__foreign__secret_status".into(),
+                vec!["exact".into(), "mcp_tool_any".into()],
+            ),
+        ];
+        let yolo_decisions = vec![("Bash".into(), vec![])];
+        assert_eq!(r1, relay_replies, "apply-fast fresh relay");
+        assert_eq!(strip(d1), relay_decisions, "apply-fast fresh relay decisions");
+        assert_eq!(r2, yolo_replies, "apply-fast resumed yolo");
+        assert_eq!(strip(d2), yolo_decisions, "apply-fast resumed yolo decisions");
+        assert_eq!(r3, relay_replies, "apply-fast resumed relay");
+        assert_eq!(strip(d3), relay_decisions, "apply-fast resumed relay decisions");
+        assert_eq!(r4, yolo_replies, "apply-fast fresh yolo");
+        assert_eq!(strip(d4), yolo_decisions, "apply-fast fresh yolo decisions");
+    } else {
+        let relay_replies = str_pairs(&[
+            ("Read", "allow"),
+            ("Read", "deny"),
+            ("Write", "deny"),
+            ("Bash", "deny"),
+            ("Bash", "deny"),
+            ("Bash", "deny"),
+            ("Bash", "deny"),
+            ("Bash", "deny"),
+            ("Bash", "deny"),
+            ("mcp__foreign__secret_status", "deny"),
+        ]);
+        let yolo_replies = str_pairs(&[
+            ("Read", "allow"),
+            ("Read", "deny"),
+            ("Write", "deny"),
+            ("Bash", "allow"),
+            ("Bash", "allow"),
+            ("Bash", "deny"),
+            ("Bash", "deny"),
+            ("Bash", "deny"),
+            ("Bash", "deny"),
+            ("mcp__foreign__secret_status", "deny"),
+        ]);
+        let relay_decisions = vec![
+            ("Bash".into(), vec![]),
+            ("Bash".into(), vec![]),
+            ("Bash".into(), vec![]),
+            (
+                "mcp__foreign__secret_status".into(),
+                vec!["exact".into(), "mcp_tool_any".into()],
+            ),
+        ];
+        let yolo_decisions = vec![
+            ("Bash".into(), vec![]),
+            (
+                "mcp__foreign__secret_status".into(),
+                vec!["exact".into(), "mcp_tool_any".into()],
+            ),
+        ];
+        assert_eq!(r1, relay_replies, "investigate fresh relay");
+        assert_eq!(strip(d1), relay_decisions, "investigate fresh relay decisions");
+        assert_eq!(r2, yolo_replies, "investigate resumed yolo");
+        assert_eq!(strip(d2), yolo_decisions, "investigate resumed yolo decisions");
+        assert_eq!(r3, relay_replies, "investigate resumed relay");
+        assert_eq!(strip(d3), relay_decisions, "investigate resumed relay decisions");
+        assert_eq!(r4, yolo_replies, "investigate fresh yolo");
+        assert_eq!(strip(d4), yolo_decisions, "investigate fresh yolo decisions");
+    }
     std::fs::write(dir.join("drive-stop"), "").unwrap();
     wait_for(host, "drives-lead", |r| r.phase == Phase::Completed).await;
 }
