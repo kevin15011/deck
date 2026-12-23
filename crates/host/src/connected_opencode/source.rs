@@ -6,7 +6,6 @@ pub(crate) mod context_mode;
 use crate::tasks::digest;
 use deck2_shared::{AdmissionSnapshot, NativeBinding, NativeRunner, RunnerBinding};
 use std::{
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -263,7 +262,8 @@ pub(super) fn isolate_legacy_profile(
     Ok(())
 }
 
-pub fn storage() -> Result<String, String> {
+/// Resolve the native database path and the existing directory that holds it.
+fn storage_location() -> Result<(PathBuf, PathBuf), String> {
     let home = std::env::var_os("HOME").ok_or("Native home unavailable")?;
     let path = std::env::var_os("OPENCODE_DB")
         .map(PathBuf::from)
@@ -284,9 +284,6 @@ pub fn storage() -> Result<String, String> {
     while !parent.exists() {
         parent = parent.parent().ok_or("Native storage root unavailable")?;
     }
-    let m = parent
-        .metadata()
-        .map_err(|_| "Native storage identity unavailable")?;
     let resolved = parent
         .canonicalize()
         .map_err(|_| "Native storage cannot be resolved")?
@@ -294,12 +291,29 @@ pub fn storage() -> Result<String, String> {
             path.strip_prefix(parent)
                 .map_err(|_| "Native storage identity invalid")?,
         );
-    Ok(digest(
-        format!("{}:{}:{}", resolved.display(), m.dev(), unsafe {
-            libc::geteuid()
-        })
-        .as_bytes(),
-    ))
+    Ok((resolved, parent.to_owned()))
+}
+fn storage_digest(resolved: &Path, volume: &str) -> String {
+    digest(format!("{}:{volume}:{}", resolved.display(), unsafe { libc::geteuid() }).as_bytes())
+}
+pub fn storage() -> Result<String, String> {
+    let (resolved, parent) = storage_location()?;
+    let volume = crate::project_identity::volume_of(&parent)
+        .map_err(|_| "Native storage identity unavailable")?;
+    Ok(storage_digest(&resolved, &volume))
+}
+/// Whether a recorded digest names the current storage. Earlier releases hashed
+/// the device number, which macOS can change on restart; conversations recorded
+/// that way must still resume.
+pub(super) fn storage_matches(recorded: &str) -> Result<bool, String> {
+    if storage()? == recorded {
+        return Ok(true);
+    }
+    let (resolved, parent) = storage_location()?;
+    Ok(crate::project_identity::recorded_devices(&parent)
+        .map_err(|_| "Native storage identity unavailable")?
+        .iter()
+        .any(|device| storage_digest(&resolved, &device.to_string()) == recorded))
 }
 /// JSONC lexical normalization, preserving strings and rejecting unterminated
 /// comments/strings. serde performs structural validation.
@@ -611,4 +625,21 @@ pub(super) async fn inventory_with_context(
         return Err("OpenCode configuration changed during discovery".into());
     }
     parse_models(std::str::from_utf8(&out).map_err(|_| "Native model output invalid")?)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod storage_tests {
+    use super::*;
+
+    // Issue #45: a conversation recorded on an earlier boot must still resume.
+    #[test]
+    fn issue45_storage_recorded_under_another_device_number_still_matches() {
+        let (resolved, _) = storage_location().unwrap();
+        assert!(storage_matches(&storage().unwrap()).unwrap());
+        for device in ["16777229", "16777230", "16777231"] {
+            assert!(storage_matches(&storage_digest(&resolved, device)).unwrap());
+        }
+        let other = resolved.with_file_name("other.db");
+        assert!(!storage_matches(&storage_digest(&other, "16777230")).unwrap());
+    }
 }

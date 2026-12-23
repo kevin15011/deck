@@ -404,8 +404,7 @@ fn bound_project(app: &App, session: &str) -> Result<ProjectBinding> {
 
 fn bound_root(project: &ProjectBinding) -> Result<File> {
     let root = git_review::directory(FsPath::new(&project.root)).map_err(|_| PROJECT)?;
-    let metadata = root.metadata().map_err(|_| PROJECT)?;
-    if project.identity.as_deref() != Some(&format!("{}:{}", metadata.dev(), metadata.ino())) {
+    if !crate::project_identity::matches_file(project.identity.as_deref(), &root) {
         return Err(PROJECT);
     }
     Ok(root)

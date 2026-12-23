@@ -42,7 +42,7 @@ jobs:
           xvfb-run -a node scripts/dictation-browser.cjs target/debug/deck
 
   verify-macos:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4

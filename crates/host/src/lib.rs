@@ -99,6 +99,7 @@ mod session_scheduler;
 mod session_continuity;
 pub mod sessions;
 mod sidebar;
+pub(crate) mod project_identity;
 pub mod projects;
 pub mod tasks;
 pub mod storage;
@@ -922,7 +923,7 @@ impl Store {
         if r.steered_to.is_some() && (r.phase != Phase::Cancelled || r.dispatch_ms.is_some() || r.recalled_ms.is_some()) {
             return Err("Queued live source cannot acquire next-turn dispatch authority".into());
         }
-        if r.configuration.as_ref().is_some_and(|c|self.session_project(&r.session).as_ref()!=Ok(&c.project)) {return Err("Admission project binding mismatch".into());}
+        if r.configuration.as_ref().is_some_and(|c|self.session_by_id(&r.session).map(|s|s.project).as_ref()!=Ok(&c.project)) {return Err("Admission project binding mismatch".into());}
         let prior = if r.mode == deck2_shared::Mode::SessionV1 {
             self.get(&r.id)?
         } else {

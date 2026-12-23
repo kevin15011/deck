@@ -2,12 +2,12 @@
 use crate::Store;
 use deck2_shared::ProjectBinding;
 use rusqlite::{Connection, OptionalExtension, params};
-use std::{os::unix::fs::MetadataExt, path::Path};
+use std::path::Path;
 
 pub fn id(root: &str) -> String {
     format!("project-{}", &crate::tasks::digest(root.as_bytes())[..24])
 }
-pub(crate) fn identity(root: &str) -> Result<String, String> {
+fn canonical(root: &str) -> Result<&Path, String> {
     let path = Path::new(root);
     let canonical = path
         .canonicalize()
@@ -15,14 +15,21 @@ pub(crate) fn identity(root: &str) -> Result<String, String> {
     if canonical != path || !path.is_absolute() || !canonical.is_dir() {
         return Err("Recorded project root was replaced or is not canonical".into());
     }
-    let m = std::fs::symlink_metadata(path).map_err(|_| "Project identity unavailable")?;
-    Ok(format!("{}:{}", m.dev(), m.ino()))
+    Ok(path)
+}
+pub(crate) fn identity(root: &str) -> Result<String, String> {
+    crate::project_identity::of_path(canonical(root)?)
+        .map_err(|_| "Project identity unavailable".into())
+}
+/// Whether the folder on disk is the one recorded in this binding.
+pub(crate) fn is_current(p: &ProjectBinding) -> Result<bool, String> {
+    Ok(crate::project_identity::matches_path(p.identity.as_deref(), canonical(&p.root)?))
 }
 pub fn available(root: &str) -> Result<(), String> {
     identity(root).map(|_| ())
 }
 pub fn validate(p: &ProjectBinding) -> Result<(), String> {
-    if p.id != id(&p.root) || p.identity.as_ref() != Some(&identity(&p.root)?) {
+    if p.id != id(&p.root) || !is_current(p)? {
         return Err("This folder has been replaced. Choose Add project and select it again to use the current folder.".into());
     }
     Ok(())
@@ -103,7 +110,11 @@ impl Store {
     }
     pub fn session_project(&self, session: &str) -> Result<ProjectBinding, String> {
         let s = self.session_by_id(session)?;
-        if self.project_by_id(&s.project.id)? != s.project {
+        let current = self.project_by_id(&s.project.id)?;
+        if current.root != s.project.root
+            || !crate::project_identity::same_recorded(
+                current.identity.as_deref(), s.project.identity.as_deref())
+        {
             return Err("Session project binding changed".into());
         }
         Ok(s.project)
@@ -131,13 +142,13 @@ impl Store {
         let Some(existing) = existing else { return self.register_project_with_trust(root, grant_trust); };
         let old: ProjectBinding = serde_json::from_str(&existing).map_err(|_| "Invalid registered project")?;
         if old.id != key || old.root != root { return Err("Invalid registered project".into()); }
-        let current = ProjectBinding { id: key, root: root.into(), identity: Some(identity(root)?) };
-        if old == current {
+        if is_current(&old)? {
             if grant_trust {
                 self.set_trust(root, true)?;
             }
-            return Ok(current);
+            return Ok(old);
         }
+        let current = ProjectBinding { id: key, root: root.into(), identity: Some(identity(root)?) };
         if self.all()?.iter().any(|r| r.phase.active() && r.configuration.as_ref().is_some_and(|c| c.project == old)) {
             return Err("Work is still running in the previous folder. Stop it or wait for it to finish, then add the folder again.".into());
         }
@@ -182,7 +193,7 @@ impl Store {
             identity: Some(identity(root)?),
         };
         if let Ok(old) = self.project_by_id(&p.id) {
-            if old != p {
+            if !is_current(&old)? {
                 return Err("Recorded project identity changed".into());
             }
             return Ok(old);
@@ -463,6 +474,81 @@ mod tests {
         assert_eq!(store.session_by_id(&old_session).unwrap().project, old);
         assert!(store.execution_project(&old_session).is_err());
         assert_eq!(store.execution_project(&new_session.id).unwrap(), current);
+    }
+
+    /// Rewrite every stored copy of a binding, as an earlier boot recorded it.
+    #[cfg(target_os = "macos")]
+    fn record_identity(store: &Store, from: &ProjectBinding, identity: &str) -> ProjectBinding {
+        let old = serde_json::to_string(from).unwrap();
+        let recorded = ProjectBinding { identity: Some(identity.into()), ..from.clone() };
+        let new = serde_json::to_string(&recorded).unwrap();
+        for table in ["projects", "sessions", "receipts"] {
+            store.conn.execute(
+                &format!("UPDATE {table} SET body=replace(body,?1,?2)"), [&old, &new],
+            ).unwrap();
+        }
+        recorded
+    }
+
+    // Issue #45: macOS renumbers st_dev across boots.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn issue45_projects_survive_device_renumbering() {
+        use std::os::unix::fs::MetadataExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        let inode = std::fs::metadata(&root).unwrap().ino();
+        let root = root.to_str().unwrap();
+        let db = temp.path().join("state.db");
+        let mut store = Store::open(&db, root).unwrap();
+        let session = store.session.clone();
+        store.set_trust(root, true).unwrap();
+        store.admit(&command(&session, "queued-command")).unwrap();
+        let original = store.session_project(&session).unwrap();
+        let first = record_identity(&store, &original, &format!("1:{inode}"));
+        assert_eq!(store.execution_project(&session).unwrap(), first);
+        // Re-adding keeps the stored binding, its trust and its conversations.
+        assert_eq!(store.select_project_folder(root).unwrap(), first);
+        assert_eq!(store.register_project(root).unwrap(), first);
+        assert!(store.trusted_project(root).unwrap());
+
+        // Earlier releases recorded a second device number when re-adding it.
+        let second = ProjectBinding { identity: Some(format!("2:{inode}")), ..first.clone() };
+        store.conn.execute_batch("CREATE TABLE IF NOT EXISTS previous_project_bindings (project TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(project,body))").unwrap();
+        store.conn.execute("INSERT INTO previous_project_bindings VALUES(?1,?2)", params![first.id, serde_json::to_string(&first).unwrap()]).unwrap();
+        store.conn.execute("UPDATE projects SET body=?1", [serde_json::to_string(&second).unwrap()]).unwrap();
+        drop(store);
+        let mut store = Store::open(&db, root).unwrap();
+        assert_eq!(store.execution_project(&session).unwrap(), first);
+        store.pause_queue(false).unwrap();
+        assert_eq!(store.claim_next().unwrap().unwrap().id, "queued-command");
+
+        // The same path with another inode is still a different folder.
+        std::fs::rename(root, temp.path().join("moved")).unwrap();
+        std::fs::create_dir(root).unwrap();
+        assert!(store.execution_project(&session).is_err());
+    }
+
+    // A claim error marks persistence as failed and blocks every project, so a
+    // message queued before its folder was replaced must not produce one.
+    #[test]
+    fn issue45_message_queued_before_replacement_does_not_fail_the_queue() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        let root = root.to_str().unwrap();
+        let mut store = Store::open(&temp.path().join("state.db"), root).unwrap();
+        let session = store.session.clone();
+        store.admit(&command(&session, "queued-command")).unwrap();
+        std::fs::rename(root, temp.path().join("moved")).unwrap();
+        std::fs::create_dir(root).unwrap();
+        store.select_project_folder(root).unwrap();
+        store.pause_queue(false).unwrap();
+        let claimed = store.claim_next().unwrap().unwrap();
+        assert_eq!(claimed.id, "queued-command");
+        // Execution still refuses the replacement before any native dispatch.
+        assert!(store.execution_project(&session).is_err());
     }
 
     #[test]

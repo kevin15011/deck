@@ -75,10 +75,7 @@ fn valid_caption(caption: &str) -> bool {
 /// Open the admitted project by descriptor and verify the exact directory identity.
 pub(crate) fn read_project_image(project: &ProjectBinding, path: &Path) -> Result<Vec<u8>, String> {
     let root = crate::git_review::directory(Path::new(&project.root))?;
-    let stat = root
-        .metadata()
-        .map_err(|_| "Project identity unavailable")?;
-    if project.identity.as_deref() != Some(&format!("{}:{}", stat.dev(), stat.ino())) {
+    if !crate::project_identity::matches_file(project.identity.as_deref(), &root) {
         return Err("Assigned project directory was replaced".into());
     }
     let file = crate::git_review::open(&root, path, false)

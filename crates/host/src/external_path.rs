@@ -202,12 +202,8 @@ impl Target {
         let path = if Path::new(path).is_absolute() {
             path
         } else {
-            let identity = crate::projects::identity(&project.root).ok()?;
-            if project
-                .identity
-                .as_ref()
-                .is_some_and(|expected| expected != &identity)
-            {
+            let current = crate::projects::is_current(project).ok()?;
+            if project.identity.is_some() && !current {
                 return None;
             }
             let mut base = root;

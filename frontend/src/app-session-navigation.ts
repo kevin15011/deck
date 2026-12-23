@@ -10,6 +10,7 @@ import {
  active,
  receipt,
  request,
+ sameFolder,
  setProjectContext,
  load,
  save,
@@ -280,7 +281,7 @@ export function useSessionAvailability({
 }: SessionAvailabilityOptions) {
  const currentFolder = w?.projects?.find((p) => p.id === selectedProject?.id);
  const replacementProject =
-  currentFolder && selectedProject && currentFolder.identity !== selectedProject.identity ? currentFolder : undefined;
+  currentFolder && selectedProject && !sameFolder(currentFolder.identity, selectedProject.identity) ? currentFolder : undefined;
  const previousFolder = !!replacementProject;
  const reviewVisible = !settingsOpen && !original.selection && tab === 'review' && inspectorOpen;
  const { reviewScope, reviewStore, changedFiles, reviewLoaded } = useConversationReview({

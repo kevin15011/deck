@@ -16,12 +16,6 @@ use tokio::process::Command;
 
 const AUTH_FILE: &str = "antigravity-oauth-token";
 
-pub(super) fn parse_identity(text: Option<&str>) -> Result<(u64, u64), String> {
-    text.and_then(|text| text.split_once(':'))
-        .and_then(|(device, inode)| Some((device.parse().ok()?, inode.parse().ok()?)))
-        .ok_or_else(|| "Project identity unavailable".into())
-}
-
 pub(super) struct Sandbox {
     _lock: std::fs::File,
     home: tempfile::TempDir,

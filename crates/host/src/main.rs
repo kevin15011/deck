@@ -440,7 +440,7 @@ async fn run(cli: Cli, deferred: &mut Option<DeferredRestart>) -> Result<(), Str
                 );
             }
             let mut diagnostics = db
-                .prepare("SELECT id,code,status FROM diagnostics ORDER BY rowid DESC LIMIT 8")
+                .prepare("SELECT id,code,status,strftime('%Y-%m-%d %H:%M:%S',at_ms/1000,'unixepoch','localtime') FROM diagnostics ORDER BY rowid DESC LIMIT 8")
                 .map_err(|_| "Cannot inspect bounded diagnostics")?;
             let rows = diagnostics
                 .query_map([], |r| {
@@ -448,12 +448,13 @@ async fn run(cli: Cli, deferred: &mut Option<DeferredRestart>) -> Result<(), Str
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, u16>(2)?,
+                        r.get::<_, Option<String>>(3)?,
                     ))
                 })
                 .map_err(|_| "Cannot inspect diagnostics")?;
             for row in rows {
-                let (id, code, status) = row.map_err(|_| "Cannot read diagnostic")?;
-                println!("Reference {id} · {code} · HTTP {status}");
+                let (id, code, status, at) = row.map_err(|_| "Cannot read diagnostic")?;
+                println!("{} · reference {id} · {code} · HTTP {status}", at.as_deref().unwrap_or("unknown time"));
             }
             Ok(())
         }

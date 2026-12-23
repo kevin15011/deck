@@ -1,5 +1,5 @@
 import {useEffect,useMemo,useState} from 'react';
-import type {Workspace} from './api';
+import {sameFolder,type Workspace} from './api';
 import {clearReviewCache,createReviewStore,useReviewStore} from './review-panel/store';
 
 type Conversation=Workspace['sessions'][number];
@@ -22,7 +22,7 @@ export function useConversationReview({
  const reviewStore=useMemo(()=>createReviewStore(reviewScope,selected),[reviewScope,selected]);
  useEffect(()=>{if(!reviewScope&&reviewBinding)clearReviewCache(reviewBinding);},[reviewScope,reviewBinding]);
  const relatedSessions=new Set(w?.sessions.filter(s=>selectedProject
-  ?s.project?.id===selectedProject.id&&s.project.identity===selectedProject.identity
+  ?s.project?.id===selectedProject.id&&sameFolder(s.project.identity,selectedProject.identity)
   :s.id===selected).map(s=>s.id));
  const reviewActivity=JSON.stringify([
   w?.receipts.filter(r=>relatedSessions.has(r.session)).map(r=>[r.id,r.attempt,r.phase]),

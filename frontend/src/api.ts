@@ -167,6 +167,14 @@ function workspaceTasks(rawTasks:unknown[],sessions:Session[],receipts:Receipt[]
  if(new Set(receipts.map(r=>r.id)).size!==receipts.length) throw new Error('Host returned duplicate receipt identities; dispatch blocked.');
  return tasks;
 }
+// macOS device numbers can change after a restart, so earlier releases could record
+// the same folder under several "device:inode" identities. The host still checks
+// the folder on disk before any work starts.
+export function sameFolder(a:string|null,b:string|null):boolean {
+ if(a===b)return true;
+ const inode=(v:string|null)=>v?.match(/^\d+:(\d+)$/)?.[1];
+ return inode(a)!==undefined&&inode(a)===inode(b)&&Number(inode(a))>2;
+}
 export class HttpError extends Error {constructor(public status:number,message:string,public problem:unknown=undefined){super(message)}}
 let projectContext='';
 export function setProjectContext(id:string){projectContext=id;}

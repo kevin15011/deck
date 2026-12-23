@@ -88,7 +88,7 @@ impl Owner {
             .ok_or("Native admission missing")?;
         let trusted = store.trusted_project(&app.project)?;
         if source::configuration(&app.project, trusted)? != native.configuration
-            || source::storage()? != native.storage
+            || !source::storage_matches(&native.storage)?
             || digest(
                 &std::fs::read(&native.executable.path)
                     .map_err(|_| "Native executable unavailable")?,
@@ -150,7 +150,8 @@ pub async fn lead(app: &App, id: &str, cancel: &mut watch::Receiver<bool>) -> Re
                     if c.runner != Some(deck2_shared::NativeRunner::Opencode)
                         || c.provenance.as_ref().is_none_or(|p| {
                             p.executable != n.executable.executable
-                                || p.storage != n.storage
+                                || (p.storage != n.storage
+                                    && !source::storage_matches(&p.storage).unwrap_or(false))
                                 || p.integration != INTEGRATION_LEAD
                         })
                     {
@@ -430,13 +431,15 @@ async fn execute(
     let has_images = blocks.iter().any(|b| b["type"] == "image");
     let tracked = owner.clone();
     let tracker = app.clone();
+    let storage = source::storage()?;
     let mut process = runtime::Process::start(
         Path::new(&native.executable.path),
         &app.project,
         config,
         trusted,
         &context,
-        &native.storage,
+        // Old and new digests of one storage must contend for the same lock.
+        &storage,
         tool_runtime,
         move |pid| {
             tracker
@@ -488,7 +491,7 @@ async fn execute(
         }));
         context_reservation = Some(
             crate::managed_tools::Directory::open_root(&context_root)?
-                .lock_mode(&digest(format!("{}:{thread}", native.storage).as_bytes()), true)
+                .lock_mode(&digest(format!("{}:{thread}", storage).as_bytes()), true)
                 .map_err(|_| "OpenCode context already owned")?,
         );
         process
