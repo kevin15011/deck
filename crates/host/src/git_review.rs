@@ -1250,15 +1250,11 @@ pub(crate) fn member_inspection(
     permit: Arc<OwnedSemaphorePermit>,
     authority: &dyn Fn() -> Result<(), String>,
 ) -> Result<serde_json::Value, String> {
-    use std::os::unix::fs::MetadataExt;
     let deadline = Instant::now() + Duration::from_secs(3);
     authority()?;
     let path = FsPath::new(&project.root);
     let root = directory(path)?;
-    let stat = root
-        .metadata()
-        .map_err(|_| error("Project identity unavailable"))?;
-    if project.identity.as_deref() != Some(&format!("{}:{}", stat.dev(), stat.ino())) {
+    if !crate::project_identity::matches_file(project.identity.as_deref(), &root) {
         return Err(error("Assigned project directory was replaced"));
     }
     if is_missing(&root, FsPath::new(".git")) {

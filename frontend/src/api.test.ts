@@ -1,5 +1,5 @@
 import {test,expect} from 'bun:test';
-import {API,workspace,receipt,boundedAnswers,answersNotAccepted,HttpError,type Resolve} from './api';
+import {API,workspace,receipt,boundedAnswers,answersNotAccepted,HttpError,sameFolder,type Resolve} from './api';
 import {processingState} from './processing-progress';
 // Protects runtime admission UI: untyped JSON cannot masquerade as a compatible
 // workspace/receipt. Oracle: crates/shared + Sprint 1 scenario 9.
@@ -134,4 +134,9 @@ test('Lead progress distinguishes settlement from a stopped uncertain outcome',(
 test('recorded wait pauses Lead progress even while the receipt is running',()=>{
  const waiting=receipt({...r,phase:'running',executionIssue:{kind:'waiting',source:'task',recovery:'wait'}});
  expect(processingState([waiting],true,false).phase).toBe('waiting');
+});
+test('a folder keeps its conversations when macOS renumbers its device',()=>{
+ expect(sameFolder('16777230:32806971','16777229:32806971')).toBe(true);
+ expect(sameFolder('volume:aa:7','volume:aa:7')).toBe(true);
+ for(const [a,b] of [['1:7','1:8'],['1:2','3:2'],['volume:aa:7','volume:bb:7'],['1:7','volume:aa:7'],['1:7',null]] as const)expect(sameFolder(a,b)).toBe(false);
 });

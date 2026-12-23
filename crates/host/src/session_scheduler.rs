@@ -266,7 +266,7 @@ impl Store {
             {
                 continue;
             }
-            let project = self.session_project(&t.session)?;
+            let project = self.session_by_id(&t.session)?.project;
             let local = local_override
                 .unwrap_or(self.configuration_for(&project.root)?.max_concurrent_tasks);
             if !(1..=4).contains(&local) {
@@ -364,9 +364,9 @@ impl Store {
         if root.mode != Mode::SessionV1 {
             return Ok(());
         }
-        let project = self.session_project(&root.session)?.id;
+        let project = self.session_by_id(&root.session)?.project.id;
         for other in self.pending_receipts()?.into_iter().filter(|r|r.id!=root.id && r.mode==Mode::SessionV1 && (r.phase.active() || r.phase==Phase::Uncertain)) {
-            if self.session_project(&other.session)?.id!=project {continue;}
+            if self.session_by_id(&other.session)?.project.id!=project {continue;}
             for (own,sibling) in [(root,&other),(&other,root)] {
                 let lead=own.configuration.as_ref().and_then(|s|s.session_contract.as_ref()).ok_or("Overlap Lead contract missing")?;
                 let sibling_lead=sibling.configuration.as_ref().and_then(|s|s.session_contract.as_ref()).ok_or("Overlap sibling contract missing")?;
@@ -376,7 +376,7 @@ impl Store {
         }
         let tasks = self.tasks()?;
         for t in &tasks {
-            if self.session_project(&t.session)?.id == project {
+            if self.session_by_id(&t.session)?.project.id == project {
                 for (i, _) in t.attempts.iter().enumerate().filter(|(_, a)| occupied(a)) {
                     self.record_member_overlap(t, i, &tasks)?;
                 }
@@ -390,9 +390,9 @@ impl Store {
         index: usize,
         tasks: &[Task],
     ) -> Result<(), String> {
-        let project = self.session_project(&target.session)?.id;
+        let project = self.session_by_id(&target.session)?.project.id;
         for sibling in tasks {
-            if sibling.id == target.id || self.session_project(&sibling.session)?.id != project {
+            if sibling.id == target.id || self.session_by_id(&sibling.session)?.project.id != project {
                 continue;
             }
             for a in sibling.attempts.iter().filter(|a| occupied(a)) {
@@ -431,7 +431,7 @@ impl Store {
             }
         }
         for root in self.pending_receipts()?.into_iter().filter(|r| r.phase.active() || r.phase==Phase::Uncertain) {
-            if self.session_project(&root.session)?.id != project {
+            if self.session_by_id(&root.session)?.project.id != project {
                 continue;
             }
             let lead = root

@@ -98,7 +98,7 @@ fn inspect(
     let meta = root
         .metadata()
         .map_err(|_| "Project metadata unavailable")?;
-    if project.identity.as_ref() != Some(&format!("{}:{}", meta.dev(), meta.ino())) {
+    if !crate::project_identity::matches_file(project.identity.as_deref(), &root) {
         return Err("Project identity changed".into());
     }
     // Walk one pinned descriptor at a time. Also compare inode identities to

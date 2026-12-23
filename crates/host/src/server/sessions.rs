@@ -11,6 +11,17 @@ use serde_json::json;
 use std::{collections::HashMap, sync::atomic::Ordering};
 use tokio::sync::watch;
 
+/// Name the condition that blocks a change, so each one can say how to continue.
+fn change_blocked(app: &App, api: u32) -> Option<&'static str> {
+    if api != API {
+        Some("This page is from another Deck version. Reload it and try again.")
+    } else if app.broken.load(Ordering::SeqCst) {
+        Some("Deck could not save its state, so changes are blocked. Restart Deck and try again.")
+    } else {
+        None
+    }
+}
+
 pub(super) async fn create_session(State(app): State<App>, Json(c): Json<SessionCommand>) -> Response {
     create_session_command(app,c,None).await
 }
@@ -80,12 +91,8 @@ async fn register_project(State(app): State<App>, Json(c): Json<RegisterProject>
     if let Some(r) = crate::web_identity::effect_denied() {
         return r;
     }
-    if c.api != API || app.broken.load(Ordering::SeqCst) {
-        return problem(
-            StatusCode::CONFLICT,
-            "project_rejected",
-            "Incompatible API or unavailable persistence",
-        );
+    if let Some(reason) = change_blocked(&app, c.api) {
+        return problem(StatusCode::CONFLICT, "project_rejected", reason);
     }
     let result = (|| -> Result<_, String> {
         let mut store = app.store.lock().unwrap();
@@ -138,8 +145,8 @@ async fn history_navigation_action(
     let history = app.history.lock().unwrap();
     let mut store = app.store.lock().unwrap();
     let result = (|| -> Result<_, String> {
-        if c.api != API || app.broken.load(Ordering::SeqCst) {
-            return Err("Incompatible API or unavailable persistence".into());
+        if let Some(reason) = change_blocked(&app, c.api) {
+            return Err(reason.into());
         }
         if history.navigation_project(&id)? != project {
             return Err("Session does not belong to this project".into());
@@ -218,8 +225,8 @@ async fn reorder_sidebar(State(app): State<App>, Json(c): Json<SidebarOrder>) ->
     let history = app.history.lock().unwrap();
     let store = app.store.lock().unwrap();
     let result = (|| -> Result<_, String> {
-        if c.api != API || app.broken.load(Ordering::SeqCst) {
-            return Err("Incompatible API or unavailable persistence".into());
+        if let Some(reason) = change_blocked(&app, c.api) {
+            return Err(reason.into());
         }
         let unique: std::collections::BTreeSet<_> = c.keys.iter().collect();
         if unique.len() != c.keys.len() || unique.is_empty() {
@@ -306,8 +313,8 @@ async fn project_navigation_action(
     let history = app.history.lock().unwrap();
     let store = app.store.lock().unwrap();
     let result = (|| -> Result<_, String> {
-        if c.api != API || app.broken.load(Ordering::SeqCst) {
-            return Err("Incompatible API or unavailable persistence".into());
+        if let Some(reason) = change_blocked(&app, c.api) {
+            return Err(reason.into());
         }
         let project_ids = navigation_project_ids(&store, &history)?;
         if !project_ids.contains(&id) {
@@ -359,12 +366,8 @@ struct QueueControl {
 async fn queue_control(State(app): State<App>, Json(c): Json<QueueControl>) -> Response {
     if let Some(r) = crate::web_identity::effect_denied() { return r; }
 
-    if c.api != API || app.broken.load(Ordering::SeqCst) {
-        return problem(
-            StatusCode::CONFLICT,
-            "queue_rejected",
-            "Incompatible API or unavailable persistence",
-        );
+    if let Some(reason) = change_blocked(&app, c.api) {
+        return problem(StatusCode::CONFLICT, "queue_rejected", reason);
     }
     if let Err(e) = app.store.lock().unwrap().pause_queue(c.paused) {
         return problem(StatusCode::SERVICE_UNAVAILABLE, "storage", e);

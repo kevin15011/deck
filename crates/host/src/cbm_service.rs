@@ -22,6 +22,16 @@ pub struct Snapshot {
     pub hashes: BTreeMap<String, String>,
     pub digest: String,
 }
+/// Compare `uid:device:inode` store identities across a macOS restart.
+fn same_store(recorded: &str, current: &str) -> bool {
+    match (recorded.split_once(':'), current.split_once(':')) {
+        (Some((owner, recorded)), Some((user, current))) => {
+            owner == user
+                && crate::project_identity::same_recorded(Some(recorded), Some(current))
+        }
+        _ => false,
+    }
+}
 fn root_identity(p: &Path) -> Result<(String, u64, u64), String> {
     let f = OpenOptions::new()
         .read(true)
@@ -491,7 +501,7 @@ impl Service {
     pub fn record(&self) -> Result<Record, String> {
         let r: Record = serde_json::from_slice(&self.directory.bytes("record.json", 1024 * 1024)?)
             .map_err(|_| "CBM journal unavailable; preserve state, admission closed")?;
-        if r.schema != 3 || r.id != self.id || r.store_identity != self.store_identity {
+        if r.schema != 3 || r.id != self.id || !same_store(&r.store_identity, &self.store_identity) {
             return Err("Unsupported or foreign CBM service state".into());
         }
         let release = crate::cbm_artifacts::release(&r.version)?;
