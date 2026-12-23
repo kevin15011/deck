@@ -52,7 +52,7 @@ pub struct Role {
     pub model: Option<String>,
     pub effort: Option<String>,
 }
-pub(crate) fn read(path: &Path, max: u64) -> Result<String, String> {
+pub(crate) fn check_parents(path: &Path) -> Result<(), String> {
     for parent in path.ancestors().skip(1) {
         let m = std::fs::symlink_metadata(parent).map_err(|_| "Native role parent unavailable")?;
         if !m.is_dir()
@@ -62,6 +62,11 @@ pub(crate) fn read(path: &Path, max: u64) -> Result<String, String> {
             return Err("Unsafe native role parent".into());
         }
     }
+    Ok(())
+}
+
+pub(crate) fn read(path: &Path, max: u64) -> Result<String, String> {
+    check_parents(path)?;
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)

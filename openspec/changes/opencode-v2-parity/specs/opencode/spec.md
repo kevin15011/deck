@@ -21,3 +21,24 @@ Deck SHALL preserve the same approval, cancellation, streaming and recovery guar
 #### Scenario: Delegation
 - **WHEN** a member requests a tool or returns a result during an initial task or follow-up
 - **THEN** bind each decision and result to the authorized attempt, reject stale events and enforce mandatory confirmations
+
+### Requirement: Reusable shell command consent
+Deck SHALL offer bounded session approval to the connected OpenCode Lead and eligible members and enforce the scope it shows.
+
+#### Scenario: Arguments change
+- **WHEN** a user grants a command family and the same actor requests an eligible use with different literal arguments
+- **THEN** reuse the delivered approval without another card and reply only for that invocation
+- **AND** a different tool, new execution effect, or unapproved pipeline segment requires separate authority
+
+#### Scenario: Isolation and revocation
+- **WHEN** authority is absent, stale, revoked, cancelled, denied, protected or belongs to another actor
+- **THEN** no reusable approval can release the action
+- **AND** historical consent cannot acquire broader meaning on upgrade
+
+#### Scenario: Concurrent requests and restart
+- **WHEN** consent becomes delivered while a matching request is pending, or a compatible session is reopened
+- **THEN** reconsider eligible requests without replaying previous calls or overwriting user responses
+
+#### Scenario: Review card
+- **WHEN** a supported shell request needs user approval
+- **THEN** show the command, working directory and scope, prefer the named families over a blanket grant and submit only the selected opaque ID

@@ -627,6 +627,54 @@ test('searches and persists subscription usage checkboxes in Chat including empt
  } finally { await page.close(); }
 });
 
+test('new session model search filters OpenCode models without changing selection and saves the chosen model', async () => {
+ const page = await browser.newPage();
+ page.setDefaultTimeout(1600);
+ const calls: unknown[] = [];
+ await page.route('**/api/models*', route => route.fulfill({json: {runners: [
+  {runnerId: 'opencode', label: 'OpenCode', available: true, models: [
+   {modelId: 'alpha', label: 'Alpha Model', thinkingLevels: []},
+   {modelId: 'beta', label: 'Beta Model', thinkingLevels: []},
+   {modelId: 'gamma', label: 'Gamma Model', thinkingLevels: []},
+  ]},
+  {runnerId: 'codex', label: 'Codex', available: true, models: [
+   {modelId: 'codex-model', label: 'Codex Model', thinkingLevels: []},
+  ]},
+ ]}}));
+ await page.route('**/api/sessions', route => {
+  calls.push(route.request().postDataJSON());
+  return route.fulfill({status: 409, json: {message: 'Stopped at creation'}});
+ });
+ try {
+  await page.goto(new URL('?new#trusted', server.url).toString());
+  const model = page.getByLabel('Model', {exact: true});
+  await model.waitFor();
+  expect(await model.inputValue()).toBe('alpha');
+  const search = page.getByRole('searchbox', {name: 'Search models'});
+  await search.fill('BETA');
+  expect(await model.locator('option[value=beta]').count()).toBe(1);
+  expect(await model.locator('option[value=gamma]').count()).toBe(0);
+  expect(await model.inputValue()).toBe('alpha');
+  expect(await model.locator('option[value=alpha]').count()).toBe(1);
+  await model.selectOption('beta');
+  await search.fill('gamma');
+  expect(await model.inputValue()).toBe('beta');
+  expect(await model.locator('option[value=beta]').count()).toBe(1);
+  expect(await model.locator('option[value=gamma]').count()).toBe(1);
+  expect(await model.locator('option[value=alpha]').count()).toBe(0);
+  await search.fill('no-such-model');
+  await page.getByText('No matching models').waitFor();
+  expect(await model.inputValue()).toBe('beta');
+  await page.getByLabel('Session name').fill('Searchable model');
+  await page.getByRole('button', {name: 'Create session'}).click();
+  await page.getByText(/Stopped at creation/).waitFor();
+  expect((calls[0] as {members: {lead: {modelId: string}}}).members.lead.modelId).toBe('beta');
+  await page.getByLabel('Runner', {exact: true}).selectOption('codex');
+  expect(await search.inputValue()).toBe('');
+  expect(await model.inputValue()).toBe('codex-model');
+ } finally { await page.close(); }
+});
+
 test('Lead personality saves every mode and restores the host choice after reload', async () => {
  const page = await mount();
  let mode = 'pragmatic';
@@ -644,7 +692,7 @@ test('Lead personality saves every mode and restores the host choice after reloa
  }
  try {
   await open();
-  for (const [label, value] of [['Teacher','teacher'],['Pragmatic','pragmatic'],['Extreme saver','extreme_saver']]) {
+  for (const [label, value] of [['Explanatory','teacher'],['Pragmatic','pragmatic'],['Essential','extreme_saver']]) {
    await page.locator(`input[type=radio][value=${value}]`).check();
    await page.waitForFunction(() => !document.querySelector('fieldset[disabled] input[name]'));
    expect(saved.at(-1)).toBe(value);

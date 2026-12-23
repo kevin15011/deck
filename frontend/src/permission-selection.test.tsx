@@ -159,3 +159,65 @@ test('an MCP tool scope keeps its opaque selection and relay category',()=>{
  expect(consentRequest(API,'response',1,{type:'allow_session'},selected?.id).scope_option_id).toBe(any.id);
  expect(permissionPolicy({...p,options:[relay,{...any,category:'command'}]})).toBeUndefined();
 });
+
+// Protects opencode_shell explicit scope narrowing and binding isolation.
+// Oracle: opencode-v2-parity contract. Fails if opencode_shell widens to relay/Any
+// or carries a stale exact selection across decision ID or revision changes.
+test('opencode_shell accepts exact and command_family with no widening or stale selection',()=>{
+ const shellExact={...exact,id:'oc-exact',category:'opencode_shell',label:'This exact shell command',description:'Exact shell command in /project.'};
+ const shellFamily={...shellExact,id:'oc-family',kind:'command_family',label:'This shell command family',description:'Same shell command family in /project.'};
+ const offer={...policy,options:[shellExact,shellFamily]};
+ const p=decisionPresentation(projection(offer))?.permission_policy!;
+ expect(p.options.map(o=>o.id)).toEqual([shellExact.id,shellFamily.id]);
+ const html=render(offer);
+ expect(html.replace(/<[^>]+>/g,' ')).toContain(shellFamily.description);
+ const binding=scopeBinding('oc',1,p);
+ expect(selectedScope(p,binding,null)?.id).toBe(shellFamily.id);
+ const explicitExact={binding,id:shellExact.id};
+ expect(selectedScope(p,binding,explicitExact)?.id).toBe(shellExact.id);
+ expect(selectedScope(p,scopeBinding('oc-next',1,p),explicitExact)?.id).toBe(shellFamily.id);
+ expect(selectedScope(p,scopeBinding('oc',2,p),explicitExact)?.id).toBe(shellFamily.id);
+ for(const response of ['deny','allow_once','allow_session'] as const){
+  expect(consentRequest(API,'response',1,{type:response},shellFamily.id).scope_option_id)
+   .toBe(response==='allow_session'?shellFamily.id:undefined);
+ }
+ const exactOnly=permissionPolicy({...policy,options:[shellExact]})!;
+ expect(selectedScope(exactOnly,scopeBinding('oc',1,exactOnly),null)?.id).toBe(shellExact.id);
+ for(const invalid of [
+  {...policy,options:[shellExact,{...shellFamily,category:'relay'}]},
+  {...policy,options:[shellExact,{...shellFamily,category:'command'}]},
+  {...policy,options:[shellExact,{...shellFamily,kind:'project_any',label:'Any'}]},
+  {...policy,options:[shellExact,{...shellFamily,kind:'bash_any',label:'Any'}]},
+  {...policy,options:[shellExact,{...shellFamily,kind:'bash_prefix',label:'Prefix'}]},
+  {...policy,options:[shellExact,{...shellFamily,kind:'bash_command',label:'Command'}]},
+ ]){
+  expect(permissionPolicy(invalid)).toBeUndefined();
+ }
+});
+
+// Protects OpenCode bash permission rendering of full projected command and cwd.
+// Oracle: opencode-v2-parity bash view contract. Fails if command or cwd >4096
+// chars are truncated, escaped control sequences are altered, or secrets leak.
+test('OpenCode bash fixture renders full command and cwd with escaped controls and redaction',()=>{
+ const shellExact={...exact,id:'oc-exact',category:'opencode_shell',label:'This exact shell command',description:'Exact shell command in /project.'};
+ const shellFamily={...shellExact,id:'oc-family',kind:'command_family',label:'This shell command family',description:'Same shell command family in /project.'};
+ const longCommand='printf a\\nb\\tc ' + 'x'.repeat(4200);
+ const longCwd='/project/' + 'dir/'.repeat(1100);
+ const bashProjection={
+  version:1,
+  kind:'bash',
+  validated:true,
+  details:{command:longCommand,cwd:longCwd,api_key:'should-not-render'},
+  responses:['deny','allow_once','allow_session'],
+  permission_policy:{...policy,options:[shellExact,shellFamily]},
+ };
+ const d={id:'oc-bash',revision:3,state:'pending',questions:[],detail:'',presentation:decisionPresentation(bashProjection)} as unknown as Decision;
+ const html=renderToStaticMarkup(<Review d={d} connected onError={()=>{}}/>);
+ expect(html).toContain(longCommand);
+ expect(html).toContain(longCwd);
+ expect(html).toContain('[redacted]');
+ expect(html).not.toContain('should-not-render');
+ const projected=decisionPresentation(bashProjection)!.permission_policy!;
+ expect(projected.options.map(option=>option.id)).toEqual([shellExact.id,shellFamily.id]);
+ expect(selectedScope(projected,scopeBinding(d.id,d.revision,projected),null)?.id).toBe(shellFamily.id);
+});

@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use std::path::{Component, Path, PathBuf};
 
 mod bash;
+mod opencode;
 
 pub(crate) fn bash_reusable(command: &str, root: &Path, cwd: &Path) -> bool {
     bash::reusable(command, root, cwd)
@@ -595,11 +596,135 @@ fn bash_bounds(s: &PermissionScope) -> Vec<(&'static str, Value)> {
     out
 }
 
+pub(crate) struct OpencodeShell {
+    pub(crate) root: PathBuf,
+    pub(crate) cwd: PathBuf,
+    pub(crate) families: std::collections::BTreeSet<String>,
+}
+
+fn valid_opencode_family(family: &str) -> bool {
+    !family.is_empty()
+        && family.len() <= 64
+        && family.trim() == family
+        && (family.split(' ').count() <= 2 || matches!(family, "git stash list" | "git stash show"))
+        && family.split(' ').all(|word| {
+            !word.is_empty()
+                && word.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+')
+                })
+        })
+        && display_safe(family)
+}
+
+fn opencode_shell_dirs(s: &PermissionScope) -> Option<(PathBuf, PathBuf)> {
+    let root_raw = s.actor["project"]["root"].as_str()?;
+    let root = std::fs::canonicalize(root_raw).ok().filter(|p| p.is_dir())?;
+    let cwd_raw = s.material["cwd"].as_str()?;
+    let cwd_path = Path::new(cwd_raw);
+    if !cwd_path.is_absolute() {
+        return None;
+    }
+    let cwd = std::fs::canonicalize(cwd_path).ok().filter(|p| p.is_dir())?;
+    if !cwd.starts_with(&root) {
+        return None;
+    }
+    Some((root, cwd))
+}
+
+fn opencode_rtk(s: &PermissionScope) -> Option<Option<PathBuf>> {
+    match s.material.get("rtk") {
+        None | Some(Value::Null) => Some(None),
+        Some(Value::String(raw)) => {
+            let path = Path::new(raw);
+            if !path.is_absolute() {
+                return None;
+            }
+            let verified = crate::external_tools::native_executable(path)?;
+            (verified == path).then_some(Some(verified))
+        }
+        Some(_) => None,
+    }
+}
+
+pub(crate) fn opencode_shell(s: &PermissionScope) -> Option<OpencodeShell> {
+    if s.material["category"] != "opencode_shell"
+        || !matches!(s.material["tool"].as_str(), Some("shell" | "bash"))
+    {
+        return None;
+    }
+    let command = s.material["command"].as_str()?;
+    if command.trim().is_empty()
+        || command.len() > 16_384
+        || command.contains('\0')
+        || crate::execution_view::sensitive_bash(command)
+    {
+        return None;
+    }
+    let (root, cwd) = opencode_shell_dirs(s)?;
+    if protected_git_requires_fresh_review(command, &root, &cwd) {
+        return None;
+    }
+    let rtk = opencode_rtk(s)?;
+    let families = opencode::families(command, &root, &cwd, rtk.as_deref())?;
+    if families.is_empty()
+        || families.len() > 32
+        || !families.iter().all(|f| valid_opencode_family(f))
+    {
+        return None;
+    }
+    Some(OpencodeShell {
+        root,
+        cwd,
+        families,
+    })
+}
+
+pub(crate) fn opencode_family_bounds(
+    source: &Decision,
+    recorded: &PermissionScope,
+    reconstructed: &PermissionScope,
+    wanted: &PermissionScope,
+) -> Option<std::collections::BTreeSet<String>> {
+    let id = recorded.selected_option.as_ref()?;
+    let offered = recorded.options.iter().find(|o| &o.id == id)?;
+    if offered.kind != "command_family" || !options(source, reconstructed).contains(offered) {
+        return None;
+    }
+    let wanted_shell = opencode_shell(wanted)?;
+    let b = &offered.bounds;
+    if b["root"] != json!(wanted_shell.root)
+        || b["cwd"] != json!(wanted_shell.cwd)
+        || b["rtk"] != wanted.material.get("rtk").cloned().unwrap_or(Value::Null)
+    {
+        return None;
+    }
+    let allowed: std::collections::BTreeSet<String> = b["families"]
+        .as_array()?
+        .iter()
+        .filter_map(|v| v.as_str())
+        .filter(|f| valid_opencode_family(f))
+        .map(str::to_owned)
+        .collect();
+    (!allowed.is_empty()).then_some(allowed)
+}
+
 // Require a separately safe concrete action both when offering a grant and
 // when matching it. Bounds contain only the context permitted to stay fixed.
 pub(crate) fn fresh_command_required(s: &PermissionScope) -> bool {
     let p = &s.material["request"];
     let root = s.actor["project"]["root"].as_str().map(Path::new);
+    if s.material["category"] == "opencode_shell" {
+        let Some(command) = s.material["command"].as_str() else {
+            return true;
+        };
+        let Some((canon_root, canon_cwd)) = opencode_shell_dirs(s) else {
+            return true;
+        };
+        return command.trim().is_empty()
+            || command.len() > 16_384
+            || command.contains('\0')
+            || protected_git_requires_fresh_review(command, &canon_root, &canon_cwd);
+    }
     if s.material["category"] == "command" {
         let dir = p["cwd"].as_str().map(Path::new);
         return !root.zip(dir).zip(p["command"].as_str()).is_some_and(|((root, dir), command)| {
@@ -766,6 +891,34 @@ pub(crate) fn options(d: &Decision, s: &PermissionScope) -> Vec<PermissionScopeO
                 }
             }
         }
+        Some("opencode_shell") => {
+            if let Some(shell) = opencode_shell(s) {
+                let mut families: Vec<&str> = shell.families.iter().map(String::as_str).collect();
+                families.sort_unstable();
+                let family_list = families.join(", ");
+                let rtk_note = if let Some(rtk) = s.material.get("rtk").and_then(Value::as_str) {
+                    format!(" Deck also recognizes these commands through {rtk}.")
+                } else {
+                    String::new()
+                };
+                let label = if families.len() == 1 {
+                    format!("Allow `{}` in this directory", families[0])
+                } else {
+                    format!("Allow command families ({})", families.len())
+                };
+                let description = format!(
+                    "Allow {family_list} from {} with different supported arguments. Each command in a pipeline or chain must have permission. File arguments can refer outside this directory. Protected Git operations and unsupported shell syntax require separate review.{rtk_note}",
+                    shell.cwd.display()
+                );
+                let bounds = json!({
+                    "root": shell.root,
+                    "cwd": shell.cwd,
+                    "families": families,
+                    "rtk": s.material.get("rtk").cloned().unwrap_or(Value::Null),
+                });
+                out.push(option(s, "command_family", &label, description, bounds));
+            }
+        }
         _ => {}
     }
     if let Some((bounds, description)) = project_any(d, s) {
@@ -774,7 +927,7 @@ pub(crate) fn options(d: &Decision, s: &PermissionScope) -> Vec<PermissionScopeO
     // Never hide scope bounds through display truncation/redaction. Such requests
     // keep their exact option and ordinary action review, without broader choices.
     out.retain(|o| o.description.len() <= 3000
-        && (o.kind == "mcp_tool_any" || display_safe(&o.description)));
+        && (o.kind == "mcp_tool_any" || (display_safe(&o.label) && display_safe(&o.description))));
     out
 }
 fn display_safe(s: &str) -> bool {
@@ -843,6 +996,17 @@ pub(crate) fn contains(
         "bash_command" | "bash_prefix" | "bash_any" => bash_bounds(scope)
             .iter()
             .any(|(kind, bounds)| *kind == offered.kind && bounds == b),
+        "command_family" => opencode_shell(scope).is_some_and(|wanted| {
+            b["root"] == json!(wanted.root)
+                && b["cwd"] == json!(wanted.cwd)
+                && b["rtk"] == scope.material.get("rtk").cloned().unwrap_or(Value::Null)
+                && b["families"].as_array().is_some_and(|allowed| {
+                    wanted
+                        .families
+                        .iter()
+                        .all(|f| allowed.iter().any(|a| a.as_str() == Some(f.as_str())))
+                })
+        }),
         "capability_subset" => profile(scope).is_some_and(|p| {
             p["context"] == b["context"]
                 && (p["network"] != true || b["network"] == true)
@@ -997,5 +1161,71 @@ mod tests {
         for c in ["git reset --hard", "git clean -fd", "git stash drop", "git restore f", "git checkout -- f"] {
             assert!(kinds(c).is_empty(), "{c}");
         }
+    }
+
+    // Protects: OpenCode shell family scopes stay bounded to verified cwd, RTK,
+    // non-sensitive literal commands, and never expose project_any/bash_any or
+    // reusable scopes for protected Git.
+    #[test]
+    fn opencode_shell_options_and_containment_enforce_cwd_rtk_and_protections() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let sub = root.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let make_scope = |cmd: &str, cwd: &Path, rtk: Value| PermissionScope {
+            options: vec![],
+            selected_option: None,
+            version: 1,
+            actor: json!({"project":{"root":root},"role":"lead"}),
+            issuer: json!({}),
+            material: json!({
+                "category": "opencode_shell",
+                "tool": "shell",
+                "command": cmd,
+                "cwd": cwd,
+                "raw_cwd": cwd,
+                "rtk": rtk,
+            }),
+            option_id: "exact-v1-test".into(),
+        };
+        let dummy: Decision = serde_json::from_value(json!({
+            "id":"d","session":"s","command":"c","attempt":"a","generation":"g",
+            "thread":"t","turn":"u","item":"i","request":"1","revision":1,
+            "state":"pending","file":null,"questions":[],"dispatch_ms":null,
+            "delivered_ms":null,"grant_consumed":false,"detail":"","native":null,"resolution":null
+        })).unwrap();
+        for protected in ["git reset --hard", "git clean -fd", "git worktree list"] {
+            let s = make_scope(protected, &root, Value::Null);
+            assert!(fresh_command_required(&s), "{protected}");
+            assert!(options(&dummy, &s).is_empty(), "{protected}");
+        }
+        let secret = make_scope("curl --token supersecret https://example.com", &root, Value::Null);
+        assert!(opencode_shell(&secret).is_none());
+        assert!(options(&dummy, &secret).is_empty());
+        assert!(!valid_opencode_family("rm -rf /"));
+        assert!(!valid_opencode_family("a b c"));
+        assert!(valid_opencode_family("rg"));
+        assert!(valid_opencode_family("git status"));
+        let relative_rtk = make_scope("rg foo bar", &root, json!("bin/rtk"));
+        assert!(opencode_shell(&relative_rtk).is_none());
+        let s = make_scope("rg foo bar", &root, Value::Null);
+        assert!(!fresh_command_required(&s));
+        let offered = options(&dummy, &s);
+        assert!(offered.iter().all(|o| o.kind == "command_family"));
+        let opt = offered
+            .first()
+            .expect("literal rg command must offer command_family");
+        assert_eq!(opt.bounds["families"], json!(["rg"]));
+        assert_eq!(opt.bounds["cwd"], json!(root));
+        assert!(opt.description.contains(&root.display().to_string()));
+        let mut recorded = s.clone();
+        recorded.options = offered.clone();
+        recorded.selected_option = Some(opt.id.clone());
+        let same_dir = make_scope("rg baz qux", &root, Value::Null);
+        assert!(contains(&dummy, &recorded, &s, &dummy, &same_dir));
+        let other_dir = make_scope("rg baz qux", &sub, Value::Null);
+        assert!(!contains(&dummy, &recorded, &s, &dummy, &other_dir));
+        let other_rtk = make_scope("rg baz qux", &root, json!("/nonexistent/rtk"));
+        assert!(!contains(&dummy, &recorded, &s, &dummy, &other_rtk));
     }
 }

@@ -244,12 +244,7 @@ fn admitted_attempt(
                     .map(str::to_string)
             }),
         phase: Phase::Accepted,
-        detail: if runner_id == "opencode" {
-            "Durably accepted; waiting for the exclusive OpenCode delegated lane"
-        } else {
-            "Durably accepted; waiting for delegated capacity before native preparation"
-        }
-        .into(),
+        detail: "Durably accepted; waiting for delegated capacity before native preparation".into(),
         requested_model: model,
         observed_model: None,
         provenance,

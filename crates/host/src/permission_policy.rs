@@ -61,12 +61,17 @@ impl Store {
         }
         if !matches!(
             n.transport,
-            Some(NativeTransport::CodexJsonRpc | NativeTransport::DeckMcp | NativeTransport::ClaudeSdk)
+            Some(
+                NativeTransport::CodexJsonRpc
+                    | NativeTransport::DeckMcp
+                    | NativeTransport::ClaudeSdk
+                    | NativeTransport::OpencodeAcp
+            )
         ) {
             return Ok(None);
         }
         crate::native_approval::validate_native(d)?;
-        let Some(material) = crate::native_approval::permission_material(d) else {
+        let Some(mut material) = crate::native_approval::permission_material(d) else {
             return Ok(None);
         };
         let root = self.get(&d.command)?.ok_or("Permission origin missing")?;
@@ -121,6 +126,40 @@ impl Store {
             && (role != "lead" || assignment.runner_id != crate::claude::RUNNER)
         {
             return Ok(None);
+        }
+        if n.transport == Some(NativeTransport::OpencodeAcp)
+            && assignment.runner_id != "opencode"
+        {
+            return Ok(None);
+        }
+        if material["category"] == "opencode_shell" {
+            if !self.trusted_project(&snapshot.project.root)? {
+                return Ok(None);
+            }
+            let Ok(canon_root) = std::fs::canonicalize(&snapshot.project.root) else {
+                return Ok(None);
+            };
+            let Some(raw_cwd) = material["raw_cwd"].as_str() else {
+                return Ok(None);
+            };
+            let candidate = if std::path::Path::new(raw_cwd).is_absolute() {
+                std::path::PathBuf::from(raw_cwd)
+            } else {
+                canon_root.join(raw_cwd)
+            };
+            let Ok(resolved_cwd) = std::fs::canonicalize(&candidate) else {
+                return Ok(None);
+            };
+            if !resolved_cwd.is_dir()
+                || !resolved_cwd.starts_with(&canon_root)
+                || json!(resolved_cwd) != material["cwd"]
+            {
+                return Ok(None);
+            }
+            material["rtk"] = match self.verified_rtk(&snapshot.project.root) {
+                Some(path) => json!(path),
+                None => Value::Null,
+            };
         }
         if snapshot.project.id.is_empty()
             || !crate::session_contract::MEMBERS.contains(&role.as_str())
@@ -217,14 +256,32 @@ impl Store {
                 .as_ref()
                 .and_then(|n| n.resolution_provenance.as_ref())
             {
-                return Ok(self.grant_source(d)?.as_deref() == Some(source_decision));
+                return Ok(self.find_grant_source(d, Some(source_decision))?.as_deref()
+                    == Some(source_decision));
             }
         }
         Ok(true)
     }
+    pub(crate) fn verified_rtk(&self, project_root: &str) -> Option<std::path::PathBuf> {
+        if !self.trusted_project(project_root).ok()? {
+            return None;
+        }
+        if !self.external_settings().ok()?.rtk {
+            return None;
+        }
+        let path = crate::external_tools::executable(crate::external_tools::Tool::Rtk).ok()?;
+        (path.is_absolute() && path.is_file()).then_some(path)
+    }
     /// Only original delivered explicit consent activates a grant. Automatic
     /// AllowOnce replies never extend consent or become another grant source.
     pub(crate) fn grant_source(&self, d: &Decision) -> Result<Option<String>, String> {
+        self.find_grant_source(d, None)
+    }
+    fn find_grant_source(
+        &self,
+        d: &Decision,
+        required_source: Option<&str>,
+    ) -> Result<Option<String>, String> {
         let Some(wanted) = self.permission_scope(d)? else {
             return Ok(None);
         };
@@ -237,6 +294,12 @@ impl Store {
         {
             return Ok(None);
         }
+        let wanted_opencode_shell = (wanted.material["category"] == "opencode_shell")
+            .then(|| crate::permission_bounds::opencode_shell(&wanted))
+            .flatten();
+        let mut covered_families = std::collections::BTreeSet::<String>::new();
+        let mut union_sources = Vec::<String>::new();
+        let mut first_direct: Option<String> = None;
         for r in self.all()?.into_iter().filter(|r| r.session == d.session) {
             for source in r.decisions {
                 if !matches!(
@@ -250,6 +313,14 @@ impl Store {
                 {
                     continue;
                 }
+                if source
+                    .native
+                    .as_ref()
+                    .is_some_and(|n| n.transport == Some(NativeTransport::OpencodeAcp))
+                    && !crate::connected_opencode::execution::has_unique_allow_once(&source)
+                {
+                    continue;
+                }
                 let Ok(Some(reconstructed)) = self.permission_scope(&source) else {
                     continue;
                 };
@@ -258,6 +329,24 @@ impl Store {
                     && (!source.grant_consumed || recorded.is_none())
                 {
                     continue;
+                }
+                // OpenCode 2.x shell grants never match legacy bare records or non-User provenance.
+                if wanted.material["category"] == "opencode_shell"
+                    || reconstructed.material["category"] == "opencode_shell"
+                {
+                    let Some(recorded) = recorded else {
+                        continue;
+                    };
+                    if source
+                        .native
+                        .as_ref()
+                        .and_then(|n| n.resolution_provenance.as_ref())
+                        != Some(&PermissionProvenance::User)
+                        || !same_scope(recorded, &reconstructed)
+                        || reconstructed.material["category"] != wanted.material["category"]
+                    {
+                        continue;
+                    }
                 }
                 if let Some(recorded) = recorded
                     && (source
@@ -272,17 +361,37 @@ impl Store {
                 if let Some(recorded) = recorded
                     && recorded.selected_option.is_some()
                 {
-                    if recorded.actor == wanted.actor
-                        && recorded.issuer == wanted.issuer
-                        && crate::permission_bounds::contains(
+                    if recorded.actor == wanted.actor && recorded.issuer == wanted.issuer {
+                        if crate::permission_bounds::contains(
                             &source,
                             recorded,
                             &reconstructed,
                             d,
                             &wanted,
-                        )
-                    {
-                        return Ok(Some(source.id));
+                        ) {
+                            if required_source.is_none()
+                                || required_source == Some(source.id.as_str())
+                            {
+                                return Ok(Some(source.id));
+                            }
+                            first_direct.get_or_insert_with(|| source.id.clone());
+                        }
+                        if let Some(wanted_shell) = &wanted_opencode_shell
+                            && let Some(offered) = crate::permission_bounds::opencode_family_bounds(
+                                &source,
+                                recorded,
+                                &reconstructed,
+                                &wanted,
+                            )
+                            && wanted_shell.families.iter().any(|f| offered.contains(f))
+                        {
+                            for family in &wanted_shell.families {
+                                if offered.contains(family) {
+                                    covered_families.insert(family.clone());
+                                }
+                            }
+                            union_sources.push(source.id);
+                        }
                     }
                     continue;
                 }
@@ -292,11 +401,29 @@ impl Store {
                     == d.native.as_ref().and_then(|n| n.identity.as_ref())
                     && same_scope(&reconstructed, &wanted)
                 {
-                    return Ok(Some(source.id));
+                    if required_source.is_none() || required_source == Some(source.id.as_str()) {
+                        return Ok(Some(source.id));
+                    }
+                    first_direct.get_or_insert_with(|| source.id.clone());
                 }
             }
         }
-        Ok(None)
+        if let Some(wanted_shell) = &wanted_opencode_shell
+            && !wanted_shell.families.is_empty()
+            && covered_families == wanted_shell.families
+        {
+            if let Some(expected) = required_source {
+                return Ok(union_sources
+                    .iter()
+                    .any(|id| id == expected)
+                    .then(|| expected.to_owned()));
+            }
+            return Ok(union_sources.into_iter().next());
+        }
+        if required_source.is_some() {
+            return Ok(None);
+        }
+        Ok(first_direct)
     }
     pub(crate) fn reuse_permission(&self, d: &mut Decision) -> Result<bool, String> {
         let Some(source_decision) = self.grant_source(d)? else {
@@ -321,9 +448,13 @@ impl Store {
     /// Reconsider already-open requests only after consent becomes delivered.
     /// Denied/resolved decisions are never overwritten.
     pub(crate) fn reconsider_permission(&mut self, root: &str, id: &str) -> Result<(), String> {
+        let _ = self.reconsider_permission_changed(root, id)?;
+        Ok(())
+    }
+    fn reconsider_permission_changed(&mut self, root: &str, id: &str) -> Result<bool, String> {
         let mut r = self.get(root)?.ok_or("Permission origin missing")?;
         if r.cancel_requested {
-            return Ok(());
+            return Ok(false);
         }
         if let Some(d) = r
             .decisions
@@ -332,8 +463,80 @@ impl Store {
             && self.reuse_permission(d)?
         {
             self.save(&mut r)?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
+    }
+    /// Triggered only when a new session consent reaches Delivered; avoids
+    /// per-tick scans while letting concurrent pending siblings advance.
+    pub(crate) fn reconsider_pending_for_session(
+        &mut self,
+        session: &str,
+        delivered_id: &str,
+    ) -> Result<usize, String> {
+        let store: &Store = self;
+        let source_valid = store
+            .all()?
+            .into_iter()
+            .filter(|r| r.session == session)
+            .flat_map(|r| r.decisions)
+            .find(|d| d.id == delivered_id)
+            .is_some_and(|source| {
+                matches!(
+                    source.state,
+                    DecisionState::Delivered | DecisionState::Settled
+                ) && source.delivered_ms.is_some()
+                    && source
+                        .resolution
+                        .as_ref()
+                        .is_some_and(|res| res.response == DecisionResponse::AllowSession)
+                    && source.native.as_ref().is_some_and(|n| {
+                        n.transport == Some(NativeTransport::OpencodeAcp)
+                            && n.resolution_provenance == Some(PermissionProvenance::User)
+                            && crate::connected_opencode::execution::has_unique_allow_once(&source)
+                    })
+            });
+        if !source_valid {
+            return Ok(0);
+        }
+        let candidates: Vec<(String, String)> = store
+            .all()?
+            .into_iter()
+            .filter(|r| r.session == session && !r.cancel_requested)
+            .flat_map(|r| {
+                let root_active = r.phase.active();
+                let rid = r.id.clone();
+                r.decisions
+                    .into_iter()
+                    .filter(move |d| {
+                        d.id != delivered_id
+                            && d.state == DecisionState::Pending
+                            && d.native.as_ref().is_some_and(|n| {
+                                n.transport == Some(NativeTransport::OpencodeAcp)
+                                    && n.permission.is_some()
+                            })
+                            && match d.task.as_deref() {
+                                None => root_active,
+                                Some(task_id) => store.task(task_id).is_ok_and(|t| {
+                                    t.attempts.iter().any(|a| {
+                                        a.id == d.attempt
+                                            && a.generation == d.generation
+                                            && a.phase.active()
+                                            && !a.cancel_requested
+                                    })
+                                }),
+                            }
+                    })
+                    .map(move |d| (rid.clone(), d.id))
+            })
+            .collect();
+        let mut updated = 0;
+        for (root, id) in candidates {
+            if self.reconsider_permission_changed(&root, &id)? {
+                updated += 1;
+            }
+        }
+        Ok(updated)
     }
 }
 fn same_scope(a: &PermissionScope, b: &PermissionScope) -> bool {
@@ -374,6 +577,7 @@ pub(crate) fn view(d: &Decision) -> Option<Value> {
                     | "mcp"
                     | "relay"
                     | "claude_workspace_read"
+                    | "opencode_shell"
                     | "historical_delegation_role"
             )
         )
@@ -383,6 +587,8 @@ pub(crate) fn view(d: &Decision) -> Option<Value> {
     let lifetime = "Valid for the matching admitted assignment and revision across reconnects and host restart until revoked or the session authority is replaced.";
     let exact_description = if p.material["category"] == "claude_workspace_read" {
         "Exact Claude tool, inputs and workspace target for this actor."
+    } else if p.material["category"] == "opencode_shell" {
+        "Exact OpenCode shell command and working directory for this actor. Working directory does not sandbox file arguments."
     } else {
         "Exact material request for this actor."
     };
@@ -2082,5 +2288,447 @@ mod tests {
             .unwrap();
         assert_eq!(current.state, DecisionState::Pending);
         assert!(current.resolution.is_none());
+    }
+
+    fn opencode_shell_decision(
+        s: &Store,
+        r: &Receipt,
+        task: Option<&str>,
+        id: u64,
+        command: &str,
+        workdir: &std::path::Path,
+        extra_raw: Option<(&str, Value)>,
+    ) -> Decision {
+        let mut raw = json!({"command": command, "workdir": workdir});
+        if let Some((k, v)) = extra_raw {
+            raw[k] = v;
+        }
+        let (attempt, generation, thread, turn) = if let Some(tid) = task {
+            let t = s.task(tid).unwrap();
+            let a = t.attempts.last().unwrap();
+            (
+                a.id.clone(),
+                a.generation.clone(),
+                a.native_session.clone().unwrap(),
+                a.native_message.clone().unwrap(),
+            )
+        } else {
+            (
+                r.attempt.clone(),
+                r.generation.clone(),
+                r.thread.clone().unwrap(),
+                r.turn.clone().unwrap(),
+            )
+        };
+        let params = json!({
+            "sessionId": thread,
+            "toolCall": {
+                "toolCallId": format!("call_{id}"),
+                "name": "shell",
+                "kind": "execute",
+                "rawInput": raw,
+            },
+            "options": [
+                {"optionId": "once", "kind": "allow_once"},
+                {"optionId": "reject", "kind": "reject_once"},
+            ],
+        });
+        let identity = if let Some(shell) =
+            crate::connected_opencode::execution::verified_shell_material(
+                &params,
+                Some(std::path::Path::new(&s.project)),
+            )
+            && !crate::permission_bounds::protected_git_requires_fresh_review(
+                &shell.command,
+                &std::fs::canonicalize(&s.project).unwrap(),
+                &shell.cwd,
+            )
+        {
+            Some(
+                json!({
+                    "v": 1,
+                    "kind": "opencode_shell",
+                    "tool": shell.tool,
+                    "command": shell.command,
+                    "cwd": shell.cwd,
+                    "raw_cwd": shell.raw_cwd,
+                })
+                .to_string(),
+            )
+        } else {
+            None
+        };
+        let mut d = Decision {
+            task: task.map(str::to_owned),
+            native: Some(deck2_shared::NativeApproval {
+                file_proposal: None,
+                resolution_provenance: None,
+                permission: None,
+                transport: Some(NativeTransport::OpencodeAcp),
+                method: crate::connected_opencode::ACP_PERMISSION_METHOD.into(),
+                parameters: json!({
+                    "threadId": thread,
+                    "turnId": turn,
+                    "toolCallId": format!("call_{id}"),
+                    "permission": "bash",
+                    "patterns": [command],
+                    "params": params,
+                })
+                .to_string(),
+                summary: format!("OpenCode bash: {command}"),
+                identity,
+                always_note: None,
+            }),
+            id: uuid::Uuid::new_v4().to_string(),
+            session: r.session.clone(),
+            command: r.id.clone(),
+            attempt,
+            generation,
+            thread,
+            turn,
+            item: format!("call_{id}"),
+            request: json!(format!("req_{id}")).to_string(),
+            revision: 1,
+            state: DecisionState::Pending,
+            file: None,
+            questions: vec![],
+            resolution: None,
+            dispatch_ms: None,
+            delivered_ms: None,
+            grant_consumed: false,
+            detail: "fixture".into(),
+        };
+        s.bind_permission(&mut d).unwrap();
+        d
+    }
+
+    // Protects: OpenCode 2.x shell session consent enforces role isolation,
+    // command_family union coverage with rechecked provenance, pending sibling
+    // reconsideration, cross-directory rejection, revocation, untrusted/read-only/
+    // protected-Git exclusions, spoofed selectors, and suppression of legacy bare grants.
+    #[tokio::test]
+    async fn opencode_shell_family_reuse_union_reconsider_isolation_and_revocation() {
+        let (_dir, app, _bridge) = crate::session_mcp::tests::fixture().await;
+        let root = std::fs::canonicalize(&app.project).unwrap();
+        let sub = root.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let mut s = app.store.lock().unwrap();
+
+        // Switch session contract members to opencode runner identity for this scope oracle.
+        let mut session = s.session_by_id("coordination-session").unwrap();
+        let contract = session.contract.as_mut().unwrap();
+        for role in ["lead", "apply-deep", "apply-fast", "quality", "investigate"] {
+            contract.members.insert(
+                role.into(),
+                deck2_shared::MemberAssignment {
+                    runner_id: "opencode".into(),
+                    model_id: "a/model/revision".into(),
+                    thinking: Some("off".into()),
+                },
+            );
+        }
+        s.save_session(&session).unwrap();
+        let mut r = s.get("coordination-root").unwrap().unwrap();
+        r.configuration.as_mut().unwrap().session_contract = session.contract.clone();
+        s.save(&mut r).unwrap();
+
+        // Untrusted project: no reusable scope or allow_session offer.
+        s.set_trust(&app.project, false).unwrap();
+        let untrusted = opencode_shell_decision(&s, &r, None, 1, "rg foo src", &root, None);
+        assert!(untrusted.native.as_ref().unwrap().permission.is_none());
+        assert!(!s.session_grant(&untrusted).unwrap());
+        let shown = crate::execution_view::decision(&untrusted);
+        assert!(
+            !shown["responses"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("allow_session"))
+        );
+
+        s.set_trust(&app.project, true).unwrap();
+        // Reset revocation fence on receipt snapshot after retrust to match fresh admission.
+        let fresh_rev = s
+            .session_by_id(&r.session)
+            .unwrap()
+            .contract
+            .unwrap()
+            .grants_revoked_at;
+        r.configuration
+            .as_mut()
+            .unwrap()
+            .session_contract
+            .as_mut()
+            .unwrap()
+            .grants_revoked_at = fresh_rev;
+        s.save(&mut r).unwrap();
+
+        // Lead command_family grant for rg + head.
+        let first = opencode_shell_decision(
+            &s,
+            &r,
+            None,
+            10,
+            "rg -n \"A|B\" src | head -160",
+            &root,
+            None,
+        );
+        let policy = view(&first).expect("eligible opencode_shell exposes policy");
+        assert_eq!(policy["options"][0]["category"], "opencode_shell");
+        assert_eq!(policy["options"][0]["kind"], "exact");
+        let family_opt = option(&first, "command_family");
+
+        // Enqueue a pending sibling BEFORE consent is delivered.
+        let pending_sibling = opencode_shell_decision(
+            &s,
+            &r,
+            None,
+            11,
+            "rg -n \"C|D\" crates | head -40",
+            &root,
+            None,
+        );
+        add(&mut s, &pending_sibling);
+        // Enqueue a denied sibling and a protected-Git sibling (must never be overwritten).
+        let denied_sibling = opencode_shell_decision(&s, &r, None, 12, "rg bar f", &root, None);
+        add(&mut s, &denied_sibling);
+        s.resolve(
+            &denied_sibling.id,
+            &Resolve {
+                api: API,
+                command_id: "deny-oc-sibling".into(),
+                expected_revision: 1,
+                response: DecisionResponse::Deny,
+            },
+        )
+        .unwrap();
+        let protected_git =
+            opencode_shell_decision(&s, &r, None, 13, "git reset --hard", &root, None);
+        assert!(protected_git.native.as_ref().unwrap().permission.is_none());
+        add(&mut s, &protected_git);
+
+        consent_selected(&mut s, &first, &family_opt);
+        assert_eq!(s.reconsider_pending_for_session(&r.session, &first.id).unwrap(), 1);
+        let stored = s.get(&r.id).unwrap().unwrap();
+        let sib = stored.decisions.iter().find(|d| d.id == pending_sibling.id).unwrap();
+        assert_eq!(sib.state, DecisionState::Responded);
+        assert_eq!(
+            sib.resolution.as_ref().unwrap().response,
+            DecisionResponse::AllowOnce
+        );
+        assert!(matches!(
+            sib.native.as_ref().unwrap().resolution_provenance,
+            Some(PermissionProvenance::ReusedGrant { .. })
+        ));
+        let denied_after = stored.decisions.iter().find(|d| d.id == denied_sibling.id).unwrap();
+        assert_eq!(
+            denied_after.resolution.as_ref().unwrap().response,
+            DecisionResponse::Deny
+        );
+        let prot_after = stored.decisions.iter().find(|d| d.id == protected_git.id).unwrap();
+        assert_eq!(prot_after.state, DecisionState::Pending);
+
+        // Cross-directory request must NOT reuse family grant.
+        let other_dir = opencode_shell_decision(&s, &r, None, 14, "rg -n foo bar", &sub, None);
+        assert!(!s.session_grant(&other_dir).unwrap());
+        // Spoofed selector must NOT gain scope or reuse.
+        let spoofed = opencode_shell_decision(
+            &s,
+            &r,
+            None,
+            15,
+            "rm -rf src",
+            &root,
+            Some(("patterns", json!(["rg foo"]))),
+        );
+        assert!(spoofed.native.as_ref().unwrap().permission.is_none());
+        assert!(!s.session_grant(&spoofed).unwrap());
+
+        // Legacy bare grant (permission: None) must NEVER authorize shell reuse.
+        let mut legacy = opencode_shell_decision(&s, &r, None, 16, "cat README.md", &root, None);
+        legacy.native.as_mut().unwrap().permission = None;
+        legacy.native.as_mut().unwrap().identity =
+            Some(json!({"permission":"bash","patterns":["cat README.md"]}).to_string());
+        legacy.state = DecisionState::Delivered;
+        legacy.delivered_ms = Some(crate::now());
+        legacy.resolution = Some(Resolve {
+            api: API,
+            command_id: "legacy-bare-oc-grant".into(),
+            expected_revision: 1,
+            response: DecisionResponse::AllowSession,
+        });
+        add(&mut s, &legacy);
+        let after_legacy = opencode_shell_decision(&s, &r, None, 17, "cat README.md", &root, None);
+        assert!(!s.session_grant(&after_legacy).unwrap());
+
+        // Multi-source union: separate grants for `sed` and `cat` (plus `head` from `first`).
+        let sed_grant = opencode_shell_decision(&s, &r, None, 20, "sed -n 1,45p f", &root, None);
+        let sed_opt = option(&sed_grant, "command_family");
+        consent_selected(&mut s, &sed_grant, &sed_opt);
+        let cat_grant = opencode_shell_decision(&s, &r, None, 21, "cat f", &root, None);
+        let cat_opt = option(&cat_grant, "command_family");
+        consent_selected(&mut s, &cat_grant, &cat_opt);
+        let mut compound = opencode_shell_decision(
+            &s,
+            &r,
+            None,
+            22,
+            "sed -n 620,680p f ; cat f | head -60",
+            &root,
+            None,
+        );
+        assert!(s.reuse_permission(&mut compound).unwrap());
+        add(&mut s, &compound);
+        // Removing one contributing source blocks release!
+        let mut saved = s.get(&r.id).unwrap().unwrap();
+        saved
+            .decisions
+            .iter_mut()
+            .find(|d| d.id == cat_grant.id)
+            .unwrap()
+            .state = DecisionState::Uncertain;
+        s.save(&mut saved).unwrap();
+        assert!(
+            s.authorize_response(&r.id, &compound.id, &r.generation)
+                .unwrap()
+                .is_none()
+        );
+        // Restoring cat_grant allows release again.
+        let mut saved = s.get(&r.id).unwrap().unwrap();
+        saved
+            .decisions
+            .iter_mut()
+            .find(|d| d.id == cat_grant.id)
+            .unwrap()
+            .state = DecisionState::Delivered;
+        s.save(&mut saved).unwrap();
+        assert!(
+            s.authorize_response(&r.id, &compound.id, &r.generation)
+                .unwrap()
+                .is_some()
+        );
+
+        // Role isolation: Lead grant cannot flow to apply-deep; apply-deep reuses across tasks.
+        let task1 = member(&mut s, &r, "apply-deep", "oc-member-1");
+        let m1 = opencode_shell_decision(&s, &r, Some(&task1), 30, "rg -n x src", &root, None);
+        assert!(!s.session_grant(&m1).unwrap());
+        let m1_opt = option(&m1, "command_family");
+        consent_selected(&mut s, &m1, &m1_opt);
+        let mut t1 = s.task(&task1).unwrap();
+        t1.attempts[0].phase = Phase::Completed;
+        s.save_task(&t1).unwrap();
+
+        let task2 = member(&mut s, &r, "apply-deep", "oc-member-2");
+        let mut m2 = opencode_shell_decision(&s, &r, Some(&task2), 31, "rg -n y crates", &root, None);
+        assert!(s.reuse_permission(&mut m2).unwrap());
+        add(&mut s, &m2);
+        // Different eligible member role cannot reuse apply-deep's grant.
+        let other_role = member(&mut s, &r, "apply-fast", "oc-member-fast");
+        let m_fast =
+            opencode_shell_decision(&s, &r, Some(&other_role), 32, "rg -n y crates", &root, None);
+        assert!(!s.session_grant(&m_fast).unwrap());
+        // Read-only role never gets reusable scope.
+        let ro_task = member(&mut s, &r, "quality", "oc-member-ro");
+        let m_ro = opencode_shell_decision(&s, &r, Some(&ro_task), 33, "rg -n y crates", &root, None);
+        assert!(m_ro.native.as_ref().unwrap().permission.is_none());
+
+        // Revocation blocks member release even after reuse_permission matched.
+        s.revoke_session_grants(&r.session).unwrap();
+        assert!(
+            s.authorize_member_response(&r.id, &m2.id, &task2, &m2.attempt)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    // Protects: historical OpenCode shell Delivered AllowSession records lacking a
+    // unique valid allow_once option cannot grant, contribute to unions, reconsider
+    // pending siblings, or authorize ReusedGrant sources.
+    #[tokio::test]
+    async fn opencode_shell_rejects_historical_grants_without_unique_allow_once() {
+        let (_dir, app, _bridge) = crate::session_mcp::tests::fixture().await;
+        let root = std::fs::canonicalize(&app.project).unwrap();
+        let mut s = app.store.lock().unwrap();
+        s.set_trust(&app.project, true).unwrap();
+        let mut session = s.session_by_id("coordination-session").unwrap();
+        session.contract.as_mut().unwrap().members.insert(
+            "lead".into(),
+            deck2_shared::MemberAssignment {
+                runner_id: "opencode".into(),
+                model_id: "a/model/revision".into(),
+                thinking: Some("off".into()),
+            },
+        );
+        s.save_session(&session).unwrap();
+        let mut r = s.get("coordination-root").unwrap().unwrap();
+        r.configuration.as_mut().unwrap().session_contract = session.contract.clone();
+        s.save(&mut r).unwrap();
+
+        let pending_rg = opencode_shell_decision(&s, &r, None, 100, "rg -n target src", &root, None);
+        add(&mut s, &pending_rg);
+
+        for (i, bad_options) in [
+            json!([{"optionId": "always", "kind": "allow_always"}, {"optionId": "reject", "kind": "reject_once"}]),
+            json!([{"optionId": "bad id", "kind": "allow_once"}, {"optionId": "reject", "kind": "reject_once"}]),
+            json!([{"optionId": "same", "kind": "allow_once"}, {"optionId": "same", "kind": "reject_once"}]),
+            json!([{"optionId": "once_1", "kind": "allow_once"}, {"optionId": "once_2", "kind": "allow_once"}, {"optionId": "reject", "kind": "reject_once"}]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut historical = opencode_shell_decision(&s, &r, None, 110 + i as u64, "rg -n source src", &root, None);
+            let family = option(&historical, "command_family");
+            let mut params: Value = serde_json::from_str(&historical.native.as_ref().unwrap().parameters).unwrap();
+            params["params"]["options"] = bad_options;
+            let native = historical.native.as_mut().unwrap();
+            native.parameters = params.to_string();
+            native.permission.as_mut().unwrap().selected_option = Some(family);
+            native.resolution_provenance = Some(PermissionProvenance::User);
+            historical.resolution = Some(Resolve {
+                api: API,
+                command_id: format!("hist-bad-once-{i}"),
+                expected_revision: 1,
+                response: DecisionResponse::AllowSession,
+            });
+            historical.state = DecisionState::Delivered;
+            historical.delivered_ms = Some(crate::now());
+            add(&mut s, &historical);
+
+            assert_eq!(s.reconsider_pending_for_session(&r.session, &historical.id).unwrap(), 0);
+            assert_eq!(s.grant_source(&pending_rg).unwrap(), None);
+            assert!(!s.session_grant(&pending_rg).unwrap());
+            let mut next = pending_rg.clone();
+            assert!(!s.reuse_permission(&mut next).unwrap());
+            // Even a decision already referencing the bad historical source fails permission_current.
+            let mut reused = pending_rg.clone();
+            reused.native.as_mut().unwrap().resolution_provenance =
+                Some(PermissionProvenance::ReusedGrant {
+                    source_decision: historical.id.clone(),
+                });
+            assert!(!s.permission_current(&reused).unwrap());
+        }
+
+        // Union coverage also refuses a bad historical contributing source.
+        let sed_grant = opencode_shell_decision(&s, &r, None, 120, "sed -n 1,20p f", &root, None);
+        let sed_opt = option(&sed_grant, "command_family");
+        consent_selected(&mut s, &sed_grant, &sed_opt);
+        let mut bad_cat = opencode_shell_decision(&s, &r, None, 121, "cat f", &root, None);
+        let cat_opt = option(&bad_cat, "command_family");
+        let mut params: Value = serde_json::from_str(&bad_cat.native.as_ref().unwrap().parameters).unwrap();
+        params["params"]["options"] = json!([{"optionId": "always", "kind": "allow_always"}, {"optionId": "reject", "kind": "reject_once"}]);
+        let native = bad_cat.native.as_mut().unwrap();
+        native.parameters = params.to_string();
+        native.permission.as_mut().unwrap().selected_option = Some(cat_opt);
+        native.resolution_provenance = Some(PermissionProvenance::User);
+        bad_cat.resolution = Some(Resolve {
+            api: API,
+            command_id: "hist-bad-cat".into(),
+            expected_revision: 1,
+            response: DecisionResponse::AllowSession,
+        });
+        bad_cat.state = DecisionState::Delivered;
+        bad_cat.delivered_ms = Some(crate::now());
+        add(&mut s, &bad_cat);
+        let compound = opencode_shell_decision(&s, &r, None, 122, "sed -n 1,20p f ; cat f", &root, None);
+        assert!(!s.session_grant(&compound).unwrap());
     }
 }

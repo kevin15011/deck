@@ -242,7 +242,7 @@ pub(crate) fn selection_snapshot(app: &App, store: &Store, runners: &[&str]) -> 
     if runners.contains(&"opencode") {
         let path=crate::connected_opencode::source::executable()?;
         evidence.push(path.to_string_lossy().into_owned());
-        evidence.push(crate::tasks::digest(&std::fs::read(path).map_err(|_|"OpenCode executable unavailable")?));
+        evidence.push(crate::connected_opencode::source::executable_fingerprint(&path)?.1);
         evidence.push(crate::connected_opencode::source::configuration(&app.project,trusted)?);
     }
     if runners.contains(&crate::claude::RUNNER) {
@@ -342,13 +342,24 @@ pub fn routes() -> Router<App> {
 }
 impl Store {
     pub fn session_grant(&self, decision: &Decision) -> Result<bool, String> {
-        // OpenCode retains its own exact contract; no cross-transport matching.
-        if decision.native.as_ref().is_some_and(|n| matches!(n.transport, Some(deck2_shared::NativeTransport::OpencodeHttp | deck2_shared::NativeTransport::OpencodeAcp))) {
+        // OpenCode HTTP and non-shell ACP retain legacy exact matching.
+        // OpenCode 2.x ACP shell uses the actor-bound PermissionScope matcher.
+        if decision.native.as_ref().is_some_and(|n| {
+            n.transport == Some(deck2_shared::NativeTransport::OpencodeHttp)
+                || (n.transport == Some(deck2_shared::NativeTransport::OpencodeAcp)
+                    && !crate::connected_opencode::execution::is_shell_decision(decision))
+        }) {
             return self.opencode_grant(decision);
         }
         Ok(self.grant_source(decision)?.is_some())
     }
     fn opencode_grant(&self, decision:&Decision)->Result<bool,String> {
+        if decision.native.as_ref().is_some_and(|n| {
+            n.transport == Some(deck2_shared::NativeTransport::OpencodeAcp)
+                && crate::connected_opencode::execution::is_shell_decision(decision)
+        }) {
+            return Ok(false);
+        }
         let Some(native)=decision.native.as_ref() else{return Ok(false)};
         let Some(transport)=native.transport else{return Ok(false)};
         let Some(identity)=native.identity.as_ref() else{return Ok(false)};
@@ -356,7 +367,7 @@ impl Store {
         let r=self.get(&decision.command)?.ok_or("Origin missing")?;
         let Some(admitted)=r.configuration.as_ref().and_then(|s|s.session_contract.as_ref()) else{return Ok(false)};
         if admitted.generation!=c.generation || admitted.grants_revoked_at!=c.grants_revoked_at {return Ok(false);}
-        Ok(self.all()?.iter().filter(|r| r.session==decision.session && r.configuration.as_ref().and_then(|s|s.session_contract.as_ref()).is_some_and(|a|a.generation==c.generation && a.grants_revoked_at==c.grants_revoked_at)).flat_map(|r|&r.decisions).any(|d|d.task==decision.task && matches!(d.state,DecisionState::Delivered|DecisionState::Settled) && d.delivered_ms.is_some() && d.resolution.as_ref().is_some_and(|r|r.response==DecisionResponse::AllowSession) && d.native.as_ref().is_some_and(|n|n.transport==Some(transport) && n.identity.as_ref()==Some(identity))))
+        Ok(self.all()?.iter().filter(|r| r.session==decision.session && r.configuration.as_ref().and_then(|s|s.session_contract.as_ref()).is_some_and(|a|a.generation==c.generation && a.grants_revoked_at==c.grants_revoked_at)).flat_map(|r|&r.decisions).any(|d| !crate::connected_opencode::execution::is_shell_decision(d) && d.task==decision.task && matches!(d.state,DecisionState::Delivered|DecisionState::Settled) && d.delivered_ms.is_some() && d.resolution.as_ref().is_some_and(|r|r.response==DecisionResponse::AllowSession) && (transport != deck2_shared::NativeTransport::OpencodeAcp || crate::connected_opencode::execution::has_unique_allow_once(d)) && d.native.as_ref().is_some_and(|n|n.transport==Some(transport) && n.identity.as_ref()==Some(identity))))
     }
     pub fn revoke_session_grants(&mut self, id: &str) -> Result<(), String> {
         let mut session = self.session_by_id(id)?;
@@ -694,6 +705,87 @@ mod grant_scope_tests {
         renewed.decisions[0].delivered_ms=Some(renewed.configuration.as_ref().unwrap().session_contract.as_ref().unwrap().grants_revoked_at);
         s.save(&mut renewed).unwrap();
         assert!(s.session_grant(&fresh).unwrap(),"new consent must work even at an equal/rolled-back timestamp");
+    }
+
+    // Protects: historical non-shell OpenCode ACP AllowSession records without a
+    // unique valid allow_once option cannot authorize reuse.
+    #[tokio::test]
+    async fn opencode_acp_non_shell_grant_requires_unique_allow_once() {
+        let (_dir, app, _bridge) = crate::session_mcp::tests::fixture().await;
+        let mut s = app.store.lock().unwrap();
+        let mut r = s.get("coordination-root").unwrap().unwrap();
+        let make = |id: &str, options: serde_json::Value| Decision {
+            task: None,
+            native: Some(deck2_shared::NativeApproval {
+                file_proposal: None,
+                resolution_provenance: Some(deck2_shared::PermissionProvenance::User),
+                permission: None,
+                transport: Some(deck2_shared::NativeTransport::OpencodeAcp),
+                method: crate::connected_opencode::ACP_PERMISSION_METHOD.into(),
+                parameters: json!({
+                    "threadId": r.thread,
+                    "turnId": r.turn,
+                    "toolCallId": id,
+                    "permission": "edit",
+                    "patterns": ["a.rs"],
+                    "params": {
+                        "sessionId": r.thread,
+                        "toolCall": {"toolCallId": id, "name": "edit", "kind": "edit", "rawInput": {"filePath": "a.rs"}},
+                        "options": options,
+                    },
+                }).to_string(),
+                summary: "OpenCode edit".into(),
+                identity: Some(json!({"permission":"edit","patterns":["a.rs"]}).to_string()),
+                always_note: None,
+            }),
+            id: id.into(),
+            session: r.session.clone(),
+            command: r.id.clone(),
+            attempt: r.attempt.clone(),
+            generation: r.generation.clone(),
+            thread: r.thread.clone().unwrap(),
+            turn: r.turn.clone().unwrap(),
+            item: id.into(),
+            request: json!(id).to_string(),
+            revision: 1,
+            state: DecisionState::Delivered,
+            file: None,
+            questions: vec![],
+            resolution: Some(Resolve {
+                api: API,
+                command_id: format!("cmd-{id}"),
+                expected_revision: 1,
+                response: DecisionResponse::AllowSession,
+            }),
+            dispatch_ms: Some(crate::now()),
+            delivered_ms: Some(crate::now()),
+            grant_consumed: false,
+            detail: "fixture".into(),
+        };
+        let target = make(
+            "target-edit",
+            json!([{"optionId": "once", "kind": "allow_once"}, {"optionId": "reject", "kind": "reject_once"}]),
+        );
+        let bad_records: Vec<_> = [
+            json!([{"optionId": "always", "kind": "allow_always"}, {"optionId": "reject", "kind": "reject_once"}]),
+            json!([{"optionId": "bad id", "kind": "allow_once"}, {"optionId": "reject", "kind": "reject_once"}]),
+            json!([{"optionId": "same", "kind": "allow_once"}, {"optionId": "same", "kind": "reject_once"}]),
+            json!([{"optionId": "once_1", "kind": "allow_once"}, {"optionId": "once_2", "kind": "allow_once"}, {"optionId": "reject", "kind": "reject_once"}]),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, bad)| make(&format!("bad-edit-{i}"), bad))
+        .collect();
+        let good_record = make(
+            "good-edit",
+            json!([{"optionId": "once", "kind": "allow_once"}, {"optionId": "reject", "kind": "reject_once"}]),
+        );
+        r.decisions.extend(bad_records);
+        s.save(&mut r).unwrap();
+        assert!(!s.session_grant(&target).unwrap());
+        r.decisions.push(good_record);
+        s.save(&mut r).unwrap();
+        assert!(s.session_grant(&target).unwrap());
     }
 }
 

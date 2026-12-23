@@ -31,7 +31,7 @@ function actionExcerpt(details:unknown){
 }
 function ActionDetails({details,bash=false}:{details:unknown;bash?:boolean}){
  const fields=details&&typeof details==='object'&&!Array.isArray(details)?Object.entries(details).filter(([,value])=>value!==null&&value!==undefined):[];
- return fields.length?<dl className="permission-action">{fields.map(([key,value])=><div key={key}><dt>{fieldNames[key]??key.replaceAll('_',' ')}</dt><dd><pre>{/api[_-]?key|access[_-]?key|token|password|passwd|secret|authorization/i.test(key)?'[redacted]':bash&&key==='command'&&typeof value==='string'?redactText(value,65536):displayValue(value)}</pre></dd></div>)}</dl>:<pre className="permission-fallback">{displayValue(details)||'Action details unavailable. Inspect the recorded request before responding.'}</pre>;
+ return fields.length?<dl className="permission-action">{fields.map(([key,value])=><div key={key}><dt>{fieldNames[key]??key.replaceAll('_',' ')}</dt><dd><pre>{/api[_-]?key|access[_-]?key|token|password|passwd|secret|authorization/i.test(key)?'[redacted]':bash&&(key==='command'||key==='cwd')&&typeof value==='string'?redactText(value,65536):displayValue(value)}</pre></dd></div>)}</dl>:<pre className="permission-fallback">{displayValue(details)||'Action details unavailable. Inspect the recorded request before responding.'}</pre>;
 }
 
 function ScopeSelect({policy,scope,disabled,onChange,compact=false}:{policy:PermissionPolicy;scope:PermissionOption;disabled:boolean;onChange:(id:string)=>void;compact?:boolean}){
