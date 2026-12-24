@@ -95,11 +95,12 @@ const readUsage=(patch:Record<string,unknown>={})=>turnUsageReading({turn_usage:
 }},'a','t','u');
 test('cache ratios use the runner prompt total, never output or window usage',()=>{
  expect(cachePercent(readUsage())).toBe(90);
+ expect(cachePercent(readUsage({cached_read_tokens:60,cached_write_tokens:30}))).toBe(60);
  for(const basis of ['agy-turn','claude-result']){
   expect(cachePercent(readUsage({basis,input_tokens:5,cached_write_tokens:5,output_tokens:90}))).toBe(90);
   expect(cachePercent(readUsage({basis,input_tokens:5}))).toBeUndefined();
  }
- for(const patch of [{input_tokens:0,cached_read_tokens:0},{cached_read_tokens:101},{input_tokens:null},{cached_read_tokens:null}])
+ for(const patch of [{input_tokens:0,cached_read_tokens:0},{cached_read_tokens:101},{cached_read_tokens:60,cached_write_tokens:41},{input_tokens:null},{cached_read_tokens:null}])
   expect(cachePercent(readUsage(patch))).toBeUndefined();
 });
 test('usage rejects foreign identities, malformed counters and compacted turns',()=>{
@@ -120,4 +121,9 @@ test('cache summary is accessible, warns on low hits and omits unknown rows',()=
  expect(details).toContain('Uncached input</dt><dd>1<');
  expect(details).toContain('Output</dt><dd>0<');
  expect(details).not.toContain('Cache write');
+ const written=renderToStaticMarkup(ContextWindowIndicator({observation:c,turnUsage:readUsage({cached_read_tokens:60,cached_write_tokens:30})}).props.children);
+ expect(written).toContain('60% cached');
+ expect(written).toContain('Cache read</dt><dd>60<');
+ expect(written).toContain('Cache write</dt><dd>30<');
+ expect(written).toContain('Uncached input</dt><dd>10<');
 });

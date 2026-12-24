@@ -49,7 +49,7 @@ export function AutoCompactToggle({runner,name,state,connected}:{runner:AutoComp
  return <div className="runner-auto-compact" data-setting-id={`auto-compact-${runner}`}>
   <label className="project-trust-control"><input type="checkbox" checked={data?.[runner]??true} disabled={disabled} aria-describedby={hint} onChange={e=>void change(runner,e.target.checked)}/>Auto-compact</label>
   <label>Token limit <select aria-label={name+' auto-compact token limit'} disabled={disabled||!data?.[runner]||!data.windows}
-   value={limit} onChange={e=>{const n=Number(e.target.value);if(validWindow(n))void change(runner,true,n);}}>
+   value={limit} onChange={e=>{const n=Number(e.target.value);if(validWindow(n))void change(runner,data?.[runner]??true,n);}}>
    <option value={250000}>250K</option><option value={500000}>500K</option>
   </select></label>
   <p id={hint}>{name} summarizes the conversation when its context reaches {tokens(limit)} tokens, so later turns send fewer tokens. Applies to new {name} processes. When off, {name} uses its own default.</p>

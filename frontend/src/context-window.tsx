@@ -26,16 +26,17 @@ export function turnUsageReading(value:unknown,attempt?:string,thread?:string|nu
  return u;
 }
 function uncachedInput(u:TurnUsage){
- const {input_tokens:input,cached_read_tokens:read}=u;
+ const {input_tokens:input,cached_read_tokens:read,cached_write_tokens:write}=u;
  if(input==null)return;
  if(u.basis!=='codex-last')return input;
- return read!=null&&read<=input?input-read:undefined;
+ const cachedWrite=write??0;
+ return read!=null&&count(read+cachedWrite)&&read+cachedWrite<=input?input-read-cachedWrite:undefined;
 }
 export function cachePercent(u?:TurnUsage){
  if(!u||u.cached_read_tokens==null)return;
  const input=uncachedInput(u);
  // Claude and ACP count newly written input separately. Codex input includes all prompt tokens.
- const writes=u.basis==='codex-last'?0:u.cached_write_tokens;
+ const writes=u.basis==='codex-last'?u.cached_write_tokens??0:u.cached_write_tokens;
  if(input==null||writes==null)return;
  const total=input+u.cached_read_tokens+writes;
  if(count(total)&&total>0)return Math.round(u.cached_read_tokens/total*100);
