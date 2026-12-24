@@ -189,6 +189,7 @@ for line in sys.stdin:
             log("external-servers", [spec["name"] for spec in servers[1:]])
             assert re.fullmatch(r"deck[0-9a-f]{32}", servers[0]["name"])
             log("deck-server", servers[0]["name"])
+            log("bridge-auth", hashlib.sha256(servers[0]["headers"][0]["value"].encode()).hexdigest())
             resumed = method == "session/resume"
             forget_member = member and (member_log_root / "forget-member-session").exists()
             if resumed and ((root / "forget-session").exists() or forget_member):
@@ -231,6 +232,11 @@ for line in sys.stdin:
         assert params["sessionId"] == session
         prompt = params["prompt"][0]["text"]
         log("prompt", prompt)
+        if prompt == "/compact":
+            assert resumed and not member
+            update("usage_update", used=12000, size=1048576)
+            send(id=request_id, result={"stopReason": "end_turn"})
+            continue
         if prompt == "resumed" and not member:
             for block in params["prompt"][1:]:
                 if block["type"] == "text":
@@ -307,6 +313,7 @@ for line in sys.stdin:
             waiting = request_id
             continue
         if prompt == "quota-first":
+            update("usage_update", used=250000, size=1048576)
             text("Quota fixture ready")
             while (root / "hold-turn").exists():
                 time.sleep(0.01)
@@ -723,7 +730,8 @@ for line in sys.stdin:
             allow("architect-shell", {"name": "run_command", "kind": "execute",
                                       "rawInput": {"CommandLine": "printf fixture", "Cwd": str(root / "project")}}, True)
             allow("architect-foreign-session", git, False, session_id="foreign-session")
-            update("usage_update", used=123, size=456)
+            update("usage_update", used=123, size=456, _meta={"antigravity": {
+                "turnUsage": {"inputTokens": 30, "cachedReadTokens": 950, "cachedWriteTokens": 20}}})
             text("finished")
             send(id=request_id, result={"stopReason": "end_turn"})
             continue
@@ -801,7 +809,9 @@ for line in sys.stdin:
                 allow("untrusted-skill", lazy_mcp(alias, "deck_skill_load", {"skill": "deck-verification"}), True)
             update("usage_update", used=123, size=456)
         text("finished")
-        send(id=request_id, result={"stopReason": "end_turn"})
+        send(id=request_id, result={"stopReason": "end_turn", "_meta": {"antigravity": {
+            "turnUsage": {"inputTokens": 30, "cachedReadTokens": 950, "cachedWriteTokens": 20,
+                          "outputTokens": 50, "thoughtTokens": 10, "totalTokens": 1050}}}})
         if prompt == "parity-message":
             try:
                 text("late frame from completed turn")

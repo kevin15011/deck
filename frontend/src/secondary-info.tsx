@@ -28,7 +28,7 @@ export function SecondaryInfoProvider({children,scopeKey='',navigation,activeId,
     return <SecondaryContext.Provider value={controls}>{children}</SecondaryContext.Provider>;
 }
 
-type InfoProps={title:string;label:string;children:React.ReactNode;resetKey?:string;className?:string;accessibleLabel?:string};
+type InfoProps={title:string;label:React.ReactNode;children:React.ReactNode;resetKey?:string;className?:string;accessibleLabel?:string};
 export function SecondaryInfo(props:InfoProps) {
     const controls=useContext(SecondaryContext);
     return controls?<InfoTrigger {...props}/>:<SecondaryInfoProvider><InfoTrigger {...props}/></SecondaryInfoProvider>;

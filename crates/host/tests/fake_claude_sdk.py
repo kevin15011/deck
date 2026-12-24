@@ -41,6 +41,9 @@ assert "ANTHROPIC_API_KEY" not in os.environ
 
 
 def emit(message):
+    if message.get("type") == "result":
+        message["usage"] = {"input_tokens": 25, "cache_read_input_tokens": 900,
+                            "cache_creation_input_tokens": 75, "output_tokens": 50}
     print(json.dumps(message), flush=True)
 
 

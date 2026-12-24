@@ -4,7 +4,7 @@ import type { QuotaRunner, QuotaState, QuotaWindow } from './quota-types';
 import { NavigationIcon } from './navigation-icon';
 import { RunnerMark } from './runner-mark';
 import { MobileSheet } from './app-mobile';
-import { ContextWindowDetails, contextEstimate, type ContextReading } from './context-window';
+import { ContextWindowDetails, contextEstimate, type ContextReading, type TurnUsage } from './context-window';
 
 const empty: QuotaState = { runners: { claude: { refreshAfter: 0, refreshing: false }, codex: { refreshAfter: 0, refreshing: false }, agy: { refreshAfter: 0, refreshing: false } } };
 const names = { claude: 'Claude', codex: 'Codex', agy: 'Antigravity' };
@@ -311,10 +311,11 @@ export function composerStatusTone(
     }
 }
 
-export function MobileComposerStatus({quota, connected, observation, compactLimit, resetKey}: {
+export function MobileComposerStatus({quota, connected, observation, turnUsage, compactLimit, resetKey}: {
     quota: QuotaModel;
     connected: boolean;
     observation?: ContextReading;
+    turnUsage?: TurnUsage;
     compactLimit?: number;
     resetKey: string;
 }) {
@@ -351,7 +352,7 @@ export function MobileComposerStatus({quota, connected, observation, compactLimi
         {open && <MobileSheet title={hasVisibleQuotas ? 'Context and quotas' : 'Context'} onClose={() => setOpen(false)}>
             <section className="mobile-context-details" aria-label="Lead context">
                 <h3>Lead context</h3>
-                <ContextWindowDetails observation={observation} compactLimit={compactLimit} resetKey={resetKey}/>
+                <ContextWindowDetails observation={observation} turnUsage={turnUsage} compactLimit={compactLimit} resetKey={resetKey}/>
             </section>
             {hasVisibleQuotas && <section className="mobile-quota-details" aria-label="Subscription usage">
                 <h3>Subscription usage</h3>

@@ -527,6 +527,12 @@ async fn agy_acp_normal_entrypoint_and_restart() {
         return;
     }
     if action == "quota" {
+        let invalid = browser.response("POST", "/api/runners/auto-compact/agy",
+            json!({"api":API, "enabled":true, "window":250_001})).await;
+        assert!(invalid.0.is_client_error());
+        let settings = browser.request("POST", "/api/runners/auto-compact/agy",
+            json!({"api":API, "enabled":true, "window":250_000})).await;
+        assert_eq!(settings["windows"]["agy"], 250_000);
         // Keep the fake status-line process alive while the next Lead runs.
         let quota = |state: Value| state["runners"]["agy"].clone();
         let initial = quota(browser.request("GET", "/api/quota", Value::Null).await);
@@ -551,7 +557,12 @@ async fn agy_acp_normal_entrypoint_and_restart() {
                 .0,
             StatusCode::CONFLICT
         );
-        receipt(&host, "quota-queued", |r| r.phase == Phase::Completed).await;
+        let queued = receipt(&host, "quota-queued", |r| r.phase == Phase::Completed).await;
+        assert_eq!(queued.thread, host.receipt("quota-first").unwrap().thread);
+        let reading = queued.context.observation.unwrap();
+        assert_eq!((reading.tokens, reading.compact_window), (Some(12_000), Some(250_000)));
+        assert!(queued.context.compacting.is_none());
+        assert_eq!(wire(&dir, "prompt"), [json!("quota-first"), json!("/compact"), json!("queued")]);
         browser.send("quota-during", "resumed", true).await;
         receipt(&host, "quota-during", |r| r.phase == Phase::Completed).await;
         assert_eq!(wire(&dir, "quota"), [Value::Null]);
@@ -715,7 +726,9 @@ async fn agy_acp_normal_entrypoint_and_restart() {
     assert_eq!(wire(&dir, "session/resume").len(), 1);
     let servers = wire(&dir, "deck-server");
     assert_eq!(servers.len(), 2);
-    assert_ne!(servers[0], servers[1]);
+    assert_eq!(servers[0], servers[1]);
+    let credentials = wire(&dir, "bridge-auth");
+    assert_ne!(credentials[0], credentials[1]);
     assert!(second.context.observation.is_none());
 
     browser.send("agy-review", "review", false).await;
@@ -1759,6 +1772,7 @@ async fn exercise_phase2(
         )
         .await;
     let media = receipt(host, "agy-image", |r| r.phase == Phase::Completed).await;
+    assert_eq!(media.context.turn_usage.unwrap().cached_read_tokens, Some(950));
     let usage = media.context.observation.unwrap();
     assert_eq!(
         (usage.basis.as_str(), usage.tokens, usage.capacity),
@@ -1872,6 +1886,7 @@ async fn exercise_phase2(
             a.native_pid.unwrap() as i32
         ));
         assert_eq!(a.report.as_ref().unwrap().text, "finished");
+        assert_eq!(a.context.turn_usage.as_ref().unwrap().cached_write_tokens, Some(20));
         assert_eq!(a.context.observation.as_ref().unwrap().tokens, Some(123));
     }
     wait(|| {
@@ -1999,6 +2014,7 @@ fn context_mode_acp_has_only_the_scoped_alias_and_vetted_tool_names() {
     use crate::agy_approval::ToolIdentity;
 
     let mcp = Mcp::new(
+        SESSION, "lead",
         &json!({"url":"http://127.0.0.1:1234"}),
         &json!("Bearer fixture"),
         &json!({"deck-context-mode":{
@@ -2024,4 +2040,46 @@ fn context_mode_acp_has_only_the_scoped_alias_and_vetted_tool_names() {
     assert!(tools.identity(&lazy(name, "ctx_search")) == ToolIdentity::External);
     assert!(tools.identity(&lazy(name, "ctx_upgrade")) == ToolIdentity::UnrecognizedMcp);
     assert!(tools.identity(&lazy("contextmode", "ctx_search")) == ToolIdentity::UnrecognizedMcp);
+}
+
+#[test]
+fn mcp_aliases_follow_session_and_role_but_runtime_and_transport_are_per_launch() {
+    let external = json!({
+        "deck-codebase-memory":{"enabled":true},
+        "deck-context7":{"enabled":true}
+    });
+    let launch = |session, role, port, auth: &str| {
+        Mcp::new(session, role, &json!({"url":format!("http://127.0.0.1:{port}")}),
+            &json!(auth), &external, None).unwrap()
+    };
+    let first = launch(SESSION, "lead", 1001, "Bearer first");
+    let next = launch(SESSION, "lead", 1002, "Bearer next");
+    assert_ne!(first.servers[0]["url"], next.servers[0]["url"]);
+    assert_ne!(first.servers[0]["headers"], next.servers[0]["headers"]);
+    assert_ne!(first.servers[1]["env"], next.servers[1]["env"]);
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let config = context_mode::Config::new(home.path(), project.path());
+    let dir = project.path().join(".agents");
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("mcp_config.json");
+    std::fs::write(&path, b"").unwrap();
+    config.check_aliases(&first.servers).unwrap();
+    let other = launch("other-session", "lead", 1003, "Bearer other");
+    let member = launch(SESSION, "apply-fast", 1004, "Bearer member");
+    let deep = launch(SESSION, "apply-deep", 1005, "Bearer deep");
+    assert_eq!(first.servers.len(), 3);
+    for (i, server) in first.servers.iter().enumerate() {
+        let name = server["name"].as_str().unwrap();
+        assert!(name.bytes().all(|b| b.is_ascii_alphanumeric()));
+        assert_eq!(name, next.servers[i]["name"]);
+        assert_ne!(name, other.servers[i]["name"]);
+        assert_ne!(name, member.servers[i]["name"]);
+        assert_ne!(member.servers[i]["name"], deep.servers[i]["name"]);
+        for alias in [name.to_owned(), format!("{name}_deck")] {
+            std::fs::write(&path, json!({"mcpServers":{(alias):{"command":"custom"}}}).to_string()).unwrap();
+            assert!(config.check_aliases(&first.servers).is_err());
+            config.check_aliases(&other.servers).unwrap();
+        }
+    }
 }

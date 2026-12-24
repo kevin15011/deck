@@ -8,7 +8,7 @@ import { useOriginalHistory, OriginalMessages } from './history';
 import { conversationTimeline, timelineRowCost } from './conversation-timeline';
 import { renderConversationRow } from './conversation-row';
 import { LiveTranscriptWindow } from './transcript-window';
-import { ContextWindowIndicator, contextCompactLimit } from './context-window';
+import { ContextWindowIndicator, contextCompactLimit, turnUsageReading } from './context-window';
 import { useAutoCompact } from './auto-compact';
 import type { Preview } from './images';
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
@@ -276,6 +276,10 @@ type ConversationFeedbackProps = {
  conversation: Workspace['sessions'][number] | undefined;
 };
 
+function leadTurnUsage(r:ConversationFeedbackProps['contextReceipt']){
+ return turnUsageReading(r?.context,r?.attempt,r?.thread,r?.turn);
+}
+
 export function ConversationFeedback({
  connected,
  mobile,
@@ -298,7 +302,7 @@ export function ConversationFeedback({
      {!mobile && <ContextWindowIndicator
       owner="Lead"
       resetKey={`${selected}:${conversation?.contract?.generation ?? ''}:${conversation?.native?.thread ?? ''}:${contextReceipt?.attempt ?? ''}:${contextReceipt ? receipts.indexOf(contextReceipt) + 1 : 0}`}
-      observation={leadContext}
+      observation={leadContext} turnUsage={leadTurnUsage(contextReceipt)}
       compactLimit={contextCompactLimit(leadContext, autoCompact.data)}
      />}
     </ProcessingProgress>
@@ -312,7 +316,7 @@ export function MobileConversationStatus({
 }: Pick<ConversationFeedbackProps, 'selected' | 'connected' | 'leadContext' | 'autoCompact' | 'contextReceipt' |
  'receipts' | 'scroll'> & { quota: ReturnType<typeof useQuota> }) {
  return <div className="mobile-composer-status-row">
-  <MobileComposerStatus key={selected} quota={quota} connected={connected} observation={leadContext}
+  <MobileComposerStatus key={selected} quota={quota} connected={connected} observation={leadContext} turnUsage={leadTurnUsage(contextReceipt)}
    compactLimit={contextCompactLimit(leadContext, autoCompact.data)}
    resetKey={String(contextReceipt ? receipts.indexOf(contextReceipt) + 1 : 1)}/>
   {scroll.awayFromLatest && <JumpToLatest onClick={scroll.jumpToLatest}/>}

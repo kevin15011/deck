@@ -375,7 +375,7 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
                         crate::member_guidance::reconcile_late(app, task, attempt, &command, state)?;
                     }
                 }
-                Some("context" | "context_reset") if initialized => {
+                Some("context" | "context_reset" | "turn_usage") if initialized => {
                     update(app, task, attempt, |a| {
                         crate::observations::observe_claude(&mut a.context, &event, &thread, attempt, attempt, a.observed_model.as_deref());
                     })?;

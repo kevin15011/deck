@@ -766,6 +766,19 @@ async function runNative(
           if (member) for (const [id, state] of steers) if (state === 'sent') {
             emit({type: 'steer_unconsumed', session_id: thread, id});
           }
+          // SDK result.usage is per turn for streaming input, limited to this agent's main loop.
+          // Do not mix in modelUsage (session accounting) or the asynchronous context estimate.
+          const usage = event.usage;
+          if (usage) {
+            const counters = {
+              inputTokens: usage.input_tokens,
+              cachedReadTokens: usage.cache_read_input_tokens,
+              cachedWriteTokens: usage.cache_creation_input_tokens,
+              outputTokens: usage.output_tokens,
+            };
+            const entries = Object.entries(counters).filter(([, value]) => safe(value));
+            if (entries.length) emit({type: 'turn_usage', session_id: thread, usage: Object.fromEntries(entries)});
+          }
           const completedCleanly = !limited && !stopped && event.subtype === 'success' && !event.is_error;
           turnActive = false;
           sent = false;
