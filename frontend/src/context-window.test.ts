@@ -1,6 +1,6 @@
 import {test,expect} from 'bun:test';
 import {renderToStaticMarkup} from 'react-dom/server';
-import {ContextWindowIndicator,contextCompactLimit,contextReading,contextEstimate,leadContextReceipt} from './context-window';
+import {turnUsageReading,cachePercent,ContextWindowIndicator,contextCompactLimit,contextReading,contextEstimate,leadContextReceipt} from './context-window';
 const observation={basis:'codex-last-total',tokens:34794,capacity:258400,native_thread_id:'thread',native_turn_id:'turn',attempt:'attempt',model_id:'observed',observed_ms:100};
 test('exact current attempt/thread/turn only, malformed and compacted observations are unavailable',()=>{
  const state={observation,compacted:false};
@@ -66,6 +66,7 @@ test('Antigravity uses the observed compaction limit while retaining the model w
  expect(contextEstimate(read())).toEqual({used:250000,max:1048576,percent:24,modelMax:1048576,autoCompact:null});
  const settings={window:500000,agy:true,claude:false,codex:false};
  expect(contextEstimate(read(),contextCompactLimit(read(),settings)).percent).toBe(50);
+ expect(contextCompactLimit(read(),{...settings,windows:{agy:250000,claude:500000,codex:500000}})).toBe(250000);
  expect(contextCompactLimit(contextReading({observation},'attempt','thread','turn'),settings)).toBeUndefined();
  expect(contextEstimate(read({compact_window:null}),500000).percent).toBe(50);
  expect(contextEstimate(read({capacity:null,compact_window:500000})).percent).toBe(50);
@@ -86,4 +87,37 @@ test('indicator uses the effective limit for the pill and shows both capacities 
  for(const indicator of [inactive,ContextWindowIndicator({observation:read(200000,500000)})]){
   expect(renderToStaticMarkup(indicator.props.children)).not.toContain('<dt>Auto-compact</dt>');
  }
+});
+
+const readUsage=(patch:Record<string,unknown>={})=>turnUsageReading({turn_usage:{
+ native_thread_id:'t',native_turn_id:'u',attempt:'a',observed_ms:1,basis:'codex-last',
+ input_tokens:100,cached_read_tokens:90,...patch,
+}},'a','t','u');
+test('cache ratios use the runner prompt total, never output or window usage',()=>{
+ expect(cachePercent(readUsage())).toBe(90);
+ for(const basis of ['agy-turn','claude-result']){
+  expect(cachePercent(readUsage({basis,input_tokens:5,cached_write_tokens:5,output_tokens:90}))).toBe(90);
+  expect(cachePercent(readUsage({basis,input_tokens:5}))).toBeUndefined();
+ }
+ for(const patch of [{input_tokens:0,cached_read_tokens:0},{cached_read_tokens:101},{input_tokens:null},{cached_read_tokens:null}])
+  expect(cachePercent(readUsage(patch))).toBeUndefined();
+});
+test('usage rejects foreign identities, malformed counters and compacted turns',()=>{
+ for(const patch of [{basis:'unknown'},{attempt:'other'},{native_thread_id:'x'},{native_turn_id:'y'},{model_id:'bad\n'},{observed_ms:9e15},{thought_tokens:-1},{output_tokens:1.5},{total_tokens:2**53}])
+  expect(readUsage(patch)).toBeUndefined();
+ expect(turnUsageReading({turn_usage:readUsage(),compacted:true},'a','t','u')).toBeUndefined();
+});
+test('cache summary is accessible, warns on low hits and omits unknown rows',()=>{
+ const c=contextReading({observation},'attempt','thread','turn');
+ const pill=(cached_read_tokens?:number)=>ContextWindowIndicator({observation:c,turnUsage:readUsage({cached_read_tokens,output_tokens:0})});
+ const low=pill(0);
+ expect(renderToStaticMarkup(low)).toContain('aria-label="Agent context details: ≈9% · 34.8k / 258k · 0% cache"');
+ expect(renderToStaticMarkup(low)).toContain('cache--warning');
+ expect(renderToStaticMarkup(pill(99))).not.toContain('cache--warning');
+ expect(renderToStaticMarkup(pill())).not.toContain('cache');
+ const details=renderToStaticMarkup(pill(99).props.children);
+ expect(details).toContain('99% cached');
+ expect(details).toContain('Uncached input</dt><dd>1<');
+ expect(details).toContain('Output</dt><dd>0<');
+ expect(details).not.toContain('Cache write');
 });

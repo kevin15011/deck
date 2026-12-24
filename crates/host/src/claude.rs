@@ -1604,7 +1604,7 @@ async fn stream(
                 confirmed_turn = turn;
                 initialized = true;
             }
-            Some("context" | "context_reset") if initialized => {
+            Some("context" | "context_reset" | "turn_usage") if initialized => {
                 app.change(id, |r| {
                     let turn = r.turn.clone().unwrap_or_default();
                     crate::observations::observe_claude(&mut r.context, &event, thread, &turn, &r.attempt, r.model.as_deref());

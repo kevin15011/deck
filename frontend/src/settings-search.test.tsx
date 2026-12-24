@@ -14,7 +14,7 @@ beforeAll(async () => {
    import {Appearance, AgentSettings} from './frontend/src/appearance';
    import {WorkspaceDialog} from './frontend/src/workspace-dialogs';
    import {RtkSettings} from './frontend/src/configuration';
-   import {useAutoCompact} from './frontend/src/auto-compact';
+   import {AutoCompactToggle,useAutoCompact} from './frontend/src/auto-compact';
    import {useInstallDeck} from './frontend/src/install-settings';
    import {readPreference, resolveQuotaRunners, resolveTerminalPosition, savePreference} from './frontend/src/preferences';
    if(location.hash==='#early-install'){
@@ -24,6 +24,10 @@ beforeAll(async () => {
      return {outcome:'dismissed'};
     }});
     window.dispatchEvent(event);
+   }
+   function Compaction() {
+    const state=useAutoCompact(true,'test');
+    return <AutoCompactToggle runner="agy" name="Antigravity" state={state} connected/>;
    }
    function Fixture() {
     const [open, setOpen] = useState(true);
@@ -38,7 +42,7 @@ beforeAll(async () => {
      onTheme={()=>{}} onFont={()=>{}} onBack={()=>setOpen(false)}/>;
    }
    const folder={id:'new',root:'/work/new',identity:'1:2'};
-   createRoot(document.getElementById('root')).render(location.search==='?new'
+   createRoot(document.getElementById('root')).render(location.search==='?compact' ? <Compaction/> : location.search==='?new'
     ? <WorkspaceDialog open projectId="new" project={folder} trusted={location.hash==='#trusted'} onClose={()=>{}} onSaved={()=>{}}/>
     : location.search==='?agents' ? <AgentSettings autoCompact={{}} w={{host_id:'test'}} connected/>
     : location.search
@@ -654,4 +658,33 @@ test('Lead personality saves every mode and restores the host choice after reloa
   await page.locator('input[type=radio][value=extreme_saver]').waitFor();
   expect(await page.locator('input[type=radio][value=extreme_saver]').isChecked()).toBe(true);
  } finally { await page.close(); }
+});
+
+test('changing the Agy limit saves only that runner and disabling preserves the selection', async () => {
+ const page=await browser.newPage();
+ const changes:unknown[]=[];
+ const settings={api:API,window:500000,claude:true,codex:true,agy:true,windows:{agy:500000,claude:500000,codex:500000}};
+ try {
+  await page.route('**/api/runners/auto-compact**',async route=>{
+   if(route.request().method()==='POST'){
+    const body=route.request().postDataJSON();
+    changes.push([new URL(route.request().url()).pathname,body]);
+    settings.agy=body.enabled;
+    settings.windows.agy=body.window??settings.windows.agy;
+   }
+   await route.fulfill({json:settings});
+  });
+  await page.goto(server.url+'?compact');
+  const limit=page.getByRole('combobox',{name:/Antigravity/});
+  await limit.selectOption('250000');
+  await page.locator('select:enabled:has(option:checked[value="250000"])').waitFor();
+  await page.getByRole('checkbox').click();
+  await page.locator('input:enabled:not(:checked)').waitFor();
+  expect(await limit.isDisabled()).toBe(true);
+  expect(await limit.inputValue()).toBe('250000');
+  expect(changes).toEqual([
+   ['/api/runners/auto-compact/agy',{api:API,enabled:true,window:250000}],
+   ['/api/runners/auto-compact/agy',{api:API,enabled:false}],
+  ]);
+ } finally {await page.close();}
 });

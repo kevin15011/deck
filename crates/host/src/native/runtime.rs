@@ -112,7 +112,7 @@ impl Native {
         // Model-declared multi-agent v2 ignores the legacy feature flags.
         // The typed agent switch also suppresses that native tool namespace.
         cmd.args(["-c", "agents.enabled=false"]);
-        if let Some(limit) = crate::runner_compaction::codex_override(crate::runner_compaction::codex_enabled()) {
+        if let Some(limit) = crate::runner_compaction::codex_launch_override() {
             cmd.args(["-c", &limit]);
         }
         if tools.is_some() {

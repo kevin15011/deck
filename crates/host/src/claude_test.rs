@@ -1665,6 +1665,9 @@ async fn claude_sdk_normal_entrypoint_streams_stops_and_resumes_once() {
     // Protects Lead context: the CLI's current-request reading (window 200000, not the
     // 167000 compaction threshold and not cumulative usage) is bound to this exact turn.
     // Oracle: SDK getContextUsage contract (totalTokens/rawMaxTokens).
+    let usage = second.context.turn_usage.as_ref().expect("Lead result usage");
+    assert_eq!(usage.cached_read_tokens, Some(900));
+    assert_eq!(usage.attempt, second.attempt);
     let reading = second.context.observation.as_ref().expect("Lead context reading");
     assert_eq!(reading.basis, "claude-context-usage");
     assert_eq!(
@@ -2525,6 +2528,9 @@ async fn claude_sdk_member_assignments_and_outcomes() {
         let mut store = host.store.lock().unwrap();
         let completed = store.task(task).unwrap();
         let a = &completed.attempts[0];
+        let usage = a.context.turn_usage.as_ref().expect("member result usage");
+        assert_eq!(usage.cached_write_tokens, Some(75));
+        assert_eq!(usage.attempt, a.id);
         assert_eq!(a.report.as_ref().unwrap().text, "Claude member report");
         assert_eq!(a.treatments.len(), 1);
         assert!(a.settled_ms.is_some());

@@ -330,15 +330,18 @@ struct Mcp {
 
 impl Mcp {
     fn new(
+        session: &str,
+        role: &str,
         config: &Value,
         auth: &Value,
         external: &Value,
         scratch: Option<&Path>,
     ) -> Result<Self, String> {
-        let nonce = uuid::Uuid::new_v4().simple().to_string();
-        // Agy flattens names without exposing a separate server identity.
-        // The nonce and underscore-free server name prevent alias collisions.
-        let session_name = format!("deck{nonce}");
+        // Keep the flattened tool inventory stable across ACP processes.
+        // Aliases are public identifiers. Only the fresh bridge token authenticates.
+        let scope = digest(json!([session, role]).to_string().as_bytes());
+        let suffix = &scope[..32];
+        let session_name = format!("deck{suffix}");
         let mut servers = vec![json!({
             "type":"http","name":session_name,"url":config["url"],
             "headers":[{"name":"Authorization","value":auth}]
@@ -361,7 +364,7 @@ impl Mcp {
                 continue;
             }
             // Gemini's function-name limit also applies after ACP flattens the alias.
-            let name = format!("{}{}", label.replace('-', ""), &nonce[12..]);
+            let name = format!("{}{}", label.replace('-', ""), &suffix[12..]);
             let mut env = spec["env"]
                 .as_object()
                 .into_iter()
@@ -396,6 +399,11 @@ impl Mcp {
             external_namespaces,
             _cbm_runtime: cbm_runtime,
         })
+    }
+
+    fn check_aliases(&self, cwd: &Path) -> Result<(), String> {
+        let home = crate::external_tools::home()?.canonicalize().map_err(|_| "Home unavailable")?;
+        context_mode::Config::new(&home, cwd).check_aliases(&self.servers)
     }
 
     fn tools(&self, bridge: &Bridge) -> TrustedTools {
@@ -704,7 +712,8 @@ pub(crate) async fn lead(
         .as_str()
         .and_then(|value| value.strip_prefix("Bearer "))
         .ok_or("Antigravity MCP credential missing")?;
-    let mcp = Mcp::new(&bridge.config, auth, &external, None)?;
+    let mcp = Mcp::new(&root.session, "lead", &bridge.config, auth, &external, None)?;
+    mcp.check_aliases(cwd)?;
     let tools = mcp.tools(&bridge);
     let mut client = Client::spawn(binary, cwd, sandbox)?;
     let mut thread = None;
@@ -754,7 +763,7 @@ pub(crate) async fn lead(
         if reset.is_none()
             && resume.is_some()
             && crate::runner_compaction::agy_should_compact(
-                crate::runner_compaction::agy_enabled(),
+                crate::runner_compaction::Runner::Agy.window(),
                 prior_tokens,
             )
         {
@@ -897,6 +906,8 @@ impl Turn<'_> {
             }
         };
         let _ = self.app.change(&self.root.id, |r| {
+            // Usage for the /compact command does not belong to the user prompt.
+            r.context.turn_usage = None;
             r.context.compacting = None;
             if !saw_usage {
                 r.context.compacted = true;
@@ -1021,6 +1032,11 @@ impl Turn<'_> {
                 let Some(method) = message["method"].as_str() else {
                     let result = response(&message, request)?;
                     let reason = result["stopReason"].as_str().ok_or("Missing Antigravity stop reason")?;
+                    if let Some(usage) = crate::observations::agy_usage(&result) {
+                        self.app.change(&self.root.id, |r| {
+                            crate::observations::agy_result(&mut r.context, usage, session, &self.generation, &r.attempt, r.model.as_deref());
+                        })?;
+                    }
                     return Ok(Some(reason.to_owned()));
                 };
                 let params = &message["params"];
@@ -1085,6 +1101,11 @@ impl Turn<'_> {
                     continue;
                 }
                 let update = &params["update"];
+                if crate::observations::agy_has_usage(params) {
+                    self.app.change(&self.root.id, |r| {
+                        crate::observations::observe_agy(&mut r.context, &message, session, &self.generation, &r.attempt, r.model.as_deref());
+                    })?;
+                }
                 match update["sessionUpdate"].as_str() {
                     Some("agent_message_chunk") if update["content"]["type"] == "text" => {
                         if let Some(delta) = update["content"]["text"].as_str() {
@@ -1096,11 +1117,6 @@ impl Turn<'_> {
                                 self.flush(&mut batch, &mut new_segment)?;
                             }
                         }
-                    }
-                    Some("usage_update") => {
-                        self.app.change(&self.root.id, |r| {
-                            crate::observations::observe_agy(&mut r.context, &message, session, &self.generation, &r.attempt, r.model.as_deref());
-                        })?;
                     }
                     Some("tool_call" | "tool_call_update") => {
                         self.flush(&mut batch, &mut new_segment)?;

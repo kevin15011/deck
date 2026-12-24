@@ -12,7 +12,7 @@ import {OriginalMessages} from './history';
 import {useOriginalTasks,mergeTasks,type DisplayTask,type DisplayAttempt} from './original-tasks';
 import {Markdown} from './markdown';
 import type {AutoCompact} from './auto-compact';
-import {ContextWindowIndicator,contextCompactLimit,contextReading} from './context-window';
+import {ContextWindowIndicator,contextCompactLimit,contextReading,turnUsageReading} from './context-window';
 import {useActiveIndicator} from './view-motion';
 import {gsap} from 'gsap';
 import {redactText} from './redaction';
@@ -89,7 +89,7 @@ function Heading({task,a,index,unread,visible,open,onAttemptSelect,decisions=[],
   ? <details className="task-description" key={a.id}><summary>Task description</summary><p className="task-assignment">{redactText(a.prompt,4096)}</p></details>
   : <p className="task-assignment">{a.prompt?redactText(a.prompt,4096):a.original?'Recorded task · open to inspect its conversation':'Task description unavailable'}</p>}
  <div className="task-metadata"><span className="runner">{a.provenance.runner||(a.original?'Runner unavailable':'Runner pending')} · {a.observed_model||a.requested_model||(a.original?'Model unavailable':'Model pending')}</span>{onAttemptSelect&&task.attempts.length>1?<AttemptPicker key={task.id} attempts={task.attempts} selected={a} onSelect={onAttemptSelect}/>:<span>Attempt {attemptNumber(a,index)}</span>}{!a.original&&<AttemptElapsed attempt={a} visible={visible}/>}{a.original&&<span>Recorded history</span>}{a.failure_dismissal&&<span>Failure acknowledged</span>}</div>
- {!a.original&&<ContextWindowIndicator owner={label(task.owner)} resetKey={`${task.session}:${task.id}:${index+1}`} observation={context} compactLimit={contextCompactLimit(context,autoCompact)}/>}
+ {!a.original&&<ContextWindowIndicator owner={label(task.owner)} resetKey={`${task.session}:${task.id}:${index+1}`} observation={context} turnUsage={turnUsageReading(a.context,a.id,a.native_session,a.native_message)} compactLimit={contextCompactLimit(context,autoCompact)}/>}
  <ExecutionNotice record={a} className="muted"/></div>;
 }
 function MemberLiveStep({task,a,step,connected}:{task:DisplayTask;a:DisplayAttempt;step?:Step;connected:boolean}){
