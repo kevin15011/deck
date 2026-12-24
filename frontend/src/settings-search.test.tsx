@@ -699,7 +699,7 @@ test('Lead personality saves every mode and restores the host choice after reloa
   }
   await page.reload();
   await open();
-  await page.locator('input[type=radio][value=extreme_saver]').waitFor();
+  await page.locator('input[type=radio][value=extreme_saver]:checked').waitFor();
   expect(await page.locator('input[type=radio][value=extreme_saver]').isChecked()).toBe(true);
  } finally { await page.close(); }
 });
