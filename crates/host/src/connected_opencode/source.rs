@@ -6,6 +6,7 @@ pub(crate) mod context_mode;
 use crate::tasks::digest;
 use deck2_shared::{AdmissionSnapshot, NativeBinding, NativeRunner, RunnerBinding};
 use std::{
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 

@@ -198,7 +198,7 @@ impl Owner {
         let trusted = store.trusted_project(project)?;
         if trusted != verified.trusted
             || verified.config.verify(project, trusted).is_err()
-            || source::storage().ok().as_deref() != Some(native.storage.as_str())
+            || !source::storage_matches(&native.storage).unwrap_or(false)
             || crate::native::executable_identity(Path::new(&native.executable.path))
                 .ok()
                 .as_ref()
