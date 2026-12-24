@@ -2447,6 +2447,28 @@ mod tests {
     // protected-Git exclusions, spoofed selectors, and suppression of legacy bare grants.
     #[tokio::test]
     async fn opencode_shell_family_reuse_union_reconsider_isolation_and_revocation() {
+        use std::os::unix::fs::PermissionsExt;
+        const CHILD_KEY: &str = "DECK2_OPENCODE_POLICY_TEST_CHILD";
+        if std::env::var_os(CHILD_KEY).is_none() {
+            let d = tempfile::tempdir().unwrap();
+            let binary = d.path().join("opencode");
+            std::fs::write(&binary, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "permission_policy::tests::opencode_shell_family_reuse_union_reconsider_isolation_and_revocation",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(CHILD_KEY, "1")
+                .env("DECK2_OPENCODE", &binary)
+                .env("HOME", d.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
         let (_dir, app, _bridge) = crate::session_mcp::tests::fixture().await;
         let root = std::fs::canonicalize(&app.project).unwrap();
         let sub = root.join("sub");
