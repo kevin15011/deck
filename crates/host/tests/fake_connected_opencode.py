@@ -221,6 +221,15 @@ def handle_prompt(req_id, params):
 
     if not is_lead and (root / 'member-searches').exists():
         (root / 'member-searches').unlink()
+        args = {'command': 'ls', 'path': '.'}
+        reply = request_permission(sid, {
+            'toolCallId': f'call_member_inspect_{req_id}',
+            'name': 'execute', 'kind': 'other',
+            'rawInput': {'code': f'return await tools.deck.deck_project_inspect({json.dumps(args)});'},
+        })
+        assert reply['outcome']['optionId'] == 'once'
+        result = mcp_call(sid, 'deck_project_inspect', args)
+        assert 'result' in result and not result['result'].get('isError')
         for i, cmd in enumerate(['sed -n 1,45p a', 'sed -n 620,680p b']):
             reply = request_permission(sid, {
                 'toolCallId': f'call_member_{req_id}_{i}',
@@ -242,6 +251,16 @@ def handle_prompt(req_id, params):
                 'workdir': str(pathlib.Path.cwd()),
             },
         }, options=opts)
+
+    if current.startswith('EXECUTE_JS '):
+        reply = request_permission(sid, {
+            'toolCallId': f'call_js_{req_id}',
+            'name': 'execute', 'kind': 'other',
+            'rawInput': {'code': current[len('EXECUTE_JS '):]},
+        })
+        if current == 'EXECUTE_JS return await tools.deck.deck_task_list();' and reply['outcome'].get('optionId') == 'once':
+            result = mcp_call(sid, 'deck_task_list', {})
+            assert 'result' in result and not result['result'].get('isError')
 
     if current.startswith('SHELL_CMD '):
         cmd = current[len('SHELL_CMD '):]

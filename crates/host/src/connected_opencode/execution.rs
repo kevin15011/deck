@@ -1112,8 +1112,16 @@ async fn execute(
                             };
                             let tool_name = props["permission"].as_str().unwrap_or("");
                             let blocked_external = mcp.blocks_external(tool_name);
-                            let native_denied = blocked_external || denied_props(&props, &process.permissions).unwrap_or(true);
-                            let explicit_review = rule_patterns(&props).into_iter().any(|pattern| {
+                            let execute = tool_name == "execute" || params["toolCall"]["name"] == "execute";
+                            let deck_action = if execute && trusted && tool_name == "execute" {
+                                deck_execute_action(params, &owner.member, &bridge, &process.permissions)
+                            } else {
+                                None
+                            };
+                            let native_denied = blocked_external || denied_props(&props, &process.permissions).unwrap_or(true)
+                                || deck_action == Some("deny")
+                                || execute && deck_action.is_none() && matches!(owner.member.as_str(), "investigate" | "quality");
+                            let explicit_review = deck_action == Some("ask") || rule_patterns(&props).into_iter().any(|pattern| {
                                 base_rules.iter().rev().find(|rule| {
                                     glob(rule["permission"].as_str().unwrap_or_default(), tool_name)
                                         && glob(rule["pattern"].as_str().unwrap_or_default(), &pattern)
@@ -1136,28 +1144,33 @@ async fn execute(
                             } else {
                                 native_denied
                             };
-                            let review_shell = owner.requires_shell_review(&props, Path::new(&app.project));
-                            let automatic = !denied_final && !explicit_review && (location || (yolo && !review_shell));
-                            if location || denied_final || automatic {
+                            let eligible = !denied_final && !explicit_review;
+                            let automatic_policy = eligible && !execute && (location || (yolo && !owner.requires_shell_review(&props, Path::new(&app.project))));
+                            // Absence of a host identity is durable one-shot evidence. Reconsideration
+                            // cannot reconstruct consent from the ACP payload alone.
+                            let intrinsic = if execute {
+                                eligible && deck_action == Some("allow")
+                            } else if eligible && !automatic_policy && is_shell && trusted && tool_name == "bash" {
+                                app.store.lock().unwrap().bind_opencode_shell(&mut d)?
+                            } else {
+                                false
+                            };
+                            let automatic = automatic_policy || intrinsic;
+                            if !eligible || location || automatic || is_shell && d.native.as_ref().is_none_or(|n| n.permission.is_none()) {
                                 if let Some(native) = d.native.as_mut() {
+                                    if intrinsic {
+                                        native.resolution_provenance = Some(deck2_shared::PermissionProvenance::Intrinsic);
+                                    }
                                     native.identity = None;
                                     native.always_note = None;
                                     native.permission = None;
                                 }
-                            } else if is_shell
-                                && trusted
-                                && !review_shell
-                                && !matches!(owner.member.as_str(), "investigate" | "quality")
-                                && d.native.as_ref().is_some_and(|n| n.identity.is_some())
-                            {
-                                app.store.lock().unwrap().bind_permission(&mut d)?;
                             }
-                            let via_grant = if !denied_final && !location && !review_shell && !automatic {
+                            let via_grant = if eligible && !execute && !location && !automatic {
                                 let store = app.store.lock().unwrap();
                                 if is_shell && d.native.as_ref().is_some_and(|n| n.permission.is_some()) {
-                                    // Delivered session consent may satisfy an ordinary native ask.
                                     store.reuse_permission(&mut d)?
-                                } else if !is_shell && !explicit_review && owner.task.is_none() {
+                                } else if !is_shell && owner.task.is_none() {
                                     store.session_grant(&d)?
                                 } else {
                                     false
@@ -1703,6 +1716,9 @@ async fn reply_automatic(
             },
         });
     }
+    let intrinsic = decision.native.as_ref().is_some_and(|n| {
+        matches!(n.resolution_provenance, Some(deck2_shared::PermissionProvenance::Intrinsic))
+    });
     // A lost reply must leave a durable intent, never a replayable grant.
     let id = decision.id.clone();
     decision.state = DecisionState::Dispatching;
@@ -1742,6 +1758,9 @@ async fn reply_automatic(
                     return Ok(false);
                 }
                 // Revocation or source changes can race the asynchronous native input checks.
+                if intrinsic && !store.trusted_project(&app.project)? {
+                    return Ok(false);
+                }
                 if via_grant {
                     let grant_request = r
                         .decisions
@@ -2030,7 +2049,7 @@ pub(crate) fn permission_material(d: &Decision) -> Option<Value> {
         return None;
     }
     let id: Value = serde_json::from_str(n.identity.as_ref()?).ok()?;
-    if id["v"] != 1 || id["kind"] != "opencode_shell" {
+    if id["v"] != 1 || id["kind"] != "opencode_shell" || id["policy_revision"] != 2 {
         return None;
     }
     let p: Value = serde_json::from_str(&n.parameters).ok()?;
@@ -2046,7 +2065,7 @@ pub(crate) fn permission_material(d: &Decision) -> Option<Value> {
         return None;
     }
     Some(json!({
-        "category": "opencode_shell",
+        "category": "opencode_shell", "policy_revision": 2,
         "tool": shell.tool,
         "command": shell.command,
         "timeout": shell.timeout,
@@ -2080,6 +2099,59 @@ fn rule_patterns(props: &Value) -> Vec<String> {
         push_unique(&mut out, cmd);
     }
     out
+}
+
+// ACP's HTTP server conversion omits codemode, even on resume. Keep the
+// bearer on the attempt-scoped ACP channel. Accept only one literal call,
+// with no JavaScript expressions, computed keys, comments or trailing code.
+fn literal_deck_call(code: &str) -> Option<(&str, Value)> {
+    let code = code.trim();
+    let code = code.strip_suffix(';').unwrap_or(code).trim_end();
+    let code = code.strip_prefix("return ").unwrap_or(code);
+    let code = code.strip_prefix("await ").unwrap_or(code);
+    let (name, input) = code.strip_prefix("tools.deck.")?.strip_suffix(')')?.split_once('(')?;
+    if !name.starts_with("deck_") || !name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
+        return None;
+    }
+    let input = input.trim();
+    let args = if input.is_empty() { json!({}) } else { serde_json::from_str::<Value>(input).ok()? };
+    // Object literals give __proto__ semantics that JSON objects lack.
+    fn ordinary(value: &Value) -> bool {
+        match value {
+            Value::Object(map) => !map.contains_key("__proto__") && map.values().all(ordinary),
+            Value::Array(items) => items.iter().all(ordinary),
+            _ => true,
+        }
+    }
+    (args.is_object() && ordinary(&args)).then_some((name, args))
+}
+
+fn deck_execute_action<'a>(
+    params: &Value,
+    member: &str,
+    bridge: &crate::session_mcp::Bridge,
+    permissions: &'a [Value],
+) -> Option<&'a str> {
+    let call = &params["toolCall"];
+    if call["name"] != "execute" || call["kind"] != "other"
+        || call["rawInput"].as_object()?.len() != 1
+        || unique_allow_once_id(&params["options"]).is_none()
+    {
+        return None;
+    }
+    let (name, args) = literal_deck_call(call["rawInput"]["code"].as_str()?)?;
+    let key = format!("deck_{name}");
+    let action = permissions.iter().rev().find(|rule| rule["permission"] == key)?["action"].as_str()?;
+    if crate::session_mcp::coordination_tool(member != "lead", name) {
+        if !bridge.coordination_permitted(name, &args) {
+            return None;
+        }
+    } else if !matches!(name, "deck_skill_load" | "deck_skill_search")
+        && !(member != "lead" && matches!(name, "deck_project_inspect" | "deck_git_inspect"))
+    {
+        return None;
+    }
+    Some(action)
 }
 
 fn normalize_acp_permission(params: &Value) -> Result<Value, String> {
@@ -2235,20 +2307,15 @@ fn decision_acp(
             .unwrap_or(false);
         let root = std::fs::canonicalize(&app.project).ok();
         if trusted
-            && !read_only
             && let Some(root) = root
             && let Some(shell) = verified_shell_material(params, Some(&root))
-            && !crate::permission_bounds::protected_git_requires_fresh_review(
-                &shell.command,
-                &root,
-                &shell.cwd,
-            )
-            && !o.requires_shell_review(props, &root)
+            && props["permission"] == "bash"
+            && props["metadata"]["command"] == shell.command
         {
             Some(
                 json!({
                     "v": 1,
-                    "kind": "opencode_shell",
+                    "kind": "opencode_shell", "policy_revision": 2,
                     "tool": shell.tool,
                     "command": shell.command,
                     "timeout": shell.timeout,
@@ -2261,7 +2328,8 @@ fn decision_acp(
             None
         }
     } else {
-        let one_shot = o.member_shell(props)
+        let one_shot = matches!(props["permission"].as_str(), Some("external_directory" | "execute"))
+            || params["toolCall"]["name"] == "execute" || o.member_shell(props)
             && (read_only
                 || o.snapshot
                     .session_contract
@@ -2326,7 +2394,7 @@ fn decision_acp(
     })
 }
 
-pub(super) fn glob(pattern: &str, text: &str) -> bool {
+pub(crate) fn glob(pattern: &str, text: &str) -> bool {
     let (p, t) = (pattern.as_bytes(), text.as_bytes());
     let (mut i, mut j, mut star, mut back) = (0, 0, None, 0);
     while j < t.len() {
@@ -2530,7 +2598,40 @@ mod location_tests {
     use super::*;
 
     #[tokio::test]
-    async fn member_shell_read_only_reviews_are_one_shot_even_with_native_patterns() {
+    async fn code_mode_checks_role_and_native_policy_before_allow_once() {
+        let (_dir, _app, bridge) = crate::session_mcp::tests::fixture().await;
+        let mut params = json!({
+            "toolCall":{"name":"execute","kind":"other","rawInput":{"code":"return await tools.deck.deck_git_inspect();"}},
+            "options":[{"kind":"allow_once","optionId":"once"}]
+        });
+        for role in ["quality", "investigate", "apply-deep"] {
+            for yolo in [true, false] {
+                let policy = runtime::session_permissions(&[], role, true, yolo);
+                assert_eq!(deck_execute_action(&params, role, &bridge, &policy), Some("allow"));
+                assert_eq!(policy.iter().rev().find(|r| r["permission"] == "execute").unwrap()["action"], "ask");
+                for action in ["deny", "ask"] {
+                    let rules = [json!({"permission":"deck_*","pattern":"*","action":action})];
+                    let policy = runtime::session_permissions(&rules, role, true, yolo);
+                    assert_eq!(deck_execute_action(&params, role, &bridge, &policy), Some(action));
+                }
+            }
+        }
+        let policy = runtime::session_permissions(&[], "lead", true, false);
+        for code in [
+            "fetch('url')", "fs.readFile('file')", "process.exit()", "tools.other.deck_task_list()",
+            "tools.deck['deck_task_list']()", "tools.deck.deck_unknown()", "tools.deck.deck_git_inspect()",
+            "tools.deck.deck_task_list(); fetch('url')", "tools.deck.deck_task_list(process.env)",
+            "tools.deck.deck_task_list({\"a\":fetch('url')})", "tools.deck.deck_task_list({\"__proto__\":{}})",
+            "tools.deck.deck_task_list({}); tools.deck.deck_task_list({})",
+            "try { return await tools.deck.deck_task_list(); } catch {}",
+        ] {
+            params["toolCall"]["rawInput"]["code"] = json!(code);
+            assert_eq!(deck_execute_action(&params, "lead", &bridge, &policy), None, "{code}");
+        }
+    }
+
+    #[tokio::test]
+    async fn member_shell_identity_requires_trust_and_verified_safe_material() {
         let (_dir, app, _bridge) = crate::session_mcp::tests::fixture().await;
         let r = app.receipt("coordination-root").unwrap();
         let root = std::fs::canonicalize(&app.project).unwrap();
@@ -2572,7 +2673,7 @@ mod location_tests {
         .unwrap();
         assert!(legacy_d.native.unwrap().identity.is_none());
 
-        app.store.lock().unwrap().set_trust(&app.project, true).unwrap();
+        app.store.lock().unwrap().set_trust(&app.project, false).unwrap();
         let shell_params = json!({
             "sessionId": "thread",
             "toolCall": {
@@ -2587,7 +2688,20 @@ mod location_tests {
             ]
         });
         let shell_props = normalize_acp_permission(&shell_params).unwrap();
-        for role in ["quality", "investigate", "apply-fast"] {
+        let untrusted = decision_acp(
+            &app, &owner, "thread", "message", &json!("req_1"), "call_1", &shell_params, &shell_props,
+        ).unwrap();
+        assert!(untrusted.native.unwrap().identity.is_none());
+        app.store.lock().unwrap().set_trust(&app.project, true).unwrap();
+        let mut execute = shell_params.clone();
+        execute["toolCall"]["name"] = json!("execute");
+        assert!(verified_shell_material(&execute, Some(&root)).is_none());
+        execute["toolCall"]["kind"] = json!("other");
+        execute["toolCall"]["rawInput"] = json!({"code":"tools.deck.read()"});
+        let wrapper = decision_acp(&app, &owner, "thread", "message", &json!("req_1"), "call_1",
+            &execute, &normalize_acp_permission(&execute).unwrap()).unwrap();
+        assert!(wrapper.native.unwrap().identity.is_none());
+        for role in ["quality", "investigate", "architect", "apply-deep", "apply-fast"] {
             owner.member = role.into();
             assert!(!owner.requires_shell_review(&shell_props, &root));
             let d = decision_acp(
@@ -2602,7 +2716,7 @@ mod location_tests {
             )
             .unwrap();
             let native = d.native.unwrap();
-            assert_eq!(native.identity.is_some(), role == "apply-fast", "{role}");
+            assert!(native.identity.is_some(), "{role}");
             assert!(native.always_note.is_none());
             for command in [json!("git clean -fd"), Value::Null] {
                 let mut protected = shell_props.clone();
@@ -2623,7 +2737,7 @@ mod location_tests {
                 assert!(native.identity.is_none() && native.always_note.is_none(), "{role}");
             }
         }
-        // external_directory retains its non-shell behavior for apply-fast vs read-only.
+        // external_directory is one-shot for every role.
         let ext_params = json!({
             "sessionId": "thread",
             "toolCall": {
@@ -2651,7 +2765,7 @@ mod location_tests {
                 &ext_props,
             )
             .unwrap();
-            assert_eq!(d.native.unwrap().identity.is_some(), role == "apply-fast", "{role}");
+            assert!(d.native.unwrap().identity.is_none(), "{role}");
         }
     }
 
@@ -2761,7 +2875,7 @@ mod location_tests {
         d.native.as_mut().unwrap().identity = Some(
             json!({
                 "v": 1,
-                "kind": "opencode_shell",
+                "kind": "opencode_shell", "policy_revision": 2,
                 "tool": "shell",
                 "command": "tampered",
                 "cwd": root,
@@ -2885,7 +2999,7 @@ mod location_tests {
             assert!(d.native.as_ref().unwrap().identity.is_none());
             // Even if a historical record carried an identity, permission_material rejects it.
             d.native.as_mut().unwrap().identity = Some(json!({
-                "v": 1, "kind": "opencode_shell", "tool": "shell",
+                "v": 1, "kind": "opencode_shell", "policy_revision": 2, "tool": "shell",
                 "command": "rg foo src", "timeout": null, "cwd": root, "raw_cwd": root,
             }).to_string());
             assert!(permission_material(&d).is_none());

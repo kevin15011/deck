@@ -42,3 +42,19 @@ Deck SHALL offer bounded session approval to the connected OpenCode Lead and eli
 #### Scenario: Review card
 - **WHEN** a supported shell request needs user approval
 - **THEN** show the command, working directory and scope, prefer the named families over a blanket grant and submit only the selected opaque ID
+
+### Requirement: Effect-based relay tiers
+Deck SHALL classify OpenCode relay shell requests through one effect-based policy with `policy_revision: 2` isolation and honest provenance.
+
+#### Scenario: Bounded inspection
+- **WHEN** a trusted session requests a verified read-only inspection shell command (including bounded project globs and grep filters) with no explicit native `ask` or `deny`
+- **THEN** allow it automatically with `Intrinsic` provenance, no review card, and no reusable grant identity
+
+#### Scenario: Additive capability consent
+- **WHEN** a qualified command uses non-intrinsic capabilities such as `git.inspect` (or `cargo.*` / `bun.*` for writable roles)
+- **THEN** offer only the missing named capabilities alongside exact consent, isolate grants by role, and disclose possible Git helper configuration on `git.inspect`
+- **AND** never widen revision-1 historical grants into revision-2 capability consent
+
+#### Scenario: Explicit native ask precedence
+- **WHEN** an explicit native `ask` rule matches a request
+- **THEN** require fresh review without creating or consuming reusable session grants

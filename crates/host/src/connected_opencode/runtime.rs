@@ -674,8 +674,27 @@ impl Process {
     }
 }
 
-// Exact operations served by the authenticated Deck bridge.
-const MEMBER_READS: [&str; 6] = [
+// OpenCode 2.4.4 names the inner MCP permission <server>_<tool>.
+const LEAD_TOOLS: &[&str] = &[
+    "deck_deck_delegate",
+    "deck_deck_session_history",
+    "deck_deck_task_list",
+    "deck_deck_task_result",
+    "deck_deck_task_integrate",
+    "deck_deck_task_guide",
+    "deck_deck_task_cancel",
+    "deck_deck_task_wait",
+    "deck_deck_share_image",
+    "deck_deck_approve",
+    "deck_deck_skill_search",
+    "deck_deck_skill_load",
+];
+
+const MEMBER_READS: [&str; 10] = [
+    "read",
+    "glob",
+    "grep",
+    "list",
     "deck_deck_session_history",
     "deck_deck_task_result",
     "deck_deck_project_inspect",
@@ -761,8 +780,9 @@ pub(super) fn session_permissions(
             }
         }
     }
-    if trusted && agent != "lead" {
-        for key in MEMBER_READS {
+    if trusted {
+        let keys = if agent == "lead" { LEAD_TOOLS } else { &MEMBER_READS };
+        for &key in keys {
             // Never append a general allow over a narrower native deny or ask.
             // Restrict the entire tool if the provider scopes a denial by input.
             let mut action = "allow";
@@ -781,6 +801,13 @@ pub(super) fn session_permissions(
             permissions.push(json!({"permission":key,"pattern":"*","action":action}));
         }
     }
+    // ACP drops the remote server's codemode setting. Even in yolo mode
+    // only the host can distinguish a Deck call from arbitrary script.
+    let deny_execute = readonly && !trusted || rules.iter().any(|rule| {
+        rule["action"] == "deny"
+            && super::execution::glob(rule["permission"].as_str().unwrap_or(""), "execute")
+    });
+    permissions.push(json!({"permission":"execute","pattern":"*","action":if deny_execute {"deny"} else {"ask"}}));
     permissions.push(json!({"permission":"task","pattern":"*","action":"deny"}));
     permissions
 }
@@ -860,11 +887,17 @@ pub(super) fn check_config_mcp_collisions(
     existing: &BTreeSet<String>,
     servers: &serde_json::Map<String, Value>,
 ) -> Result<(), String> {
-    if existing.contains("deck") {
-        return Err("OpenCode MCP server 'deck' collides with existing configuration".into());
+    // The CLI replaces punctuation with '_' before joining server and tool.
+    // A server called deck.deck exposing task_list would share our allow rule.
+    for name in existing.iter().chain(servers.keys()) {
+        let namespace = name.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_");
+        let prefix = format!("{namespace}_");
+        if LEAD_TOOLS.iter().chain(&MEMBER_READS).any(|key| key.starts_with(&prefix)) {
+            return Err("OpenCode MCP server 'deck' collides with existing configuration".into());
+        }
     }
     for name in servers.keys() {
-        if name == "deck" || existing.contains(name) {
+        if existing.contains(name) {
             return Err(format!(
                 "OpenCode MCP server '{name}' collides with existing configuration"
             ));
@@ -1049,7 +1082,7 @@ pub fn launch_config(
         String::new()
     };
     let instructions = format!(
-        "{}\n\n{}{personality}\n\n{HELPER_LIMITS}",
+        "{}\n\n{}{personality}\n\n{HELPER_LIMITS}\nFor Deck MCP in Code Mode, use one call per execute: return await tools.deck.deck_task_result({{\"taskId\":\"...\",\"attempt\":1}}); Use the actual tool and strict JSON arguments. Omit other statements.",
         role.instructions,
         crate::session_contract::POLICY
     );
@@ -1230,6 +1263,35 @@ mod member_permissions {
             };
             assert_eq!(action("protected-file"), "deny");
             assert_eq!(action("git clean -fd"), "ask", "{role}");
+        }
+    }
+
+    #[test]
+    fn trusted_member_native_reads_respect_order_and_location() {
+        for role in ["investigate", "quality", "apply-fast"] {
+            for tool in ["read", "grep", "glob", "list"] {
+                for (trusted, key, action, expected) in [
+                    (false, tool, "allow", "ask"),
+                    (true, tool, "allow", "allow"),
+                    (true, tool, "deny", "deny"),
+                    (true, "*", "deny", "deny"),
+                    (true, tool, "ask", "ask"),
+                    (true, "*", "ask", "ask"),
+                    (true, "external_directory", "deny", "allow"),
+                ] {
+                    let rules = [json!({"permission":key,"pattern":"*","action":action})];
+                    let native = native_permission_config(&session_permissions(&rules, role, trusted, false));
+                    let effective = |name: &str| {
+                        native.as_array().unwrap().iter().rev()
+                            .find(|r| r["action"] == name || r["action"] == "*")
+                            .unwrap()["effect"].clone()
+                    };
+                    assert_eq!(effective(tool), expected, "{role} {tool} {key}");
+                    assert_eq!(effective("subagent"), "deny");
+                    assert_ne!(effective("shell"), "allow");
+                    assert_eq!(effective("external_directory"), if action == "deny" && key != tool { "deny" } else { "ask" });
+                }
+            }
         }
     }
 
@@ -1426,6 +1488,9 @@ mod member_permissions {
         let deck_collision = json!([
             {"type": "document", "info": {"mcp": {"servers": {"deck": {"type": "http"}}}}}
         ]);
+        for alias in ["deck.deck", "deck_deck_task"] {
+            assert!(check_config_mcp_collisions(&BTreeSet::from([alias.into()]), &mcp.config_servers).is_err());
+        }
         assert!(
             check_config_mcp_collisions(&configuration_mcp_names(&deck_collision), &serde_json::Map::new())
                 .is_err()

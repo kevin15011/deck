@@ -139,7 +139,7 @@ export function Review({d,onError,connected,storageScope='',conversation=false,o
  const disabled=!pending||!!submissionState||!connected||!available;
  const title=!available?'Action unavailable':permission?'Permission request':d.file?'Review file change':'Questions from the runner';
  const response=d.resolution?.response.type;
- const outcome=provenance?.kind==='reused_grant'?'Session permission reused':provenance?.kind==='intrinsic'?'Coordination allowed':provenance?.kind==='admitted_yolo'?'Allowed by YOLO':response?({deny:'Denied',allow_once:'Allowed once',allow_session:'Allowed for this session',allow_always:'Persistent permission allowed',answers:'Answers sent'}[response]):d.state;
+ const outcome=provenance?.kind==='reused_grant'?'Session permission reused':provenance?.kind==='intrinsic'?(display?.kind==='bash'?'Inspection allowed':'Coordination allowed'):provenance?.kind==='admitted_yolo'?'Allowed by YOLO':response?({deny:'Denied',allow_once:'Allowed once',allow_session:'Allowed for this session',allow_always:'Persistent permission allowed',answers:'Answers sent'}[response]):d.state;
  const excerpt=available&&permission?actionExcerpt(display.details):d.file?.path;
  const toggle=()=>setExpanded(value=>!value);
  const changeScope=(id:string)=>setSelection({binding,id});

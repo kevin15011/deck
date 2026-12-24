@@ -80,6 +80,8 @@ async fn ordinary_catalog_execution_and_restart_with_codex_absent() {
             "agent":{"deck-lead":{"prompt":"{file:prompts/deck-team/deck-lead.md}"}}
         });
         std::fs::write(&legacy, profile.to_string()).unwrap();
+        std::fs::create_dir_all(d.path().join("managed")).unwrap();
+        std::fs::write(d.path().join("managed/opencode.json"), r#"{"permissions":[{"action":"shell","resource":"git log --oneline","effect":"ask"},{"action":"shell","resource":"cargo test --lib","effect":"ask"}]}"#).unwrap();
         let shim = shims.join("opencode");
         std::fs::write(&shim, "#!/bin/sh\nexec deck runner-launch opencode \"$@\"\n").unwrap();
         std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -276,6 +278,13 @@ async fn ordinary_catalog_execution_and_restart_with_codex_absent() {
     .unwrap();
     app.store.lock().unwrap().set_trust(project, true).unwrap();
 
+    let assert_intrinsic = |decision: &deck2_shared::Decision| {
+        assert_ne!(decision.state, deck2_shared::DecisionState::Pending);
+        assert_eq!(decision.resolution.as_ref().unwrap().response, deck2_shared::DecisionResponse::AllowOnce);
+        let native = decision.native.as_ref().unwrap();
+        assert!(native.identity.is_none() && native.permission.is_none() && native.always_note.is_none());
+        assert!(matches!(native.resolution_provenance, Some(deck2_shared::PermissionProvenance::Intrinsic)));
+    };
     // ACP permission replies never promote session consent to allow_always.
     for (id, prompt, response, expected_option) in [
         (
@@ -299,18 +308,36 @@ async fn ordinary_catalog_execution_and_restart_with_codex_absent() {
         (
             "opencode-session-command",
             "NATIVE_PERMISSION",
-            Some(deck2_shared::DecisionResponse::AllowSession),
+            Some(deck2_shared::DecisionResponse::AllowOnce),
+            "once",
+        ),
+        (
+            "opencode-intrinsic-search",
+            "SHELL_CMD grep -i -A 40 old src/*.rs --include=*.rs | head",
+            None,
             "once",
         ),
         (
             "opencode-first-search",
-            "SHELL_CMD grep -n old src | head -100",
+            "SHELL_CMD git diff --stat | head -100",
             Some(deck2_shared::DecisionResponse::AllowSession),
             "once",
         ),
         (
+            "opencode-explicit-git", "SHELL_CMD git log --oneline",
+            Some(deck2_shared::DecisionResponse::AllowOnce), "once",
+        ),
+        (
+            "opencode-first-test", "SHELL_CMD cargo test",
+            Some(deck2_shared::DecisionResponse::AllowSession), "once",
+        ),
+        (
+            "opencode-explicit-cargo", "SHELL_CMD cargo test --lib",
+            Some(deck2_shared::DecisionResponse::AllowOnce), "once",
+        ),
+        (
             "opencode-later-search",
-            "SHELL_CMD grep -rn new tests | head -30",
+            "SHELL_CMD git branch --show-current && git status | head -30",
             None,
             "once",
         ),
@@ -355,10 +382,22 @@ async fn ordinary_catalog_execution_and_restart_with_codex_absent() {
                             .is_err(),
                         "ACP permissions must reject AllowAlways"
                     );
-                    let family = (id == "opencode-first-search").then(|| {
+                    if id.starts_with("opencode-explicit-") {
+                        let n = d.native.as_ref().unwrap();
+                        assert!(n.identity.is_none() && n.permission.is_none());
+                        let mut store = app.store.lock().unwrap();
+                        store.reconsider_permission(id, &d.id).unwrap();
+                        assert!(!store.session_grant(d).unwrap());
+                        let mut stale = d.clone();
+                        stale.native.as_mut().unwrap().resolution_provenance =
+                            Some(deck2_shared::PermissionProvenance::ReusedGrant { source_decision: "stale".into() });
+                        assert!(!store.permission_current(&stale).unwrap());
+                        assert_eq!(store.get(id).unwrap().unwrap().decisions[0].state, deck2_shared::DecisionState::Pending);
+                    }
+                    let family = id.starts_with("opencode-first-").then(|| {
                         d.native.as_ref().unwrap().permission.as_ref().unwrap()
                             .options.iter().find(|o| o.kind == "command_family")
-                            .expect("the user can allow grep and head together").id.as_str()
+                            .expect("the user can allow git.inspect").id.as_str()
                     });
                     app.store
                         .lock()
@@ -400,6 +439,9 @@ async fn ordinary_catalog_execution_and_restart_with_codex_absent() {
             delivered["delivered"]["outcome"]["optionId"],
             expected_option
         );
+        if id == "opencode-intrinsic-search" {
+            assert_intrinsic(&app.receipt(id).unwrap().decisions[0]);
+        }
         if id == "opencode-later-search" {
             let r = app.receipt(id).unwrap();
             assert!(matches!(r.decisions[0].native.as_ref().unwrap().resolution_provenance,
@@ -484,8 +526,12 @@ async fn ordinary_catalog_execution_and_restart_with_codex_absent() {
     let codex = dir.join("codex");
     std::fs::write(&codex, include_str!("../../tests/fake_session_native.py")).unwrap();
     std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // The inspection endpoint rejects a project rooted in private Deck storage.
+    let mixed_state = dir.join("mixed-state");
+    std::fs::create_dir(&mixed_state).unwrap();
+    let mixed_db = mixed_state.join("mixed.db");
     let mixed = App::new(
-        Store::open(&dir.join("mixed.db"), project).unwrap(),
+        Store::open(&mixed_db, project).unwrap(),
         "127.0.0.1:32124".into(),
         codex.clone(),
         None,
@@ -493,18 +539,34 @@ async fn ordinary_catalog_execution_and_restart_with_codex_absent() {
         "recover".into(),
     );
     *mixed.native_role_root.lock().unwrap() = dir.join("missing-codex-role");
-    for (session, lead, worker, prompt) in [
+    for (session, lead, worker, prompt, role) in [
+        (
+            "codex-leads-quality",
+            "codex",
+            "opencode",
+            "Delegate fixture quality work",
+            "quality",
+        ),
+        (
+            "codex-leads-investigation",
+            "codex",
+            "opencode",
+            "Delegate fixture investigate work",
+            "investigate",
+        ),
         (
             "codex-leads-opencode",
             "codex",
             "opencode",
             "Delegate fixture apply-deep work",
+            "apply-deep",
         ),
         (
             "opencode-leads-codex",
             "opencode",
             "codex",
             "DELEGATE_OPENCODE",
+            "apply-deep",
         ),
     ] {
         let assign = |runner: &str| {
@@ -516,7 +578,7 @@ async fn ordinary_catalog_execution_and_restart_with_codex_absent() {
         };
         let c = serde_json::from_value(json!({
             "api": API, "id": session, "title": session,
-            "members": {"lead": assign(lead), "apply-deep": assign(worker)}
+            "members": {"lead": assign(lead), (role): assign(worker)}
         }))
         .unwrap();
         mixed.store.lock().unwrap().create_session(&c).unwrap();
@@ -538,7 +600,6 @@ async fn ordinary_catalog_execution_and_restart_with_codex_absent() {
             "{}",
             mixed.receipt(&format!("input-{session}")).unwrap().detail
         );
-        let mut member_consent = None;
         tokio::time::timeout(Duration::from_secs(35), async {
             loop {
                 let tasks = mixed.store.lock().unwrap().tasks().unwrap();
@@ -547,28 +608,13 @@ async fn ordinary_catalog_execution_and_restart_with_codex_absent() {
                     let a = &t.attempts[0];
                     if worker == "opencode" {
                         let r = mixed.receipt(&format!("input-{session}")).unwrap();
-                        let mut requests = r.decisions.iter().filter(|d| d.task.as_ref() == Some(&t.id));
-                        if let Some(first) = requests.next() {
-                            if first.state == deck2_shared::DecisionState::Pending {
-                                let policy = first.native.as_ref().unwrap().permission.as_ref()
-                                    .expect("member shell consent offered");
-                                let option = policy.options.iter().find(|o| o.kind == "command_family").unwrap();
-                                mixed.store.lock().unwrap().resolve_scope(&first.id, &deck2_shared::Resolve {
-                                    api: API, command_id: "approve-member-search".into(),
-                                    expected_revision: first.revision,
-                                    response: deck2_shared::DecisionResponse::AllowSession,
-                                }, Some(&option.id)).unwrap();
-                                member_consent = Some(first.id.clone());
-                            }
-                            if let Some(second) = requests.next() {
-                                assert_ne!(second.state, deck2_shared::DecisionState::Pending,
-                                    "argument changes must not reopen the permission card");
-                                assert!(matches!(&second.native.as_ref().unwrap().resolution_provenance,
-                                    Some(deck2_shared::PermissionProvenance::ReusedGrant { source_decision })
-                                    if Some(source_decision) == member_consent.as_ref()));
-                            } else {
-                                assert_ne!(a.phase, Phase::Completed, "missing second member request");
-                            }
+                        let mut count = 0;
+                        for request in r.decisions.iter().filter(|d| d.task.as_ref() == Some(&t.id)) {
+                            assert_intrinsic(request);
+                            count += 1;
+                        }
+                        if a.phase == Phase::Completed {
+                            assert_eq!(count, 3);
                         }
                     }
                     assert_eq!(
@@ -578,7 +624,7 @@ async fn ordinary_catalog_execution_and_restart_with_codex_absent() {
                             .session_contract
                             .as_ref()
                             .unwrap()
-                            .members["apply-deep"]
+                            .members[role]
                             .runner_id,
                         worker
                     );
@@ -612,8 +658,8 @@ async fn ordinary_catalog_execution_and_restart_with_codex_absent() {
         })
         .await
         .unwrap();
-        if worker == "opencode" {
-            assert!(member_consent.is_some());
+        if matches!(role, "investigate" | "quality") {
+            continue;
         }
         let task = mixed
             .store
@@ -665,7 +711,7 @@ async fn ordinary_catalog_execution_and_restart_with_codex_absent() {
                             .session_contract
                             .as_ref()
                             .unwrap()
-                            .members["apply-deep"]
+                            .members[role]
                             .runner_id,
                         worker
                     );
@@ -715,7 +761,7 @@ async fn ordinary_catalog_execution_and_restart_with_codex_absent() {
         );
     }
     drop(mixed);
-    Store::open(&dir.join("mixed.db"), project).unwrap();
+    Store::open(&mixed_db, project).unwrap();
 
     let command = serde_json::from_value(json!({
         "api": API, "id": "opencode-lost-ack-command", "session": next.id,
@@ -743,7 +789,8 @@ async fn ordinary_catalog_execution_and_restart_with_codex_absent() {
     assert_eq!(app.receipt("opencode-lost-ack-command").unwrap().phase, Phase::Uncertain);
     drop(app);
     let store = Store::open(&path, project).unwrap();
-    assert_eq!(store.all().unwrap().len(), 13);
+    assert_eq!(store.all().unwrap().len(), 17);
+    assert_intrinsic(&store.get("opencode-intrinsic-search").unwrap().unwrap().decisions[0]);
     for id in ["opencode-first-search", "opencode-later-search"] {
         assert_eq!(store.get(id).unwrap().unwrap().phase, Phase::Completed);
     }
@@ -2132,7 +2179,9 @@ async fn opencode_cancelled_allow_once_is_terminal_and_grep_glob_denies() {
     std::fs::create_dir_all(managed.parent().unwrap()).unwrap();
     std::fs::write(
         &managed,
-        r#"{"permissions":[{"action":"shell","resource":"grep --include=*","effect":"deny"}]}"#,
+        r#"{"permissions":[{"action":"shell","resource":"grep --include=*","effect":"deny"},{"action":"shell","resource":"ls *","effect":"ask"},
+            {"action":"deck_deck_task_wait","resource":"*","effect":"ask"},
+            {"action":"deck_deck_task_cancel","resource":"*","effect":"deny"}]}"#,
     )
     .unwrap();
     let session = "opencode-cancel-opt-session";
@@ -2140,7 +2189,10 @@ async fn opencode_cancelled_allow_once_is_terminal_and_grep_glob_denies() {
         "api": API,
         "id": session,
         "title": "Cancel option",
-        "members": {"lead": {"runnerId": "opencode", "modelId": "a/model/revision"}}
+        "members": {
+            "lead": {"runnerId": "opencode", "modelId": "a/model/revision"},
+            "quality": {"runnerId": "opencode", "modelId": "b/model/revision"}
+        }
     }))
     .unwrap();
     app.store.lock().unwrap().create_session(&c).unwrap();
@@ -2236,6 +2288,38 @@ async fn opencode_cancelled_allow_once_is_terminal_and_grep_glob_denies() {
         }
     };
 
+    for (name, args) in [
+        ("deck_delegate", r#"{"agent":"quality","task":"inspect"}"#),
+        ("deck_task_list", ""),
+        ("deck_task_result", r#"{"taskId":"a","attempt":1}"#),
+        ("deck_task_integrate", r#"{"taskId":"a","attempt":1,"state":"integrated"}"#),
+    ] {
+        let prompt = format!("EXECUTE_JS return await tools.deck.{name}({args});");
+        let (receipt, pending) = run_with(&name.replace('_', "-"), &prompt, None).await;
+        assert!(!pending);
+        assert_eq!(receipt.phase, Phase::Completed, "{}", receipt.detail);
+        assert_eq!(last_delivered()["optionId"], "once");
+        let native = receipt.decisions[0].native.as_ref().unwrap();
+        assert!(native.identity.is_none() && native.permission.is_none());
+        assert_eq!(native.resolution_provenance, Some(deck2_shared::PermissionProvenance::Intrinsic));
+    }
+    let (mixed, pending) = run_with(
+        "mixed-js", "EXECUTE_JS fetch('url'); return await tools.deck.deck_task_list();",
+        Some(deck2_shared::DecisionResponse::AllowOnce),
+    ).await;
+    assert!(pending);
+    assert_eq!(mixed.phase, Phase::Completed, "{}", mixed.detail);
+    assert_eq!(last_delivered()["optionId"], "once");
+    for (op, ask) in [("wait", true), ("cancel", false)] {
+        let prompt = format!("EXECUTE_JS return await tools.deck.deck_task_{op}({{}});");
+        let (receipt, pending) = run_with(
+            &format!("native-{op}"), &prompt, ask.then_some(deck2_shared::DecisionResponse::Deny),
+        ).await;
+        assert_eq!(pending, ask);
+        assert_eq!(receipt.phase, Phase::Completed, "{}", receipt.detail);
+        assert_eq!(last_delivered()["optionId"], "reject");
+    }
+
     // 1. Native deny via `grep --include=*` matches `grep --include=*.tsx foo src`.
     let (denied, saw_pending) = run_with(
         "grep-glob-denied",
@@ -2251,6 +2335,22 @@ async fn opencode_cancelled_allow_once_is_terminal_and_grep_glob_denies() {
         denied.decisions[0].resolution.as_ref().unwrap().response,
         deck2_shared::DecisionResponse::Deny
     );
+
+    let (asked, pending) = run_with(
+        "explicit-shell-review", "SHELL_CMD ls src", Some(deck2_shared::DecisionResponse::Deny),
+    ).await;
+    assert!(pending);
+    assert_eq!(asked.phase, Phase::Completed, "{}", asked.detail);
+    assert_eq!(last_delivered()["optionId"], "reject");
+
+    app.store.lock().unwrap().set_trust(project, false).unwrap();
+    let (untrusted, pending) = run_with(
+        "untrusted-shell-review", "SHELL_CMD wc -l src", Some(deck2_shared::DecisionResponse::Deny),
+    ).await;
+    assert!(pending);
+    assert_eq!(untrusted.phase, Phase::Completed, "{}", untrusted.detail);
+    assert_eq!(last_delivered()["optionId"], "reject");
+    app.store.lock().unwrap().set_trust(project, true).unwrap();
 
     // 2. Missing allow_once: AllowOnce sends cancelled, stays terminally Invalidated,
     //    never records delivered_ms or grant_consumed, and preserves resolution audit.

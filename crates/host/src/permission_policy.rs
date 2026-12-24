@@ -55,6 +55,19 @@ impl Store {
     }
     /// Reconstruct exclusively from persisted admission, not a caller's actor claim.
     pub(crate) fn permission_scope(&self, d: &Decision) -> Result<Option<PermissionScope>, String> {
+        self.reconstruct_permission(d, &mut false)
+    }
+
+    pub(crate) fn bind_opencode_shell(&self, d: &mut Decision) -> Result<bool, String> {
+        let mut intrinsic = false;
+        let scope = self.reconstruct_permission(d, &mut intrinsic)?;
+        if let Some(n) = &mut d.native {
+            n.permission = scope;
+        }
+        Ok(intrinsic)
+    }
+
+    fn reconstruct_permission(&self, d: &Decision, intrinsic: &mut bool) -> Result<Option<PermissionScope>, String> {
         let Some(n) = &d.native else { return Ok(None) };
         if !d.questions.is_empty() || d.file.is_some() || n.identity.is_none() {
             return Ok(None);
@@ -89,6 +102,8 @@ impl Store {
             else {
                 return Ok(None);
             };
+            // Recovery fences the old worker without revoking delivered consent.
+            // Cancellation gates the receiving attempt at dispatch.
             if t.session != d.session || t.authority_root(a) != d.command {
                 return Ok(None);
             }
@@ -109,12 +124,21 @@ impl Store {
         let Some(c) = &snapshot.session_contract else {
             return Ok(None);
         };
+        if snapshot.project.id.is_empty()
+            || !crate::session_contract::MEMBERS.contains(&role.as_str())
+        {
+            return Ok(None);
+        }
         let Some(assignment) = c.members.get(&role) else {
             return Ok(None);
         };
-        // Read-only members can reuse user-granted MCP consent. Their workspace
-        // and other relay permissions retain their existing adapter restrictions.
-        if matches!(role.as_str(), "investigate" | "quality")
+        let read_only = matches!(role.as_str(), "investigate" | "quality");
+        let inspection_shell = read_only
+            && n.transport == Some(NativeTransport::OpencodeAcp)
+            && assignment.runner_id == "opencode"
+            && material["category"] == "opencode_shell";
+        if read_only
+            && !inspection_shell
             && !(assignment.runner_id == crate::claude::RUNNER
                 && material["category"] == "relay"
                 && material["request"]["toolName"].as_str()
@@ -156,15 +180,20 @@ impl Store {
             {
                 return Ok(None);
             }
-            material["rtk"] = match self.verified_rtk(&snapshot.project.root) {
-                Some(path) => json!(path),
-                None => Value::Null,
-            };
-        }
-        if snapshot.project.id.is_empty()
-            || !crate::session_contract::MEMBERS.contains(&role.as_str())
-        {
-            return Ok(None);
+            let rtk = self.verified_rtk(&snapshot.project.root);
+            use crate::permission_bounds::Effect;
+            match crate::permission_bounds::shell_effect(
+                material["command"].as_str().unwrap_or_default(), &canon_root, &resolved_cwd, rtk.as_deref(), &role,
+            ) {
+                Effect::Intrinsic => {
+                    *intrinsic = true;
+                    return Ok(None);
+                }
+                Effect::Consent { capabilities } => material["capabilities"] = json!(capabilities),
+                Effect::Fresh { .. } | Effect::Blocked { .. } => return Ok(None),
+            }
+            material["root"] = json!(canon_root);
+            material["rtk"] = json!(rtk);
         }
         let actor = json!({"project":snapshot.project,"session":d.session,"generation":c.generation,"revocation":c.grants_revoked_at,"role":role,"assignment_revision":c.revision,"assignment":assignment,"lead_task":c.lead_task});
         // Stable admission evidence, not PID, native thread, task text or MCP URL/secret.
@@ -216,6 +245,13 @@ impl Store {
         if crate::native_approval::retired_path(d) {
             return Ok(false);
         }
+        if let Some(task) = &d.task
+            && crate::connected_opencode::execution::is_shell_decision(d)
+            && !self.task(task)?.attempts.iter().any(|a|
+                a.id == d.attempt && a.generation == d.generation && !a.cancel_requested)
+        {
+            return Ok(false);
+        }
         if d.native.as_ref().and_then(|n| n.resolution_provenance.as_ref())
             == Some(&PermissionProvenance::AdmittedYolo)
         {
@@ -226,7 +262,9 @@ impl Store {
         }
         let Some(scope) = self.permission_scope(d)? else {
             // Existing OpenCode behavior is not promoted to new cross-runner scope.
-            return Ok(d.native.as_ref().is_none_or(|n| n.permission.is_none())); // No reusable scope: ordinary one-action checks still apply.
+            return Ok(d.native.as_ref().is_none_or(|n| n.permission.is_none()
+                && !(n.transport == Some(NativeTransport::OpencodeAcp)
+                    && matches!(n.resolution_provenance, Some(PermissionProvenance::ReusedGrant { .. }))))); // No reusable scope: ordinary one-action checks still apply.
         };
         let s = self.session_by_id(&d.session)?;
         let Some(c) = s.contract else {
@@ -244,6 +282,12 @@ impl Store {
         {
             return Ok(false);
         }
+        if scope.material["category"] == "opencode_shell"
+            && d.native.as_ref().is_some_and(|n| n.permission.is_none()
+                && matches!(n.resolution_provenance, Some(PermissionProvenance::ReusedGrant { .. })))
+        {
+            return Ok(false);
+        }
         if let Some(recorded) = d.native.as_ref().and_then(|n| n.permission.as_ref()) {
             if !same_scope(recorded, &scope)
                 || recorded.selected_option.is_some()
@@ -256,8 +300,18 @@ impl Store {
                 .as_ref()
                 .and_then(|n| n.resolution_provenance.as_ref())
             {
-                return Ok(self.find_grant_source(d, Some(source_decision))?.as_deref()
-                    == Some(source_decision));
+                // The public provenance has one source. Pin any additional contributors
+                // in the private ACP identity so a replacement cannot rescue a stale union.
+                let mut required = vec![source_decision.clone()];
+                if scope.material["category"] == "opencode_shell" {
+                    let Some(identity) = d.native.as_ref().and_then(|n| n.identity.as_deref())
+                        .and_then(|raw| serde_json::from_str::<Value>(raw).ok()) else { return Ok(false) };
+                    if let Some(extra) = identity.get("additional_grants") {
+                        let Ok(ids) = serde_json::from_value::<Vec<String>>(extra.clone()) else { return Ok(false) };
+                        required.extend(ids);
+                    }
+                }
+                return Ok(self.grant_sources(d, Some(&required))?.is_some());
             }
         }
         Ok(true)
@@ -275,13 +329,13 @@ impl Store {
     /// Only original delivered explicit consent activates a grant. Automatic
     /// AllowOnce replies never extend consent or become another grant source.
     pub(crate) fn grant_source(&self, d: &Decision) -> Result<Option<String>, String> {
-        self.find_grant_source(d, None)
+        Ok(self.grant_sources(d, None)?.and_then(|ids| ids.into_iter().next()))
     }
-    fn find_grant_source(
+    fn grant_sources(
         &self,
         d: &Decision,
-        required_source: Option<&str>,
-    ) -> Result<Option<String>, String> {
+        required: Option<&[String]>,
+    ) -> Result<Option<Vec<String>>, String> {
         let Some(wanted) = self.permission_scope(d)? else {
             return Ok(None);
         };
@@ -297,11 +351,12 @@ impl Store {
         let wanted_opencode_shell = (wanted.material["category"] == "opencode_shell")
             .then(|| crate::permission_bounds::opencode_shell(&wanted))
             .flatten();
-        let mut covered_families = std::collections::BTreeSet::<String>::new();
+        let mut covered_capabilities = std::collections::BTreeSet::<String>::new();
         let mut union_sources = Vec::<String>::new();
-        let mut first_direct: Option<String> = None;
         for r in self.all()?.into_iter().filter(|r| r.session == d.session) {
+            if wanted_opencode_shell.is_some() && r.cancel_requested { continue; }
             for source in r.decisions {
+                if required.is_some_and(|ids| !ids.contains(&source.id)) { continue; }
                 if !matches!(
                     source.state,
                     DecisionState::Delivered | DecisionState::Settled
@@ -369,12 +424,7 @@ impl Store {
                             d,
                             &wanted,
                         ) {
-                            if required_source.is_none()
-                                || required_source == Some(source.id.as_str())
-                            {
-                                return Ok(Some(source.id));
-                            }
-                            first_direct.get_or_insert_with(|| source.id.clone());
+                            return Ok(required.is_none_or(|ids| ids.len() == 1).then(|| vec![source.id]));
                         }
                         if let Some(wanted_shell) = &wanted_opencode_shell
                             && let Some(offered) = crate::permission_bounds::opencode_family_bounds(
@@ -383,14 +433,12 @@ impl Store {
                                 &reconstructed,
                                 &wanted,
                             )
-                            && wanted_shell.families.iter().any(|f| offered.contains(f))
                         {
-                            for family in &wanted_shell.families {
-                                if offered.contains(family) {
-                                    covered_families.insert(family.clone());
-                                }
+                            let before = covered_capabilities.len();
+                            covered_capabilities.extend(wanted_shell.intersection(&offered).cloned());
+                            if covered_capabilities.len() > before || required.is_some() && !wanted_shell.is_disjoint(&offered) {
+                                union_sources.push(source.id);
                             }
-                            union_sources.push(source.id);
                         }
                     }
                     continue;
@@ -401,36 +449,32 @@ impl Store {
                     == d.native.as_ref().and_then(|n| n.identity.as_ref())
                     && same_scope(&reconstructed, &wanted)
                 {
-                    if required_source.is_none() || required_source == Some(source.id.as_str()) {
-                        return Ok(Some(source.id));
-                    }
-                    first_direct.get_or_insert_with(|| source.id.clone());
+                    return Ok(required.is_none_or(|ids| ids.len() == 1).then(|| vec![source.id]));
                 }
             }
         }
         if let Some(wanted_shell) = &wanted_opencode_shell
-            && !wanted_shell.families.is_empty()
-            && covered_families == wanted_shell.families
+            && !wanted_shell.is_empty()
+            && &covered_capabilities == wanted_shell
         {
-            if let Some(expected) = required_source {
-                return Ok(union_sources
-                    .iter()
-                    .any(|id| id == expected)
-                    .then(|| expected.to_owned()));
-            }
-            return Ok(union_sources.into_iter().next());
+            return Ok(required.is_none_or(|ids| ids.len() == union_sources.len()
+                && ids.iter().all(|id| union_sources.contains(id))).then_some(union_sources));
         }
-        if required_source.is_some() {
-            return Ok(None);
-        }
-        Ok(first_direct)
+        Ok(None)
     }
     pub(crate) fn reuse_permission(&self, d: &mut Decision) -> Result<bool, String> {
-        let Some(source_decision) = self.grant_source(d)? else {
+        let Some(sources) = self.grant_sources(d, None)? else {
             return Ok(false);
         };
+        let source_decision = &sources[0];
         self.bind_permission(d)?;
         if let Some(n) = &mut d.native {
+            if sources.len() > 1 {
+                let mut identity: Value = serde_json::from_str(n.identity.as_deref().ok_or("Missing ACP identity")?)
+                    .map_err(|_| "Invalid ACP identity")?;
+                identity["additional_grants"] = json!(&sources[1..]);
+                n.identity = Some(identity.to_string());
+            }
             n.resolution_provenance = Some(PermissionProvenance::ReusedGrant {
                 source_decision: source_decision.clone(),
             });
@@ -2338,16 +2382,11 @@ mod tests {
                 &params,
                 Some(std::path::Path::new(&s.project)),
             )
-            && !crate::permission_bounds::protected_git_requires_fresh_review(
-                &shell.command,
-                &std::fs::canonicalize(&s.project).unwrap(),
-                &shell.cwd,
-            )
         {
             Some(
                 json!({
                     "v": 1,
-                    "kind": "opencode_shell",
+                    "kind": "opencode_shell", "policy_revision": 2,
                     "tool": shell.tool,
                     "command": shell.command,
                     "cwd": shell.cwd,
@@ -2404,7 +2443,7 @@ mod tests {
 
     // Protects: OpenCode 2.x shell session consent enforces role isolation,
     // command_family union coverage with rechecked provenance, pending sibling
-    // reconsideration, cross-directory rejection, revocation, untrusted/read-only/
+    // reconsideration, cross-directory rejection, revocation, untrusted/
     // protected-Git exclusions, spoofed selectors, and suppression of legacy bare grants.
     #[tokio::test]
     async fn opencode_shell_family_reuse_union_reconsider_isolation_and_revocation() {
@@ -2462,13 +2501,13 @@ mod tests {
             .grants_revoked_at = fresh_rev;
         s.save(&mut r).unwrap();
 
-        // Lead command_family grant for rg + head.
+        // Lead command_family grant for Git inspection.
         let first = opencode_shell_decision(
             &s,
             &r,
             None,
             10,
-            "rg -n \"A|B\" src | head -160",
+            "git status | head -160",
             &root,
             None,
         );
@@ -2476,6 +2515,35 @@ mod tests {
         assert_eq!(policy["options"][0]["category"], "opencode_shell");
         assert_eq!(policy["options"][0]["kind"], "exact");
         let family_opt = option(&first, "command_family");
+        let mut old = first.clone();
+        old.id = uuid::Uuid::new_v4().to_string();
+        let native = old.native.as_mut().unwrap();
+        let mut identity: Value = serde_json::from_str(native.identity.as_deref().unwrap()).unwrap();
+        identity.as_object_mut().unwrap().remove("policy_revision");
+        native.identity = Some(identity.to_string());
+        let scope = native.permission.as_mut().unwrap();
+        for key in ["policy_revision", "root", "capabilities"] {
+            scope.material.as_object_mut().unwrap().remove(key);
+        }
+        scope.option_id = format!("exact-v1-{}", crate::tasks::digest(
+            json!([1, scope.actor, scope.issuer, scope.material]).to_string().as_bytes()));
+        let option_v1 = &mut scope.options[0];
+        option_v1.bounds = json!({"families":["git status","head"],"cwd":root,"root":root,"rtk":scope.material["rtk"]});
+        option_v1.id = format!("scope-v1-{}", crate::tasks::digest(
+            json!([1, scope.actor, scope.issuer, option_v1.kind, option_v1.bounds]).to_string().as_bytes()));
+        scope.selected_option = Some(option_v1.id.clone());
+        native.resolution_provenance = Some(PermissionProvenance::User);
+        old.resolution = Some(Resolve { api: API, command_id: "old".into(), expected_revision: 1, response: DecisionResponse::AllowSession });
+        old.state = DecisionState::Delivered;
+        old.delivered_ms = Some(crate::now());
+        add(&mut s, &old);
+        let old_db = _dir.path().join("old-grant.db");
+        s.conn.backup("main", &old_db, None).unwrap();
+        let reopened = Store::open(&old_db, &s.project).unwrap();
+        assert!(!reopened.session_grant(&first).unwrap());
+        assert!(reopened.get(&r.id).unwrap().unwrap().decisions.iter().any(|d| d.id == old.id));
+        assert_eq!(policy["options"][1]["kind"], "command_family");
+        assert!(policy["options"][1]["description"].as_str().unwrap().contains("diff.external"));
 
         // Enqueue a pending sibling BEFORE consent is delivered.
         let pending_sibling = opencode_shell_decision(
@@ -2483,13 +2551,13 @@ mod tests {
             &r,
             None,
             11,
-            "rg -n \"C|D\" crates | head -40",
+            "git branch --show-current | head -40",
             &root,
             None,
         );
         add(&mut s, &pending_sibling);
         // Enqueue a denied sibling and a protected-Git sibling (must never be overwritten).
-        let denied_sibling = opencode_shell_decision(&s, &r, None, 12, "rg bar f", &root, None);
+        let denied_sibling = opencode_shell_decision(&s, &r, None, 12, "git diff", &root, None);
         add(&mut s, &denied_sibling);
         s.resolve(
             &denied_sibling.id,
@@ -2528,7 +2596,7 @@ mod tests {
         assert_eq!(prot_after.state, DecisionState::Pending);
 
         // Cross-directory request must NOT reuse family grant.
-        let other_dir = opencode_shell_decision(&s, &r, None, 14, "rg -n foo bar", &sub, None);
+        let other_dir = opencode_shell_decision(&s, &r, None, 14, "git status", &sub, None);
         assert!(!s.session_grant(&other_dir).unwrap());
         // Spoofed selector must NOT gain scope or reuse.
         let spoofed = opencode_shell_decision(
@@ -2544,10 +2612,10 @@ mod tests {
         assert!(!s.session_grant(&spoofed).unwrap());
 
         // Legacy bare grant (permission: None) must NEVER authorize shell reuse.
-        let mut legacy = opencode_shell_decision(&s, &r, None, 16, "cat README.md", &root, None);
+        let mut legacy = opencode_shell_decision(&s, &r, None, 16, "cargo build", &root, None);
         legacy.native.as_mut().unwrap().permission = None;
         legacy.native.as_mut().unwrap().identity =
-            Some(json!({"permission":"bash","patterns":["cat README.md"]}).to_string());
+            Some(json!({"permission":"bash","patterns":["cargo build"]}).to_string());
         legacy.state = DecisionState::Delivered;
         legacy.delivered_ms = Some(crate::now());
         legacy.resolution = Some(Resolve {
@@ -2557,47 +2625,53 @@ mod tests {
             response: DecisionResponse::AllowSession,
         });
         add(&mut s, &legacy);
-        let after_legacy = opencode_shell_decision(&s, &r, None, 17, "cat README.md", &root, None);
+        let after_legacy = opencode_shell_decision(&s, &r, None, 17, "cargo build", &root, None);
         assert!(!s.session_grant(&after_legacy).unwrap());
 
-        // Multi-source union: separate grants for `sed` and `cat` (plus `head` from `first`).
-        let sed_grant = opencode_shell_decision(&s, &r, None, 20, "sed -n 1,45p f", &root, None);
-        let sed_opt = option(&sed_grant, "command_family");
-        consent_selected(&mut s, &sed_grant, &sed_opt);
-        let cat_grant = opencode_shell_decision(&s, &r, None, 21, "cat f", &root, None);
-        let cat_opt = option(&cat_grant, "command_family");
-        consent_selected(&mut s, &cat_grant, &cat_opt);
+        // Multi-source union of Cargo test and check.
+        let test_grant = opencode_shell_decision(&s, &r, None, 20, "cargo test", &root, None);
+        let test_opt = option(&test_grant, "command_family");
+        consent_selected(&mut s, &test_grant, &test_opt);
+        let check_grant = opencode_shell_decision(&s, &r, None, 21, "cargo check", &root, None);
+        let check_opt = option(&check_grant, "command_family");
+        consent_selected(&mut s, &check_grant, &check_opt);
         let mut compound = opencode_shell_decision(
             &s,
             &r,
             None,
             22,
-            "sed -n 620,680p f ; cat f | head -60",
+            "cargo test ; cargo check | head -60",
             &root,
             None,
         );
         assert!(s.reuse_permission(&mut compound).unwrap());
         add(&mut s, &compound);
-        // Removing one contributing source blocks release!
+        let mixed = opencode_shell_decision(&s, &r, None, 23, "git diff | head && cargo test | tail", &root, None);
+        assert!(s.session_grant(&mixed).unwrap());
+        // A replacement can cover future commands, but cannot stand in for a
+        // contributor that became uncertain after this command matched.
         let mut saved = s.get(&r.id).unwrap().unwrap();
         saved
             .decisions
             .iter_mut()
-            .find(|d| d.id == cat_grant.id)
+            .find(|d| d.id == check_grant.id)
             .unwrap()
             .state = DecisionState::Uncertain;
         s.save(&mut saved).unwrap();
+        let replacement = opencode_shell_decision(&s, &r, None, 24, "cargo check --locked", &root, None);
+        consent_selected(&mut s, &replacement, &option(&replacement, "command_family"));
+        assert!(s.session_grant(&compound).unwrap());
         assert!(
             s.authorize_response(&r.id, &compound.id, &r.generation)
                 .unwrap()
                 .is_none()
         );
-        // Restoring cat_grant allows release again.
+        // Restoring check_grant allows release again.
         let mut saved = s.get(&r.id).unwrap().unwrap();
         saved
             .decisions
             .iter_mut()
-            .find(|d| d.id == cat_grant.id)
+            .find(|d| d.id == check_grant.id)
             .unwrap()
             .state = DecisionState::Delivered;
         s.save(&mut saved).unwrap();
@@ -2609,7 +2683,7 @@ mod tests {
 
         // Role isolation: Lead grant cannot flow to apply-deep; apply-deep reuses across tasks.
         let task1 = member(&mut s, &r, "apply-deep", "oc-member-1");
-        let m1 = opencode_shell_decision(&s, &r, Some(&task1), 30, "rg -n x src", &root, None);
+        let m1 = opencode_shell_decision(&s, &r, Some(&task1), 30, "git status", &root, None);
         assert!(!s.session_grant(&m1).unwrap());
         let m1_opt = option(&m1, "command_family");
         consent_selected(&mut s, &m1, &m1_opt);
@@ -2618,21 +2692,62 @@ mod tests {
         s.save_task(&t1).unwrap();
 
         let task2 = member(&mut s, &r, "apply-deep", "oc-member-2");
-        let mut m2 = opencode_shell_decision(&s, &r, Some(&task2), 31, "rg -n y crates", &root, None);
+        let mut m2 = opencode_shell_decision(&s, &r, Some(&task2), 31, "git log", &root, None);
         assert!(s.reuse_permission(&mut m2).unwrap());
         add(&mut s, &m2);
         // Different eligible member role cannot reuse apply-deep's grant.
         let other_role = member(&mut s, &r, "apply-fast", "oc-member-fast");
         let m_fast =
-            opencode_shell_decision(&s, &r, Some(&other_role), 32, "rg -n y crates", &root, None);
+            opencode_shell_decision(&s, &r, Some(&other_role), 32, "git log", &root, None);
         assert!(!s.session_grant(&m_fast).unwrap());
-        // Read-only role never gets reusable scope.
+        // Inspection grants belong to one role, even with identical runner assignments.
+        let investigate = member(&mut s, &r, "investigate", "oc-investigate");
+        let inspect = opencode_shell_decision(&s, &r, Some(&investigate), 34, "git status", &root, None);
+        consent_selected(&mut s, &inspect, &option(&inspect, "command_family"));
+        let mut again = opencode_shell_decision(&s, &r, Some(&investigate), 35, "git diff", &root, None);
+        assert!(s.reuse_permission(&mut again).unwrap());
         let ro_task = member(&mut s, &r, "quality", "oc-member-ro");
-        let m_ro = opencode_shell_decision(&s, &r, Some(&ro_task), 33, "rg -n y crates", &root, None);
-        assert!(m_ro.native.as_ref().unwrap().permission.is_none());
+        let m_ro = opencode_shell_decision(&s, &r, Some(&ro_task), 33, "git log", &root, None);
+        assert!(!s.session_grant(&m_ro).unwrap());
+        option(&m_ro, "command_family");
+        let db = _dir.path().join("inspection-restart.db");
+        s.conn.backup("main", &db, None).unwrap();
+        let reopened = Store::open(&db, &s.project).unwrap();
+        let after_restart =
+            opencode_shell_decision(&reopened, &r, Some(&investigate), 39, "git log", &root, None);
+        assert!(reopened.session_grant(&after_restart).unwrap());
+        assert!(!reopened.permission_current(&again).unwrap(), "restart must fence the original worker");
+        for task in [Some(ro_task.as_str()), Some(other_role.as_str())] {
+            let mut other = opencode_shell_decision(&s, &r, task, 36, "git diff", &root, None);
+            assert!(!s.reuse_permission(&mut other).unwrap());
+        }
+        for command in ["git status", "git diff", "git log", "git grep foo", "git show HEAD"] {
+            let d = opencode_shell_decision(&s, &r, Some(&investigate), 40, command, &root, None);
+            let scope = d.native.as_ref().unwrap().permission.as_ref().unwrap();
+            assert_eq!(scope.material["capabilities"], json!(["git.inspect"]), "{command}");
+            assert!(s.session_grant(&d).unwrap());
+        }
+        for command in ["git rev-parse HEAD", "ls | sed -n 1p || true", "rg foo | head", "wc -l src"] {
+            let mut d = opencode_shell_decision(&s, &r, Some(&investigate), 41, command, &root, None);
+            assert!(s.bind_opencode_shell(&mut d).unwrap(), "{command}");
+            assert!(d.native.unwrap().permission.is_none());
+        }
+        for command in [
+            "sort -o out file", "git clean -fd", "git reset --hard", "cargo build", "unknown",
+            "cargo test", "bun run build", "pgrep -af cargo", "source scripts/env.sh", "find . -delete",
+            "find . -exec true {} +", "sed -i s/a/b/ f", "echo x > f", "head f 2>err", "ls 2>&1",
+            "ls && cargo test", "node app.js", "python script.py", "execute ls",
+        ] {
+            let unsafe_request = opencode_shell_decision(&s, &r, Some(&ro_task), 37, command, &root, None);
+            assert!(view(&unsafe_request).is_none(), "{command}");
+        }
+        s.set_trust(&app.project, false).unwrap();
+        assert!(view(&opencode_shell_decision(&s, &r, Some(&ro_task), 38, "ls", &root, None)).is_none());
+        s.set_trust(&app.project, true).unwrap();
 
         // Revocation blocks member release even after reuse_permission matched.
         s.revoke_session_grants(&r.session).unwrap();
+        assert!(!s.session_grant(&after_restart).unwrap());
         assert!(
             s.authorize_member_response(&r.id, &m2.id, &task2, &m2.attempt)
                 .unwrap()
@@ -2663,8 +2778,8 @@ mod tests {
         r.configuration.as_mut().unwrap().session_contract = session.contract.clone();
         s.save(&mut r).unwrap();
 
-        let pending_rg = opencode_shell_decision(&s, &r, None, 100, "rg -n target src", &root, None);
-        add(&mut s, &pending_rg);
+        let pending_git = opencode_shell_decision(&s, &r, None, 100, "git diff", &root, None);
+        add(&mut s, &pending_git);
 
         for (i, bad_options) in [
             json!([{"optionId": "always", "kind": "allow_always"}, {"optionId": "reject", "kind": "reject_once"}]),
@@ -2675,7 +2790,7 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            let mut historical = opencode_shell_decision(&s, &r, None, 110 + i as u64, "rg -n source src", &root, None);
+            let mut historical = opencode_shell_decision(&s, &r, None, 110 + i as u64, "git status", &root, None);
             let family = option(&historical, "command_family");
             let mut params: Value = serde_json::from_str(&historical.native.as_ref().unwrap().parameters).unwrap();
             params["params"]["options"] = bad_options;
@@ -2694,12 +2809,12 @@ mod tests {
             add(&mut s, &historical);
 
             assert_eq!(s.reconsider_pending_for_session(&r.session, &historical.id).unwrap(), 0);
-            assert_eq!(s.grant_source(&pending_rg).unwrap(), None);
-            assert!(!s.session_grant(&pending_rg).unwrap());
-            let mut next = pending_rg.clone();
+            assert_eq!(s.grant_source(&pending_git).unwrap(), None);
+            assert!(!s.session_grant(&pending_git).unwrap());
+            let mut next = pending_git.clone();
             assert!(!s.reuse_permission(&mut next).unwrap());
             // Even a decision already referencing the bad historical source fails permission_current.
-            let mut reused = pending_rg.clone();
+            let mut reused = pending_git.clone();
             reused.native.as_mut().unwrap().resolution_provenance =
                 Some(PermissionProvenance::ReusedGrant {
                     source_decision: historical.id.clone(),
@@ -2708,27 +2823,27 @@ mod tests {
         }
 
         // Union coverage also refuses a bad historical contributing source.
-        let sed_grant = opencode_shell_decision(&s, &r, None, 120, "sed -n 1,20p f", &root, None);
-        let sed_opt = option(&sed_grant, "command_family");
-        consent_selected(&mut s, &sed_grant, &sed_opt);
-        let mut bad_cat = opencode_shell_decision(&s, &r, None, 121, "cat f", &root, None);
-        let cat_opt = option(&bad_cat, "command_family");
-        let mut params: Value = serde_json::from_str(&bad_cat.native.as_ref().unwrap().parameters).unwrap();
+        let test_grant = opencode_shell_decision(&s, &r, None, 120, "cargo test", &root, None);
+        let test_opt = option(&test_grant, "command_family");
+        consent_selected(&mut s, &test_grant, &test_opt);
+        let mut bad_check = opencode_shell_decision(&s, &r, None, 121, "cargo check", &root, None);
+        let check_opt = option(&bad_check, "command_family");
+        let mut params: Value = serde_json::from_str(&bad_check.native.as_ref().unwrap().parameters).unwrap();
         params["params"]["options"] = json!([{"optionId": "always", "kind": "allow_always"}, {"optionId": "reject", "kind": "reject_once"}]);
-        let native = bad_cat.native.as_mut().unwrap();
+        let native = bad_check.native.as_mut().unwrap();
         native.parameters = params.to_string();
-        native.permission.as_mut().unwrap().selected_option = Some(cat_opt);
+        native.permission.as_mut().unwrap().selected_option = Some(check_opt);
         native.resolution_provenance = Some(PermissionProvenance::User);
-        bad_cat.resolution = Some(Resolve {
+        bad_check.resolution = Some(Resolve {
             api: API,
             command_id: "hist-bad-cat".into(),
             expected_revision: 1,
             response: DecisionResponse::AllowSession,
         });
-        bad_cat.state = DecisionState::Delivered;
-        bad_cat.delivered_ms = Some(crate::now());
-        add(&mut s, &bad_cat);
-        let compound = opencode_shell_decision(&s, &r, None, 122, "sed -n 1,20p f ; cat f", &root, None);
+        bad_check.state = DecisionState::Delivered;
+        bad_check.delivered_ms = Some(crate::now());
+        add(&mut s, &bad_check);
+        let compound = opencode_shell_decision(&s, &r, None, 122, "cargo test ; cargo check", &root, None);
         assert!(!s.session_grant(&compound).unwrap());
     }
 }

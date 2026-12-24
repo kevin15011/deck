@@ -165,12 +165,14 @@ test('an MCP tool scope keeps its opaque selection and relay category',()=>{
 // or carries a stale exact selection across decision ID or revision changes.
 test('opencode_shell accepts exact and command_family with no widening or stale selection',()=>{
  const shellExact={...exact,id:'oc-exact',category:'opencode_shell',label:'This exact shell command',description:'Exact shell command in /project.'};
- const shellFamily={...shellExact,id:'oc-family',kind:'command_family',label:'This shell command family',description:'Same shell command family in /project.'};
+ const shellFamily={...shellExact,id:'oc-family',kind:'command_family',label:'Allow git.inspect',description:'Allow git.inspect from /project. Git status, diff, log, show, grep and branch listings can run configured helpers (diff.external, textconv, fsmonitor, pager).'};
  const offer={...policy,options:[shellExact,shellFamily]};
  const p=decisionPresentation(projection(offer))?.permission_policy!;
  expect(p.options.map(o=>o.id)).toEqual([shellExact.id,shellFamily.id]);
  const html=render(offer);
  expect(html.replace(/<[^>]+>/g,' ')).toContain(shellFamily.description);
+ expect(html).toContain('value="oc-family" selected');
+ expect(html).toContain('Allow git.inspect');
  const binding=scopeBinding('oc',1,p);
  expect(selectedScope(p,binding,null)?.id).toBe(shellFamily.id);
  const explicitExact={binding,id:shellExact.id};
@@ -193,6 +195,16 @@ test('opencode_shell accepts exact and command_family with no widening or stale 
  ]){
   expect(permissionPolicy(invalid)).toBeUndefined();
  }
+});
+
+test('intrinsic shell inspection and coordination retain distinct outcomes',()=>{
+ const outcome=(kind:string)=>{
+  const presentation=decisionPresentation({version:1,kind,validated:true,details:{command:'ls'},resolution_provenance:{kind:'intrinsic'}});
+  const d={id:'intrinsic',revision:1,state:'delivered',questions:[],detail:'',presentation} as unknown as Decision;
+  return renderToStaticMarkup(<Review d={d} connected onError={()=>{}}/>);
+ };
+ expect(outcome('bash')).toContain('Inspection allowed');
+ expect(outcome('tool')).toContain('Coordination allowed');
 });
 
 // Protects OpenCode bash permission rendering of full projected command and cwd.
