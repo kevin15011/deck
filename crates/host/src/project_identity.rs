@@ -60,8 +60,8 @@ impl Current {
             }
             Some(Recorded::Device(device, inode)) => {
                 inode == self.inode
-                    && (device == self.device
-                        || (self.volume.startup && inode > VOLUME_ROOT_INODE))
+                    && device == self.device
+                    && recorded == format!("{device}:{inode}")
             }
             None => false,
         }
@@ -77,6 +77,23 @@ pub(crate) fn matches_path(recorded: Option<&str>, path: &Path) -> bool {
 /// Compare with a directory that is already open, so the check cannot race a rename.
 pub(crate) fn matches_file(recorded: Option<&str>, file: &File) -> bool {
     recorded.is_some_and(|id| Current::file(file).is_ok_and(|current| current.matches(id)))
+}
+pub(crate) fn of_file(file: &File) -> io::Result<String> {
+    Current::file(file).map(|c| c.identity())
+}
+
+pub(crate) fn legacy(id: Option<&str>) -> bool {
+    matches!(id.and_then(parse), Some(Recorded::Device(_, _)))
+}
+
+/// Eligibility only. Neither the inode nor the device number proves continuity.
+pub(crate) fn eligible(old: &str, live: &str) -> bool {
+    matches!((parse(old), parse(live)),
+        (Some(Recorded::Device(device, inode)), Some(Recorded::Volume(uuid, current)))
+        if inode > VOLUME_ROOT_INODE && inode == current
+            && old == format!("{device}:{inode}") && live == format!("volume:{uuid}:{inode}")
+            && uuid.len() == 32 && uuid.bytes().all(|b| b.is_ascii_hexdigit())
+            && uuid.bytes().any(|b| b != b'0'))
 }
 /// Whether two bindings recorded for the same path name the same folder. Re-adding
 /// a project after a restart used to record a second device number for it.
@@ -196,12 +213,13 @@ mod tests {
         Current { device, inode, volume: Volume { uuid: uuid.map(Into::into), startup } }
     }
 
+    // Protects: startup volume inode equality alone cannot authorize a changed device.
     #[test]
-    fn device_renumbering_keeps_identities_on_the_startup_volume() {
+    fn device_renumbering_requires_confirmation_on_the_startup_volume() {
         // Device numbers and inodes reported in issue #45.
         let now = current(16777229, 32806971, Some("aa"), true);
-        assert!(now.matches("16777230:32806971"));
-        assert!(now.matches("16777231:32806971"));
+        assert!(!now.matches("16777230:32806971"));
+        assert!(!now.matches("16777231:32806971"));
         assert!(now.matches("volume:aa:32806971"));
         assert!(!now.matches("16777229:13627563"));
         assert!(!now.matches("volume:bb:32806971"));
@@ -225,6 +243,26 @@ mod tests {
         assert!(!plain.matches("volume:aa:40"));
     }
 
+    // Protects: a replacement disk cannot inherit sessions by reusing a device number.
+    #[test]
+    fn issue45_external_device_reuse_cannot_link_bindings() {
+        let legacy = "7:2";
+        let replacement = current(8, 2, Some("bb"), false).identity();
+        let remounted = current(7, 2, Some("bb"), false);
+        assert!(remounted.matches(legacy));
+        assert!(remounted.matches(&replacement));
+        let uuid = "bb".repeat(16);
+        assert!(!eligible(legacy, &format!("volume:{uuid}:2")));
+        let live = current(8, 40, Some(&uuid), false).identity();
+        assert!(eligible("7:40", &live));
+        for old in ["7:41", "invalid", "07:40", "volume:aa:40"] {
+            assert!(!eligible(old, &live));
+        }
+        assert!(!eligible("7:40", "8:40"));
+        assert!(!eligible("7:40", "volume::40"));
+    }
+
+    // Protects: path checks and open-directory checks agree on live identity.
     #[test]
     fn path_and_descriptor_report_the_same_identity() {
         let dir = tempfile::tempdir().unwrap();
@@ -238,7 +276,7 @@ mod tests {
         {
             assert!(id.starts_with("volume:"), "{id}");
             let inode = file.metadata().unwrap().ino();
-            assert!(matches_file(Some(&format!("1:{inode}")), &file));
+            assert!(!matches_file(Some(&format!("1:{inode}")), &file));
         }
     }
 }

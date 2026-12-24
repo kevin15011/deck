@@ -113,16 +113,26 @@ pub(crate) fn project_workspace(app: &App) -> Result<serde_json::Value, Response
             (p.id.clone(), reason)
         })
         .collect();
+    let mut reconnected = Vec::new();
     let mut availability_by_runner = HashMap::new();
     let session_availability: BTreeMap<_, _> = sessions
         .iter()
         .filter_map(|session| {
-            let runner = &session.contract.as_ref()?.members.get("lead")?.runner_id;
-            if session.imported_history.is_some()
-                && let Err(error)=crate::projects::validate(&session.project)
+            if let Err(error) = store
+                .authorized_binding(&session.project)
+                .and_then(|current| {
+                    if session.imported_history.is_some() {
+                        crate::projects::validate(&current)?;
+                    }
+                    if current != session.project {
+                        reconnected.push(session.id.clone());
+                    }
+                    Ok(())
+                })
             {
-                return Some((session.id.clone(),Some(error)));
+                return Some((session.id.clone(), Some(error)));
             }
+            let runner = &session.contract.as_ref()?.members.get("lead")?.runner_id;
             let root = &session.project.root;
             let reason = availability_by_runner
                 .entry((runner, root))
@@ -281,6 +291,7 @@ pub(crate) fn project_workspace(app: &App) -> Result<serde_json::Value, Response
     value["projects"] = json!(projects);
     value["project_trust"] = json!(project_trust);
     value["project_availability"] = json!(project_availability);
+    value["reconnected_sessions"] = json!(reconnected);
     value["session_availability"] = json!(session_availability);
     value["project_team_availability"] = json!(project_team_availability);
     value["decision_revisions"] = json!(decision_revisions);

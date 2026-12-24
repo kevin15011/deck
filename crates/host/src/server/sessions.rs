@@ -86,6 +86,7 @@ struct RegisterProject {
     root: String,
     #[serde(default)]
     trusted: bool,
+    reconnection: Option<crate::projects::Decision>,
 }
 async fn register_project(State(app): State<App>, Json(c): Json<RegisterProject>) -> Response {
     if let Some(r) = crate::web_identity::effect_denied() {
@@ -98,24 +99,44 @@ async fn register_project(State(app): State<App>, Json(c): Json<RegisterProject>
         let mut store = app.store.lock().unwrap();
         let home = std::env::var_os("HOME").unwrap_or_default();
         let input = crate::directories::expand(&c.root, std::path::Path::new(&home));
-        if !input.is_absolute() { return Err("Enter an absolute project directory".into()); }
-        let root = input.canonicalize().map_err(|_| "Project directory is unavailable")?;
+        if !input.is_absolute() {
+            return Err("Enter an absolute project directory".into());
+        }
+        let root = input.canonicalize().map_err(|_| {
+            if c.reconnection.is_some() {
+                crate::projects::STALE
+            } else {
+                "Project directory is unavailable"
+            }
+        })?;
         let root = root.to_str().ok_or("Project path must be UTF-8")?;
         let previous = store.project_by_id(&crate::projects::id(root)).ok();
-        let p = store.select_project_folder_with_trust(root, c.trusted)?;
+        let p = match store.select_with_decision(root, c.trusted, c.reconnection)? {
+            Ok(p) => p,
+            Err(prompt) => return Ok(Err(prompt)),
+        };
         if previous.is_some_and(|old| old != p) {
             crate::cbm_automatic::stop(&app, root);
         }
-        // Only an explicit Add restores navigation; startup adoption never does.
-        let mut n = store.navigation()?;
-        if let Some(entry) = n.projects.get_mut(&p.id) {
-            entry.hidden = false;
-            store.save_navigation(&n)?;
-        }
-        Ok(p)
+        Ok(Ok(p))
     })();
     match result {
-        Ok(p) => {
+        Ok(Err(prompt)) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "code": "project_reconnection_required",
+                "message": crate::projects::RECONNECT,
+                "correlation": uuid::Uuid::new_v4().to_string(),
+                "reconnection": prompt
+            })),
+        )
+            .into_response(),
+        Err(e) if e == crate::projects::STALE => {
+            problem(StatusCode::CONFLICT, "project_reconnection_stale", e)
+        }
+        Ok(Ok(p)) => {
+            app.workspace_updates.notify();
+            app.pump_queue();
             if c.trusted {
                 crate::cbm_automatic::used(&App {
                     inner: app.inner.clone(),

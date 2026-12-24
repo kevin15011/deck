@@ -25,6 +25,31 @@ pub(crate) fn identity(root: &str) -> Result<String, String> {
 pub(crate) fn is_current(p: &ProjectBinding) -> Result<bool, String> {
     Ok(crate::project_identity::matches_path(p.identity.as_deref(), canonical(&p.root)?))
 }
+pub(crate) const RECONNECT: &str =
+    "To continue this conversation, choose Add project and select its original folder again.";
+pub(crate) const STALE: &str = "The folder or conversations changed. Select the folder again.";
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Decision {
+    pub choice: Choice,
+    pub challenge: String,
+}
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Choice {
+    Reconnect,
+    AddOnly,
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Prompt {
+    root: String,
+    conversation_count: usize,
+    challenge: String,
+}
+
 pub fn available(root: &str) -> Result<(), String> {
     identity(root).map(|_| ())
 }
@@ -37,6 +62,26 @@ pub fn validate(p: &ProjectBinding) -> Result<(), String> {
 impl Store {
     pub(crate) fn init_projects(&mut self, schema: &str) -> Result<(), String> {
         self.conn.execute_batch("CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY, body TEXT NOT NULL, trusted INTEGER NOT NULL CHECK(trusted IN (0,1))); ").map_err(|_| "Cannot migrate projects")?;
+        // Older writers update projects directly. REPLACE also fires the insert
+        // trigger even when SQLite has recursive delete triggers disabled.
+        self.conn
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS project_reconnections (
+            project TEXT NOT NULL, root TEXT NOT NULL, legacy_identity TEXT NOT NULL,
+            current_identity TEXT NOT NULL, confirmed_ms INTEGER NOT NULL,
+            PRIMARY KEY(project, root, legacy_identity)) WITHOUT ROWID;
+            CREATE TRIGGER IF NOT EXISTS reconnect_update AFTER UPDATE OF body,id ON projects
+            WHEN OLD.body != NEW.body OR OLD.id != NEW.id BEGIN
+                DELETE FROM project_reconnections WHERE project IN (OLD.id, NEW.id);
+            END;
+            CREATE TRIGGER IF NOT EXISTS reconnect_insert AFTER INSERT ON projects BEGIN
+                DELETE FROM project_reconnections WHERE project=NEW.id;
+            END;
+            CREATE TRIGGER IF NOT EXISTS reconnect_delete AFTER DELETE ON projects BEGIN
+                DELETE FROM project_reconnections WHERE project=OLD.id;
+            END;",
+            )
+            .map_err(|_| "Cannot initialize project reconnections")?;
         if !self.project.is_empty() && !["15", "16", "17", "18"].contains(&schema) {
             let p = ProjectBinding {
                 id: id(&self.project),
@@ -108,20 +153,71 @@ impl Store {
             .map(|r| self.project_by_id(&r.map_err(|_| "Project unavailable")?))
             .collect()
     }
-    pub fn session_project(&self, session: &str) -> Result<ProjectBinding, String> {
-        let s = self.session_by_id(session)?;
-        let current = self.project_by_id(&s.project.id)?;
-        if current.root != s.project.root
-            || !crate::project_identity::same_recorded(
-                current.identity.as_deref(), s.project.identity.as_deref())
+    fn confirmed(&self, p: &ProjectBinding, current: &ProjectBinding) -> Result<bool, String> {
+        let (Some(old), Some(live)) = (&p.identity, &current.identity) else {
+            return Ok(false);
+        };
+        if !cfg!(target_os = "macos")
+            || p.root != current.root
+            || p.id != current.id
+            || !crate::project_identity::eligible(old, live)
         {
-            return Err("Session project binding changed".into());
+            return Ok(false);
         }
-        Ok(s.project)
+        self.conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM project_reconnections
+            WHERE project=?1 AND root=?2 AND legacy_identity=?3 AND current_identity=?4)",
+                params![p.id, p.root, old, live],
+                |r| r.get(0),
+            )
+            .map_err(|_| "Cannot check project reconnection".into())
+    }
+
+    fn superseded_device(&self, p: &ProjectBinding) -> Result<bool, String> {
+        if !cfg!(target_os = "macos") || !crate::project_identity::legacy(p.identity.as_deref()) {
+            return Ok(false);
+        }
+        // Older stores create the history table only on the first replacement.
+        if !self
+            .conn
+            .table_exists(Some(c"main"), c"previous_project_bindings")
+            .map_err(|_| "Cannot inspect previous registrations")?
+        {
+            return Ok(false);
+        }
+        self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM previous_project_bindings WHERE project=?1 AND body=?2)",
+            params![p.id, serde_json::to_string(p).unwrap()], |r| r.get(0),
+        ).map_err(|_| "Cannot read previous registrations".into())
+    }
+
+    pub(crate) fn authorized_binding(&self, p: &ProjectBinding) -> Result<ProjectBinding, String> {
+        let current = self.project_by_id(&p.id)?;
+        if (current != *p || self.superseded_device(p)?) && !self.confirmed(p, &current)? {
+            return Err(RECONNECT.into());
+        }
+        if current != *p
+            || cfg!(target_os = "macos") && crate::project_identity::legacy(p.identity.as_deref())
+        {
+            validate(&current).map_err(|_| RECONNECT)?;
+        }
+        Ok(current)
+    }
+
+    pub fn session_project(&self, session: &str) -> Result<ProjectBinding, String> {
+        let p = self.session_by_id(session)?.project;
+        self.authorized_binding(&p)?;
+        Ok(p)
+    }
+    pub(crate) fn live_project(&self, session: &str) -> Result<ProjectBinding, String> {
+        let current = self.authorized_binding(&self.session_by_id(session)?.project)?;
+        validate(&current)?;
+        Ok(current)
     }
     pub fn execution_project(&self, session: &str) -> Result<ProjectBinding, String> {
-        let p = self.session_project(session)?;
-        validate(&p)?;
+        let p = self.session_by_id(session)?.project;
+        validate(&self.authorized_binding(&p)?)?;
         Ok(p)
     }
     /// Only an explicit project selection may adopt a replacement directory.
@@ -135,55 +231,202 @@ impl Store {
         root: &str,
         grant_trust: bool,
     ) -> Result<ProjectBinding, String> {
-        let key = id(root);
-        let existing: Option<String> = self.conn.query_row(
-            "SELECT body FROM projects WHERE id=?1", [&key], |row| row.get(0),
-        ).optional().map_err(|_| "Cannot read registered project")?;
-        let Some(existing) = existing else { return self.register_project_with_trust(root, grant_trust); };
-        let old: ProjectBinding = serde_json::from_str(&existing).map_err(|_| "Invalid registered project")?;
-        if old.id != key || old.root != root { return Err("Invalid registered project".into()); }
-        if is_current(&old)? {
-            if grant_trust {
-                self.set_trust(root, true)?;
-            }
-            return Ok(old);
+        self.select_with_decision(root, grant_trust, None)?
+            .map_err(|_| RECONNECT.into())
+    }
+
+    pub(crate) fn select_with_decision(
+        &mut self,
+        root: &str,
+        grant_trust: bool,
+        decision: Option<Decision>,
+    ) -> Result<Result<ProjectBinding, Prompt>, String> {
+        use crate::project_identity as identity;
+        let dir = crate::git_review::directory(canonical(root)?)?;
+        let live = identity::of_file(&dir).map_err(|_| "Cannot identify project directory")?;
+        if root.len() > 4096 || root.chars().any(char::is_control) {
+            return Err("Invalid project path".into());
         }
-        let current = ProjectBinding { id: key, root: root.into(), identity: Some(identity(root)?) };
-        if self.all()?.iter().any(|r| r.phase.active() && r.configuration.as_ref().is_some_and(|c| c.project == old)) {
+        let key = id(root);
+        let finish = |tx: rusqlite::Transaction<'_>, current: ProjectBinding| {
+            if identity::legacy(Some(&live)) && self.superseded_device(&current)? {
+                return Err("This folder reuses an older device identity. Deck needs a volume UUID to reconnect it safely.".into());
+            }
+            let mut navigation = self.navigation()?;
+            if let Some(entry) = navigation.projects.get_mut(&current.id) {
+                entry.hidden = false;
+                self.save_navigation(&navigation)?;
+            }
+            if identity::of_file(&dir).ok().as_ref() != Some(&live)
+                || identity(root).ok().as_ref() != Some(&live)
+                || !identity::matches_file(current.identity.as_deref(), &dir)
+            {
+                return Err(STALE.into());
+            }
+            tx.commit().map_err(|_| "Cannot save replacement folder")?;
+            Ok(Ok(current))
+        };
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|_| "Cannot open project registration")?;
+        let existing: Option<String> = tx
+            .query_row("SELECT body FROM projects WHERE id=?1", [&key], |row| {
+                row.get(0)
+            })
+            .optional()
+            .map_err(|_| "Cannot read registered project")?;
+        let Some(existing) = existing else {
+            if decision.is_some() {
+                return Err(STALE.into());
+            }
+            let current = ProjectBinding {
+                id: key,
+                root: root.into(),
+                identity: Some(live.clone()),
+            };
+            insert_project(&tx, &current, grant_trust, self.configuration()?)?;
+            return finish(tx, current);
+        };
+        let old: ProjectBinding =
+            serde_json::from_str(&existing).map_err(|_| "Invalid registered project")?;
+        if old.id != key || old.root != root {
+            return Err("Invalid registered project".into());
+        }
+        let unchanged = identity::matches_file(old.identity.as_deref(), &dir)
+            && !self.superseded_device(&old)?;
+        let mut candidates = Vec::new();
+        let mut exact = Vec::new();
+        if cfg!(target_os = "macos") && live.starts_with("volume:") {
+            for s in self.sessions()? {
+                let p = &s.project;
+                if p.id != key || p.root != root {
+                    continue;
+                }
+                let Some(legacy) = &p.identity else { continue };
+                if !identity::eligible(legacy, &live) {
+                    continue;
+                }
+                if unchanged && p == &old {
+                    exact.push((s.id, legacy.clone()));
+                    continue;
+                }
+                if unchanged && self.confirmed(p, &old)? {
+                    continue;
+                }
+                if p == &old || self.superseded_device(p)? {
+                    candidates.push((s.id, legacy.clone()));
+                }
+            }
+        }
+        // Upgrading an exact device registration also changes the binding for
+        // sessions still using that device. Disclose those before upgrading.
+        if !candidates.is_empty() {
+            candidates.extend(exact);
+        }
+        candidates.sort();
+        let challenge = crate::tasks::digest(
+            &serde_json::to_vec(&(
+                &old,
+                &live,
+                &candidates,
+                grant_trust,
+                self.trusted_project(root)?,
+            ))
+            .unwrap(),
+        );
+        let reconnect = match decision {
+            Some(d) if candidates.is_empty() || d.challenge != challenge => {
+                return Err(STALE.into());
+            }
+            Some(d) => matches!(d.choice, Choice::Reconnect),
+            None if !candidates.is_empty() => {
+                return Ok(Err(Prompt {
+                    root: root.into(),
+                    conversation_count: candidates.len(),
+                    challenge,
+                }));
+            }
+            None => false,
+        };
+        let replace = !unchanged || reconnect && old.identity.as_ref() != Some(&live);
+        let current = if replace {
+            ProjectBinding {
+                id: key,
+                root: root.into(),
+                identity: Some(live.clone()),
+            }
+        } else {
+            old.clone()
+        };
+        if (replace || reconnect)
+            && self.all()?.iter().any(|r| {
+                r.phase.active()
+                    && r.configuration
+                        .as_ref()
+                        .is_some_and(|c| c.project.id == old.id)
+            })
+        {
             return Err("Work is still running in the previous folder. Stop it or wait for it to finish, then add the folder again.".into());
         }
-        let mut config = self.configuration_for(root)?;
-        config.cbm = None;
-        config.investigator = None;
-        config.revision = self.next_configuration_revision()?;
-        let tx = self.conn.transaction().map_err(|_| "Cannot open project registration")?;
-        tx.execute_batch("CREATE TABLE IF NOT EXISTS previous_project_bindings (project TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(project,body))")
+        if replace {
+            let mut config = self.configuration_for(root)?;
+            config.cbm = None;
+            config.investigator = None;
+            config.revision = self.next_configuration_revision()?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS previous_project_bindings (
+                project TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(project,body));",
+            )
             .map_err(|_| "Cannot preserve previous project binding")?;
-        tx.execute("INSERT OR IGNORE INTO previous_project_bindings VALUES(?1,?2)", params![current.id, serde_json::to_string(&old).unwrap()])
+            tx.execute(
+                "INSERT OR IGNORE INTO previous_project_bindings VALUES(?1,?2)",
+                params![current.id, serde_json::to_string(&old).unwrap()],
+            )
             .map_err(|_| "Cannot preserve previous project binding")?;
-        if old.identity.is_none() {
-            // Explicit folder selection reconnects imported chats recorded while
-            // the path was missing. Sessions from actual replaced folders stay fenced.
-            tx.execute("UPDATE sessions SET body=json_set(body,'$.project',json(?2))
+            if old.identity.is_none() {
+                // Explicit folder selection reconnects imported chats recorded while
+                // the path was missing. Sessions from actual replaced folders stay fenced.
+                tx.execute(
+                    "UPDATE sessions SET body=json_set(body,'$.project',json(?2))
                 WHERE json_extract(body,'$.project.id')=?1
                   AND json_type(body,'$.project.identity')='null'
                   AND json_type(body,'$.imported_history')='object'",
-                params![current.id,serde_json::to_string(&current).unwrap()])
-                .map_err(|_|"Cannot reconnect imported conversations")?;
-        }
-        tx.execute("UPDATE projects SET body=?2,trusted=?3 WHERE id=?1", params![current.id, serde_json::to_string(&current).unwrap(), grant_trust])
+                    params![current.id, serde_json::to_string(&current).unwrap()],
+                )
+                .map_err(|_| "Cannot reconnect imported conversations")?;
+            }
+            tx.execute(
+                "UPDATE projects SET body=?2,trusted=?3 WHERE id=?1",
+                params![
+                    current.id,
+                    serde_json::to_string(&current).unwrap(),
+                    grant_trust
+                ],
+            )
             .map_err(|_| "Cannot register replacement folder")?;
-        tx.execute("INSERT INTO configurations VALUES(?1,?2)", params![config.revision, serde_json::to_string(&config).unwrap()])
+            tx.execute(
+                "INSERT INTO configurations VALUES(?1,?2)",
+                params![config.revision, serde_json::to_string(&config).unwrap()],
+            )
             .map_err(|_| "Cannot register replacement configuration")?;
-        tx.commit().map_err(|_| "Cannot save replacement folder")?;
-        Ok(current)
+        } else if grant_trust {
+            tx.execute("UPDATE projects SET trusted=1 WHERE id=?1", [&current.id])
+                .map_err(|_| "Cannot update trust")?;
+        }
+        if reconnect {
+            for (_, legacy) in candidates {
+                tx.execute(
+                    "INSERT OR IGNORE INTO project_reconnections VALUES(?1,?2,?3,?4,?5)",
+                    params![current.id, root, legacy, live, crate::now()],
+                )
+                .map_err(|_| "Cannot persist project reconnection")?;
+            }
+        }
+        finish(tx, current)
     }
 
     pub fn register_project(&mut self, root: &str) -> Result<ProjectBinding, String> {
-        self.register_project_with_trust(root, false)
-    }
-
-    fn register_project_with_trust(&mut self, root: &str, grant_trust: bool) -> Result<ProjectBinding, String> {
         if root.len() > 4096 || root.chars().any(char::is_control) {
             return Err("Invalid project path".into());
         }
@@ -199,8 +442,11 @@ impl Store {
             return Ok(old);
         }
         let configuration = self.configuration()?;
-        let tx = self.conn.transaction().map_err(|_| "Cannot register project")?;
-        insert_project(&tx,&p,grant_trust,configuration)?;
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|_| "Cannot register project")?;
+        insert_project(&tx, &p, false, configuration)?;
         tx.commit()
             .map_err(|_| "Cannot commit project registration")?;
         Ok(p)
@@ -490,7 +736,283 @@ mod tests {
         recorded
     }
 
-    // Issue #45: macOS renumbers st_dev across boots.
+    #[cfg(target_os = "macos")]
+    fn decide(store: &mut Store, root: &str, choice: Choice) -> ProjectBinding {
+        let prompt = store
+            .select_with_decision(root, false, None)
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(prompt.conversation_count, 1);
+        let decision = Decision {
+            challenge: prompt.challenge,
+            choice,
+        };
+        store
+            .select_with_decision(root, false, Some(decision))
+            .unwrap()
+            .unwrap()
+    }
+
+    // Protects: a UUID-less registration reusing a superseded device and inode cannot revive history.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn issue45_superseded_device_cannot_regain_exact_authority() {
+        use std::os::unix::fs::MetadataExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_str().unwrap();
+        let mut store = Store::open_memory(root).unwrap();
+        let original = store.execution_project(&store.session).unwrap();
+        let meta = temp.path().metadata().unwrap();
+        let device = format!("{}:{}", meta.dev(), meta.ino());
+        let legacy = record_identity(&store, &original, &device);
+        assert_eq!(store.execution_project(&store.session).unwrap(), legacy);
+        // Registration moved away, then a UUID-less disk returned the exact fallback.
+        store
+            .conn
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS previous_project_bindings (
+            project TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(project,body))",
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO previous_project_bindings VALUES(?1,?2)",
+                params![legacy.id, serde_json::to_string(&legacy).unwrap()],
+            )
+            .unwrap();
+        let other = format!("{}:{}", meta.dev() + 1, meta.ino());
+        store
+            .conn
+            .execute(
+                "UPDATE projects SET body=json_set(body,'$.identity',?1)",
+                [other],
+            )
+            .unwrap();
+        assert!(store.execution_project(&store.session).is_err());
+        store
+            .conn
+            .execute(
+                "UPDATE projects SET body=json_set(body,'$.identity',?1)",
+                [device],
+            )
+            .unwrap();
+        assert!(store.execution_project(&store.session).is_err());
+        assert_eq!(decide(&mut store, root, Choice::AddOnly), original);
+        assert!(store.execution_project(&store.session).is_err());
+        assert_eq!(decide(&mut store, root, Choice::Reconnect), original);
+        assert_eq!(store.execution_project(&store.session).unwrap(), legacy);
+    }
+
+    // Protects: older writers replacing A with B and back cannot revive A's confirmation.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn issue45_downgrade_invalidates_reconnections() {
+        use std::os::unix::fs::MetadataExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_str().unwrap();
+        let db = temp.path().join("state.db");
+        let mut store = Store::open(&db, root).unwrap();
+        let session = store.session.clone();
+        let a = store.execution_project(&session).unwrap();
+        let inode = temp.path().metadata().unwrap().ino();
+        record_identity(&store, &a, &format!("1:{inode}"));
+        let b = ProjectBinding {
+            identity: Some(format!("volume:{}:{inode}", "bb".repeat(16))),
+            ..a.clone()
+        };
+        for sql in [
+            // 2a1cfb06 select_project_folder_with_trust
+            "UPDATE projects SET body=?2,trusted=?3 WHERE id=?1",
+            "INSERT OR REPLACE INTO projects VALUES(?1,?2,?3)",
+            "INSERT INTO projects VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET body=excluded.body",
+        ] {
+            assert_eq!(decide(&mut store, root, Choice::Reconnect), a);
+            store.set_trust(root, true).unwrap();
+            store.execution_project(&session).unwrap();
+            drop(store);
+            let old = Connection::open(&db).unwrap();
+            for binding in [&b, &a] {
+                old.execute(
+                    sql,
+                    params![a.id, serde_json::to_string(binding).unwrap(), false],
+                )
+                .unwrap();
+            }
+            drop(old);
+            store = Store::open(&db, root).unwrap();
+            assert!(store.execution_project(&session).is_err(), "{sql}");
+        }
+    }
+
+    // Protects: schema migration must preserve disconnected history without execution authority.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn issue45_schema16_opens_before_reconnection() {
+        use std::os::unix::fs::MetadataExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_str().unwrap();
+        let db = temp.path().join("state.db");
+        let store = Store::open(&db, root).unwrap();
+        let session = store.session.clone();
+        let original = store.session_project(&session).unwrap();
+        let inode = temp.path().metadata().unwrap().ino();
+        let old = record_identity(&store, &original, &format!("1:{inode}"));
+        crate::persistence_tests::remove_lead_image_extension_for_legacy_fixture(&store);
+        store
+            .conn
+            .execute_batch("UPDATE meta SET value='16' WHERE key='schema'")
+            .unwrap();
+        drop(store);
+        let store = Store::open(&db, root).unwrap();
+        assert_eq!(store.session_by_id(&session).unwrap().project, old);
+        assert!(store.execution_project(&session).is_err());
+    }
+
+    // Protects: stale sessions and failed writes cannot commit trust or revive old authority.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn issue45_reconnection_is_atomic_and_invalidated_on_replacement() {
+        use std::os::unix::fs::MetadataExt;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("repo");
+        std::fs::create_dir(&path).unwrap();
+        let inode = path.metadata().unwrap().ino();
+        let root = path.to_str().unwrap();
+        let mut store = Store::open_memory(root).unwrap();
+        let session = store.session.clone();
+        let original = store.session_project(&session).unwrap();
+        let old = record_identity(&store, &original, &format!("1:{inode}"));
+        let prompt = store
+            .select_with_decision(root, true, None)
+            .unwrap()
+            .unwrap_err();
+        let decision = || {
+            Some(Decision {
+                choice: Choice::Reconnect,
+                challenge: prompt.challenge.clone(),
+            })
+        };
+        store.conn.execute_batch("CREATE TEMP TRIGGER refuse BEFORE INSERT ON project_reconnections BEGIN SELECT RAISE(ABORT,'test'); END;").unwrap();
+        assert!(store.select_with_decision(root, true, decision()).is_err());
+        assert_eq!(store.project_by_id(&old.id).unwrap(), old);
+        assert!(!store.trusted_project(root).unwrap());
+        store.conn.execute_batch("DROP TRIGGER refuse").unwrap();
+        store.conn.execute("INSERT INTO sessions SELECT 'another-session',json_set(body,'$.id','another-session') FROM sessions WHERE id=?1", [&session]).unwrap();
+        assert_eq!(
+            store
+                .select_with_decision(root, true, decision())
+                .unwrap_err(),
+            STALE
+        );
+        assert!(!store.trusted_project(root).unwrap());
+        let updated = store
+            .select_with_decision(root, false, None)
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(updated.conversation_count, 2);
+        let accept = Decision {
+            choice: Choice::Reconnect,
+            challenge: updated.challenge,
+        };
+        store
+            .select_with_decision(root, false, Some(accept))
+            .unwrap()
+            .unwrap();
+        assert_eq!(store.execution_project(&session).unwrap(), old);
+        let file = std::fs::File::open(root).unwrap();
+        assert!(crate::project_identity::matches_file(
+            store.live_project(&session).unwrap().identity.as_deref(),
+            &file
+        ));
+        let moved = temp.path().join("original");
+        std::fs::rename(root, &moved).unwrap();
+        std::fs::create_dir(root).unwrap();
+        store.select_project_folder(root).unwrap();
+        std::fs::remove_dir(root).unwrap();
+        std::fs::rename(moved, root).unwrap();
+        assert!(store.execution_project(&session).is_err());
+        let again = store
+            .select_with_decision(root, false, None)
+            .unwrap()
+            .unwrap_err();
+        let decline = Decision {
+            choice: Choice::AddOnly,
+            challenge: again.challenge,
+        };
+        store
+            .select_with_decision(root, false, Some(decline))
+            .unwrap()
+            .unwrap();
+        assert!(store.execution_project(&session).is_err());
+    }
+
+    // Protects: re-registering the original directory restores only its own legacy session.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn issue45_volume_registration_keeps_legacy_session() {
+        use std::os::unix::fs::MetadataExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        let inode = root.metadata().unwrap().ino();
+        let root = root.to_str().unwrap();
+        let db = temp.path().join("state.db");
+        let mut store = Store::open(&db, root).unwrap();
+        let session = store.session.clone();
+        let volume = store.session_project(&session).unwrap();
+        let legacy = record_identity(&store, &volume, &format!("1:{inode}"));
+        let original = temp.path().join("original");
+        std::fs::rename(root, &original).unwrap();
+        std::fs::create_dir(root).unwrap();
+        assert_ne!(store.select_project_folder(root).unwrap(), volume);
+        assert!(store.execution_project(&session).is_err());
+        std::fs::rename(root, temp.path().join("replacement")).unwrap();
+        std::fs::rename(original, root).unwrap();
+        assert_eq!(decide(&mut store, root, Choice::AddOnly), volume);
+        assert!(store.execution_project(&session).is_err());
+        let mut saved = store.session_by_id(&session).unwrap();
+        assert!(store.save_session(&saved).is_err());
+        assert!(store.admit(&command(&session, "blocked-command")).is_err());
+        assert_eq!(decide(&mut store, root, Choice::Reconnect), volume);
+        assert_eq!(store.live_project(&session).unwrap(), volume);
+        assert!(!store.trusted_project(root).unwrap());
+        saved.title = "Recovered conversation".into();
+        store.save_session(&saved).unwrap();
+        saved.project = volume.clone();
+        assert!(store.save_session(&saved).is_err());
+        let receipt = store.admit(&command(&session, "mixed-command")).unwrap();
+        let snapshot = receipt.configuration.unwrap();
+        assert_eq!(snapshot.project, legacy);
+        store.validate_snapshot(&snapshot).unwrap();
+        drop(store);
+        let mut store = Store::open(&db, root).unwrap();
+        store.pause_queue(false).unwrap();
+        assert_eq!(store.claim_next().unwrap().unwrap().id, "mixed-command");
+        assert!(store.claim_next().unwrap().is_none());
+        assert_eq!(store.execution_project(&session).unwrap(), legacy);
+        assert_eq!(store.session_by_id(&session).unwrap().title, saved.title);
+        let wrong = ProjectBinding {
+            identity: Some(format!("volume:wrong:{inode}")),
+            ..volume
+        };
+        store
+            .conn
+            .execute(
+                "UPDATE projects SET body=?1",
+                [serde_json::to_string(&wrong).unwrap()],
+            )
+            .unwrap();
+        assert!(store.execution_project(&session).is_err());
+        assert!(
+            store
+                .save_session(&store.session_by_id(&session).unwrap())
+                .is_err()
+        );
+        assert!(store.validate_snapshot(&snapshot).is_err());
+    }
+
+    // Protects: device renumbering and historical registrations require a decision before queue release.
     #[cfg(target_os = "macos")]
     #[test]
     fn issue45_projects_survive_device_renumbering() {
@@ -506,11 +1028,13 @@ mod tests {
         store.set_trust(root, true).unwrap();
         store.admit(&command(&session, "queued-command")).unwrap();
         let original = store.session_project(&session).unwrap();
-        let first = record_identity(&store, &original, &format!("1:{inode}"));
-        assert_eq!(store.execution_project(&session).unwrap(), first);
-        // Re-adding keeps the stored binding, its trust and its conversations.
-        assert_eq!(store.select_project_folder(root).unwrap(), first);
-        assert_eq!(store.register_project(root).unwrap(), first);
+        let device = std::fs::metadata(root).unwrap().dev();
+        let exact = record_identity(&store, &original, &format!("{device}:{inode}"));
+        assert_eq!(store.select_project_folder(root).unwrap(), exact);
+        let first = record_identity(&store, &exact, &format!("1:{inode}"));
+        assert!(store.execution_project(&session).is_err());
+        assert!(store.select_project_folder(root).is_err());
+        assert!(store.register_project(root).is_err());
         assert!(store.trusted_project(root).unwrap());
 
         // Earlier releases recorded a second device number when re-adding it.
@@ -520,9 +1044,17 @@ mod tests {
         store.conn.execute("UPDATE projects SET body=?1", [serde_json::to_string(&second).unwrap()]).unwrap();
         drop(store);
         let mut store = Store::open(&db, root).unwrap();
-        assert_eq!(store.execution_project(&session).unwrap(), first);
+        assert!(store.execution_project(&session).is_err());
         store.pause_queue(false).unwrap();
+        assert!(store.claim_next().unwrap().is_none());
+        assert_eq!(
+            store.get("queued-command").unwrap().unwrap().detail,
+            RECONNECT
+        );
+        decide(&mut store, root, Choice::Reconnect);
+        assert_eq!(store.execution_project(&session).unwrap(), first);
         assert_eq!(store.claim_next().unwrap().unwrap().id, "queued-command");
+        assert!(store.claim_next().unwrap().is_none());
 
         // The same path with another inode is still a different folder.
         std::fs::rename(root, temp.path().join("moved")).unwrap();
@@ -545,8 +1077,19 @@ mod tests {
         std::fs::create_dir(root).unwrap();
         store.select_project_folder(root).unwrap();
         store.pause_queue(false).unwrap();
-        let claimed = store.claim_next().unwrap().unwrap();
-        assert_eq!(claimed.id, "queued-command");
+        assert!(store.claim_next().unwrap().is_none());
+        let other = store
+            .register_project(temp.path().to_str().unwrap())
+            .unwrap();
+        let other_session = create(&mut store, &other, "other-session");
+        store
+            .admit(&command(&other_session.id, "other-command"))
+            .unwrap();
+        assert_eq!(store.claim_next().unwrap().unwrap().id, "other-command");
+        assert_eq!(
+            store.get("queued-command").unwrap().unwrap().phase,
+            deck2_shared::Phase::Queued
+        );
         // Execution still refuses the replacement before any native dispatch.
         assert!(store.execution_project(&session).is_err());
     }

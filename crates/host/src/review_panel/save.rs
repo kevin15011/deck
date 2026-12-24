@@ -349,7 +349,7 @@ fn replace(
     }
     let staged = fs::EntryMetadata::from(&file.metadata().map_err(|_| WRITE)?);
     let store = app.store.lock().unwrap();
-    if &store.execution_project(session).map_err(|_| PROJECT)? != project {
+    if &store.live_project(session).map_err(|_| PROJECT)? != project {
         return Err(PROJECT);
     }
     trusted(&store, project)?;

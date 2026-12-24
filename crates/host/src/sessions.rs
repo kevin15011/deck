@@ -120,8 +120,15 @@ impl Store {
         Ok(s)
     }
     pub(crate) fn save_session(&mut self, s: &Session) -> Result<(), String> {
-        if self.project_by_id(&s.project.id)? != s.project { return Err("Session project mismatch".into()); }
-        if let Ok(old) = self.session_by_id(&s.id) && old.project != s.project {return Err("Session project is immutable".into());}
+        let current = self.project_by_id(&s.project.id)?;
+        if let Ok(old) = self.session_by_id(&s.id) {
+            if old.project != s.project {
+                return Err("Session project is immutable".into());
+            }
+            self.authorized_binding(&s.project)?;
+        } else if current != s.project {
+            return Err("Session project mismatch".into());
+        }
         self.conn.execute("INSERT INTO sessions VALUES (?1,?2) ON CONFLICT(id) DO UPDATE SET body=excluded.body",params![s.id,serde_json::to_string(s).map_err(|_|"Cannot encode conversation")?]).map_err(|_|"Cannot persist conversation")?;
         Ok(())
     }
@@ -197,8 +204,23 @@ impl Store {
         let Some(occupied) = self.occupied_roots(&pending, live)? else { return Ok(None) };
         let mut eligible = Vec::new();
         let mut maintenance_wait = std::collections::HashSet::new();
-        for mut r in pending.into_iter().filter(|r| r.phase == Phase::Queued && (!paused || r.mode == Mode::SessionV1)) {
-            if let Some(reason) = self.update_blocker_for_snapshot(r.configuration.as_ref(), crate::runner_updates::lead_runner(r.configuration.as_ref()))? {
+        for mut r in pending
+            .into_iter()
+            .filter(|r| r.phase == Phase::Queued && (!paused || r.mode == Mode::SessionV1))
+        {
+            if let Some(snapshot) = &r.configuration
+                && self.authorized_binding(&snapshot.project).is_err()
+            {
+                if r.detail != crate::projects::RECONNECT {
+                    r.detail = crate::projects::RECONNECT.into();
+                    self.save(&mut r)?;
+                }
+                continue;
+            }
+            if let Some(reason) = self.update_blocker_for_snapshot(
+                r.configuration.as_ref(),
+                crate::runner_updates::lead_runner(r.configuration.as_ref()),
+            )? {
                 if r.detail != reason {
                     r.detail = reason;
                     self.save(&mut r)?;

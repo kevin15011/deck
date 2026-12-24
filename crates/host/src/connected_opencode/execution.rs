@@ -1226,6 +1226,9 @@ fn location_allowed(
     if !write && !matches!(role, "quality" | "investigate") {
         return false;
     }
+    let Ok(ref project) = store.authorized_binding(project) else {
+        return false;
+    };
     let target = match tool {
         "read" => Target::read(project, path),
         "write" | "edit" if write => Target::write(project, path, tool == "write"),

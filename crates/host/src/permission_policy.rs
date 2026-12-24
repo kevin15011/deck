@@ -139,7 +139,18 @@ impl Store {
             material,
             option_id: String::new(),
         };
-        let Some(external) = crate::permission_bounds::external_files(d, &scope) else {
+        // Resolve relative external paths using the live directory. The grant
+        // still hashes the immutable admission actor below.
+        let current = self.authorized_binding(&snapshot.project)?;
+        let mut resolved;
+        let paths = if current != snapshot.project {
+            resolved = scope.clone();
+            resolved.actor["project"] = json!(current);
+            &resolved
+        } else {
+            &scope
+        };
+        let Some(external) = crate::permission_bounds::external_files(d, paths) else {
             return Ok(None);
         };
         if !external.is_empty() {
