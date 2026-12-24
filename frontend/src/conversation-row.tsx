@@ -6,7 +6,7 @@ import type {TimelineRow} from './conversation-timeline';
 import {imageURL,type Preview} from './images';
 import {InlineSubagent} from './inline-subagents';
 import {LeadReplyText,leadMessageText,type useDisplayedReplies} from './lead-replies';
-import {partitionLeadSegments} from './lead-segments';
+import {leadMessageTimes,partitionLeadSegments} from './lead-segments';
 import {resendQueuedSteer} from './live-steering';
 import {Markdown} from './markdown';
 import {MessageCopy,MessageTime} from './message-copy';
@@ -40,6 +40,8 @@ export function renderConversationRow(row:TimelineRow,{
 }:ConversationRowOptions){
  if(row.task)return <InlineSubagent task={row.task} attempt={row.attempt} step={memberActivity.get(row.task.id)} connected={connected}/>;
  const r=row.receipt;
+ const times=leadMessageTimes(r.message_times,r.presentation?.recorded_runner,r.phase);
+ const segments=partitionLeadSegments(r.text,times);
  return <div className="exchange" id={"exchange-"+r.id} key={r.id}>
   {!r.continuation&&<article className="message user user-message">
    <div className="message-meta"><strong>You</strong><MessageTime timestamp={r.accepted_ms}/><MessageCopy text={r.prompt}/></div>
@@ -56,7 +58,11 @@ export function renderConversationRow(row:TimelineRow,{
    return <article className="message user user-message" key={s.id}>
     <div className="message-meta">
      <strong>You</strong>
-     <span>{s.state==='accepted'?'Sent live':s.resendRequested?'Resend requested':'Live delivery unconfirmed'}</span>
+     <span title={s.state==='accepted'&&r.presentation?.recorded_runner==='opencode'
+      ?'OpenCode received this message. The model may read it on the next turn.'
+      :undefined}>{s.state==='accepted'
+      ?(r.presentation?.recorded_runner==='opencode'?'Received by OpenCode':'Sent live')
+      :s.resendRequested?'Resend requested':'Live delivery unconfirmed'}</span>
      {s.state==='uncertain'&&!s.resendRequested&&<button className="quiet" type="button" disabled={!connected||active(r)||r.phase==='uncertain'}
        title="The original message may already have reached the Lead"
        onClick={()=>void resendQueuedSteer(r.id,s.id).catch(e=>setError((e as Error).message))}>Resend message</button>}
@@ -78,13 +84,13 @@ export function renderConversationRow(row:TimelineRow,{
     <span>{r.presentation?.recorded_runner||'Runner unavailable'}{r.model?' · '+r.model:''}</span>
     {r.phase!=='completed'&&<span className="phase">{phase(r)}</span>}
     <MessageTime label="Response started"
-      timestamp={partitionLeadSegments(r.text,r.message_times)?.answers[0]?.at_ms??(partitionLeadSegments(r.text,r.message_times)?null:r.message_times?.[0]?.at_ms??r.first_output_ms)}/>
-    <MessageCopy text={partitionLeadSegments(r.text,r.message_times)?.answers.map(part=>part.text).join('\n\n')??leadMessageText(r.text,0,r.message_times?.[1]?.start)}/>
+      timestamp={segments?segments.answers[0]?.at_ms??null:times?.[0]?.at_ms??r.first_output_ms}/>
+    <MessageCopy text={segments?.answers.map(part=>part.text).join('\n\n')??leadMessageText(r.text,0,times?.[1]?.start)}/>
    </div>
    <ExecutionNotice record={r} className="activity-meta"/>
    <div className="answer">
     <LeadReplyText screenshots={{session:r.session,images:r.leadImages,onPreview:setPreview}}
-      times={r.message_times} text={r.text} running={active(r)} live={liveChatVisible&&active(r)}
+      times={times} text={r.text} running={active(r)} live={liveChatVisible&&active(r)}
       attempt={r.attempt} revealOnMount={newLiveSnapshot&&active(r)} onGrowth={followTranscript}
       fallback={r.phase==='queued'
        ?(r.detail.startsWith('Waiting for subagent ')||runnerMaintenanceWait(r.detail)?r.detail:'Waiting in the queue; definitely undispatched.')

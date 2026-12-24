@@ -1,15 +1,21 @@
-use std::{iter::Peekable, path::Path, str::Chars};
+use std::{
+    iter::Peekable,
+    path::{Path, PathBuf},
+    str::Chars,
+};
 
 #[derive(Clone, Copy)]
-enum Separator {
+pub(super) enum Separator {
     End,
     Next,
-    Chain,
+    Pipe,
+    And,
+    Or,
     Open,
     Close,
 }
 
-enum Token {
+pub(super) enum Token {
     Word(String),
     Separator(Separator),
 }
@@ -47,7 +53,7 @@ pub(super) fn reusable(command: &str, root: &Path, cwd: &Path) -> bool {
         match separator {
             Separator::Open if !complete => groups += 1,
             Separator::Close if complete && groups > 0 => groups -= 1,
-            Separator::Chain if complete => complete = false,
+            Separator::Pipe | Separator::And | Separator::Or if complete => complete = false,
             Separator::Next => complete = false,
             Separator::End if groups == 0 => return true,
             _ => return false,
@@ -73,10 +79,13 @@ fn tokenize(command: &str) -> Option<Vec<Token>> {
             '(' => Separator::Open,
             ')' => Separator::Close,
             '|' => {
-                chars.next_if_eq(&'|');
-                Separator::Chain
+                if chars.next_if_eq(&'|').is_some() {
+                    Separator::Or
+                } else {
+                    Separator::Pipe
+                }
             }
-            '&' if chars.next_if_eq(&'&').is_some() => Separator::Chain,
+            '&' if chars.next_if_eq(&'&').is_some() => Separator::And,
             '<' if chars.next_if_eq(&'<').is_some() => {
                 while chars.next_if(|ch| matches!(ch, ' ' | '\t')).is_some() {}
                 let mut delimiter = String::new();
@@ -161,11 +170,14 @@ fn skip_heredoc(chars: &mut Peekable<Chars<'_>>, delimiter: &str, literal: bool)
     }
 }
 
+pub(super) fn resolve_within(root: &Path, cwd: &Path, dir: &str) -> Option<PathBuf> {
+    let resolved = std::fs::canonicalize(cwd.join(dir)).ok()?;
+    let root = std::fs::canonicalize(root).ok()?;
+    (resolved.is_dir() && resolved.starts_with(root)).then_some(resolved)
+}
+
 fn within(root: &Path, cwd: &Path, dir: &str) -> bool {
-    std::fs::canonicalize(cwd.join(dir))
-        .ok()
-        .zip(std::fs::canonicalize(root).ok())
-        .is_some_and(|(resolved, root)| resolved.is_dir() && resolved.starts_with(root))
+    resolve_within(root, cwd, dir).is_some()
 }
 
 /// Conservative text scan for Git that could discard or rewrite work anywhere
@@ -394,12 +406,12 @@ pub(super) fn simple_command(words: &[&str], root: &Path, cwd: &Path) -> bool {
         && !dispatches.iter().any(|protected| head.eq_ignore_ascii_case(protected))
 }
 
-fn is_git_helper(name: &str) -> bool {
+pub(super) fn is_git_helper(name: &str) -> bool {
     name.get(..4).is_some_and(|prefix| prefix.eq_ignore_ascii_case("git-"))
 }
 
 // `N`, `N,M` or `$` ranges followed by `p`: prints lines and nothing else.
-fn print_range(script: &str) -> bool {
+pub(super) fn print_range(script: &str) -> bool {
     script.strip_suffix('p').is_some_and(|range| {
         let parts: Vec<_> = range.split(',').collect();
         parts.len() <= 2
@@ -496,5 +508,23 @@ mod tests {
             assert!(!reusable(command, root, root), "{command}");
         }
         assert!(reusable("cat source.txt", root, root));
+    }
+
+    // Protects: OpenCode literal lexer additions must not broaden Claude's reusable classifier.
+    #[test]
+    fn opencode_literal_extensions_stay_rejected_by_claude() {
+        let root = Path::new("/project");
+        for command in [
+            r#"grep -n "Foo\|Bar\b\|\.x" file | head -100"#,
+            r#"grep -rn "A\|B" src --include=*.tsx --include=*.ts | head -40"#,
+            r#"rg -n "A|B" frontend/src/*.test.ts* docs/*.md | head -160"#,
+            "cat file 2>/dev/null | head -60",
+            r#"time bun test test.ts -t "A|B" 2>&1 | head -30"#,
+            "ls 2>/dev/null",
+            "ls 2>&1",
+            "time ls",
+        ] {
+            assert!(!reusable(command, root, root), "{command}");
+        }
     }
 }

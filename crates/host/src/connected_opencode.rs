@@ -285,6 +285,71 @@ pub fn acp_response(message: &Value, expected_id: u64) -> Result<Value, Failure>
     message.get("result").cloned().ok_or(Failure::Protocol)
 }
 
+/// OpenCode 2.x advertises live steering via top-level `initialize`
+/// `result._meta.steering.supported == true`.
+pub(crate) fn steering_supported(initialize_result: &Value) -> bool {
+    initialize_result["_meta"]["steering"]["supported"].as_bool() == Some(true)
+}
+
+/// Format a queued Lead text input for `_session/steering`. Prefixing with the
+/// host reference keeps user text starting with `/` from triggering slash commands.
+pub(crate) fn steering_prompt_text(
+    input: &deck2_shared::SteeringReceipt,
+    owner_attempt: &str,
+) -> String {
+    let source_id = input
+        .queued_source
+        .as_ref()
+        .map(|s| s.id.as_str())
+        .unwrap_or(input.command.id.as_str());
+    let source_attempt = input
+        .queued_source
+        .as_ref()
+        .map(|s| s.attempt.as_str())
+        .unwrap_or(owner_attempt);
+    format!(
+        "Current host input reference: promptId={} steeringId={} task attempt={}. This is genuine user input. Only genuine admitted user input is decision evidence.\nCurrent input: {}",
+        source_id, input.command.id, source_attempt, input.command.text,
+    )
+}
+
+/// Classify a correlated JSON-RPC 2.0 response for `_session/steering`.
+/// Only exact `result.outcome == "injected"` confirms OpenCode inbox acceptance.
+/// Definite non-delivery (`promptRequired`, `noRunningTurn`, `-32601`, `-32602`)
+/// returns `Rejected`; anything lost, malformed, or ambiguous returns `Uncertain`.
+pub(crate) fn steering_reply_state(
+    message: &Value,
+    expected_id: u64,
+    expected_session: &str,
+) -> deck2_shared::SteeringState {
+    use deck2_shared::SteeringState;
+    if message["jsonrpc"] != "2.0"
+        || message["id"] != expected_id
+        || message.get("method").is_some()
+    {
+        return SteeringState::Uncertain;
+    }
+    match (message.get("result"), message.get("error")) {
+        (Some(result), None) => {
+            if let Some(sid) = result.get("sessionId")
+                && sid.as_str() != Some(expected_session)
+            {
+                return SteeringState::Uncertain;
+            }
+            match result["outcome"].as_str() {
+                Some("injected") => SteeringState::Accepted,
+                Some("promptRequired" | "noRunningTurn") => SteeringState::Rejected,
+                _ => SteeringState::Uncertain,
+            }
+        }
+        (None, Some(error)) if error["message"].is_string()
+            && matches!(error["code"].as_i64(), Some(-32601 | -32602)) => {
+            SteeringState::Rejected
+        }
+        _ => SteeringState::Uncertain,
+    }
+}
+
 /// One owned ACP `session/prompt`. Dispatch becomes irreversible before writing
 /// to stdio; cancellation, a lost response, or an uncertain acknowledgment can
 /// never retry it.
@@ -382,29 +447,51 @@ impl Turn {
     }
 }
 
+/// Return the unique valid `allow_once` optionId in an ACP permission request.
+/// Rejects missing, invalid, duplicate `optionId`, or multiple `allow_once` options.
+pub(crate) fn unique_allow_once_id(options: &Value) -> Option<&str> {
+    let options = options.as_array()?;
+    let mut matches = options.iter().filter(|option| option["kind"] == "allow_once");
+    let option = match (matches.next(), matches.next()) {
+        (Some(option), None) => option,
+        _ => return None,
+    };
+    let id = option["optionId"].as_str().filter(|id| {
+        token(id, 128)
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-.:/".contains(&b))
+    })?;
+    (options.iter().filter(|opt| opt["optionId"] == id).count() == 1).then_some(id)
+}
+
 /// Select an ACP permission option only when its `optionId` is unique in this
 /// request. Never promote session consent to `allow_always`.
 pub fn acp_permission_outcome(options: &Value, allow: bool) -> Value {
-    let kind = if allow { "allow_once" } else { "reject_once" };
-    let options = options.as_array().map(Vec::as_slice).unwrap_or_default();
-    match options
-        .iter()
-        .find(|option| option["kind"] == kind)
-        .and_then(|option| {
-            option["optionId"].as_str().filter(|id| {
-                token(id, 128)
-                    && id
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"_-.:/".contains(&b))
+    let selected = if allow {
+        unique_allow_once_id(options)
+    } else {
+        let options = options.as_array().map(Vec::as_slice).unwrap_or_default();
+        options
+            .iter()
+            .find(|option| option["kind"] == "reject_once")
+            .and_then(|option| {
+                option["optionId"].as_str().filter(|id| {
+                    token(id, 128)
+                        && id
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"_-.:/".contains(&b))
+                })
             })
-        })
-        .filter(|id| {
-            options
-                .iter()
-                .filter(|option| option["optionId"] == *id)
-                .count()
-                == 1
-        }) {
+            .filter(|id| {
+                options
+                    .iter()
+                    .filter(|option| option["optionId"] == *id)
+                    .count()
+                    == 1
+            })
+    };
+    match selected {
         Some(id) => json!({"outcome":{"outcome":"selected","optionId":id}}),
         None => json!({"outcome":{"outcome":"cancelled"}}),
     }
@@ -414,6 +501,7 @@ pub fn acp_permission_outcome(options: &Value, allow: bool) -> Value {
 mod tests;
 
 pub(crate) mod execution;
+pub(crate) mod reuse;
 pub(crate) mod runtime;
 pub(crate) mod source;
 

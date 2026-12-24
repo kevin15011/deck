@@ -15,6 +15,7 @@ pub(crate) enum Integration {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ExecutionProfile {
     IndependentDedicated,
+    #[allow(dead_code)]
     ExclusiveDelegated,
 }
 impl Integration {
@@ -28,18 +29,21 @@ impl Integration {
         }
     }
     pub(crate) fn shares_lead_slots(self) -> bool {
-        matches!(self, Self::Codex | Self::Claude | Self::Agy)
+        matches!(self, Self::Codex | Self::Claude | Self::Agy | Self::OpenCode)
     }
     pub(crate) fn supports_retained_lead(self) -> bool {
         self == Self::Codex
     }
     pub(crate) fn profile(self) -> ExecutionProfile {
         match self {
-            // Codex and Claude members each own a dedicated native process, bridge,
-            // session UUID and scoped MCP credential; nothing is shared but the
-            // read-only credential store, so they may run beside the Lead.
-            Self::Codex | Self::Claude | Self::Agy => ExecutionProfile::IndependentDedicated,
-            Self::OpenCode => ExecutionProfile::ExclusiveDelegated,
+            // Codex, Claude, Agy and OpenCode 2.x ACP members each own a
+            // dedicated native process, bridge, session ID, tool runtime and
+            // exclusive per-context reservation; storage is locked shared, so
+            // they may run beside Leads and other independent members within
+            // configured budgets.
+            Self::Codex | Self::Claude | Self::Agy | Self::OpenCode => {
+                ExecutionProfile::IndependentDedicated
+            }
         }
     }
     pub(crate) fn provenance(

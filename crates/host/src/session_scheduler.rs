@@ -1167,4 +1167,312 @@ mod tests {
         assert_eq!(s.get("queue-cancel").unwrap().unwrap().phase,Phase::Cancelled);
     }
 
+    fn opencode_assignment() -> deck2_shared::MemberAssignment {
+        deck2_shared::MemberAssignment {
+            runner_id: "opencode".into(),
+            model_id: "a/model/revision".into(),
+            thinking: None,
+        }
+    }
+    fn bind_opencode_snapshot(
+        snapshot: &mut deck2_shared::AdmissionSnapshot,
+        role: &str,
+        protocol: &str,
+        version: &str,
+        qualification: &str,
+    ) -> String {
+        let hex = "b".repeat(64);
+        let binding = deck2_shared::RunnerBinding {
+            path: "/fixture/opencode".into(),
+            executable: hex.clone(),
+            ownership: "external_unknown".into(),
+            model: None,
+            qualification: qualification.into(),
+            catalog: None,
+        };
+        snapshot
+            .session_contract
+            .as_mut()
+            .unwrap()
+            .members
+            .insert(role.into(), opencode_assignment());
+        snapshot.runner = Some(binding.clone());
+        snapshot.native = Some(deck2_shared::NativeBinding {
+            runner: deck2_shared::NativeRunner::Opencode,
+            protocol: protocol.into(),
+            version: version.into(),
+            executable: binding,
+            storage: hex.clone(),
+            configuration: hex.clone(),
+            role: hex.clone(),
+        });
+        hex
+    }
+    fn bind_opencode_lead(
+        s: &mut Store,
+        session_id: &str,
+        receipt_ids: &[&str],
+        protocol: &str,
+        version: &str,
+        qualification: &str,
+    ) {
+        let mut session = s.session_by_id(session_id).unwrap();
+        session
+            .contract
+            .as_mut()
+            .unwrap()
+            .members
+            .insert("lead".into(), opencode_assignment());
+        s.save_session(&session).unwrap();
+        for id in receipt_ids {
+            let mut receipt = s.get(id).unwrap().unwrap();
+            bind_opencode_snapshot(
+                receipt.configuration.as_mut().unwrap(),
+                "lead",
+                protocol,
+                version,
+                qualification,
+            );
+            s.save(&mut receipt).unwrap();
+        }
+    }
+    fn bind_opencode_member(
+        s: &mut Store,
+        task_id: &str,
+        protocol: &str,
+        version: &str,
+        qualification: &str,
+    ) {
+        let mut task = s.task(task_id).unwrap();
+        let attempt = &mut task.attempts[0];
+        let hex = bind_opencode_snapshot(
+            attempt.configuration.as_mut().unwrap(),
+            "apply-deep",
+            protocol,
+            version,
+            qualification,
+        );
+        attempt.requested_model = "a/model/revision".into();
+        attempt.provenance = deck2_shared::NativeProvenance {
+            runner: format!("opencode {version}"),
+            integration: crate::connected_opencode::INTEGRATION_MEMBER.into(),
+            executable: hex.clone(),
+            storage: hex.clone(),
+            content: hex,
+        };
+        s.save_task(&task).unwrap();
+    }
+
+    // Protects cross-session scheduling when an admitted OpenCode 2.x ACP Lead
+    // is active, uncertain, or draining while keeping same-session FIFO, Lead
+    // slot caps, legacy exclusion, and unadmitted OpenCode 1.x fencing intact.
+    #[test]
+    fn opencode_lead_shares_slots_without_weakening_fencing_or_limits() {
+        use crate::connected_opencode::{PROTOCOL, QUALIFICATION, VERSION_FAMILY};
+        let mut s = store();
+        let submit = |id: &str, session: &str, queue: bool| {
+            serde_json::from_value(json!({
+                "api": deck2_shared::API, "id": id, "session": session,
+                "prompt": id, "mode": "session_v1", "queue": queue
+            }))
+            .unwrap()
+        };
+        session(&mut s, "oc-session-a", "oc-root-alpha");
+        s.admit(&submit("oc-same-session", "oc-session-a", true)).unwrap();
+        bind_opencode_lead(
+            &mut s,
+            "oc-session-a",
+            &["oc-root-alpha", "oc-same-session"],
+            PROTOCOL,
+            VERSION_FAMILY,
+            QUALIFICATION,
+        );
+        s.create_session(&serde_json::from_value(json!({
+            "api": deck2_shared::API, "id": "codex-session-b", "title": "B",
+            "members": {"lead": {"runnerId": "codex", "modelId": "gpt-6.1-sol"}}
+        })).unwrap()).unwrap();
+        s.admit(&submit("codex-root-beta", "codex-session-b", true)).unwrap();
+        assert_eq!(
+            crate::member_integration::Integration::for_receipt(
+                &s.get("oc-root-alpha").unwrap().unwrap()
+            ),
+            Ok(crate::member_integration::Integration::OpenCode)
+        );
+        assert!(
+            s.claim_next_with_limit(&HashSet::new(), 1, &mut None).unwrap().is_none(),
+            "Lead cap=1 must hold unrelated runner while OpenCode Lead runs"
+        );
+        let claimed = s
+            .claim_next_with_limit(&HashSet::new(), 2, &mut None)
+            .unwrap()
+            .expect("Codex Lead must proceed while OpenCode 2.x Lead runs");
+        assert_eq!(claimed.id, "codex-root-beta");
+        let overlaps: i64 = s.conn.query_row(
+            "SELECT COUNT(*) FROM session_events WHERE kind IN ('receipt:overlap:oc-root-alpha', 'receipt:overlap:codex-root-beta')",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(overlaps, 2, "reciprocal overlap recorded for OpenCode and Codex Leads");
+
+        s.create_session(&serde_json::from_value(json!({
+            "api": deck2_shared::API, "id": "codex-session-c", "title": "C",
+            "members": {"lead": {"runnerId": "codex", "modelId": "gpt-6.1-sol"}}
+        })).unwrap()).unwrap();
+        s.admit(&submit("codex-root-gamma", "codex-session-c", true)).unwrap();
+        assert!(
+            s.claim_next_with_limit(&HashSet::new(), 2, &mut None).unwrap().is_none(),
+            "Lead cap=2 must hold third session"
+        );
+        complete_root(&mut s, "codex-root-beta");
+        assert_eq!(
+            s.claim_next_with_limit(&HashSet::new(), 2, &mut None).unwrap().unwrap().id,
+            "codex-root-gamma"
+        );
+        complete_root(&mut s, "codex-root-gamma");
+        assert!(
+            s.claim_next_with_limit(&HashSet::new(), 2, &mut None).unwrap().is_none(),
+            "same-session OpenCode queue must wait for active turn"
+        );
+
+        let mut uncertain = s.get("oc-root-alpha").unwrap().unwrap();
+        uncertain.phase = Phase::Uncertain;
+        s.save(&mut uncertain).unwrap();
+        assert!(
+            s.claim_next_with_limit(&HashSet::new(), 2, &mut None).unwrap().is_none(),
+            "uncertain OpenCode Lead must fence its own session"
+        );
+        s.admit(&submit("codex-root-delta", "codex-session-b", true)).unwrap();
+        assert_eq!(
+            s.claim_next_with_limit(&HashSet::new(), 2, &mut None).unwrap().unwrap().id,
+            "codex-root-delta",
+            "uncertain OpenCode Lead must not block unrelated Codex Lead within budget"
+        );
+
+        complete_root(&mut s, "oc-root-alpha");
+        let draining = HashSet::from(["oc-root-alpha".to_string()]);
+        assert!(
+            s.claim_next_with_limit(&draining, 2, &mut None).unwrap().is_none(),
+            "draining OpenCode Lead keeps its own session fenced"
+        );
+        assert_eq!(
+            s.claim_next_with_limit(&HashSet::new(), 2, &mut None).unwrap().unwrap().id,
+            "oc-same-session",
+            "OpenCode Lead proceeds while Codex Lead occupies the other slot"
+        );
+
+        complete_root(&mut s, "oc-same-session");
+        complete_root(&mut s, "codex-root-delta");
+        let mut legacy_root = s.get("oc-same-session").unwrap().unwrap();
+        legacy_root.id = "legacy-team-root".into();
+        legacy_root.session = "legacy-session".into();
+        legacy_root.mode = Mode::Team;
+        legacy_root.phase = Phase::Running;
+        assert!(
+            !s.root_available_with_occupied(&Mode::SessionV1, "oc-session-a", &[legacy_root], 2)
+                .unwrap(),
+            "legacy non-SessionV1 root must still block connected OpenCode Lead"
+        );
+
+        bind_opencode_lead(
+            &mut s,
+            "oc-session-a",
+            &["oc-root-alpha"],
+            "http-sse",
+            "1.19.1",
+            "deck2-opencode-1.19.1-http-sse-v1",
+        );
+        let mut legacy_oc = s.get("oc-root-alpha").unwrap().unwrap();
+        legacy_oc.phase = Phase::Running;
+        s.save(&mut legacy_oc).unwrap();
+        assert!(crate::member_integration::Integration::for_receipt(&legacy_oc).is_err());
+        s.admit(&submit("codex-after-legacy", "codex-session-b", true)).unwrap();
+        assert!(
+            s.claim_next_with_limit(&HashSet::new(), 2, &mut None).unwrap().is_none(),
+            "unadmitted legacy OpenCode 1.x Lead must remain exclusive"
+        );
+    }
+
+    // Protects independent scheduling for admitted OpenCode 2.x ACP members:
+    // unrelated Leads and members run within budget, uncertainty stays scoped
+    // to its session, legacy modes stay blocked, and legacy 1.x stays exclusive.
+    #[test]
+    fn opencode_member_runs_independently_with_scoped_uncertainty_and_legacy_fence() {
+        use crate::connected_opencode::{PROTOCOL, QUALIFICATION, VERSION_FAMILY};
+        let mut s = store();
+        session(&mut s, "oc-mem-session-a", "oc-mem-root-alpha");
+        let oc_task = delegate(&mut s, "oc-mem-root-alpha", "oc-m1");
+        bind_opencode_member(&mut s, &oc_task.id, PROTOCOL, VERSION_FAMILY, QUALIFICATION);
+        let claimed = s
+            .claim_configured_member("", &HashSet::new(), 4, Some(4))
+            .unwrap()
+            .expect("OpenCode 2.x member should claim a delegated slot");
+        assert_eq!(claimed.id, oc_task.id);
+        assert!(s.independent_member_worker(&claimed.attempts[0].id).unwrap());
+        assert!(!s.member_blocks_root(&Mode::SessionV1, "oc-mem-session-a").unwrap());
+        assert!(!s.member_blocks_root(&Mode::SessionV1, "oc-mem-session-b").unwrap());
+        assert!(s.member_blocks_root(&Mode::Team, "oc-mem-session-b").unwrap());
+
+        session(&mut s, "oc-mem-session-b", "oc-mem-root-beta");
+        let codex_task = delegate(&mut s, "oc-mem-root-beta", "codex-m1");
+        assert!(
+            s.claim_configured_member("", &HashSet::new(), 1, Some(1)).unwrap().is_none(),
+            "global delegated cap=1 must hold sibling member while OpenCode member runs"
+        );
+        let claimed_b = s
+            .claim_configured_member("", &HashSet::new(), 2, Some(2))
+            .unwrap()
+            .expect("Codex member must proceed while OpenCode 2.x member runs");
+        assert_eq!(claimed_b.id, codex_task.id);
+
+        let mut done_oc = s.task(&oc_task.id).unwrap();
+        done_oc.attempts[0].phase = Phase::Completed;
+        done_oc.attempts[0].settled_ms = Some(crate::now());
+        s.save_task(&done_oc).unwrap();
+        let oc_task_2 = delegate(&mut s, "oc-mem-root-alpha", "oc-m2");
+        bind_opencode_member(&mut s, &oc_task_2.id, PROTOCOL, VERSION_FAMILY, QUALIFICATION);
+        let claimed_oc_2 = s
+            .claim_configured_member("", &HashSet::new(), 2, Some(2))
+            .unwrap()
+            .expect("OpenCode 2.x member must proceed while Codex member runs");
+        assert_eq!(claimed_oc_2.id, oc_task_2.id);
+
+        let mut uncertain_oc = s.task(&oc_task_2.id).unwrap();
+        uncertain_oc.attempts[0].phase = Phase::Uncertain;
+        s.save_task(&uncertain_oc).unwrap();
+        assert!(s.member_blocks_root(&Mode::SessionV1, "oc-mem-session-a").unwrap());
+        assert!(!s.member_blocks_root(&Mode::SessionV1, "oc-mem-session-b").unwrap());
+        let _a_blocked = delegate(&mut s, "oc-mem-root-alpha", "a-blocked");
+        let b_next = delegate(&mut s, "oc-mem-root-beta", "b-next");
+        let claimed_next = s
+            .claim_configured_member("", &HashSet::new(), 4, Some(4))
+            .unwrap()
+            .expect("unrelated session member must proceed while OpenCode member is uncertain");
+        assert_eq!(claimed_next.id, b_next.id);
+
+        let mut legacy = store();
+        session(&mut legacy, "legacy-oc-session", "legacy-oc-root");
+        session(&mut legacy, "other-session", "other-root");
+        let legacy_task = delegate(&mut legacy, "legacy-oc-root", "legacy-m1");
+        delegate(&mut legacy, "other-root", "other-m1");
+        bind_opencode_member(
+            &mut legacy,
+            &legacy_task.id,
+            "http-sse",
+            "1.19.1",
+            "deck2-opencode-1.19.1-http-sse-v1",
+        );
+        let mut legacy_task = legacy.task(&legacy_task.id).unwrap();
+        legacy_task.attempts[0].phase = Phase::Preparing;
+        legacy.save_task(&legacy_task).unwrap();
+        assert!(!legacy.independent_member_worker(&legacy_task.attempts[0].id).unwrap());
+        assert!(legacy.member_blocks_root(&Mode::SessionV1, "other-session").unwrap());
+        assert!(
+            legacy
+                .claim_configured_member("", &HashSet::new(), 4, Some(4))
+                .unwrap()
+                .is_none(),
+            "unadmitted legacy OpenCode 1.x member must remain exclusive"
+        );
+    }
+
 }

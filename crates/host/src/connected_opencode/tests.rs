@@ -198,6 +198,10 @@ fn acp_permission_outcome_never_promotes_to_always_or_ambiguous_ids() {
         {"optionId": "reject_once", "kind": "reject_once"},
     ]);
     assert_eq!(
+        unique_allow_once_id(&options),
+        Some("allow_once")
+    );
+    assert_eq!(
         acp_permission_outcome(&options, true),
         json!({"outcome":{"outcome":"selected","optionId":"allow_once"}})
     );
@@ -205,10 +209,57 @@ fn acp_permission_outcome_never_promotes_to_always_or_ambiguous_ids() {
         acp_permission_outcome(&options, false),
         json!({"outcome":{"outcome":"selected","optionId":"reject_once"}})
     );
+    // Missing, invalid, duplicate optionId, and multiple allow_once entries all cancel
+    // while preserving reject_once deny behavior when reject_once is uniquely valid.
+    let long_id = "a".repeat(129);
+    for invalid_allow in [
+        json!([
+            {"optionId": "allow_always", "kind": "allow_always"},
+            {"optionId": "reject_once", "kind": "reject_once"},
+        ]),
+        json!([
+            {"optionId": "", "kind": "allow_once"},
+            {"optionId": "reject_once", "kind": "reject_once"},
+        ]),
+        json!([
+            {"optionId": "bad id", "kind": "allow_once"},
+            {"optionId": "reject_once", "kind": "reject_once"},
+        ]),
+        json!([
+            {"optionId": "bad\nid", "kind": "allow_once"},
+            {"optionId": "reject_once", "kind": "reject_once"},
+        ]),
+        json!([
+            {"optionId": long_id, "kind": "allow_once"},
+            {"optionId": "reject_once", "kind": "reject_once"},
+        ]),
+        json!([
+            {"optionId": 123, "kind": "allow_once"},
+            {"optionId": "reject_once", "kind": "reject_once"},
+        ]),
+        json!([
+            {"optionId": "once_a", "kind": "allow_once"},
+            {"optionId": "once_b", "kind": "allow_once"},
+            {"optionId": "reject_once", "kind": "reject_once"},
+        ]),
+    ] {
+        assert_eq!(unique_allow_once_id(&invalid_allow), None, "{invalid_allow}");
+        assert_eq!(
+            acp_permission_outcome(&invalid_allow, true),
+            json!({"outcome":{"outcome":"cancelled"}}),
+            "{invalid_allow}"
+        );
+        assert_eq!(
+            acp_permission_outcome(&invalid_allow, false),
+            json!({"outcome":{"outcome":"selected","optionId":"reject_once"}}),
+            "{invalid_allow}"
+        );
+    }
     let duplicate = json!([
         {"optionId": "same", "kind": "allow_once"},
         {"optionId": "same", "kind": "reject_once"},
     ]);
+    assert_eq!(unique_allow_once_id(&duplicate), None);
     assert_eq!(
         acp_permission_outcome(&duplicate, true),
         json!({"outcome":{"outcome":"cancelled"}})
@@ -400,4 +451,107 @@ fn admitted_requires_v2_acp_qualification_and_rejects_legacy() {
         "2.6.7",
         "deck2-opencode-1.19.1-http-sse-v1"
     )));
+}
+
+// Protects: OpenCode steering capability is read strictly from top-level
+// initialize result._meta.steering.supported === true.
+#[test]
+fn steering_capability_requires_top_level_meta_boolean_true() {
+    assert!(steering_supported(&json!({
+        "protocolVersion": 1,
+        "_meta": {"steering": {"supported": true}}
+    })));
+    for absent in [
+        json!({"protocolVersion": 1}),
+        json!({"protocolVersion": 1, "_meta": {}}),
+        json!({"protocolVersion": 1, "_meta": {"steering": {"supported": false}}}),
+        json!({"protocolVersion": 1, "_meta": {"steering": {"supported": "true"}}}),
+        json!({"protocolVersion": 1, "_meta": {"steering": {"supported": 1}}}),
+        json!({"protocolVersion": 1, "agentCapabilities": {"_meta": {"steering": {"supported": true}}}}),
+    ] {
+        assert!(!steering_supported(&absent), "{absent}");
+    }
+}
+
+// Protects: only exact correlated outcome == "injected" is Accepted; explicit
+// non-delivery is Rejected; ambiguous, malformed, or mismatched replies are Uncertain.
+#[test]
+fn steering_reply_classification_strictly_matches_contract() {
+    use deck2_shared::SteeringState;
+    assert_eq!(
+        steering_reply_state(
+            &json!({"jsonrpc": "2.0", "id": 5, "result": {"outcome": "injected"}}),
+            5,
+            "ses_1"
+        ),
+        SteeringState::Accepted
+    );
+    assert_eq!(
+        steering_reply_state(
+            &json!({"jsonrpc": "2.0", "id": 5, "result": {"outcome": "injected", "sessionId": "ses_1"}}),
+            5,
+            "ses_1"
+        ),
+        SteeringState::Accepted
+    );
+    for rejected in [
+        json!({"jsonrpc": "2.0", "id": 5, "result": {"outcome": "noRunningTurn"}}),
+        json!({"jsonrpc": "2.0", "id": 5, "result": {"outcome": "promptRequired"}}),
+        json!({"jsonrpc": "2.0", "id": 5, "error": {"code": -32601, "message": "not found"}}),
+        json!({"jsonrpc": "2.0", "id": 5, "error": {"code": -32602, "message": "invalid params"}}),
+    ] {
+        assert_eq!(
+            steering_reply_state(&rejected, 5, "ses_1"),
+            SteeringState::Rejected,
+            "{rejected}"
+        );
+    }
+    for uncertain in [
+        json!({"jsonrpc": "2.0", "id": 6, "result": {"outcome": "injected"}}),
+        json!({"jsonrpc": "2.0", "id": 5, "method": "session/update", "result": {"outcome": "injected"}}),
+        json!({"jsonrpc": "2.0", "id": 5, "result": {"outcome": "injected", "sessionId": "ses_other"}}),
+        json!({"jsonrpc": "2.0", "id": 5, "result": {"outcome": "injected"}, "error": {"code": -32602}}),
+        json!({"jsonrpc": "2.0", "id": 5, "result": {"outcome": "queued"}}),
+        json!({"jsonrpc": "2.0", "id": 5, "result": {"outcome": true}}),
+        json!({"jsonrpc": "2.0", "id": 5, "result": {}}),
+        json!({"jsonrpc": "2.0", "id": 5, "error": {"code": -32602}}),
+        json!({"jsonrpc": "2.0", "id": 5, "error": {"code": -32601, "message": 1}}),
+        json!({"jsonrpc": "2.0", "id": 5, "error": {"code": -32603, "message": "internal"}}),
+        json!({"jsonrpc": "2.0", "id": 5, "error": {"code": -32000, "message": "server error"}}),
+        json!({"jsonrpc": "1.0", "id": 5, "result": {"outcome": "injected"}}),
+    ] {
+        assert_eq!(
+            steering_reply_state(&uncertain, 5, "ses_1"),
+            SteeringState::Uncertain,
+            "{uncertain}"
+        );
+    }
+}
+
+// Protects: queued steering text starting with `/` is prefixed with the host
+// input reference so OpenCode cannot treat it as a slash command.
+#[test]
+fn steering_prompt_text_prefixes_host_reference_without_slash_prefix() {
+    let input = deck2_shared::SteeringReceipt {
+        command: deck2_shared::SteeringCommand {
+            id: "11111111-1111-1111-1111-111111111111".into(),
+            session: "ses".into(),
+            thread_id: "ses_1".into(),
+            expected_turn_id: "msg_1".into(),
+            text: "/help check".into(),
+        },
+        state: deck2_shared::SteeringState::Pending,
+        admitted_ms: 1,
+        queued_source: Some(deck2_shared::QueuedSteeringSource {
+            id: "queued-1".into(),
+            attempt: "attempt-1".into(),
+        }),
+        resend_requested: false,
+    };
+    let text = steering_prompt_text(&input, "lead-attempt");
+    assert!(!text.starts_with('/'));
+    assert!(text.contains("promptId=queued-1"));
+    assert!(text.contains("steeringId=11111111-1111-1111-1111-111111111111"));
+    assert!(text.contains("task attempt=attempt-1"));
+    assert!(text.ends_with("\nCurrent input: /help check"));
 }

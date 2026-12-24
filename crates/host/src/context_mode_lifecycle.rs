@@ -705,6 +705,11 @@ async fn reconcile(app: &App, runner: &str) {
                 .await
         }
         "codex" => app.retire_context_idle(Some(&generation)).await,
+        "opencode" => {
+            app.opencode_reuse
+                .retire_context_generation(&app.project, &generation)
+                .await
+        }
         _ => Ok(()),
     };
     if let Err(error) = retired {

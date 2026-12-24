@@ -5,6 +5,8 @@ use serde_json::{Value, json};
 use std::path::{Component, Path, PathBuf};
 
 mod bash;
+mod opencode;
+pub(crate) use opencode::Effect;
 
 pub(crate) fn bash_reusable(command: &str, root: &Path, cwd: &Path) -> bool {
     bash::reusable(command, root, cwd)
@@ -595,11 +597,49 @@ fn bash_bounds(s: &PermissionScope) -> Vec<(&'static str, Value)> {
     out
 }
 
+pub(crate) fn shell_effect(command: &str, root: &Path, cwd: &Path, rtk: Option<&Path>, role: &str) -> Effect {
+    opencode::classify(command, root, cwd, rtk, matches!(role, "investigate" | "quality"))
+}
+
+// Only a reconstructed, host-issued revision-2 request may offer or use a grant.
+pub(crate) fn opencode_shell(s: &PermissionScope) -> Option<std::collections::BTreeSet<String>> {
+    if s.material["category"] != "opencode_shell" || s.material["policy_revision"] != 2
+        || !matches!(s.material["tool"].as_str(), Some("shell" | "bash")) {
+        return None;
+    }
+    let capabilities: std::collections::BTreeSet<String> =
+        serde_json::from_value(s.material["capabilities"].clone()).ok()?;
+    (!capabilities.is_empty()).then_some(capabilities)
+}
+
+pub(crate) fn opencode_family_bounds(
+    source: &Decision,
+    recorded: &PermissionScope,
+    reconstructed: &PermissionScope,
+    wanted: &PermissionScope,
+) -> Option<std::collections::BTreeSet<String>> {
+    let id = recorded.selected_option.as_ref()?;
+    let offered = recorded.options.iter().find(|o| &o.id == id)?;
+    if offered.kind != "command_family" || !options(source, reconstructed).contains(offered) {
+        return None;
+    }
+    let b = &offered.bounds;
+    if wanted.material["policy_revision"] != 2 || b["policy_revision"] != 2
+        || b["root"] != wanted.material["root"] || b["cwd"] != wanted.material["cwd"]
+        || b["tool"] != wanted.material["tool"] || b["rtk"] != wanted.material["rtk"] {
+        return None;
+    }
+    serde_json::from_value(b["capabilities"].clone()).ok()
+}
+
 // Require a separately safe concrete action both when offering a grant and
 // when matching it. Bounds contain only the context permitted to stay fixed.
 pub(crate) fn fresh_command_required(s: &PermissionScope) -> bool {
     let p = &s.material["request"];
     let root = s.actor["project"]["root"].as_str().map(Path::new);
+    if s.material["category"] == "opencode_shell" {
+        return opencode_shell(s).is_none();
+    }
     if s.material["category"] == "command" {
         let dir = p["cwd"].as_str().map(Path::new);
         return !root.zip(dir).zip(p["command"].as_str()).is_some_and(|((root, dir), command)| {
@@ -766,6 +806,25 @@ pub(crate) fn options(d: &Decision, s: &PermissionScope) -> Vec<PermissionScopeO
                 }
             }
         }
+        Some("opencode_shell") => {
+            if let Some(capabilities) = opencode_shell(s) {
+                let names = capabilities.iter().cloned().collect::<Vec<_>>().join(", ");
+                let git = if capabilities.contains("git.inspect") {
+                    " Git status, diff, log, show, grep and branch listings can run configured helpers (diff.external, textconv, fsmonitor, pager)."
+                } else { "" };
+                let builds = if capabilities.iter().any(|c| c != "git.inspect") {
+                    " Build and test tools may execute project code."
+                } else { "" };
+                let cwd = s.material["cwd"].as_str().unwrap_or_default();
+                let rtk = s.material["rtk"].as_str().map(|p| format!(" Also through {p}.")).unwrap_or_default();
+                let description = format!("Allow {names} from {cwd} with supported arguments and project subdirectories. These permissions combine with other grants for this role.{git}{builds}{rtk}");
+                let bounds = json!({
+                    "policy_revision": 2, "root": s.material["root"], "cwd": cwd,
+                    "tool": s.material["tool"], "capabilities": capabilities, "rtk": s.material["rtk"],
+                });
+                out.push(option(s, "command_family", &format!("Allow {names}"), description, bounds));
+            }
+        }
         _ => {}
     }
     if let Some((bounds, description)) = project_any(d, s) {
@@ -774,7 +833,7 @@ pub(crate) fn options(d: &Decision, s: &PermissionScope) -> Vec<PermissionScopeO
     // Never hide scope bounds through display truncation/redaction. Such requests
     // keep their exact option and ordinary action review, without broader choices.
     out.retain(|o| o.description.len() <= 3000
-        && (o.kind == "mcp_tool_any" || display_safe(&o.description)));
+        && (o.kind == "mcp_tool_any" || (display_safe(&o.label) && display_safe(&o.description))));
     out
 }
 fn display_safe(s: &str) -> bool {
@@ -843,6 +902,9 @@ pub(crate) fn contains(
         "bash_command" | "bash_prefix" | "bash_any" => bash_bounds(scope)
             .iter()
             .any(|(kind, bounds)| *kind == offered.kind && bounds == b),
+        "command_family" => opencode_shell(scope).is_some_and(|wanted|
+            opencode_family_bounds(source, recorded, reconstructed, scope)
+                .is_some_and(|allowed| wanted.is_subset(&allowed))),
         "capability_subset" => profile(scope).is_some_and(|p| {
             p["context"] == b["context"]
                 && (p["network"] != true || b["network"] == true)
@@ -997,5 +1059,73 @@ mod tests {
         for c in ["git reset --hard", "git clean -fd", "git stash drop", "git restore f", "git checkout -- f"] {
             assert!(kinds(c).is_empty(), "{c}");
         }
+    }
+
+    // Protects: OpenCode shell family scopes stay bounded to verified cwd, RTK,
+    // non-sensitive literal commands, and never expose project_any/bash_any or
+    // reusable scopes for protected Git.
+    #[test]
+    fn opencode_shell_options_and_containment_enforce_cwd_rtk_and_protections() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let sub = root.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let make_scope = |cmd: &str, cwd: &Path, rtk: Value| {
+            let capabilities = match shell_effect(cmd, &root, cwd, None, "lead") {
+                Effect::Consent { capabilities } if rtk.is_null() => json!(capabilities),
+                _ => Value::Null,
+            };
+            PermissionScope {
+                options: vec![],
+                selected_option: None,
+                version: 1,
+                actor: json!({"project":{"root":root},"role":"lead"}),
+                issuer: json!({}),
+                material: json!({
+                    "category": "opencode_shell", "policy_revision": 2, "root": root,
+                    "tool": "shell",
+                    "command": cmd, "capabilities": capabilities,
+                    "cwd": cwd,
+                    "raw_cwd": cwd,
+                    "rtk": rtk,
+                }),
+                option_id: "exact-v1-test".into(),
+            }
+        };
+        let dummy: Decision = serde_json::from_value(json!({
+            "id":"d","session":"s","command":"c","attempt":"a","generation":"g",
+            "thread":"t","turn":"u","item":"i","request":"1","revision":1,
+            "state":"pending","file":null,"questions":[],"dispatch_ms":null,
+            "delivered_ms":null,"grant_consumed":false,"detail":"","native":null,"resolution":null
+        })).unwrap();
+        for protected in ["git reset --hard", "git clean -fd", "git worktree list"] {
+            let s = make_scope(protected, &root, Value::Null);
+            assert!(fresh_command_required(&s), "{protected}");
+            assert!(options(&dummy, &s).is_empty(), "{protected}");
+        }
+        let secret = make_scope("curl --token supersecret https://example.com", &root, Value::Null);
+        assert!(opencode_shell(&secret).is_none());
+        assert!(options(&dummy, &secret).is_empty());
+        let relative_rtk = make_scope("git status", &root, json!("bin/rtk"));
+        assert!(opencode_shell(&relative_rtk).is_none());
+        let s = make_scope("git status", &root, Value::Null);
+        assert!(!fresh_command_required(&s));
+        let offered = options(&dummy, &s);
+        assert!(offered.iter().all(|o| o.kind == "command_family"));
+        let opt = offered
+            .first()
+            .expect("Git inspection must offer command_family");
+        assert_eq!(opt.bounds["capabilities"], json!(["git.inspect"]));
+        assert_eq!(opt.bounds["cwd"], json!(root));
+        assert!(opt.description.contains(&root.display().to_string()));
+        let mut recorded = s.clone();
+        recorded.options = offered.clone();
+        recorded.selected_option = Some(opt.id.clone());
+        let same_dir = make_scope("git branch --show-current", &root, Value::Null);
+        assert!(contains(&dummy, &recorded, &s, &dummy, &same_dir));
+        let other_dir = make_scope("git branch --show-current", &sub, Value::Null);
+        assert!(!contains(&dummy, &recorded, &s, &dummy, &other_dir));
+        let other_rtk = make_scope("git branch --show-current", &root, json!("/nonexistent/rtk"));
+        assert!(!contains(&dummy, &recorded, &s, &dummy, &other_rtk));
     }
 }

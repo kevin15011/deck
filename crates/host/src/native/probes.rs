@@ -224,6 +224,17 @@ pub(crate) async fn read_command_probe(cmd: Command, owns_descendants: bool, ver
         .map(|(_, output)| output)
 }
 
+pub(crate) async fn opencode_probe(
+    cmd: Command,
+    owns_descendants: bool,
+    version: bool,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    probe(cmd, owns_descendants, ProbeExit::Success, version, timeout)
+        .await
+        .map(|(_, output)| output)
+}
+
 pub(crate) async fn claude_auth_probe(cmd: Command) -> Result<(bool, Vec<u8>), String> {
     probe(cmd, false, ProbeExit::ClaudeAuth, false, PROBE_TIMEOUT).await
 }
@@ -266,6 +277,7 @@ pub fn start_zombie_reaper(app: App) {
                 break;
             }
             let mut excluded = app.claude_reuse.owned_pids();
+            excluded.extend(app.opencode_reuse.owned_pids());
             excluded.extend(app.native_reuse.owned_pids());
             excluded.extend(app.terminals.owned_pids());
             let next = tokio::task::spawn_blocking(move || {

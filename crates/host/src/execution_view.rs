@@ -146,12 +146,49 @@ fn decision_in_project(d: &Decision, project: Option<&ProjectBinding>) -> Value 
     let Some((kind, mut details)) = projected else {
         return json!({"version":1,"kind":"unavailable","validated":false,"details":Value::Null});
     };
+    // Keep shell separators visible and never repeat the raw command in patterns.
+    // The generic bounded projection strips controls and clips individual fields.
+    let kind = if n.transport == Some(NativeTransport::OpencodeAcp)
+        && details["permission"] == "bash"
+        && let Some(command) = details["command"].as_str()
+    {
+        let command = if sensitive_bash(command) {
+            SENSITIVE_DISPLAY_VALUE.to_owned()
+        } else {
+            bash_display(command)
+        };
+        let cwd = details["cwd"].as_str().map(|dir| {
+            if sensitive_text(dir) {
+                SENSITIVE_DISPLAY_VALUE.to_owned()
+            } else if dir.chars().any(|c| c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')) {
+                bash_display(dir)
+            } else {
+                dir.to_owned()
+            }
+        });
+        details = json!({"command":command,"cwd":cwd});
+        if details.to_string().len() > 65536 {
+            return json!({"version":1,"kind":"unavailable","validated":false,"details":Value::Null});
+        }
+        "bash"
+    } else {
+        kind
+    };
     // Scan the raw command while shell continuations are still intact.
-    if n.transport == Some(NativeTransport::CodexJsonRpc)
-        && kind == "command"
+    if ((n.transport == Some(NativeTransport::CodexJsonRpc) && kind == "command")
+        || (n.transport == Some(NativeTransport::OpencodeAcp) && kind == "permissions"))
         && details["command"].as_str().is_some_and(sensitive_bash)
     {
         details["command"] = json!(SENSITIVE_DISPLAY_VALUE);
+        if n.transport == Some(NativeTransport::OpencodeAcp)
+            && let Some(patterns) = details.get_mut("patterns").and_then(Value::as_array_mut)
+        {
+            for pattern in patterns {
+                if pattern.as_str().is_some_and(sensitive_bash) {
+                    *pattern = json!(SENSITIVE_DISPLAY_VALUE);
+                }
+            }
+        }
     }
     let details = if kind == "bash" {
         details
@@ -181,7 +218,10 @@ fn decision_in_project(d: &Decision, project: Option<&ProjectBinding>) -> Value 
         vec!["answers", "dismiss"]
     } else {
         let mut responses=vec!["allow_once"];
-        if permission_policy.is_some() || matches!(n.transport, Some(NativeTransport::OpencodeHttp | NativeTransport::OpencodeAcp)) && n.identity.is_some() {responses.push("allow_session");}
+        let legacy_opencode = n.transport == Some(NativeTransport::OpencodeHttp)
+            || (n.transport == Some(NativeTransport::OpencodeAcp)
+                && !crate::connected_opencode::execution::is_shell_decision(d));
+        if permission_policy.is_some() || (legacy_opencode && n.identity.is_some()) {responses.push("allow_session");}
         if persistent_grant.is_some() {responses.push("allow_always");}
         responses.push("deny");
         responses
