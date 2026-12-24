@@ -1,5 +1,5 @@
 import {test,expect} from 'bun:test';
-import {API,workspace,receipt,boundedAnswers,answersNotAccepted,HttpError,sameFolder,type Resolve} from './api';
+import {API,workspace,receipt,boundedAnswers,answersNotAccepted,HttpError,reconnectionPrompt,sameFolder,type Resolve} from './api';
 import {processingState} from './processing-progress';
 // Protects runtime admission UI: untyped JSON cannot masquerade as a compatible
 // workspace/receipt. Oracle: crates/shared + Sprint 1 scenario 9.
@@ -135,8 +135,16 @@ test('recorded wait pauses Lead progress even while the receipt is running',()=>
  const waiting=receipt({...r,phase:'running',executionIssue:{kind:'waiting',source:'task',recovery:'wait'}});
  expect(processingState([waiting],true,false).phase).toBe('waiting');
 });
-test('a folder keeps its conversations when macOS renumbers its device',()=>{
- expect(sameFolder('16777230:32806971','16777229:32806971')).toBe(true);
+// Protects: only a bounded host conflict opens the confirmation step.
+test('recognizes a reconnection challenge and rejects stale or malformed conflicts',()=>{
+ const prompt={root:'/repo',conversationCount:1,challenge:'abc'};
+ const conflict=(reconnection:unknown,code='project_reconnection_required')=>new HttpError(409,'conflict',{code,reconnection});
+ expect(reconnectionPrompt(conflict(prompt))).toEqual(prompt);
+ expect(reconnectionPrompt(conflict(prompt,'project_reconnection_stale'))).toBeUndefined();
+ expect(reconnectionPrompt(conflict({...prompt,conversationCount:0}))).toBeUndefined();
+});
+test('a renumbered device needs host confirmation',()=>{
+ expect(sameFolder('16777230:32806971','16777229:32806971')).toBe(false);
  expect(sameFolder('volume:aa:7','volume:aa:7')).toBe(true);
  for(const [a,b] of [['1:7','1:8'],['1:2','3:2'],['volume:aa:7','volume:bb:7'],['1:7','volume:aa:7'],['1:7',null]] as const)expect(sameFolder(a,b)).toBe(false);
 });

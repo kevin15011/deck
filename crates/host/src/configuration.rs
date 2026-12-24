@@ -581,6 +581,7 @@ impl Store {
         if let Some(c) = &s.session_contract {
             crate::session_contract::validate(c)?;
         }
+        self.authorized_binding(&s.project)?;
         if s.selection.is_some() {
             return self.validate_ordinary_snapshot(s);
         }
@@ -594,9 +595,7 @@ impl Store {
             .map_err(|_| "Admission revision unavailable; dispatch blocked")?;
         let c: Configuration =
             serde_json::from_str(&body).map_err(|_| "Invalid admission configuration")?;
-        if c.project != s.project.root
-            || !crate::projects::same_binding(&self.project_by_id(&s.project.id)?, &s.project)
-        {
+        if c.project != s.project.root {
             return Err("Admission project mismatch".into());
         }
         if !c.modes.values().any(|ids| ids == &s.definitions)

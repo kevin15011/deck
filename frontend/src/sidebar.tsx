@@ -1,7 +1,7 @@
 import React,{useEffect,useLayoutEffect,useId,useMemo,useRef,useState} from 'react';
 import {createPortal} from 'react-dom';
 import {gsap} from 'gsap';
-import {API,request,load,save,sessionStorageScope,type Decision,type Workspace} from './api';
+import {API,reconnectionPrompt,type ReconnectionPrompt,request,load,save,sessionStorageScope,type Decision,type Workspace} from './api';
 import {useOriginalHistory,type HistorySelection} from './history';
 import {NavigationIcon} from './navigation-icon';
 import {useDismissLayer} from './dismiss-layer';
@@ -99,20 +99,43 @@ function NavigationActions({ label, menuName, busy, renameDisabled = false, rena
     }}>{onSettings&&<button type="button" role="menuitem" className="quiet" onClick={()=>{close();onSettings();}}>Project settings</button>}<button type="button" role="menuitem" className="quiet" disabled={renameDisabled} onClick={() => {close();onRename();}}>{renameLabel}</button><button type="button" role="menuitem" className="quiet menu-remove" title={removeDescription} aria-description={removeDescription} onClick={() => {close();onRemove();}}>{removeLabel}</button></div>,trigger.current?.closest('dialog:modal')??document.body)}</span>;
 }
 
-function MutationDialog({value,onClose,onSave}:{value:Mutation;onClose:()=>void;onSave:(title:string,trusted:boolean)=>Promise<void>}){
+type ReconnectionDecision={choice:'reconnect'|'add_only';challenge:string};
+function MutationDialog({value,onClose,onSave}:{value:Mutation;onClose:()=>void;onSave:(title:string,trusted:boolean,reconnection?:ReconnectionDecision)=>Promise<void>}){
  const ref=useRef<HTMLDialogElement>(null),returnFocus=useRef<HTMLElement|null>(null);
  const [text,setText]=useState(value.kind==='add'?'':value.title),[pending,setPending]=useState(false),[error,setError]=useState('');
  const [trusted,setTrusted]=useState(false),trustHint=useId();
- const title=value.kind==='add'?'Add project':value.action==='rename'?`Rename ${value.kind==='project'?'project':'session'}`:`Remove ${value.kind==='project'?'project':'session'}`;
+ const [prompt,setPrompt]=useState<ReconnectionPrompt>();
+ const cancel=useRef<HTMLButtonElement>(null);
+ useLayoutEffect(()=>{if(prompt)cancel.current?.focus();},[prompt]);
+ const title=prompt?'Reconnect older conversations?':value.kind==='add'?'Add project':value.action==='rename'?`Rename ${value.kind==='project'?'project':'session'}`:`Remove ${value.kind==='project'?'project':'session'}`;
  useLayoutEffect(()=>{const node=ref.current!;returnFocus.current=document.activeElement as HTMLElement;node.showModal();const media=gsap.matchMedia();media.add('(prefers-reduced-motion: no-preference)',()=>{gsap.fromTo(node,{opacity:.4,y:6},{opacity:1,y:0,duration:.18,ease:'power2.out',clearProps:'opacity,transform'});});return()=>{media.revert();node.close();returnFocus.current?.focus({preventScroll:true});};},[]);
- async function submit(){if(pending)return;setPending(true);setError('');try{await onSave(text.trim(),trusted);onClose();}catch(e){setError(String(e));}finally{setPending(false);}}
- return <dialog ref={ref} className="workspace-dialog sidebar-dialog" aria-labelledby="sidebar-dialog-title" onCancel={e=>{e.preventDefault();if(!pending)onClose();}}><form onSubmit={e=>{e.preventDefault();void submit();}}><h2 id="sidebar-dialog-title">{title}</h2>{value.action==='remove'&&value.kind!=='add'?<p>{value.kind==='project'?'Remove this project from navigation? Its files and conversations are kept. Add the same path to restore it.':value.kind==='history'?'Remove this session from navigation? Original history is kept.':'Permanently remove this settled session and its history from Deck 2? Project files and native history are kept.'}</p>:value.kind==='add'?<>
+ async function submit(choice?:ReconnectionDecision['choice']){
+  if(pending||prompt&&!choice)return;
+  setPending(true);setError('');
+  try{
+   await onSave(text.trim(),trusted,prompt&&choice?{choice,challenge:prompt.challenge}:undefined);
+   onClose();
+  }catch(e){
+   const next=value.kind==='add'?reconnectionPrompt(e):undefined;
+   setPrompt(next);
+   if(!next)setError(String(e));
+  }finally{setPending(false);}
+ }
+ return <dialog ref={ref} className="workspace-dialog sidebar-dialog" aria-labelledby="sidebar-dialog-title" onCancel={e=>{e.preventDefault();if(!pending)onClose();}}><form onSubmit={e=>{e.preventDefault();void submit();}}><h2 id="sidebar-dialog-title">{title}</h2>{prompt?<React.Fragment>
+ <p style={{overflowWrap:'anywhere'}}>{prompt.root}</p>
+ <p>Deck found {prompt.conversationCount} older {prompt.conversationCount===1?'conversation':'conversations'} for this folder. It can't verify that this is the same disk they used before. Reconnect only if you recognize this folder. Older conversations may use their saved runner context and permissions.</p>
+ </React.Fragment>:value.action==='remove' &&value.kind!=='add'?<p>{value.kind==='project'?'Remove this project from navigation? Its files and conversations are kept. Add the same path to restore it.':value.kind==='history'?'Remove this session from navigation? Original history is kept.':'Permanently remove this settled session and its history from Deck 2? Project files and native history are kept.'}</p>:value.kind==='add'?<>
  <DirectoryInput value={text} onChange={setText} disabled={pending}/>
  <div>
   <label className="project-trust-control"><input type="checkbox" checked={trusted} disabled={pending} aria-describedby={trustHint} onChange={e=>setTrusted(e.target.checked)}/>Trust this project</label>
   <p id={trustHint} className="activity-meta">Allows Deck to index this folder for Code Map and enables reviewed editing when selected.</p>
  </div>
- </>:<label>Name<input required autoFocus value={text} maxLength={160} onChange={e=>setText(e.target.value)}/></label>}{error&&<p role="alert" className="error">{error}</p>}<div className="dialog-actions"><button type="button" className="quiet" disabled={pending} onClick={onClose}>Cancel</button><button type="submit" disabled={pending}>{pending?'Saving…':value.kind==='add'?'Add project':value.action==='remove'?'Remove':'Save'}</button></div></form></dialog>;
+ </>:<label>Name<input required autoFocus value={text} maxLength={160} onChange={e=>setText(e.target.value)}/></label>}{error&&<p role="alert" className="error">{error}</p>}<div className="dialog-actions" style={{flexWrap:'wrap'}}>
+ <button ref={cancel} type="button" className="quiet" disabled={pending} onClick={onClose}>Cancel</button>
+ {prompt?<React.Fragment>
+ <button type="button" disabled={pending} onClick={()=>void submit('add_only')}>Add without reconnecting</button>
+ <button type="button" disabled={pending} onClick={()=>void submit('reconnect')}>Reconnect conversations</button>
+ </React.Fragment>:<button type="submit" disabled={pending}>{pending?'Saving…':value.kind==='add'?'Add project':value.action==='remove'?'Remove':'Save'}</button>}</div></form></dialog>;
 }
 function useSidebarUnread(connected:boolean,hostId:string|undefined,selection:string){
  const [latest,setLatest]=useState<Map<string,number>>(new Map());
@@ -212,7 +235,7 @@ export function Sidebar({terminalsSelected,terminalCount,onTerminals,meta,setMet
   void poll();
   return()=>{controller.abort();clearTimeout(timer);};
  },[connected]);
- async function mutate(text:string,trusted:boolean){if(!mutation)return;let url:string,body:object={api:API};if(mutation.kind==='add'){url='/api/projects';body={api:API,root:text,trusted};}else if(mutation.kind==='project'){url=`/api/projects/${encodeURIComponent(mutation.id)}/${mutation.action}`;body={api:API,title:mutation.action==='rename'?text:undefined};}else if(mutation.kind==='history'){url=`/api/sidebar/projects/${encodeURIComponent(mutation.project!)}/sessions/${encodeURIComponent(mutation.id)}/${mutation.action}`;body={api:API,title:mutation.action==='rename'?text:undefined};}else{url=`/api/sessions/${encodeURIComponent(mutation.id)}/${mutation.action}`;body={api:API,title:mutation.action==='rename'?text:undefined};}await request('POST',url,body);const nextMeta=await request('GET','/api/sidebar') as Navigation;setMeta(previous=>acceptNavigation(previous,nextMeta));await onChanged();if(mutation.action==='remove'&&mutation.kind!=='add'){
+ async function mutate(text:string,trusted:boolean,reconnection?:ReconnectionDecision){if(!mutation)return;let url:string,body:object={api:API};if(mutation.kind==='add'){url='/api/projects';body={api:API,root:text,trusted,reconnection};}else if(mutation.kind==='project'){url=`/api/projects/${encodeURIComponent(mutation.id)}/${mutation.action}`;body={api:API,title:mutation.action==='rename'?text:undefined};}else if(mutation.kind==='history'){url=`/api/sidebar/projects/${encodeURIComponent(mutation.project!)}/sessions/${encodeURIComponent(mutation.id)}/${mutation.action}`;body={api:API,title:mutation.action==='rename'?text:undefined};}else{url=`/api/sessions/${encodeURIComponent(mutation.id)}/${mutation.action}`;body={api:API,title:mutation.action==='rename'?text:undefined};}await request('POST',url,body);const nextMeta=await request('GET','/api/sidebar') as Navigation;setMeta(previous=>acceptNavigation(previous,nextMeta));await onChanged();if(mutation.action==='remove'&&mutation.kind!=='add'){
  const current=w?.sessions.find(s=>s.id===visibleSelection);
  if(visibleSelection===mutation.id||mutation.kind==='project'&&(current?.project?.id===mutation.id||h.selection?.project===mutation.id)){
  const next=w?.sessions.find(s=>s.id!==mutation.id&&(mutation.kind!=='project'||s.project?.id!==mutation.id)&&!meta.projects[s.project?.id??'']?.hidden);

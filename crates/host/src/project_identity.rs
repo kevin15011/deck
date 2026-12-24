@@ -53,10 +53,6 @@ impl Current {
             None => format!("{}:{}", self.device, self.inode),
         }
     }
-    fn matches_pair(&self, a: &str, b: &str) -> bool {
-        // A replacement disk can reuse both the old device number and inode.
-        self.volume.startup && self.inode > VOLUME_ROOT_INODE && self.matches(a) && self.matches(b)
-    }
     fn matches(&self, recorded: &str) -> bool {
         match parse(recorded) {
             Some(Recorded::Volume(uuid, inode)) => {
@@ -64,8 +60,8 @@ impl Current {
             }
             Some(Recorded::Device(device, inode)) => {
                 inode == self.inode
-                    && (device == self.device
-                        || (self.volume.startup && inode > VOLUME_ROOT_INODE))
+                    && device == self.device
+                    && recorded == format!("{device}:{inode}")
             }
             None => false,
         }
@@ -82,12 +78,22 @@ pub(crate) fn matches_path(recorded: Option<&str>, path: &Path) -> bool {
 pub(crate) fn matches_file(recorded: Option<&str>, file: &File) -> bool {
     recorded.is_some_and(|id| Current::file(file).is_ok_and(|current| current.matches(id)))
 }
-/// Check differing recorded bindings against a single open directory.
-pub(crate) fn matches_pair(a: Option<&str>, b: Option<&str>, file: &File) -> bool {
-    let (Some(a), Some(b)) = (a, b) else {
-        return false;
-    };
-    Current::file(file).is_ok_and(|current| current.matches_pair(a, b))
+pub(crate) fn of_file(file: &File) -> io::Result<String> {
+    Current::file(file).map(|c| c.identity())
+}
+
+pub(crate) fn legacy(id: Option<&str>) -> bool {
+    matches!(id.and_then(parse), Some(Recorded::Device(_, _)))
+}
+
+/// Eligibility only. Neither the inode nor the device number proves continuity.
+pub(crate) fn eligible(old: &str, live: &str) -> bool {
+    matches!((parse(old), parse(live)),
+        (Some(Recorded::Device(device, inode)), Some(Recorded::Volume(uuid, current)))
+        if inode > VOLUME_ROOT_INODE && inode == current
+            && old == format!("{device}:{inode}") && live == format!("volume:{uuid}:{inode}")
+            && uuid.len() == 32 && uuid.bytes().all(|b| b.is_ascii_hexdigit())
+            && uuid.bytes().any(|b| b != b'0'))
 }
 /// Whether two bindings recorded for the same path name the same folder. Re-adding
 /// a project after a restart used to record a second device number for it.
@@ -207,12 +213,13 @@ mod tests {
         Current { device, inode, volume: Volume { uuid: uuid.map(Into::into), startup } }
     }
 
+    // Protects: startup volume inode equality alone cannot authorize a changed device.
     #[test]
-    fn device_renumbering_keeps_identities_on_the_startup_volume() {
+    fn device_renumbering_requires_confirmation_on_the_startup_volume() {
         // Device numbers and inodes reported in issue #45.
         let now = current(16777229, 32806971, Some("aa"), true);
-        assert!(now.matches("16777230:32806971"));
-        assert!(now.matches("16777231:32806971"));
+        assert!(!now.matches("16777230:32806971"));
+        assert!(!now.matches("16777231:32806971"));
         assert!(now.matches("volume:aa:32806971"));
         assert!(!now.matches("16777229:13627563"));
         assert!(!now.matches("volume:bb:32806971"));
@@ -244,11 +251,18 @@ mod tests {
         let remounted = current(7, 2, Some("bb"), false);
         assert!(remounted.matches(legacy));
         assert!(remounted.matches(&replacement));
-        assert!(!remounted.matches_pair(legacy, &replacement));
-        assert!(!current(7, 40, Some("bb"), false).matches_pair("volume:bb:40", "7:40"));
-        assert!(!current(7, 2, Some("bb"), true).matches_pair(legacy, &replacement));
+        let uuid = "bb".repeat(16);
+        assert!(!eligible(legacy, &format!("volume:{uuid}:2")));
+        let live = current(8, 40, Some(&uuid), false).identity();
+        assert!(eligible("7:40", &live));
+        for old in ["7:41", "invalid", "07:40", "volume:aa:40"] {
+            assert!(!eligible(old, &live));
+        }
+        assert!(!eligible("7:40", "8:40"));
+        assert!(!eligible("7:40", "volume::40"));
     }
 
+    // Protects: path checks and open-directory checks agree on live identity.
     #[test]
     fn path_and_descriptor_report_the_same_identity() {
         let dir = tempfile::tempdir().unwrap();
@@ -262,7 +276,7 @@ mod tests {
         {
             assert!(id.starts_with("volume:"), "{id}");
             let inode = file.metadata().unwrap().ino();
-            assert!(matches_file(Some(&format!("1:{inode}")), &file));
+            assert!(!matches_file(Some(&format!("1:{inode}")), &file));
         }
     }
 }

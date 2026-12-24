@@ -727,9 +727,15 @@ impl Store {
         store.refresh_compiled_selections()?;
         message_times::backfill(&store.conn).map_err(|e| format!("Cannot recover message timestamps: {e}"))?;
         if !["17", "18"].contains(&schema.as_str()) {
-            for mut session in store.sessions()? {
-                session.original_generation = session.original.as_ref().map(|_| session.contract.as_ref().unwrap().generation);
-                store.save_session(&session)?;
+            // Backfill history without requiring a mounted or reconnected project.
+            for session in store.sessions()? {
+                if session.original.is_some() {
+                    let generation = session.contract.as_ref().ok_or(INVALID_STATE)?.generation;
+                    store.conn.execute(
+                        "UPDATE sessions SET body=json_set(body,'$.original_generation',?1) WHERE id=?2",
+                        rusqlite::params![generation, session.id],
+                    ).map_err(|_| "Cannot migrate original generation")?;
+                }
             }
         }
         if schema != "18" { store.migrate_native_identity()?; }
@@ -1060,7 +1066,7 @@ impl Store {
         }
         let project = self.session_project(session)?;
         if self.session_by_id(session)?.imported_history.is_some() {
-            crate::projects::validate(&project)?;
+            self.live_project(session)?;
         }
         let attachments = self.command_images(session, &c.attachments)?;
         if !attachments.is_empty()

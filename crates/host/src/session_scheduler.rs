@@ -293,6 +293,9 @@ impl Store {
                 sequence(&t.attempts[*i]).cmp(&sequence(&u.attempts[*j]))
             });
             for (mut t, i) in candidates.drain(..) {
+                if self.session_project(&t.session).is_err() {
+                    continue;
+                }
                 let validation = (|| {
                     if t.owner == crate::session_contract::RETIRED_SETUP {
                         return Err("Setup specialist retired; delegate concrete readiness repairs to apply-fast or unclear causes to investigate".into());

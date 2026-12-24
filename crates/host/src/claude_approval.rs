@@ -182,6 +182,7 @@ pub(super) fn native_permit(
     } else if can_write && workspace_write_target(event, project) {
         return Some(json!({}));
     }
+    let project = &store.authorized_binding(project).ok()?;
     let target = external_target(event, project, can_write)?;
     if !target.allowed(store, project) {
         return None;
@@ -696,11 +697,7 @@ mod tests {
         let log_file = log_dir.path().canonicalize().unwrap().join("external.log");
         std::fs::write(&log_file, "needle").unwrap();
         let store = Store::open_memory(root.to_str().unwrap()).unwrap();
-        let project = ProjectBinding {
-            id: "fixture".into(),
-            root: root.to_str().unwrap().into(),
-            identity: None,
-        };
+        let project = store.execution_project(&store.session).unwrap();
         let read = |path: &str| json!({"type":"permission","tool":"Read","input":{"file_path":path}});
         let grep = |path: &str| json!({"type":"permission","tool":"Grep","input":{"path":path,"pattern":"needle"}});
         let edit = |path: &str| json!({"type":"workspace_write","tool":"Edit","file_path":path});

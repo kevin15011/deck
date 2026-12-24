@@ -219,7 +219,8 @@ impl Bridge {
                 .as_ref()
                 .map(|snapshot| &snapshot.project)
                 .filter(|project| store.trusted_project(&project.root).unwrap_or(false))
-                .cloned();
+                .map(|_| store.live_project(&t.session))
+                .transpose()?;
             let root = t.authority_root(a).to_owned();
             (t, root, project, agy)
         };
