@@ -120,8 +120,17 @@ impl Store {
         Ok(s)
     }
     pub(crate) fn save_session(&mut self, s: &Session) -> Result<(), String> {
-        if self.project_by_id(&s.project.id)? != s.project { return Err("Session project mismatch".into()); }
-        if let Ok(old) = self.session_by_id(&s.id) && old.project != s.project {return Err("Session project is immutable".into());}
+        let current = self.project_by_id(&s.project.id)?;
+        if let Ok(old) = self.session_by_id(&s.id) {
+            if old.project != s.project {
+                return Err("Session project is immutable".into());
+            }
+            if !crate::projects::same_binding(&current, &s.project) {
+                return Err("Session project mismatch".into());
+            }
+        } else if current != s.project {
+            return Err("Session project mismatch".into());
+        }
         self.conn.execute("INSERT INTO sessions VALUES (?1,?2) ON CONFLICT(id) DO UPDATE SET body=excluded.body",params![s.id,serde_json::to_string(s).map_err(|_|"Cannot encode conversation")?]).map_err(|_|"Cannot persist conversation")?;
         Ok(())
     }

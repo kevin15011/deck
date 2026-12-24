@@ -1074,7 +1074,7 @@ impl Store {
             );
         }
         self.check_admission_capacity(c, session, queued, fresh, &project.root)?;
-        let mut snapshot = self.select_admission_snapshot(c, session, &project.root, queued)?;
+        let mut snapshot = self.select_admission_snapshot(c, session, project, queued)?;
         let continued_model = self.continue_admission_snapshot(c, session, fresh, &mut snapshot)?;
         let update_blocker = self.update_blocker_for_snapshot(
             Some(&snapshot), crate::runner_updates::lead_runner(Some(&snapshot)),
@@ -1180,7 +1180,7 @@ impl Store {
         &self,
         c: &Submit,
         session: &str,
-        project_root: &str,
+        project: deck2_shared::ProjectBinding,
         queued: bool,
     ) -> Result<deck2_shared::AdmissionSnapshot, AdmissionError> {
         let mut snapshot = if c.mode.ordinary() {
@@ -1192,7 +1192,7 @@ impl Store {
             }
             selected.snapshot
         } else {
-            self.admission_snapshot_for(project_root, &c.mode)
+            self.admission_for_binding(project, &c.mode)
                 .map_err(AdmissionError::from)?
         };
         if c.mode == deck2_shared::Mode::SessionV1 {
@@ -1208,12 +1208,15 @@ impl Store {
                 .clone();
             snapshot.session_contract = Some(contract);
             match assignment.runner_id.as_str() {
-                "codex" | "opencode" => crate::connected_opencode::source::bind(
-                    &mut snapshot,
-                    &assignment,
-                    "lead",
-                    self.trusted_project(project_root)?,
-                )?,
+                "codex" | "opencode" => {
+                    let trusted = self.trusted_project(&snapshot.project.root)?;
+                    crate::connected_opencode::source::bind(
+                        &mut snapshot,
+                        &assignment,
+                        "lead",
+                        trusted,
+                    )?;
+                }
                 #[cfg(test)]
                 crate::claude_fixture::RUNNER
                     if std::env::var_os("DECK2_CLAUDE_FIXTURE_CHILD").is_some() =>

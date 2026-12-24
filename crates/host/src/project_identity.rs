@@ -53,6 +53,10 @@ impl Current {
             None => format!("{}:{}", self.device, self.inode),
         }
     }
+    fn matches_pair(&self, a: &str, b: &str) -> bool {
+        // A replacement disk can reuse both the old device number and inode.
+        self.volume.startup && self.inode > VOLUME_ROOT_INODE && self.matches(a) && self.matches(b)
+    }
     fn matches(&self, recorded: &str) -> bool {
         match parse(recorded) {
             Some(Recorded::Volume(uuid, inode)) => {
@@ -77,6 +81,13 @@ pub(crate) fn matches_path(recorded: Option<&str>, path: &Path) -> bool {
 /// Compare with a directory that is already open, so the check cannot race a rename.
 pub(crate) fn matches_file(recorded: Option<&str>, file: &File) -> bool {
     recorded.is_some_and(|id| Current::file(file).is_ok_and(|current| current.matches(id)))
+}
+/// Check differing recorded bindings against a single open directory.
+pub(crate) fn matches_pair(a: Option<&str>, b: Option<&str>, file: &File) -> bool {
+    let (Some(a), Some(b)) = (a, b) else {
+        return false;
+    };
+    Current::file(file).is_ok_and(|current| current.matches_pair(a, b))
 }
 /// Whether two bindings recorded for the same path name the same folder. Re-adding
 /// a project after a restart used to record a second device number for it.
@@ -223,6 +234,19 @@ mod tests {
         assert_eq!(plain.identity(), "7:40");
         assert!(!plain.matches("8:40"));
         assert!(!plain.matches("volume:aa:40"));
+    }
+
+    // Protects: a replacement disk cannot inherit sessions by reusing a device number.
+    #[test]
+    fn issue45_external_device_reuse_cannot_link_bindings() {
+        let legacy = "7:2";
+        let replacement = current(8, 2, Some("bb"), false).identity();
+        let remounted = current(7, 2, Some("bb"), false);
+        assert!(remounted.matches(legacy));
+        assert!(remounted.matches(&replacement));
+        assert!(!remounted.matches_pair(legacy, &replacement));
+        assert!(!current(7, 40, Some("bb"), false).matches_pair("volume:bb:40", "7:40"));
+        assert!(!current(7, 2, Some("bb"), true).matches_pair(legacy, &replacement));
     }
 
     #[test]

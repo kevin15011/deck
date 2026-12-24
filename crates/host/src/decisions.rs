@@ -108,7 +108,7 @@ impl Store {
         )
         .map_err(|_| "Cannot persist project trust")?;
         if !trusted {
-            for mut session in sessions.into_iter().filter(|s| s.project == binding) {
+            for mut session in sessions.into_iter().filter(|s| s.project.id == binding.id) {
                 let Some(contract) = session.contract.as_mut() else { continue };
                 crate::session_contract::advance_grant_revocation(contract)?;
                 tx.execute(
@@ -130,11 +130,21 @@ impl Store {
             for row in rows {
                 let mut r: Receipt = serde_json::from_str(&row.map_err(|_| "Cannot read attempt")?)
                     .map_err(|_| "Corrupt attempt")?;
-                let can_write = r.mode.editing() || r.mode == deck2_shared::Mode::SessionV1
-                    && r.configuration.as_ref().and_then(|s| s.session_contract.as_ref())
-                        .and_then(|c| c.members.get("lead"))
-                        .is_some_and(|lead| matches!(lead.runner_id.as_str(), "codex" | "claude"));
-                if r.configuration.as_ref().is_some_and(|c| c.project == binding) && can_write && r.phase.active() {
+                let can_write = r.mode.editing()
+                    || r.mode == deck2_shared::Mode::SessionV1
+                        && r.configuration
+                            .as_ref()
+                            .and_then(|s| s.session_contract.as_ref())
+                            .and_then(|c| c.members.get("lead"))
+                            .is_some_and(|lead| {
+                                matches!(lead.runner_id.as_str(), "codex" | "claude")
+                            });
+                if r.configuration
+                    .as_ref()
+                    .is_some_and(|c| c.project.id == binding.id)
+                    && can_write
+                    && r.phase.active()
+                {
                     r.cancel_requested = true;
                     invalidate(
                         &mut r,

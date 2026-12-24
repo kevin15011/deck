@@ -25,6 +25,29 @@ pub(crate) fn identity(root: &str) -> Result<String, String> {
 pub(crate) fn is_current(p: &ProjectBinding) -> Result<bool, String> {
     Ok(crate::project_identity::matches_path(p.identity.as_deref(), canonical(&p.root)?))
 }
+/// Keep the session's immutable identity for native provenance and grants.
+/// Different encodings must both identify the same open directory. A UUID
+/// learned only on re-add cannot prove which external disk held an old inode.
+pub(crate) fn same_binding(a: &ProjectBinding, b: &ProjectBinding) -> bool {
+    if a == b {
+        return true;
+    }
+    if !cfg!(target_os = "macos") || a.id != b.id || a.root != b.root {
+        return false;
+    }
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(&a.root)
+        .is_ok_and(|dir| {
+            crate::project_identity::matches_pair(
+                a.identity.as_deref(),
+                b.identity.as_deref(),
+                &dir,
+            )
+        })
+}
 pub fn available(root: &str) -> Result<(), String> {
     identity(root).map(|_| ())
 }
@@ -111,10 +134,7 @@ impl Store {
     pub fn session_project(&self, session: &str) -> Result<ProjectBinding, String> {
         let s = self.session_by_id(session)?;
         let current = self.project_by_id(&s.project.id)?;
-        if current.root != s.project.root
-            || !crate::project_identity::same_recorded(
-                current.identity.as_deref(), s.project.identity.as_deref())
-        {
+        if !same_binding(&current, &s.project) {
             return Err("Session project binding changed".into());
         }
         Ok(s.project)
@@ -148,8 +168,17 @@ impl Store {
             }
             return Ok(old);
         }
-        let current = ProjectBinding { id: key, root: root.into(), identity: Some(identity(root)?) };
-        if self.all()?.iter().any(|r| r.phase.active() && r.configuration.as_ref().is_some_and(|c| c.project == old)) {
+        let current = ProjectBinding {
+            id: key,
+            root: root.into(),
+            identity: Some(identity(root)?),
+        };
+        if self.all()?.iter().any(|r| {
+            r.phase.active()
+                && r.configuration
+                    .as_ref()
+                    .is_some_and(|c| c.project.id == old.id)
+        }) {
             return Err("Work is still running in the previous folder. Stop it or wait for it to finish, then add the folder again.".into());
         }
         let mut config = self.configuration_for(root)?;
@@ -264,7 +293,7 @@ pub(crate) fn inspect(conn: &Connection) -> Result<(), String> {
         let s: deck2_shared::Session = serde_json::from_str(&b.map_err(|_| "Session unavailable")?)
             .map_err(|_| "Invalid session")?;
         let current = read(&s.project.id)?;
-        let recorded = current == s.project || conn.query_row(
+        let recorded = same_binding(&current, &s.project) || conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM previous_project_bindings WHERE project=?1 AND body=?2)",
             params![s.project.id, serde_json::to_string(&s.project).unwrap()], |r| r.get::<_,bool>(0),
         ).unwrap_or(false);
@@ -488,6 +517,65 @@ mod tests {
             ).unwrap();
         }
         recorded
+    }
+
+    // Protects: re-registering the original directory restores only its own legacy session.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn issue45_volume_registration_keeps_legacy_session() {
+        use std::os::unix::fs::MetadataExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        let inode = root.metadata().unwrap().ino();
+        let root = root.to_str().unwrap();
+        let db = temp.path().join("state.db");
+        let mut store = Store::open(&db, root).unwrap();
+        let session = store.session.clone();
+        let volume = store.session_project(&session).unwrap();
+        let legacy = record_identity(&store, &volume, &format!("1:{inode}"));
+        let original = temp.path().join("original");
+        std::fs::rename(root, &original).unwrap();
+        std::fs::create_dir(root).unwrap();
+        assert_ne!(store.select_project_folder(root).unwrap(), volume);
+        assert!(store.execution_project(&session).is_err());
+        std::fs::rename(root, temp.path().join("replacement")).unwrap();
+        std::fs::rename(original, root).unwrap();
+        assert_eq!(store.select_project_folder(root).unwrap(), volume);
+        assert_eq!(store.execution_project(&session).unwrap(), legacy);
+        let mut saved = store.session_by_id(&session).unwrap();
+        saved.title = "Recovered conversation".into();
+        store.save_session(&saved).unwrap();
+        saved.project = volume.clone();
+        assert!(store.save_session(&saved).is_err());
+        let receipt = store.admit(&command(&session, "mixed-command")).unwrap();
+        let snapshot = receipt.configuration.unwrap();
+        assert_eq!(snapshot.project, legacy);
+        store.validate_snapshot(&snapshot).unwrap();
+        drop(store);
+        let mut store = Store::open(&db, root).unwrap();
+        store.pause_queue(false).unwrap();
+        assert_eq!(store.claim_next().unwrap().unwrap().id, "mixed-command");
+        assert_eq!(store.execution_project(&session).unwrap(), legacy);
+        assert_eq!(store.session_by_id(&session).unwrap().title, saved.title);
+        let wrong = ProjectBinding {
+            identity: Some(format!("volume:wrong:{inode}")),
+            ..volume
+        };
+        store
+            .conn
+            .execute(
+                "UPDATE projects SET body=?1",
+                [serde_json::to_string(&wrong).unwrap()],
+            )
+            .unwrap();
+        assert!(store.execution_project(&session).is_err());
+        assert!(
+            store
+                .save_session(&store.session_by_id(&session).unwrap())
+                .is_err()
+        );
+        assert!(store.validate_snapshot(&snapshot).is_err());
     }
 
     // Issue #45: macOS renumbers st_dev across boots.

@@ -523,7 +523,14 @@ impl Store {
         project: &str,
         mode: &deck2_shared::Mode,
     ) -> Result<AdmissionSnapshot, String> {
-        let c = self.configuration_for(project)?;
+        self.admission_for_binding(self.project_by_id(&crate::projects::id(project))?, mode)
+    }
+    pub(crate) fn admission_for_binding(
+        &self,
+        project: deck2_shared::ProjectBinding,
+        mode: &deck2_shared::Mode,
+    ) -> Result<AdmissionSnapshot, String> {
+        let c = self.configuration_for(&project.root)?;
         if *mode == deck2_shared::Mode::Team && !c.team_enabled {
             return Err("Team investigation is disabled for new work. Review Configuration to re-enable it.".into());
         }
@@ -547,7 +554,7 @@ impl Store {
         }
         Ok(AdmissionSnapshot {
             native: None,
-            project: self.project_by_id(&crate::projects::id(project))?,
+            project,
             session_contract: None,
             selection: None,
             cbm: if mode == "team" { c.cbm } else { None },
@@ -587,7 +594,11 @@ impl Store {
             .map_err(|_| "Admission revision unavailable; dispatch blocked")?;
         let c: Configuration =
             serde_json::from_str(&body).map_err(|_| "Invalid admission configuration")?;
-        if c.project != s.project.root || self.project_by_id(&s.project.id)? != s.project { return Err("Admission project mismatch".into()); }
+        if c.project != s.project.root
+            || !crate::projects::same_binding(&self.project_by_id(&s.project.id)?, &s.project)
+        {
+            return Err("Admission project mismatch".into());
+        }
         if !c.modes.values().any(|ids| ids == &s.definitions)
             || s.definitions.is_empty()
             || s.definitions.iter().any(|id| !c.definitions.contains(id))
