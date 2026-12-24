@@ -448,7 +448,13 @@ impl Member<'_> {
                 };
                 let Some(method) = message["method"].as_str() else {
                     // ACP supplies an enum. Never persist an arbitrary string from the runner.
-                    let reason = match response(&message, request)?["stopReason"].as_str() {
+                    let result = response(&message, request)?;
+                    if let Some(usage) = crate::observations::agy_usage(&result) {
+                        update(self.app, &self.task.id, &self.attempt.id, |a| {
+                            crate::observations::agy_result(&mut a.context, usage, thread, &a.id, &a.id, a.observed_model.as_deref());
+                        })?;
+                    }
+                    let reason = match result["stopReason"].as_str() {
                         Some("end_turn") => "end_turn",
                         Some("max_tokens") => "max_tokens",
                         Some("max_turn_requests") => "max_turn_requests",
@@ -562,6 +568,11 @@ impl Member<'_> {
                     client.reply(id.clone(), outcome).await?;
                 } else if method == "session/update" && params["sessionId"] == thread {
                     let event = &params["update"];
+                    if crate::observations::agy_has_usage(params) {
+                        update(self.app, &self.task.id, &self.attempt.id, |a| {
+                            crate::observations::observe_agy(&mut a.context, &message, thread, &a.id, &a.id, a.observed_model.as_deref());
+                        })?;
+                    }
                     match event["sessionUpdate"].as_str() {
                         Some("agent_message_chunk") if event["content"]["type"] == "text" => {
                             if let Some(text) = event["content"]["text"].as_str() {
@@ -595,18 +606,6 @@ impl Member<'_> {
                                     &event,
                                 );
                             }
-                        }
-                        Some("usage_update") => {
-                            update(self.app, &self.task.id, &self.attempt.id, |a| {
-                                crate::observations::observe_agy(
-                                    &mut a.context,
-                                    &message,
-                                    thread,
-                                    &a.id,
-                                    &a.id,
-                                    a.observed_model.as_deref(),
-                                );
-                            })?
                         }
                         _ => {}
                     }
@@ -717,6 +716,8 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
         )?
     };
     let mcp = Mcp::new(
+        &task.session,
+        &task.owner,
         &bridge.config,
         &bridge.config["http_headers"]["Authorization"],
         &external,
@@ -725,6 +726,7 @@ pub(crate) async fn run(app: &App, task: &str, attempt: &str) -> Result<(), Stri
         #[cfg(target_os = "macos")]
         None,
     )?;
+    mcp.check_aliases(cwd)?;
     let tools = mcp.tools(&bridge);
     #[cfg(target_os = "linux")]
     let mut client = Client::spawn_member(binary, |command| sandbox.apply(command))?;

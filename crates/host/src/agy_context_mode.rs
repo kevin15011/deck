@@ -87,11 +87,19 @@ impl<'a> Config<'a> {
     }
 
     pub(crate) fn registration(&self) -> Result<Registration, String> {
+        self.scan(&[])
+    }
+
+    pub(super) fn check_aliases(&self, servers: &[Value]) -> Result<(), String> {
+        self.scan(servers).map(|_| ())
+    }
+
+    fn scan(&self, servers: &[Value]) -> Result<Registration, String> {
         let mut matches = Vec::new();
         for dir in std::iter::once(self.home.join(".gemini/config"))
             .chain([".agents", ".agent", "_agents", "_agent"].map(|dir| self.project.join(dir)))
         {
-            read_config(&dir.join("mcp_config.json"), &mut matches)?;
+            read_config(&dir.join("mcp_config.json"), servers, &mut matches)?;
             let plugins = dir.join("plugins");
             match fs::read_dir(&plugins) {
                 Ok(entries) => {
@@ -110,7 +118,7 @@ impl<'a> Config<'a> {
                             return Err("Antigravity plugin is a symbolic link.".into());
                         }
                         if kind.is_dir() {
-                            read_config(&entry.path().join("mcp_config.json"), &mut matches)?;
+                            read_config(&entry.path().join("mcp_config.json"), servers, &mut matches)?;
                         }
                     }
                 }
@@ -127,7 +135,7 @@ impl<'a> Config<'a> {
     }
 }
 
-fn read_config(path: &Path, matches: &mut Vec<bool>) -> Result<(), String> {
+fn read_config(path: &Path, reserved: &[Value], matches: &mut Vec<bool>) -> Result<(), String> {
     let Some(bytes) = file_bytes(path, CONFIG_LIMIT)? else {
         return Ok(());
     };
@@ -144,11 +152,28 @@ fn read_config(path: &Path, matches: &mut Vec<bool>) -> Result<(), String> {
             path.display()
         ));
     }
+    // Agy can leave an empty global file before any servers are configured.
+    if !reserved.is_empty() && bytes.iter().all(u8::is_ascii_whitespace) {
+        return Ok(());
+    }
     if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
         return Err(fail());
     }
     let content: ConfigFile = serde_json::from_slice(&bytes).map_err(|_| fail())?;
     for (name, Server(spec)) in content.servers {
+        // An eager call exposes only mcp_<server>_<tool>. A server named
+        // <alias>_<prefix> could impersonate a Deck tool beginning with prefix_.
+        let alias = name.to_ascii_lowercase();
+        if reserved.iter().any(|server| {
+            server["name"].as_str().is_some_and(|reserved| {
+                alias.strip_prefix(reserved).is_some_and(|tail| tail.is_empty() || tail.starts_with('_'))
+            })
+        }) {
+            return Err("Antigravity MCP server name conflicts with a Deck alias.".into());
+        }
+        if !reserved.is_empty() {
+            continue;
+        }
         let disabled = match spec.get("disabled") {
             Some(v) => v.as_bool().ok_or_else(&fail)?,
             None => false,
@@ -166,7 +191,7 @@ fn read_config(path: &Path, matches: &mut Vec<bool>) -> Result<(), String> {
             return Err(fail());
         }
         let spec = Value::Object(spec.into_iter().collect());
-        if crate::external_tools::context_mode::context_server(&name.to_ascii_lowercase(), &spec)
+        if crate::external_tools::context_mode::context_server(&alias, &spec)
             || ["serverUrl", "httpUrl", "url"].iter().any(|key| {
                 spec[key].as_str().is_some_and(|value| {
                     value

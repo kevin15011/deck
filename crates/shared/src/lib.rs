@@ -751,10 +751,31 @@ pub struct OutcomeContinuation {
     pub origin: String,
 }
 
+/// Native usage snapshot, independent of window occupancy and compaction.
+/// Codex last input includes reads and writes. ACP turn and Claude input
+/// exclude both cache buckets. Thought tokens may overlap output.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TurnUsage {
+    pub basis: String,
+    pub input_tokens: Option<u64>,
+    pub cached_read_tokens: Option<u64>,
+    pub cached_write_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub thought_tokens: Option<u64>,
+    pub total_tokens: Option<u64>,
+    pub native_thread_id: String,
+    pub native_turn_id: String,
+    pub attempt: String,
+    pub model_id: Option<String>,
+    pub observed_ms: u64,
+}
+
 /// Sanitized current-request context; counters are never cumulative session accounting.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ContextState {
     pub observation: Option<ContextReading>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_usage: Option<TurnUsage>,
     pub compacted: bool,
     #[serde(default)]
     pub compacting: Option<String>,

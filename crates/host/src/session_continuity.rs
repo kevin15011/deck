@@ -250,10 +250,10 @@ fn occupancy(prior: &TaskAttempt, runner: &str) -> Value {
         return invalid();
     }
     let Some(reading) = &state.observation else { return Value::Null };
-    let (basis, enabled) = match runner {
-        "codex" => ("codex-last-total", crate::runner_compaction::codex_enabled()),
-        "claude" => ("claude-context-usage", crate::runner_compaction::claude_enabled()),
-        "agy" => ("agy-acp-usage", crate::runner_compaction::agy_enabled()),
+    let (basis, active_window) = match runner {
+        "codex" => ("codex-last-total", crate::runner_compaction::Runner::Codex.window()),
+        "claude" => ("claude-context-usage", crate::runner_compaction::Runner::Claude.window()),
+        "agy" => ("agy-acp-usage", crate::runner_compaction::Runner::Agy.window()),
         _ => return invalid(),
     };
     if reading.basis != basis || reading.attempt != prior.id
@@ -264,11 +264,9 @@ fn occupancy(prior: &TaskAttempt, runner: &str) -> Value {
         return invalid();
     }
     let Some(capacity) = reading.capacity.filter(|v| *v > 0) else { return invalid() };
-    let window = if enabled {
-        capacity.min(reading.compact_window.unwrap_or(crate::runner_compaction::WINDOW)).min(crate::runner_compaction::WINDOW)
-    } else {
-        capacity
-    };
+    let window = active_window.map_or(capacity, |limit| {
+        capacity.min(limit).min(reading.compact_window.unwrap_or(limit))
+    });
     json!({"used":reading.tokens,"window":window})
 }
 
