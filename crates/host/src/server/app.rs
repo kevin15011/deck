@@ -103,6 +103,7 @@ pub struct Inner {
     pub(crate) delegated_cursor: Mutex<String>,
     pub(crate) native_reuse: crate::native::reuse::Slot,
     pub(crate) claude_reuse: crate::claude::reuse::Slot,
+    pub(crate) opencode_reuse: crate::connected_opencode::reuse::Slot,
     #[cfg(test)]
     pub(crate) claude_transport: Mutex<Option<crate::claude_fixture::Transport>>,
     pub(crate) session_credentials: Mutex<HashMap<String, String>>,
@@ -236,6 +237,7 @@ impl App {
             delegated_cursor: Mutex::new(String::new()),
             native_reuse,
             claude_reuse: crate::claude::reuse::Slot::default(),
+            opencode_reuse: crate::connected_opencode::reuse::Slot::default(),
             #[cfg(test)]
             claude_transport: Mutex::new(None),
             session_credentials: Mutex::new(HashMap::new()),

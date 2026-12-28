@@ -16,10 +16,14 @@ use tokio::{
 
 pub const HELPER_LIMITS: &str = "Deck-managed CBM freshness and RTK automatic rewriting are not qualified on this OpenCode route. Use exact native source tools and ordinary commands. Personal native integrations remain under their native policy; do not claim managed helper availability.";
 pub(super) const STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
+pub(super) const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const CANCEL_GRACE: Duration = Duration::from_millis(500);
 
 pub(super) struct McpServers {
+    /// Required attempt-scoped Deck HTTP bridge passed in ACP `session/new` / `session/resume`.
     pub servers: Vec<Value>,
+    /// Optional stdio servers injected via `OPENCODE_CONFIG_CONTENT` `mcp.servers`.
+    pub config_servers: serde_json::Map<String, Value>,
     pub external_permissions: BTreeSet<String>,
     pub restricted_prefixes: Vec<String>,
 }
@@ -28,7 +32,7 @@ impl McpServers {
     pub(super) fn new(
         bridge: &Value,
         external: &Value,
-        tool_runtime: &Path,
+        tool_runtime: Option<&Path>,
     ) -> Result<Self, String> {
         let auth = bridge["http_headers"]["Authorization"]
             .as_str()
@@ -38,34 +42,48 @@ impl McpServers {
             .as_str()
             .filter(|v| v.starts_with("http://127.0.0.1:"))
             .ok_or("OpenCode MCP endpoint invalid")?;
-        let mut servers = vec![json!({
+        let servers = vec![json!({
             "type": "http",
             "name": "deck",
             "url": url,
             "headers": [{"name": "Authorization", "value": auth}],
         })];
+        let mut config_servers = serde_json::Map::new();
         let mut external_permissions = BTreeSet::new();
         let mut restricted_prefixes = Vec::new();
         for (label, spec) in external.as_object().into_iter().flatten() {
             if spec["enabled"] != true {
                 continue;
             }
-            let mut env = spec["env"]
-                .as_object()
-                .into_iter()
-                .flatten()
-                .map(|(k, v)| json!({"name": k, "value": v}))
-                .collect::<Vec<_>>();
-            if label == "deck-codebase-memory" {
-                env.push(json!({"name": "CBM_RUNTIME_DIR", "value": tool_runtime}));
+            if label == "deck" {
+                return Err("OpenCode MCP server name collision".into());
             }
-            let args = spec["args"].as_array().cloned().unwrap_or_default();
-            servers.push(json!({
-                "name": label,
-                "command": spec["command"],
-                "args": args,
-                "env": env,
-            }));
+            if let Some(tool_runtime) = tool_runtime {
+                let exe = spec["command"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or("OpenCode optional MCP command missing")?;
+                let mut command = vec![json!(exe)];
+                for arg in spec["args"].as_array().into_iter().flatten() {
+                    if !arg.is_string() {
+                        return Err("OpenCode optional MCP argument invalid".into());
+                    }
+                    command.push(arg.clone());
+                }
+                let mut environment = spec["env"].as_object().cloned().unwrap_or_default();
+                if label == "deck-codebase-memory" {
+                    environment.insert("CBM_RUNTIME_DIR".into(), json!(tool_runtime));
+                }
+                config_servers.insert(
+                    label.clone(),
+                    json!({
+                        "type": "local",
+                        "command": command,
+                        "environment": environment,
+                        "enabled": true,
+                    }),
+                );
+            }
             if let Some(tools) = spec["enabled_tools"].as_array() {
                 restricted_prefixes.push(format!("{label}_"));
                 external_permissions.extend(
@@ -78,6 +96,7 @@ impl McpServers {
         }
         Ok(Self {
             servers,
+            config_servers,
             external_permissions,
             restricted_prefixes,
         })
@@ -89,6 +108,45 @@ impl McpServers {
             .any(|prefix| tool_name.starts_with(prefix))
             && !self.external_permissions.contains(tool_name)
     }
+}
+
+/// Insert optional local stdio MCP servers into `config["mcp"]["servers"]`,
+/// refusing collisions with existing user or legacy entries.
+pub(super) fn insert_config_mcp_servers(
+    config: &mut Value,
+    servers: &serde_json::Map<String, Value>,
+) -> Result<(), String> {
+    if servers.is_empty() {
+        return Ok(());
+    }
+    let mcp = config
+        .as_object_mut()
+        .ok_or("Invalid OpenCode configuration")?
+        .entry("mcp")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or("Invalid OpenCode MCP configuration")?;
+    for name in servers.keys() {
+        if name == "deck" || mcp.contains_key(name) {
+            return Err(format!(
+                "OpenCode MCP server '{name}' collides with existing configuration"
+            ));
+        }
+    }
+    let target = mcp
+        .entry("servers")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or("Invalid OpenCode MCP servers configuration")?;
+    for (name, spec) in servers {
+        if target.contains_key(name) {
+            return Err(format!(
+                "OpenCode MCP server '{name}' collides with existing configuration"
+            ));
+        }
+        target.insert(name.clone(), spec.clone());
+    }
+    Ok(())
 }
 
 pub struct Process {
@@ -193,6 +251,7 @@ fn unique_effort_config_id(options: &[Value]) -> Result<String, String> {
 }
 
 impl Process {
+    #[cfg(test)]
     pub async fn start(
         binary: &Path,
         project: &str,
@@ -204,6 +263,34 @@ impl Process {
         track: impl FnOnce(u32) -> Result<(), String>,
     ) -> Result<Self, String> {
         let version = source::probe_v2_version(binary).await?;
+        Self::start_with_version(
+            binary,
+            version,
+            project,
+            config,
+            trusted,
+            context,
+            storage,
+            tool_runtime,
+            track,
+        )
+        .await
+    }
+
+    pub(super) async fn start_with_version(
+        binary: &Path,
+        version: semver::Version,
+        project: &str,
+        config: Value,
+        trusted: bool,
+        context: &source::context_mode::Launch,
+        storage: &str,
+        tool_runtime: tempfile::TempDir,
+        track: impl FnOnce(u32) -> Result<(), String>,
+    ) -> Result<Self, String> {
+        if version.major != SUPPORTED_MAJOR {
+            return Err(format!("Detected unsupported OpenCode {version}. {UPGRADE_HINT}"));
+        }
         let scope = std::env::temp_dir().join(format!("deck2-opencode-scopes-{}", unsafe {
             libc::geteuid()
         }));
@@ -519,6 +606,41 @@ impl Process {
         Ok(())
     }
 
+    pub(super) fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    pub(super) fn alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    pub(super) fn supports_session_close(&self) -> bool {
+        matches!(
+            self.capabilities
+                .pointer("/agentCapabilities/sessionCapabilities/close"),
+            Some(Value::Object(_)) | Some(Value::Bool(true))
+        )
+    }
+
+    pub(super) async fn close_session(&mut self, session_id: &str) -> Result<(), Failure> {
+        // Unlike setup, close must be quiescent. A late tool notification
+        // or request means we cannot safely hand the process to another turn.
+        timeout(CLOSE_TIMEOUT, async {
+            let id = self.send_request("session/close", json!({"sessionId": session_id})).await?;
+            let reply = acp_response(&self.read_frame().await?, id)?;
+            if reply != json!({}) {
+                return Err(Failure::Protocol);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| Failure::Timeout)?
+    }
+
+    pub(super) fn supports_steering(&self) -> bool {
+        steering_supported(&self.capabilities)
+    }
+
     pub(super) async fn send_cancel(&mut self, session_id: &str) -> Result<(), Failure> {
         self.send_json(json!({
             "jsonrpc": "2.0",
@@ -552,8 +674,27 @@ impl Process {
     }
 }
 
-// Exact operations served by the authenticated Deck bridge.
-const MEMBER_READS: [&str; 6] = [
+// OpenCode 2.4.4 names the inner MCP permission <server>_<tool>.
+const LEAD_TOOLS: &[&str] = &[
+    "deck_deck_delegate",
+    "deck_deck_session_history",
+    "deck_deck_task_list",
+    "deck_deck_task_result",
+    "deck_deck_task_integrate",
+    "deck_deck_task_guide",
+    "deck_deck_task_cancel",
+    "deck_deck_task_wait",
+    "deck_deck_share_image",
+    "deck_deck_approve",
+    "deck_deck_skill_search",
+    "deck_deck_skill_load",
+];
+
+const MEMBER_READS: [&str; 10] = [
+    "read",
+    "glob",
+    "grep",
+    "list",
     "deck_deck_session_history",
     "deck_deck_task_result",
     "deck_deck_project_inspect",
@@ -639,8 +780,9 @@ pub(super) fn session_permissions(
             }
         }
     }
-    if trusted && agent != "lead" {
-        for key in MEMBER_READS {
+    if trusted {
+        let keys = if agent == "lead" { LEAD_TOOLS } else { &MEMBER_READS };
+        for &key in keys {
             // Never append a general allow over a narrower native deny or ask.
             // Restrict the entire tool if the provider scopes a denial by input.
             let mut action = "allow";
@@ -659,6 +801,13 @@ pub(super) fn session_permissions(
             permissions.push(json!({"permission":key,"pattern":"*","action":action}));
         }
     }
+    // ACP drops the remote server's codemode setting. Even in yolo mode
+    // only the host can distinguish a Deck call from arbitrary script.
+    let deny_execute = readonly && !trusted || rules.iter().any(|rule| {
+        rule["action"] == "deny"
+            && super::execution::glob(rule["permission"].as_str().unwrap_or(""), "execute")
+    });
+    permissions.push(json!({"permission":"execute","pattern":"*","action":if deny_execute {"deny"} else {"ask"}}));
     permissions.push(json!({"permission":"task","pattern":"*","action":"deny"}));
     permissions
 }
@@ -712,25 +861,126 @@ fn configuration_rules(sources: &Value, member: &str) -> Result<Vec<Value>, Stri
     Ok(global)
 }
 
+fn configuration_mcp_names(sources: &Value) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for source in sources.as_array().into_iter().flatten() {
+        let Some(mcp) = source.pointer("/info/mcp").and_then(Value::as_object) else {
+            continue;
+        };
+        for (name, value) in mcp {
+            if name == "servers"
+                && let Some(servers) = value.as_object()
+            {
+                names.extend(servers.keys().cloned());
+            } else {
+                names.insert(name.clone());
+            }
+        }
+    }
+    names
+}
+
+/// Reject injected optional MCP names and the reserved `deck` bridge name when
+/// already defined in normalized file-backed sources. Unrelated servers and
+/// disabled optional tools do not block launch.
+pub(super) fn check_config_mcp_collisions(
+    existing: &BTreeSet<String>,
+    servers: &serde_json::Map<String, Value>,
+) -> Result<(), String> {
+    // The CLI replaces punctuation with '_' before joining server and tool.
+    // A server called deck.deck exposing task_list would share our allow rule.
+    for name in existing.iter().chain(servers.keys()) {
+        let namespace = name.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_");
+        let prefix = format!("{namespace}_");
+        if LEAD_TOOLS.iter().chain(&MEMBER_READS).any(|key| key.starts_with(&prefix)) {
+            return Err("OpenCode MCP server 'deck' collides with existing configuration".into());
+        }
+    }
+    for name in servers.keys() {
+        if existing.contains(name) {
+            return Err(format!(
+                "OpenCode MCP server '{name}' collides with existing configuration"
+            ));
+        }
+    }
+    Ok(())
+}
+
+static CONFIG_PROBES: std::sync::LazyLock<source::SharedProbes<Value>> =
+    std::sync::LazyLock::new(source::SharedProbes::new);
+
 // Ask the installed CLI for its normalized documents, including the native
 // global, project, explicit and environment sources. Never log their contents.
+// Coalesce identical concurrent inspections without caching across turns so
+// permissions are never served stale; filter per member role and extract
+// existing MCP server names per caller after return.
+pub(super) async fn native_policy_with_key(
+    binary: &Path,
+    key: &source::ProbeKey,
+    member: &str,
+) -> Result<(Vec<Value>, BTreeSet<String>), String> {
+    let coalesce_key = key.config_coalesce_key();
+    let binary = binary.to_path_buf();
+    let project = key.project.clone();
+    let trusted = key.trusted;
+    let omit = key.omit;
+    let expected_exe = key.executable.clone();
+    let sources = CONFIG_PROBES
+        .run_or_join(coalesce_key, Duration::ZERO, false, move || async move {
+            let temp = tempfile::Builder::new()
+                .prefix("d2oc-policy-")
+                .tempdir_in("/tmp")
+                .map_err(|_| "OpenCode policy runtime unavailable")?;
+            let mut cmd = Command::new(&binary);
+            cmd.args(["debug", "config", "--standalone"])
+                .current_dir(&project)
+                .env("OPENCODE_DISABLE_AUTOUPDATE", "true")
+                .env_remove("CODEX_REMOTE");
+            if !trusted {
+                cmd.env("OPENCODE_DISABLE_PROJECT_CONFIG", "true")
+                    .env("OPENCODE_DISABLE_EXTERNAL_SKILLS", "true");
+            }
+            source::isolate_legacy_profile(&mut cmd, temp.path(), Path::new(&project), trusted, omit)?;
+            let bytes = crate::native::opencode_probe(
+                cmd,
+                true,
+                false,
+                source::DISCOVERY_TIMEOUT,
+            )
+            .await
+            .map_err(|e| {
+                if e == crate::native::PROBE_TIMED_OUT {
+                    source::timeout_message("permission inspection (debug config --standalone)")
+                } else {
+                    "OpenCode native policy inspection failed".into()
+                }
+            })?;
+            let after_exe = crate::native::executable_identity(&binary)
+                .map_err(|_| "OpenCode executable unavailable or not executable")?;
+            if after_exe != expected_exe {
+                return Err("OpenCode executable changed during policy inspection".into());
+            }
+            serde_json::from_slice::<Value>(&bytes)
+                .map_err(|_| "Invalid OpenCode native policy".into())
+        })
+        .await?;
+    let rules = configuration_rules(&sources, member)?;
+    let mcp_names = configuration_mcp_names(&sources);
+    Ok((rules, mcp_names))
+}
+
+#[cfg(test)]
 pub(super) async fn native_rules(
-    binary: &Path, project: &str, member: &str, trusted: bool, omit: bool,
+    binary: &Path,
+    project: &str,
+    member: &str,
+    trusted: bool,
+    omit: bool,
 ) -> Result<Vec<Value>, String> {
-    let temp = tempfile::Builder::new().prefix("d2oc-policy-").tempdir_in("/tmp")
-        .map_err(|_| "OpenCode policy runtime unavailable")?;
-    let mut cmd = Command::new(binary);
-    cmd.args(["debug", "config", "--standalone"]).current_dir(project)
-        .env("OPENCODE_DISABLE_AUTOUPDATE", "true").env_remove("CODEX_REMOTE");
-    if !trusted {
-        cmd.env("OPENCODE_DISABLE_PROJECT_CONFIG", "true")
-            .env("OPENCODE_DISABLE_EXTERNAL_SKILLS", "true");
-    }
-    source::isolate_legacy_profile(&mut cmd, temp.path(), Path::new(project), trusted, omit)?;
-    let bytes = crate::native::read_command_probe(cmd, true, false).await
-        .map_err(|_| "OpenCode native policy inspection failed")?;
-    let sources = serde_json::from_slice(&bytes).map_err(|_| "Invalid OpenCode native policy")?;
-    configuration_rules(&sources, member)
+    let key = source::ProbeKey::capture(binary, project, trusted, omit)?;
+    native_policy_with_key(binary, &key, member)
+        .await
+        .map(|(rules, _)| rules)
 }
 
 fn role_permissions(config: &Value, member: &str, trusted: bool) -> Value {
@@ -832,7 +1082,7 @@ pub fn launch_config(
         String::new()
     };
     let instructions = format!(
-        "{}\n\n{}{personality}\n\n{HELPER_LIMITS}",
+        "{}\n\n{}{personality}\n\n{HELPER_LIMITS}\nFor Deck MCP in Code Mode, use one call per execute: return await tools.deck.deck_task_result({{\"taskId\":\"...\",\"attempt\":1}}); Use the actual tool and strict JSON arguments. Omit other statements.",
         role.instructions,
         crate::session_contract::POLICY
     );
@@ -881,6 +1131,33 @@ mod cleanup_tests {
         .await;
         assert!(result.is_err());
         assert!(!path.exists(), "pre-spawn refusal leaked {}", path.display());
+    }
+
+    // Protects: internal start_with_version still enforces OpenCode 2.x major
+    // version and releases tool_runtime if given an unsupported version.
+    #[tokio::test]
+    async fn opencode_start_with_version_rejects_non_v2_and_releases_tool_runtime() {
+        let fixture = tempfile::tempdir().unwrap();
+        let runtime = tempfile::Builder::new()
+            .prefix("d2oc-tool-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let path = runtime.path().to_owned();
+        let result = Process::start_with_version(
+            &fixture.path().join("missing"),
+            semver::Version::new(1, 19, 1),
+            fixture.path().to_str().unwrap(),
+            json!({}),
+            false,
+            &source::context_mode::Launch::default(),
+            "unused",
+            runtime,
+            |_| Ok(()),
+        )
+        .await;
+        let err = result.err().expect("non-v2 version must be rejected");
+        assert!(err.contains("2.x"), "{err}");
+        assert!(!path.exists(), "version refusal leaked {}", path.display());
     }
 }
 
@@ -989,6 +1266,35 @@ mod member_permissions {
         }
     }
 
+    #[test]
+    fn trusted_member_native_reads_respect_order_and_location() {
+        for role in ["investigate", "quality", "apply-fast"] {
+            for tool in ["read", "grep", "glob", "list"] {
+                for (trusted, key, action, expected) in [
+                    (false, tool, "allow", "ask"),
+                    (true, tool, "allow", "allow"),
+                    (true, tool, "deny", "deny"),
+                    (true, "*", "deny", "deny"),
+                    (true, tool, "ask", "ask"),
+                    (true, "*", "ask", "ask"),
+                    (true, "external_directory", "deny", "allow"),
+                ] {
+                    let rules = [json!({"permission":key,"pattern":"*","action":action})];
+                    let native = native_permission_config(&session_permissions(&rules, role, trusted, false));
+                    let effective = |name: &str| {
+                        native.as_array().unwrap().iter().rev()
+                            .find(|r| r["action"] == name || r["action"] == "*")
+                            .unwrap()["effect"].clone()
+                    };
+                    assert_eq!(effective(tool), expected, "{role} {tool} {key}");
+                    assert_eq!(effective("subagent"), "deny");
+                    assert_ne!(effective("shell"), "allow");
+                    assert_eq!(effective("external_directory"), if action == "deny" && key != tool { "deny" } else { "ask" });
+                }
+            }
+        }
+    }
+
     // Evaluate the same last-match policy as a resumed or new session.
     #[test]
     fn effective_inspection_respects_native_file_policy() {
@@ -1092,5 +1398,102 @@ mod member_permissions {
         }
         assert_eq!(lead_prompts.len(), 3);
         assert_eq!(member_prompts.len(), 1);
+    }
+
+    // Protects: optional stdio servers move to OPENCODE_CONFIG_CONTENT mcp.servers
+    // with command array and CBM_RUNTIME_DIR, ACP mcpServers holds only deck,
+    // permission filtering is retained, and collisions fail closed.
+    #[test]
+    fn optional_mcp_servers_use_native_config_with_collision_safety() {
+        let bridge = json!({
+            "url": "http://127.0.0.1:41234/mcp",
+            "http_headers": {"Authorization": "Bearer secret-token"},
+        });
+        let external = json!({
+            "deck-codebase-memory": {
+                "enabled": true,
+                "command": "/usr/local/bin/cbm",
+                "args": ["--stdio"],
+                "env": {"CBM_ALLOWED_ROOT": "/proj"},
+                "enabled_tools": ["search_graph"],
+            },
+            "deck-context7": {
+                "enabled": false,
+                "command": "/usr/local/bin/ctx7",
+                "args": [],
+            }
+        });
+        let mcp = McpServers::new(&bridge, &external, Some(Path::new("/tmp/cbm-rt"))).unwrap();
+        assert_eq!(mcp.servers.len(), 1);
+        assert_eq!(mcp.servers[0]["name"], "deck");
+        assert_eq!(mcp.config_servers.len(), 1);
+        let cbm = &mcp.config_servers["deck-codebase-memory"];
+        assert_eq!(cbm["type"], "local");
+        assert_eq!(cbm["command"], json!(["/usr/local/bin/cbm", "--stdio"]));
+        assert_eq!(cbm["environment"]["CBM_ALLOWED_ROOT"], "/proj");
+        assert_eq!(cbm["environment"]["CBM_RUNTIME_DIR"], "/tmp/cbm-rt");
+        assert_eq!(cbm["enabled"], true);
+        assert!(mcp.blocks_external("deck-codebase-memory_index_repository"));
+        assert!(!mcp.blocks_external("deck-codebase-memory_search_graph"));
+
+        // Warm bridge-only construction keeps permission filters with no config servers.
+        let warm = McpServers::new(&bridge, &external, None).unwrap();
+        assert!(warm.config_servers.is_empty());
+        assert!(warm.blocks_external("deck-codebase-memory_index_repository"));
+
+        // Insert into empty mcp succeeds.
+        let mut cfg = json!({});
+        insert_config_mcp_servers(&mut cfg, &mcp.config_servers).unwrap();
+        assert_eq!(cfg["mcp"]["servers"]["deck-codebase-memory"], *cbm);
+
+        // Collisions fail closed for nested mcp.servers, flat mcp, and reserved "deck".
+        assert!(insert_config_mcp_servers(&mut cfg, &mcp.config_servers).is_err());
+        let mut flat = json!({"mcp": {"deck-codebase-memory": {"type": "local"}}});
+        assert!(insert_config_mcp_servers(&mut flat, &mcp.config_servers).is_err());
+        let bad = json!({"deck": {"enabled": true, "command": "/bin/true", "args": []}});
+        assert!(McpServers::new(&bridge, &bad, Some(Path::new("/tmp/cbm-rt"))).is_err());
+
+        // Normalized file-backed sources reject colliding injected/reserved names
+        // while allowing unrelated servers and disabled optional tools.
+        let unrelated = json!([
+            {"type": "document", "info": {
+                "mcp": {
+                    "personal": {"type": "local"},
+                    "servers": {"deck-context7": {"type": "local"}}
+                }
+            }}
+        ]);
+        check_config_mcp_collisions(&configuration_mcp_names(&unrelated), &mcp.config_servers).unwrap();
+
+        let nested_collision = json!([
+            {"type": "document", "info": {
+                "mcp": {"servers": {"deck-codebase-memory": {"type": "local"}}}
+            }}
+        ]);
+        assert!(
+            check_config_mcp_collisions(&configuration_mcp_names(&nested_collision), &mcp.config_servers)
+                .is_err()
+        );
+
+        let flat_collision = json!([
+            {"type": "document", "info": {
+                "mcp": {"deck-codebase-memory": {"type": "local"}}
+            }}
+        ]);
+        assert!(
+            check_config_mcp_collisions(&configuration_mcp_names(&flat_collision), &mcp.config_servers)
+                .is_err()
+        );
+
+        let deck_collision = json!([
+            {"type": "document", "info": {"mcp": {"servers": {"deck": {"type": "http"}}}}}
+        ]);
+        for alias in ["deck.deck", "deck_deck_task"] {
+            assert!(check_config_mcp_collisions(&BTreeSet::from([alias.into()]), &mcp.config_servers).is_err());
+        }
+        assert!(
+            check_config_mcp_collisions(&configuration_mcp_names(&deck_collision), &serde_json::Map::new())
+                .is_err()
+        );
     }
 }

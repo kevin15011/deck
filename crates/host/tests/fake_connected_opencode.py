@@ -61,9 +61,13 @@ if sys.argv[1:] == ['models', '--standalone']:
         print(provider + '/model/revision')
     sys.exit(0)
 if sys.argv[1:] == ['debug', 'config', '--standalone']:
-    print(json.dumps([{'type':'document', 'info':{'permissions':[
+    sources = [{'type':'document', 'info':{'permissions':[
         {'action':'shell','resource':'protected*','effect':'deny'}
-    ]}}]))
+    ]}}]
+    managed = root / 'managed' / 'opencode.json'
+    if managed.is_file():
+        sources.append({'type':'document', 'info': json.loads(managed.read_text())})
+    print(json.dumps(sources))
     sys.exit(0)
 assert sys.argv[1:] == ['acp'], sys.argv
 
@@ -118,11 +122,17 @@ def mcp_call(sid, name, args):
     return json.load(urllib.request.urlopen(req, timeout=5))
 
 
-def request_permission(sid, tool_call):
+def request_permission(sid, tool_call, options=None):
     global serial
     with state_lock:
         serial += 1
         pid = f'perm_{serial}'
+    if options is None:
+        options = [
+            {'optionId': 'once', 'name': 'Allow once', 'kind': 'allow_once'},
+            {'optionId': 'always', 'name': 'Allow always', 'kind': 'allow_always'},
+            {'optionId': 'reject', 'name': 'Reject once', 'kind': 'reject_once'},
+        ]
     send({
         'jsonrpc': '2.0',
         'id': pid,
@@ -130,11 +140,7 @@ def request_permission(sid, tool_call):
         'params': {
             'sessionId': sid,
             'toolCall': tool_call,
-            'options': [
-                {'optionId': 'once', 'name': 'Allow once', 'kind': 'allow_once'},
-                {'optionId': 'always', 'name': 'Allow always', 'kind': 'allow_always'},
-                {'optionId': 'reject', 'name': 'Reject once', 'kind': 'reject_once'},
-            ],
+            'options': options,
         },
     })
     with state_lock:
@@ -154,7 +160,8 @@ def handle_prompt(req_id, params):
     selected = config['agents'][role]
     assert selected['system'] and selected['permissions'] == config['permissions']
     assert {'action':'shell','resource':'protected*','effect':'deny'} in selected['permissions']
-    log({'method': 'session/prompt', 'sessionId': sid, 'model': model, 'mode': role, 'id': req_id})
+    log({'denied': [p['resource'] for p in selected['permissions'] if p['effect'] == 'deny']})
+    log({'method': 'session/prompt', 'sessionId': sid, 'model': model, 'mode': role, 'id': req_id, 'pid': os.getpid()})
     text = '\n'.join(b.get('text', '') for b in blocks if b.get('type') == 'text')
     is_lead = 'Current host input reference:' in text
     log({'mcp': mcp_call(sid, 'deck_session_history', {})})
@@ -178,6 +185,95 @@ def handle_prompt(req_id, params):
         pending.replace(root / 'abort-child-pid')
         while True:
             time.sleep(1)
+
+    if current == 'STEER_WAIT':
+        (root / 'prompt-running').write_text(str(req_id))
+        deadline = time.monotonic() + 15
+        while not (root / 'release-prompt').exists() and time.monotonic() < deadline:
+            time.sleep(.01)
+        if (root / 'steer-split-message').exists():
+            send({
+                'jsonrpc': '2.0',
+                'method': 'session/update',
+                'params': {
+                    'sessionId': sid,
+                    'update': {
+                        'sessionUpdate': 'agent_message_chunk',
+                        'messageId': 'msg_part_1',
+                        'content': {'type': 'text', 'text': 'First segment.'},
+                    },
+                },
+            })
+            send({
+                'jsonrpc': '2.0',
+                'method': 'session/update',
+                'params': {
+                    'sessionId': sid,
+                    'update': {
+                        'sessionUpdate': 'agent_message_chunk',
+                        'messageId': 'msg_part_2',
+                        'content': {'type': 'text', 'text': 'Second segment.'},
+                    },
+                },
+            })
+            send({'jsonrpc': '2.0', 'id': req_id, 'result': {'stopReason': 'end_turn'}})
+            return
+
+    if not is_lead and (root / 'member-searches').exists():
+        (root / 'member-searches').unlink()
+        args = {'command': 'ls', 'path': '.'}
+        reply = request_permission(sid, {
+            'toolCallId': f'call_member_inspect_{req_id}',
+            'name': 'execute', 'kind': 'other',
+            'rawInput': {'code': f'return await tools.deck.deck_project_inspect({json.dumps(args)});'},
+        })
+        assert reply['outcome']['optionId'] == 'once'
+        result = mcp_call(sid, 'deck_project_inspect', args)
+        assert 'result' in result and not result['result'].get('isError')
+        for i, cmd in enumerate(['sed -n 1,45p a', 'sed -n 620,680p b']):
+            reply = request_permission(sid, {
+                'toolCallId': f'call_member_{req_id}_{i}',
+                'name': 'shell', 'kind': 'execute', 'title': cmd,
+                'rawInput': {'command': cmd, 'workdir': str(pathlib.Path.cwd()), 'timeout': 120000 + 60000*i},
+            })
+            assert reply['outcome']['optionId'] == 'once'
+
+    if current.startswith('SHELL_BAD_OPTIONS '):
+        cmd = current[len('SHELL_BAD_OPTIONS '):]
+        opts = json.loads((root / 'permission-options').read_text())
+        request_permission(sid, {
+            'toolCallId': f'call_shell_{req_id}',
+            'name': 'shell',
+            'title': cmd,
+            'kind': 'execute',
+            'rawInput': {
+                'command': cmd,
+                'workdir': str(pathlib.Path.cwd()),
+            },
+        }, options=opts)
+
+    if current.startswith('EXECUTE_JS '):
+        reply = request_permission(sid, {
+            'toolCallId': f'call_js_{req_id}',
+            'name': 'execute', 'kind': 'other',
+            'rawInput': {'code': current[len('EXECUTE_JS '):]},
+        })
+        if current == 'EXECUTE_JS return await tools.deck.deck_task_list();' and reply['outcome'].get('optionId') == 'once':
+            result = mcp_call(sid, 'deck_task_list', {})
+            assert 'result' in result and not result['result'].get('isError')
+
+    if current.startswith('SHELL_CMD '):
+        cmd = current[len('SHELL_CMD '):]
+        request_permission(sid, {
+            'toolCallId': f'call_shell_{req_id}',
+            'name': 'shell',
+            'title': cmd,
+            'kind': 'execute',
+            'rawInput': {
+                'command': cmd,
+                'workdir': str(pathlib.Path.cwd()),
+            },
+        })
 
     if 'NATIVE_PERMISSION' in text:
         if 'LOCATION_' in text:
@@ -236,6 +332,23 @@ def handle_prompt(req_id, params):
             'continuity': 'fresh',
         })})
 
+    if current == 'BG_SHELL':
+        send({
+            'jsonrpc': '2.0',
+            'method': 'session/update',
+            'params': {
+                'sessionId': sid,
+                'update': {
+                    'sessionUpdate': 'tool_call',
+                    'toolCallId': f'call_bg_{req_id}',
+                    'title': 'bash',
+                    'kind': 'execute',
+                    'status': 'in_progress',
+                    'rawOutput': {'metadata': {'status': 'running', 'shellID': 'sh_bg_1'}},
+                },
+            },
+        })
+
     report = 'Connected OpenCode ' + model
     send({
         'jsonrpc': '2.0',
@@ -248,7 +361,39 @@ def handle_prompt(req_id, params):
             },
         },
     })
-    send({'jsonrpc': '2.0', 'id': req_id, 'result': {'stopReason': 'end_turn'}})
+    stop_reason = 'max_tokens' if current == 'MAX_TOKENS' else 'end_turn'
+    send({'jsonrpc': '2.0', 'id': req_id, 'result': {'stopReason': stop_reason}})
+
+
+def handle_steering(req_id, params):
+    sid = params['sessionId']
+    prompt = params.get('prompt', [])
+    text = '\n'.join(b.get('text', '') for b in prompt if b.get('type') == 'text')
+    log({
+        'method': '_session/steering',
+        'id': req_id,
+        'sessionId': sid,
+        'prompt': prompt,
+        'text': text,
+    })
+    (root / 'steer-entered').write_text(str(req_id))
+    if (root / 'steer-lost-ack').exists():
+        return
+    if (root / 'steer-hold').exists():
+        deadline = time.monotonic() + 15
+        while not (root / 'release-steer').exists() and time.monotonic() < deadline:
+            time.sleep(.01)
+    if (root / 'steer-reject-no-turn').exists():
+        send({'jsonrpc': '2.0', 'id': req_id, 'result': {'outcome': 'noRunningTurn'}})
+    elif (root / 'steer-reject-prompt-required').exists():
+        send({'jsonrpc': '2.0', 'id': req_id, 'result': {'outcome': 'promptRequired'}})
+    elif (root / 'steer-ambiguous').exists():
+        send({'jsonrpc': '2.0', 'id': req_id, 'result': {'outcome': 'queued'}})
+    else:
+        reply = {'jsonrpc': '2.0', 'id': req_id, 'result': {'outcome': 'injected'}}
+        send(reply)
+        if (root / 'steer-duplicate').exists():
+            send(reply)
 
 
 def main():
@@ -270,34 +415,49 @@ def main():
 
         stage(f'RPC {method}')
         if method == 'initialize':
+            agent_caps = {
+                'mcpCapabilities': {'http': True},
+                'promptCapabilities': {'image': True},
+            }
+            if not (root / 'no-session-close').exists():
+                agent_caps['sessionCapabilities'] = {'close': {}}
+            result = {
+                'protocolVersion': 1,
+                'agentCapabilities': agent_caps,
+            }
+            if (root / 'steering-false').exists():
+                result['_meta'] = {'steering': {'supported': False}}
+            elif not (root / 'no-steering').exists():
+                result['_meta'] = {'steering': {'supported': True}}
             send({
                 'jsonrpc': '2.0',
                 'id': req_id,
-                'result': {
-                    'protocolVersion': 1,
-                    'agentCapabilities': {
-                        'mcpCapabilities': {'http': True},
-                        'promptCapabilities': {'image': True},
-                    },
-                },
+                'result': result,
             })
         elif method in {'session/new', 'session/resume'} and (root / 'fail-start').exists():
-            mcp_servers = params.get('mcpServers', [])
-            if mcp_servers:
-                cbm = next((s for s in mcp_servers if s.get('name') == 'deck-codebase-memory'), None)
-                if cbm:
-                    runtime_dir = next((e['value'] for e in cbm.get('env', []) if e.get('name') == 'CBM_RUNTIME_DIR'), '')
-                    (root / 'failed-tool-runtime').write_text(runtime_dir)
+            config = json.loads(os.environ.get('OPENCODE_CONFIG_CONTENT', '{}'))
+            cbm = config.get('mcp', {}).get('servers', {}).get('deck-codebase-memory', {})
+            runtime_dir = cbm.get('environment', {}).get('CBM_RUNTIME_DIR', '')
+            if runtime_dir:
+                (root / 'failed-tool-runtime').write_text(runtime_dir)
             sys.exit(1)
         elif method == 'session/new':
             mcp_servers = params.get('mcpServers', [])
+            assert all(s.get('name') == 'deck' for s in mcp_servers), mcp_servers
+            deck_url = next((s.get('url') for s in mcp_servers if s.get('name') == 'deck'), None)
             data = load_sessions()
             sid = f'ses_opaque_{len(data) + 1}'
             data[sid] = params['cwd']
             save_sessions(data)
             sessions_mcp[sid] = mcp_servers
             sessions_model[sid] = ALLOWED_MODELS[0]
-            log({'method': 'session/new', 'sessionId': sid, 'mcpServers': [s.get('name') for s in mcp_servers]})
+            log({
+                'method': 'session/new',
+                'sessionId': sid,
+                'pid': os.getpid(),
+                'mcpServers': [s.get('name') for s in mcp_servers],
+                'deckUrl': deck_url,
+            })
             send({
                 'jsonrpc': '2.0',
                 'id': req_id,
@@ -307,6 +467,13 @@ def main():
                 },
             })
         elif method == 'session/resume':
+            if (root / 'stall-resume').exists():
+                (root / 'stall-resume').rename(root / 'resume-entered')
+                time.sleep(25)
+            if (root / 'fail-resume-once').exists():
+                (root / 'fail-resume-once').unlink()
+                log({'method': 'session/resume-failed', 'pid': os.getpid()})
+                sys.exit(1)
             sid = params['sessionId']
             data = load_sessions()
             if sid not in data:
@@ -323,9 +490,18 @@ def main():
                     'error': {'code': -32602, 'message': 'session directory mismatch'},
                 })
                 continue
-            sessions_mcp[sid] = params.get('mcpServers', [])
+            mcp_servers = params.get('mcpServers', [])
+            assert all(s.get('name') == 'deck' for s in mcp_servers), mcp_servers
+            deck_url = next((s.get('url') for s in mcp_servers if s.get('name') == 'deck'), None)
+            sessions_mcp[sid] = mcp_servers
             sessions_model.setdefault(sid, ALLOWED_MODELS[0])
-            log({'method': 'session/resume', 'sessionId': sid})
+            log({
+                'method': 'session/resume',
+                'sessionId': sid,
+                'pid': os.getpid(),
+                'mcpServers': [s.get('name') for s in mcp_servers],
+                'deckUrl': deck_url,
+            })
             send({
                 'jsonrpc': '2.0',
                 'id': req_id,
@@ -333,6 +509,27 @@ def main():
                     'configOptions': config_options(sid),
                 },
             })
+        elif method == 'session/close':
+            sid = params['sessionId']
+            if (root / 'bad-close').is_file():
+                kind = (root / 'bad-close').read_text()
+                if kind == 'late-work':
+                    send({'jsonrpc': '2.0', 'method': 'session/update',
+                          'params': {'sessionId': sid, 'update': {'sessionUpdate': 'tool_call', 'toolCallId': 'late'}}})
+                else:
+                    send({'jsonrpc': '2.0', 'id': req_id, 'result': json.loads(kind)})
+                    continue
+            if (root / 'fail-close').exists():
+                log({'method': 'session/close-failed', 'sessionId': sid, 'pid': os.getpid()})
+                send({
+                    'jsonrpc': '2.0',
+                    'id': req_id,
+                    'error': {'code': -32603, 'message': 'close failed'},
+                })
+                continue
+            sessions_mcp.pop(sid, None)
+            log({'method': 'session/close', 'sessionId': sid, 'pid': os.getpid()})
+            send({'jsonrpc': '2.0', 'id': req_id, 'result': {}})
         elif method == 'session/set_config_option':
             sid = params['sessionId']
             cfg = params['configId']
@@ -356,6 +553,8 @@ def main():
                 })
         elif method == 'session/prompt':
             threading.Thread(target=handle_prompt, args=(req_id, params), daemon=True).start()
+        elif method == '_session/steering':
+            threading.Thread(target=handle_steering, args=(req_id, params), daemon=True).start()
         elif method == 'session/cancel':
             if (root / 'abort-child-pid').exists():
                 (root / 'abort-entered').touch()

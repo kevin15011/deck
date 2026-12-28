@@ -1,9 +1,9 @@
 import React,{useEffect,useId,useState} from 'react';
 import {API,hostRequest} from './api';
 const modes = [
- {id:'teacher',label:'Teacher',description:'Learn what the Lead is doing and why as work progresses.'},
+ {id:'teacher',label:'Explanatory',description:'Explains what the Lead is doing and why, with enough context to follow decisions.'},
  {id:'pragmatic',label:'Pragmatic',description:'A direct account of work, decisions, results and limitations.'},
- {id:'extreme_saver',label:'Extreme saver',description:'Only the outcome, essential caveats and required action.'},
+ {id:'extreme_saver',label:'Essential',description:'Only the outcome, essential caveats and required action.'},
 ] as const;
 function parse(value:unknown):Mode { const v=value as {api?:number;mode?:unknown}|null;if(!v||v.api!==API||!modes.some(m=>m.id===v.mode))throw Error('Invalid Lead personality');return v.mode as Mode; }
 type Mode = typeof modes[number]['id'];

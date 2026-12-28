@@ -80,6 +80,7 @@ pub(crate) fn permission_material(d:&Decision)->Option<Value> {
     match n.transport? {
         deck2_shared::NativeTransport::CodexJsonRpc => crate::codex_protocol::permission_material(d),
         deck2_shared::NativeTransport::ClaudeSdk => crate::claude::approval::permission_material(d),
+        deck2_shared::NativeTransport::OpencodeAcp => crate::connected_opencode::execution::permission_material(d),
         deck2_shared::NativeTransport::DeckMcp => {
             let mut p:Value=serde_json::from_str(&n.parameters).ok()?;
             if n.method!="deck/approve" || !p["_meta"]["tool_params"].is_object() || crate::codex_protocol::native_tool_name(&p)?=="AskUserQuestion" {return None;}

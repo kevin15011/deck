@@ -129,8 +129,17 @@ fn compatible_queue_admission(root: &Receipt, source: &Receipt) -> bool {
     let contracts = root.session_contract.as_ref().zip(source.session_contract.as_ref());
     contracts.is_some_and(|(running, queued)| {
         running.generation == queued.generation
-            && (running.members.get("lead").is_none_or(|lead| lead.runner_id != crate::claude::RUNNER)
-                || crate::claude::compatible_live_input(root, source))
+            && match running.members.get("lead").map(|lead| lead.runner_id.as_str()) {
+                Some(crate::claude::RUNNER) => crate::claude::compatible_live_input(root, source),
+                Some("opencode") => {
+                    running.members.get("lead") == queued.members.get("lead")
+                        && running.approvals == queued.approvals
+                        && crate::connected_opencode::admitted(root)
+                        && crate::connected_opencode::admitted(source)
+                        && root.native == source.native
+                }
+                _ => true,
+            }
     })
 }
 
@@ -509,9 +518,18 @@ pub(crate) fn sync_queued_sources(
         {
             return Err("Queued live reservation is missing".into());
         }
+        let opencode_lead = root
+            .configuration
+            .as_ref()
+            .and_then(|c| c.session_contract.as_ref())
+            .and_then(|c| c.members.get("lead"))
+            .is_some_and(|lead| lead.runner_id == "opencode");
         queued.detail = match input.state {
             SteeringState::Pending => "Queued message reserved for live delivery",
             SteeringState::Dispatching => continue,
+            SteeringState::Accepted if opencode_lead => {
+                "OpenCode received this message. The model may read it on the next turn."
+            }
             SteeringState::Accepted => "Queued message delivered to the current turn",
             SteeringState::Uncertain if input.resend_requested => {
                 queued.steered_to = None;

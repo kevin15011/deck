@@ -1432,6 +1432,7 @@ async fn update(app: &App, op: &mut Update) -> Result<(), String> {
     match op.target.as_str() {
         "codex" => app.retire_codex_installation(|path| op.identity.matches_path(path)).await?,
         "claude" => app.claude_reuse.retire_all().await?,
+        "opencode" => app.opencode_reuse.retire_all().await?,
         _ => {}
     }
     if identify(app, &op.target).await? != op.identity {

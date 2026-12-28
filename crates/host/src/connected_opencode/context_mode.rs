@@ -144,6 +144,18 @@ fn read_config(path: &Path) -> Result<Option<Value>, String> {
     }
 }
 
+pub(super) fn managed_dir(project: &Path) -> PathBuf {
+    let system = if cfg!(target_os = "macos") {
+        "/Library/Application Support/opencode"
+    } else {
+        "/etc/opencode"
+    };
+    let dir = std::env::var_os("OPENCODE_TEST_MANAGED_CONFIG_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(system));
+    project.join(dir)
+}
+
 pub(crate) fn sources(project: &Path, trusted: bool) -> Result<Sources, String> {
     use std::collections::BTreeSet;
     let home = crate::external_tools::home()?;
@@ -210,16 +222,9 @@ pub(crate) fn sources(project: &Path, trusted: bool) -> Result<Sources, String> 
         }
         Err(std::env::VarError::NotPresent) => {}
     }
-    let system = if cfg!(target_os = "macos") {
-        "/Library/Application Support/opencode"
-    } else {
-        "/etc/opencode"
-    };
-    let managed = std::env::var_os("OPENCODE_TEST_MANAGED_CONFIG_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(system));
+    let managed = managed_dir(project);
     for name in ["opencode.json", "opencode.jsonc"] {
-        if let Some(config) = read_config(&project.join(&managed).join(name))? {
+        if let Some(config) = read_config(&managed.join(name))? {
             sources.managed.observe(&config);
         }
     }

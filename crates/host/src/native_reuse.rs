@@ -258,7 +258,9 @@ pub(super) fn process_key(app: &App, common: &str) -> Result<String, String> {
 
 impl App {
     pub(crate) fn native_retiring(&self) -> bool {
-        self.native_reuse.registry.retiring() || self.claude_reuse.is_retiring()
+        self.native_reuse.registry.retiring()
+            || self.claude_reuse.is_retiring()
+            || self.opencode_reuse.is_retiring()
     }
 
     pub(crate) fn interrupt_stalled_shutdown(&self) {
@@ -283,6 +285,7 @@ impl App {
             }
             drop(idle);
             self.claude_reuse.shutdown_sync();
+            self.opencode_reuse.shutdown_sync();
         }
     }
     // Idle Codex processes hold shared scope locks until their last thread
@@ -340,7 +343,8 @@ impl App {
         let idle = std::mem::take(&mut *self.native_reuse.idle.lock().unwrap());
         let codex = settle(self, idle, state).await;
         let claude = self.claude_reuse.retire_all().await;
-        codex.and(claude)
+        let opencode = self.opencode_reuse.retire_all().await;
+        codex.and(claude).and(opencode)
     }
     pub(crate) async fn retire_native_session(&self, session: &str) -> Result<(), String> {
         self.retire_native_session_checked(session, || Ok(())).await
@@ -368,6 +372,7 @@ impl App {
             settle(self, vec![idle], state).await?;
         }
         self.claude_reuse.retire_session(session).await?;
+        self.opencode_reuse.retire_session(session).await?;
         Ok(())
     }
 
