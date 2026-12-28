@@ -230,7 +230,8 @@ impl Store {
         if !mode.ordinary() || c != self.configuration_for(&self.session_project(session)?.root)? {
             return Err("Unsupported profile or changed project selection".into());
         }
-        let mut snapshot = self.admission_snapshot_for(&self.session_project(session)?.root, &Mode::ReadOnly)?;
+        let mut snapshot =
+            self.admission_for_binding(self.session_project(session)?, &Mode::ReadOnly)?;
         snapshot.selection = Some(SelectionIdentity {
             session: session.into(),
             revision: revision + 1,

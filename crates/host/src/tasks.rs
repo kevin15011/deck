@@ -628,7 +628,7 @@ impl Store {
         session: &str,
         path: &str,
     ) -> Result<crate::external_path::Target, String> {
-        let project = self.execution_project(session)?;
+        let project = self.live_project(session)?;
         if !self.trusted_project(&project.root)? {
             return Err("Trusted project required".into());
         }

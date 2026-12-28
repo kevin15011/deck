@@ -362,7 +362,10 @@ impl Target {
             }
         }
         drop(artifacts);
-        outside_state(&store.conn, &self.path) && self.current(project)
+        outside_state(&store.conn, &self.path)
+            && store.authorized_binding(project).is_ok_and(|current| {
+                crate::projects::validate(&current).is_ok() && self.current(&current)
+            })
     }
 }
 

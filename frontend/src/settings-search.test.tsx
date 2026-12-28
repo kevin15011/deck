@@ -703,8 +703,8 @@ test('Lead personality saves every mode and restores the host choice after reloa
   }
   await page.reload();
   await open();
+  // The radios render before the saved mode arrives, so wait for the checked one.
   await page.locator('input[type=radio][value=extreme_saver]:checked').waitFor();
-  expect(await page.locator('input[type=radio][value=extreme_saver]').isChecked()).toBe(true);
  } finally { await page.close(); }
 });
 

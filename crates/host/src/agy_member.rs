@@ -363,24 +363,26 @@ impl Member<'_> {
     }
 
     fn native_permission(&self, tool: &Value, can_write: bool, bearer: &str) -> Result<(), Denial> {
+        let store = self.app.store.lock().map_err(|_| Denial::Authority)?;
+        self.current_attempt(&store)
+            .map_err(|_| Denial::Authority)?;
+        let project = &store
+            .authorized_binding(self.project)
+            .map_err(|_| Denial::Authority)?;
         let target = if matches!(tool["name"].as_str(), Some("read_file" | "view_file")) {
-            let Some(target) = approval::member_file_read(tool, self.project, bearer)? else {
+            let Some(target) = approval::member_file_read(tool, project, bearer)? else {
                 return Ok(());
             };
             target
         } else {
-            if approval::member_workspace_permission(tool, self.project, can_write) {
+            if approval::member_workspace_permission(tool, project, can_write) {
                 return Ok(());
             }
-            approval::external_target(tool, self.project, can_write, bearer)
-                .ok_or(Denial::Policy)?
+            approval::external_target(tool, project, can_write, bearer).ok_or(Denial::Policy)?
         };
         // Linux mount isolation remains authoritative after ACP admission.
-        let store = self.app.store.lock().map_err(|_| Denial::Authority)?;
-        self.current_attempt(&store)
-            .map_err(|_| Denial::Authority)?;
         target
-            .allowed(&store, self.project)
+            .allowed(&store, project)
             .then_some(())
             .ok_or(Denial::Unsafe)
     }

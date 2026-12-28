@@ -399,7 +399,7 @@ pub(crate) async fn stats(
 fn bound_project(app: &App, session: &str) -> Result<ProjectBinding> {
     let store = app.store.lock().unwrap();
     store.session_by_id(session).map_err(|_| SESSION)?;
-    store.execution_project(session).map_err(|_| PROJECT)
+    store.live_project(session).map_err(|_| PROJECT)
 }
 
 fn bound_root(project: &ProjectBinding) -> Result<File> {

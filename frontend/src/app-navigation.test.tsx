@@ -592,3 +592,54 @@ test('per-session layout keeps terminal and inspector state independent across s
   await page.close();
  }
 }, 30000);
+
+// Protects: Add requires a separate decision, and stale retries keep the original trust choice.
+test('reconnection is never submitted by opening or cancelling the dialog', async () => {
+ const page = await browser.newPage({reducedMotion:'reduce'});
+ page.setDefaultTimeout(5000);
+ const posts: Array<{trusted:boolean;reconnection?:{choice:string;challenge:string}}> = [];
+ let stale = true;
+ try {
+  await page.route('**/api/projects', async route => {
+   const request = route.request().postDataJSON();
+   posts.push(request);
+   if (!request.reconnection) return route.fulfill({status:409,json:{
+    code:'project_reconnection_required',message:'Choose',
+    reconnection:{root:project.root,conversationCount:1,challenge:'reviewed'},
+   }});
+   if (stale) {
+    stale = false;
+    return route.fulfill({status:409,json:{code:'project_reconnection_stale',message:'Select again'}});
+   }
+   await route.fulfill({json:project});
+  });
+  await page.goto(server.url.href,{waitUntil:'commit'});
+  const add = page.getByRole('button',{name:'Add project',exact:true});
+  const dialog = page.getByRole('dialog');
+  const directory = dialog.getByRole('combobox');
+  const action = (name:string) => dialog.getByRole('button',{name,exact:true});
+  const open = async () => {
+   await add.click();
+   await directory.fill(project.root);
+   await action('Add project').click();
+   await action('Reconnect conversations').waitFor();
+  };
+  await open();
+  expect(await action('Cancel').evaluate(el=>el===document.activeElement)).toBe(true);
+  await page.keyboard.press('Escape');
+  await dialog.waitFor({state:'hidden'});
+  expect(posts).toHaveLength(1);
+  expect(await add.evaluate(el=>el===document.activeElement)).toBe(true);
+  await open();
+  await action('Reconnect conversations').click();
+  await dialog.getByRole('alert').waitFor();
+  expect(await directory.inputValue()).toBe(project.root);
+  await action('Add project').click();
+  await action('Add without reconnecting').click();
+  await dialog.waitFor({state:'hidden'});
+  expect(posts.map(p=>p.reconnection?.choice)).toEqual([undefined,undefined,'reconnect',undefined,'add_only']);
+  expect(posts.every(p=>!p.trusted&&(!p.reconnection||p.reconnection.challenge==='reviewed'))).toBe(true);
+ } finally {
+  await page.close();
+ }
+},20000);

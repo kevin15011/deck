@@ -1458,3 +1458,69 @@ async fn busy_canonical_submission_queues_without_opt_in() {
     assert_eq!(cancelled.phase,deck2_shared::Phase::Cancelled);assert!(cancelled.dispatch_ms.is_none());
     assert_eq!(s.get("coordination-root").unwrap().unwrap().phase,deck2_shared::Phase::Uncertain);
 }
+
+// Protects: only the challenged selection can reconnect, without implicitly trusting the project.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn issue45_reconnection_api() {
+    use std::os::unix::fs::MetadataExt;
+    let (dir, app) = scope_fixture();
+    let root = dir.path().to_str().unwrap();
+    let session = {
+        let store = app.store.lock().unwrap();
+        let legacy = format!("1:{}", dir.path().metadata().unwrap().ino());
+        for table in ["projects", "sessions"] {
+            let field = if table == "projects" {
+                "$.identity"
+            } else {
+                "$.project.identity"
+            };
+            store
+                .conn
+                .execute(
+                    &format!("UPDATE {table} SET body=json_set(body, '{field}', ?1)"),
+                    [&legacy],
+                )
+                .unwrap();
+        }
+        store.session.clone()
+    };
+    let request = json!({"api":API,"root":root});
+    let response = sidebar_call(&app, "/api/projects", request.clone(), true, true).await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let problem: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(problem["code"], "project_reconnection_required");
+    assert_eq!(problem["reconnection"]["conversationCount"], 1);
+    assert_eq!(problem["reconnection"]["root"], root);
+    let mut retry = request;
+    retry["reconnection"] =
+        json!({"choice":"reconnect","challenge":problem["reconnection"]["challenge"]});
+    retry["trusted"] = json!(true);
+    let stale = sidebar_call(&app, "/api/projects", retry.clone(), true, true).await;
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    let body = axum::body::to_bytes(stale.into_body(), 4096).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap()["code"],
+        "project_reconnection_stale"
+    );
+    assert!(
+        app.store
+            .lock()
+            .unwrap()
+            .execution_project(&session)
+            .is_err()
+    );
+    retry["trusted"] = json!(false);
+    assert_eq!(
+        sidebar_call(&app, "/api/projects", retry, true, true)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let store = app.store.lock().unwrap();
+    assert!(store.execution_project(&session).is_ok());
+    assert!(!store.trusted_project(root).unwrap());
+}

@@ -41,10 +41,7 @@ pub(super) async fn share_image(s: &Scope, app: &App, args: &Value) -> Result<Va
         {
             return Ok(json!({"imageId": id}));
         }
-        receipt
-            .configuration
-            .ok_or("Lead admission missing")?
-            .project
+        store.live_project(&s.session)?
     };
     let path = request.source_path().to_owned();
     let decoded =
@@ -108,7 +105,7 @@ fn scoped_project(app: &App, scope: &Scope) -> Result<String, String> {
     {
         return Err("Attempt authority revoked".to_owned());
     }
-    Ok(store.execution_project(&scope.session)?.id)
+    Ok(store.live_project(&scope.session)?.id)
 }
 
 pub(super) async fn preview_call(
@@ -186,7 +183,7 @@ pub(super) fn inspection_authority(scope: &Scope, app: &App, project: &deck2_sha
     if !app.persistence_available()
         || app.shutdown_requested.load(std::sync::atomic::Ordering::SeqCst)
         || !live(scope, &store)
-        || store.execution_project(&scope.session)? != *project
+        || store.live_project(&scope.session)? != *project
         || !store.trusted_project(&project.root)?
     {
         return Err("Project inspection authority revoked".into());

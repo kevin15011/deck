@@ -281,7 +281,7 @@ export function useSessionAvailability({
 }: SessionAvailabilityOptions) {
  const currentFolder = w?.projects?.find((p) => p.id === selectedProject?.id);
  const replacementProject =
-  currentFolder && selectedProject && !sameFolder(currentFolder.identity, selectedProject.identity) ? currentFolder : undefined;
+  currentFolder && selectedProject && !w?.reconnected_sessions?.includes(selected) && !sameFolder(currentFolder.identity, selectedProject.identity) ? currentFolder : undefined;
  const previousFolder = !!replacementProject;
  const reviewVisible = !settingsOpen && !original.selection && tab === 'review' && inspectorOpen;
  const { reviewScope, reviewStore, changedFiles, reviewLoaded } = useConversationReview({
@@ -295,8 +295,8 @@ export function useSessionAvailability({
   reviewVisible,
  });
  const selectedAvailability = previousFolder
-  ? 'This conversation is saved with the previous copy of this folder.'
-  : conversation?.contract && w?.session_availability && Object.hasOwn(w.session_availability, conversation.id)
+  ? w?.session_availability?.[selected] ?? 'This conversation is saved with the previous copy of this folder.'
+  : conversation && w?.session_availability && Object.hasOwn(w.session_availability, conversation.id)
     ? w.session_availability[conversation.id]
     : selectedProject && w?.project_availability
       ? Object.hasOwn(w.project_availability, selectedProject.id)

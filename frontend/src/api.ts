@@ -52,7 +52,7 @@ export interface MemberAssignment {runnerId:string;modelId:string;thinking?:stri
 export interface SessionContract {version:number;revision:number;members:Record<string,MemberAssignment>;approvals:string;generation:number;leadTask:string}
 export interface ProjectBinding {id:string;root:string;identity:string|null}
 export interface Session {imported_history?:{hidden:boolean;lifecycle:string;order:number|null};project?:ProjectBinding;original?:{fingerprint:string;task:string;attempt:number;thread:string;model:string};contract?:SessionContract;id:string;title:string;native:{thread:string;mode:Mode}|null}
-export interface Workspace {preview_revision?:number;decision_revisions?:Record<string,number>;steerable_queued?:string[];process_active?:boolean;session_availability?:Record<string,string|null>;project_availability?:Record<string,string|null>;project_team_availability?:Record<string,string|null>;initial_project?:string;projects?:ProjectBinding[];project_trust?:Record<string,boolean>;host_id:string;sessions:Session[];queue_paused:boolean;steering_unavailable:string;trusted:boolean; api:number; session:string; project:string; runner:string; availability:string|null; receipts:Receipt[];tasks:Task[];team_availability:string|null}
+export interface Workspace {reconnected_sessions?:string[];preview_revision?:number;decision_revisions?:Record<string,number>;steerable_queued?:string[];process_active?:boolean;session_availability?:Record<string,string|null>;project_availability?:Record<string,string|null>;project_team_availability?:Record<string,string|null>;initial_project?:string;projects?:ProjectBinding[];project_trust?:Record<string,boolean>;host_id:string;sessions:Session[];queue_paused:boolean;steering_unavailable:string;trusted:boolean; api:number; session:string; project:string; runner:string; availability:string|null; receipts:Receipt[];tasks:Task[];team_availability:string|null}
 export function sessionStorageScope(workspace:Workspace,session:Session){
  return `host.${workspace.host_id}.project.${encodeURIComponent(session.project?.root??workspace.project)}.session.${session.id}`;
 }
@@ -130,6 +130,7 @@ export function receipt(v:unknown):Receipt {
 export function workspace(v:unknown, receiptCache?:WeakMap<object,Receipt>):Workspace {
  if(!object(v) || v.api!==API || !['session','project','runner'].every(k=>typeof v[k]==='string') || !(v.availability===null || typeof v.availability==='string') || !Array.isArray(v.receipts)) throw new Error('Incompatible API or host response. Reload a compatible Deck client; draft retained.');
  if(v.decision_revisions!==undefined&&(!object(v.decision_revisions)||Object.values(v.decision_revisions).some(revision=>!integer(revision))))throw Error('Invalid decision revision');
+ if(v.reconnected_sessions!==undefined&&(!Array.isArray(v.reconnected_sessions)||v.reconnected_sessions.some(id=>typeof id!=='string')))throw Error('Invalid project reconnections');
  if(v.preview_revision!==undefined&&!integer(v.preview_revision))throw Error('Invalid preview revision');
  if(v.process_active!==undefined&&typeof v.process_active!=='boolean')throw Error('Invalid process ownership projection');
  for(const key of ['project_availability','project_team_availability','session_availability'])if(v[key]!==undefined&&(!object(v[key])||Object.values(v[key]).some(reason=>reason!==null&&typeof reason!=='string')))throw Error('Invalid project availability');
@@ -167,13 +168,17 @@ function workspaceTasks(rawTasks:unknown[],sessions:Session[],receipts:Receipt[]
  if(new Set(receipts.map(r=>r.id)).size!==receipts.length) throw new Error('Host returned duplicate receipt identities; dispatch blocked.');
  return tasks;
 }
-// macOS device numbers can change after a restart, so earlier releases could record
-// the same folder under several "device:inode" identities. The host still checks
-// the folder on disk before any work starts.
 export function sameFolder(a:string|null,b:string|null):boolean {
- if(a===b)return true;
- const inode=(v:string|null)=>v?.match(/^\d+:(\d+)$/)?.[1];
- return inode(a)!==undefined&&inode(a)===inode(b)&&Number(inode(a))>2;
+ return a===b;
+}
+export interface ReconnectionPrompt { root:string; conversationCount:number; challenge:string }
+export function reconnectionPrompt(error:unknown):ReconnectionPrompt|undefined {
+ if(!(error instanceof HttpError)||error.status!==409||!object(error.problem)||error.problem.code!=='project_reconnection_required')return;
+ const prompt=error.problem.reconnection;
+ if(!object(prompt))return;
+ const {root,conversationCount,challenge}=prompt;
+ if(typeof root==='string'&&root.startsWith('/')&&typeof conversationCount==='number'&&Number.isSafeInteger(conversationCount)&&conversationCount>0&&typeof challenge==='string'&&challenge)
+  return {root,conversationCount,challenge};
 }
 export class HttpError extends Error {constructor(public status:number,message:string,public problem:unknown=undefined){super(message)}}
 let projectContext='';

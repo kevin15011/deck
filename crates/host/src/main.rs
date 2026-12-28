@@ -554,8 +554,13 @@ async fn run(cli: Cli, deferred: &mut Option<DeferredRestart>) -> Result<(), Str
                 Some(activation) => Some(activation.wait_for_commit(&p, &store, boot_id).await?),
                 None => None,
             };
-            if let Some(root) = &project && std::path::Path::new(root).is_dir() {
-                store.select_project_folder(root)?;
+            // A saved launcher can name a disconnected folder. Start the host
+            // so the user can review it without adopting a replacement here.
+            if let Some(root) = &project
+                && std::path::Path::new(root).is_dir()
+                && store.project_by_id(&deck2::projects::id(root)).is_err()
+            {
+                store.register_project(root)?;
             }
             let project = project.unwrap_or_else(|| store.project.clone());
             let launcher = if codex == std::path::Path::new("codex") {

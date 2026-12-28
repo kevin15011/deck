@@ -1065,6 +1065,7 @@ pub(super) fn record(
         return Ok(Permission::Deny);
     }
     if outside_workspace(tool, project) {
+        let project = &store.authorized_binding(project)?;
         let allowed = bearer
             .and_then(|token| external_target(tool, project, true, token))
             .is_some_and(|target| target.allowed(&store, project));

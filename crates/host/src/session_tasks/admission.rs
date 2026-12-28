@@ -148,10 +148,8 @@ fn member_admission(
 ) -> Result<deck2_shared::AdmissionSnapshot, String> {
     // Refresh executable/capability admission from the current Lead while
     // preserving the task's immutable recorded member assignment.
-    let mut snapshot = store.admission_snapshot_for(
-        &store.session_by_id(&r.session)?.project.root,
-        &Mode::SessionV1,
-    )?;
+    let mut snapshot =
+        store.admission_for_binding(store.session_project(&r.session)?, &Mode::SessionV1)?;
     snapshot.session_contract = Some(contract.clone());
     if snapshot.runner.is_none() {
         snapshot.runner = r.configuration.as_ref().and_then(|s| s.runner.clone());
