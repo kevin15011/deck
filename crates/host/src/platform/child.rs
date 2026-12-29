@@ -509,3 +509,42 @@ pub(crate) fn private_stdio(cmd: &mut Command) {
     // SAFETY: only async-signal-safe descriptor operations run after fork.
     unsafe { cmd.pre_exec(move || super::imp::private_stdio(bound)); }
 }
+
+/// Runs between fork and exec, so it may only make async-signal-safe calls.
+pub(super) fn mark_private(bound: libc::c_int) -> std::io::Result<()> {
+    for fd in 3..bound {
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EBADF) {
+                return Err(error);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod private_stdio_tests {
+    use super::*;
+
+    #[test]
+    fn descriptor_walk_keeps_only_stdio() {
+        let bound = super::super::process::fd_bound();
+        let inherited = |walk: bool| {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", "test -e /dev/fd/2 && test -e /dev/fd/200"]);
+            // SAFETY: only async-signal-safe descriptor operations run after fork.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::dup2(2, 200) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if walk { mark_private(bound) } else { Ok(()) }
+                });
+            }
+            cmd.status().unwrap().success()
+        };
+        assert!(inherited(false));
+        assert!(!inherited(true));
+    }
+}

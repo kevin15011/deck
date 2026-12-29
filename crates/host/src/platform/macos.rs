@@ -898,13 +898,5 @@ mod tests {
 }
 
 pub(super) fn private_stdio(bound: RawFd) -> io::Result<()> {
-    for fd in 3..bound {
-        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() != Some(libc::EBADF) {
-                return Err(error);
-            }
-        }
-    }
-    Ok(())
+    super::child::mark_private(bound)
 }

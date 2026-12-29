@@ -407,9 +407,10 @@ pub(crate) fn pty_slave_name(master: RawFd) -> io::Result<[libc::c_char; 256]> {
 }
 
 // Preserve Command's exec-error pipe until exec, even when launch fails.
-pub(super) fn private_stdio(_: RawFd) -> io::Result<()> {
-    if unsafe { libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, libc::CLOSE_RANGE_CLOEXEC) } != 0 {
-        return Err(io::Error::last_os_error());
+pub(super) fn private_stdio(bound: RawFd) -> io::Result<()> {
+    if unsafe { libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, libc::CLOSE_RANGE_CLOEXEC) } == 0 {
+        return Ok(());
     }
-    Ok(())
+    // CLOSE_RANGE_CLOEXEC needs Linux 5.11.
+    super::child::mark_private(bound)
 }

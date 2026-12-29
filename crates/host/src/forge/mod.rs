@@ -222,11 +222,18 @@ async fn invoke(app: &App, cursor: Option<&String>, work: bool) -> Result<Value>
             return Err(Error::Invalid);
         }
     }
-    let mut cmd = launch.command(Path::new(&binding.root), &project)?;
+    let mut cmd = launch
+        .command(Path::new(&binding.root), &project)
+        .inspect_err(|_| {
+            eprintln!("Forge launch refused. Its binary, state directory or project changed.");
+        })?;
     let deadline = Instant::now() + Duration::from_secs(3);
     let (mut child, group) = PROBE_RESERVATION
         .sync_scope(Arc::new(permit), || ProbeGroup::spawn(&mut cmd, false))
-        .map_err(|_| Error::Unavailable)?;
+        .map_err(|error| {
+            eprintln!("Forge child could not start: {error}");
+            Error::Unavailable
+        })?;
     let mut input = child.stdin.take().unwrap();
     let mut output = BufReader::new(child.stdout.take().unwrap());
     let result = exchange(app, scope, args, deadline, &mut output, &mut input).await;
