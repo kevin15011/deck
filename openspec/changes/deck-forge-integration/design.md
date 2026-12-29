@@ -45,6 +45,10 @@ Keep the incarnation ID and a counter in the database, and the same pair in a pr
 
 A counter exactly one ahead is ambiguous: it can be an unfinished write or a restore from just before the last commit. Record the operation key and digest in the file with the counter. Rotate, unless the operation is replayed with that same key and digest, in which case it is answered as `unknown`.
 
+Every writable open maintains the incarnation, so ordinary Deck keeps one small private file beside its database. The authorization and receipt tables are created only when Forge is enabled, and the binding indexes and triggers with the first bound session. Read-only status never creates them.
+
+Once continuity is uncertain, a missing record is answered as `unknown` and no new session is admitted. This survives restarts. 12A must provide the explicit reauthorization that ends it.
+
 ## Profiles
 
 Browser profiles stay as they are. The user explicitly saves one to the host. The host resolves inherited defaults, validates every resolved assignment and stores an immutable revision. Editing a profile creates a revision and requires the revision being replaced. Existing work keeps its revision. An unavailable model is shown as unavailable and never substituted.
