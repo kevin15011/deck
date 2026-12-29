@@ -807,9 +807,10 @@ async fn send_interruption_and_queue() {
 
 #[tokio::test]
 async fn send_busy_and_decision() {
-    let (_temp, app, args, send) = bound(true).await;
+    let (_temp, app, args, mut send) = bound(true).await;
     let s = scope(&app, &args);
-    let id = send["sessionId"].as_str().unwrap();
+    let id = send["sessionId"].as_str().unwrap().to_owned();
+    let id = id.as_str();
     let (tx, _rx) = tokio::sync::watch::channel(false);
     app.active
         .lock()
@@ -833,6 +834,9 @@ async fn send_busy_and_decision() {
             .unwrap()["canSubmit"],
         false
     );
+    // Resolving alone must advance the revision, not only opening.
+    let opened = app.store.lock().unwrap().forge_contract_revision(id);
+    send["expectedContractRevision"] = json!(opened.unwrap());
     app.store
         .lock()
         .unwrap()
@@ -981,4 +985,57 @@ async fn send_operation_failure_rolls_back_and_followup_tracks_previous_turn() {
     assert_eq!(view["command"]["phase"], "completed");
     assert_eq!(view["lastCommandId"], second["commandId"]);
     assert_eq!(view["activeAttempt"]["stopped"], false);
+}
+
+#[tokio::test]
+async fn send_follows_new_commits_but_not_rewritten_history_or_revoked_authority() {
+    let (_temp, app, args, mut send) = bound(true).await;
+    let s = scope(&app, &args);
+    let first = s.dispatch(&app, "session.send", &send).await.unwrap();
+    app.change(first["commandId"].as_str().unwrap(), |r| {
+        r.phase = deck2_shared::Phase::Completed
+    })
+    .unwrap();
+    send["key"] = json!("turn:w:fix:1");
+    send["kind"] = json!("followup");
+    send["expectedLastCommandId"] = first["commandId"].clone();
+    let git = |list: &[&str]| {
+        let output = std::process::Command::new("/usr/bin/git")
+            .current_dir(args["worktreePath"].as_str().unwrap())
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .args(["-c", "user.email=test@example.invalid", "-c", "user.name=test"])
+            .args(list)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    };
+    let base = args["baseOid"].as_str().unwrap();
+    let unrelated = git(&["commit-tree", "HEAD^{tree}", "-m", "unrelated"]);
+    git(&["update-ref", "HEAD", &unrelated]);
+    assert_eq!(s.dispatch(&app, "session.send", &send).await, Err("UNSAFE"));
+    let next = git(&["commit-tree", "HEAD^{tree}", "-p", base, "-m", "next"]);
+    git(&["update-ref", "HEAD", &next]);
+    let authorize = |enabled: i64| {
+        app.store
+            .lock()
+            .unwrap()
+            .conn
+            .execute("UPDATE forge_authorizations SET enabled=?1", [enabled])
+            .unwrap();
+    };
+    authorize(0);
+    assert_eq!(
+        s.dispatch(&app, "session.send", &send).await,
+        Err("UNAUTHORIZED")
+    );
+    assert_eq!(app.store.lock().unwrap().all().unwrap().len(), 1);
+    authorize(1);
+    // Restoring authority does not revive the old revision.
+    assert_eq!(s.dispatch(&app, "session.send", &send).await, Err("STALE"));
+    let id = send["sessionId"].as_str().unwrap();
+    let revision = app.store.lock().unwrap().forge_contract_revision(id);
+    send["expectedContractRevision"] = json!(revision.unwrap());
+    s.dispatch(&app, "session.send", &send).await.unwrap();
 }
