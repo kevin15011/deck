@@ -139,10 +139,52 @@ impl Store {
                  WHERE active_name IS NOT NULL ORDER BY active_name")?.query_map([],profile)?.collect()
     }
 
+    // A project owns one ordinary host profile. Reuse its snapshot across
+    // policy edits and failed config writes without revising unrelated profiles.
+    pub(crate) fn project_profile(
+        &mut self,
+        project: &str,
+        members: Members,
+        approvals: String,
+    ) -> Result<Profile, Response> {
+        let key = format!("forge-project-profile:{project}");
+        let owned = self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key=?1", [&key], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()
+            .map_err(|_| failure())?;
+        let current = self
+            .current_profiles()
+            .map_err(|_| failure())?
+            .into_iter()
+            .find(|p| Some(&p.id) == owned.as_ref());
+        let name = current
+            .as_ref()
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| format!("Forge · {project}"));
+        if let Some(p) = current.as_ref()
+            && p.approvals == approvals
+            && p.members == members
+        {
+            return Ok(current.unwrap());
+        }
+        let input = Save {
+            name,
+            members,
+            approvals,
+            expected_revision: current.as_ref().map(|p| p.revision),
+        };
+        let Json(profile) = self.save_profile(current.map(|p| p.id), input, Some(key))?;
+        Ok(profile)
+    }
+
     fn save_profile(
         &mut self,
         target: Option<String>,
         input: Save,
+        project_key: Option<String>,
     ) -> Result<Json<Profile>, Response> {
         if !matches!(input.approvals.as_str(), "relay" | "yolo") {
             return Err(invalid("Invalid approval mode"));
@@ -222,6 +264,13 @@ impl Store {
             params![format!("forge-approvals:{id}:{revision}"), input.approvals],
         )
         .map_err(|_| failure())?;
+        if let Some(key) = project_key {
+            tx.execute(
+                "INSERT OR REPLACE INTO meta(key,value) VALUES(?1,?2)",
+                params![key, id],
+            )
+            .map_err(|_| failure())?;
+        }
         tx.commit().map_err(|_| failure())?;
         Ok(Json(Profile {
             id,
@@ -373,7 +422,7 @@ async fn save(
     app.store
         .lock()
         .unwrap()
-        .save_profile(path.map(|p| p.0), body)
+        .save_profile(path.map(|p| p.0), body, None)
 }
 
 async fn retire(
@@ -401,14 +450,18 @@ pub(crate) fn routes() -> Router<App> {
 }
 
 pub(crate) fn available(app: &App, profile: &Profile) -> bool {
+    inventory_available(app, &profile.members)
+}
+
+pub(crate) fn inventory_available(app: &App, members: &Members) -> bool {
     let cache = app.forge_inventory.lock().unwrap();
-    profile.members.len() == contract::MEMBERS.len()
-        && profile.members.values().all(valid_assignment)
+    members.len() == contract::MEMBERS.len()
+        && members.values().all(valid_assignment)
         && cache.project == app.project
         && cache
             .checked
             .is_some_and(|t| t.elapsed() < Duration::from_secs(30))
-        && contract::validate_inventory(&cache.data, &profile.members).is_ok()
+        && contract::validate_inventory(&cache.data, members).is_ok()
 }
 
 #[cfg(test)]

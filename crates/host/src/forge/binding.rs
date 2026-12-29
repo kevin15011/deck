@@ -10,7 +10,7 @@ use std::{
 };
 use tokio::{io::AsyncReadExt, process::Command};
 
-async fn git(root: &Path, args: &[&str]) -> Reply<String> {
+pub(super) async fn git(root: &Path, args: &[&str]) -> Reply<String> {
     let mut cmd = Command::new("/usr/bin/git");
     cmd.env_clear()
         .env("PATH", "/usr/bin:/bin")

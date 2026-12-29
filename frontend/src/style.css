@@ -2364,3 +2364,20 @@ select:focus-visible, .question-panel textarea:focus-visible {
 .handy-settings details[open] summary { margin-bottom: 8px; }
 .handy-settings .settings-row > div { min-width: 0; max-width: 100%; }
 .handy-settings [data-state="verified"] strong { color: var(--accent); }
+
+.forge-settings { margin-block-start: 1rem; container-type: inline-size; }
+.forge-settings, .forge-settings fieldset, .forge-settings fieldset label { display: grid; gap: .65rem; min-width: 0; }
+.forge-settings fieldset { margin: 0; padding: 0; border: 0; }
+.forge-settings fieldset label { gap: .3rem; align-content: start; }
+.forge-settings fieldset :is(input,select,textarea) { width: 100%; min-width: 0; max-width: 100%; box-sizing: border-box;
+ padding: .5rem .65rem; background: var(--input); color: var(--ink); border: 1px solid var(--border); border-radius: 7px; font: inherit;
+}
+.forge-settings fieldset textarea { resize: vertical; }
+.forge-settings fieldset option { background: var(--surface); }
+.forge-settings fieldset :is(input,select,textarea):focus-visible { outline: 2px solid var(--accent); }
+.forge-settings :is(h4,p) { margin: 0; }
+.forge-settings button { justify-self: start; }
+.forge-settings .forge-pair { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 1rem; }
+@container (max-width: 420px) {
+ .forge-settings :is(.forge-pair,.assignment-fields) { grid-template-columns: minmax(0,1fr); }
+}

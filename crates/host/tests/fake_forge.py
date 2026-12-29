@@ -33,6 +33,46 @@ cap = a["cap"]
 if mode == "identity":
     pathlib.Path("host").write_text(a["hostId"])
     mode = "status"
+if mode == "settings":
+    hello["result"]["nonce"] = a["nonce"]
+    send(hello)
+    req = receive()
+    op, args = req["op"], req["args"]
+    assert req["cap"] == cap and args["projectId"] == project
+    path = pathlib.Path("config")
+    cfg = json.loads(path.read_text()) if path.exists() else dict(revision=0,enabled=False,config=None)
+    reply = cfg
+    if op != "config.get":
+        assert a["scope"]["mode"] == "work"
+        assert args["expectedRevision"] == cfg["revision"]
+        pathlib.Path(args["key"]).touch(exist_ok=False)
+        interrupt = pathlib.Path("interrupt")
+        stop = interrupt.read_text() if interrupt.exists() else ""
+        if stop == "stale":
+            send(dict(v=1,id=req["id"],ok=False,error=dict(code="STALE",message="STALE",retryable=False,outcome="not_applied")))
+            sys.exit()
+        cfg["revision"] += 1
+        if op == "config.set":
+            config = args["config"]
+            assert config["allowedUserIds"] == ["U_alex"]
+            if cfg["config"]:
+                assert config["future"] == {"advanced": True}
+            config["future"] = {"advanced": True}
+            cfg.update(config=config,enabled=False)
+            reply = dict(revision=cfg["revision"],config=config,warnings=[])
+            pathlib.Path("policy").write_text(str(a["scope"]["revision"]))
+        else:
+            assert op == "enabled.set"
+            if stop == "before-enable":
+                sys.exit()
+            assert not args["enabled"] or str(a["scope"]["revision"]) == pathlib.Path("policy").read_text()
+            cfg.update(enabled=args["enabled"])
+            reply = dict(revision=cfg["revision"],enabled=cfg["enabled"])
+        path.write_text(json.dumps(cfg))
+        if stop == op:
+            sys.exit()
+    send(dict(v=1,id=req["id"],ok=True,result=reply))
+    sys.exit()
 work = mode in ("lost", "recover")
 assert a["scope"] == dict(project=project, mode="work" if work else "read", revision=1)
 assert h["op"] == "hello" and h["v"] == a["min"] == a["max"] == 1

@@ -222,6 +222,7 @@ async fn nested_requests_do_not_restart_the_status_deadline() {
                 revision: 1,
                 work: false
             },
+            "status",
             json!({"projectId":"p1"}),
             deadline,
             &mut input,
@@ -1248,4 +1249,214 @@ async fn pinned_approvals_and_existing_project_trust() {
             .unwrap();
         assert_eq!(session.contract.unwrap().approvals, "yolo");
     }
+}
+
+async fn configure(app: &App, body: Value) -> Result<Value> {
+    settings::handle(app, serde_json::from_value(body).unwrap()).await
+}
+
+fn settings_fixture() -> (tempfile::TempDir, App, PathBuf, Value) {
+    let (temp, app, state) = fixture_with_store(true);
+    checkout(&app, &state);
+    fs::write(state.join("mode"), "settings").unwrap();
+    let gh = state.join("gh");
+    fs::write(&gh, include_bytes!("../../tests/fake_settings_gh.py")).unwrap();
+    fs::set_permissions(gh, fs::Permissions::from_mode(0o700)).unwrap();
+    forge_profiles::fixture_inventory(
+        &app,
+        json!({"runners":[{"runnerId":"codex","available":true,"models":[{"modelId":"gpt-5","thinkingLevels":[]}]}]}),
+    );
+    let body = json!({"action":"enable","expectedRevision":0,"repository":"team/demo","label":"approved","people":["alex"],"target":"main","assignment":{"runnerId":"codex","modelId":"gpt-5"},"approvals":"yolo","instructions":"Check the queue"});
+    (temp, app, state, body)
+}
+
+#[tokio::test]
+async fn settings_roundtrip_offline_and_stale() {
+    let (_temp, app, state, mut body) = settings_fixture();
+    let saved = configure(&app, body.clone()).await.unwrap();
+    assert_eq!(saved["enabled"], true);
+    assert_eq!(saved["approvals"], "yolo");
+    assert_eq!(saved["instructions"], body["instructions"]);
+    assert_eq!(saved["people"], body["people"]);
+    assert!(matches!(
+        configure(&app, body.clone()).await,
+        Err(Error::Stale)
+    ));
+    body["expectedRevision"] = json!(2);
+    body["approvals"] = json!("relay");
+    let changed = configure(&app, body).await.unwrap();
+    assert_eq!(changed["approvals"], "relay");
+    {
+        let store = app.store.lock().unwrap();
+        let (id, revision): (String, i64) = store
+            .conn
+            .query_row(
+                "SELECT profile,profile_revision FROM forge_authorizations",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(revision, 2);
+        assert_eq!(
+            store.forge_profile(&id, 1).unwrap().unwrap().approvals,
+            "yolo"
+        );
+    }
+    fs::remove_file(state.join("gh")).unwrap();
+    let off = configure(&app, json!({"action":"disable","expectedRevision":4}))
+        .await
+        .unwrap();
+    assert_eq!(off["enabled"], false);
+    assert_eq!(off["revision"], 5);
+}
+
+#[tokio::test]
+async fn settings_recover_after_interrupted_writes() {
+    for (mode, enabled) in [
+        ("config.set", false),
+        ("before-enable", false),
+        ("enabled.set", true),
+    ] {
+        let (_temp, app, state, body) = settings_fixture();
+        fs::write(state.join("interrupt"), mode).unwrap();
+        assert!(configure(&app, body).await.is_err());
+        let saved = configure(&app, Value::Null).await.unwrap();
+        assert_eq!(saved["enabled"], enabled);
+        let store = app.store.lock().unwrap();
+        let parent = store.project_by_id(&projects::id(&app.project)).unwrap();
+        let host = storage::Marker::current(&store.conn).unwrap().host;
+        assert_eq!(
+            Scope::work_revision(&store, &parent, &host).is_ok(),
+            enabled
+        );
+    }
+}
+
+#[tokio::test]
+async fn settings_gh_failures_do_not_write() {
+    let (_temp, app, state, mut body) = settings_fixture();
+    let error = state.join("gh-error");
+    fs::write(&error, "gh auth login").unwrap();
+    assert!(matches!(
+        configure(&app, body.clone()).await,
+        Err(Error::SignIn)
+    ));
+    fs::write(&error, "connection failed").unwrap();
+    assert!(matches!(
+        configure(&app, body.clone()).await,
+        Err(Error::GithubUnavailable)
+    ));
+    fs::write(&error, "not found").unwrap();
+    assert!(matches!(
+        configure(&app, body.clone()).await,
+        Err(Error::Repository)
+    ));
+    fs::remove_file(error).unwrap();
+    body["people"] = json!([]);
+    assert!(matches!(
+        configure(&app, body.clone()).await,
+        Err(Error::Organization)
+    ));
+    body["people"] = json!(["alex"]);
+    body["label"] = json!("missing");
+    assert!(matches!(
+        configure(&app, body.clone()).await,
+        Err(Error::Label)
+    ));
+    fs::remove_file(state.join("gh")).unwrap();
+    assert!(matches!(configure(&app, body).await, Err(Error::GhMissing)));
+    assert!(!state.join("config").exists());
+}
+
+#[tokio::test]
+async fn settings_refuse_untrusted_and_execution_projects() {
+    let (_temp, app, _state, body) = settings_fixture();
+    app.store
+        .lock()
+        .unwrap()
+        .set_trust(&app.project, false)
+        .unwrap();
+    assert!(matches!(
+        configure(&app, body.clone()).await,
+        Err(Error::Restricted)
+    ));
+    let (_other, mut app, _, args) = authorized();
+    create_bound(&app, &args, false).await;
+    app.project = args["worktreePath"].as_str().unwrap().into();
+    assert!(matches!(
+        configure(&app, body).await,
+        Err(Error::Restricted)
+    ));
+}
+
+#[tokio::test]
+async fn settings_reauthorization_fences_old_grants_preserves_session() {
+    let (temp, app, _, args) = authorized();
+    let send = create_bound(&app, &args, false).await;
+    let id = send["sessionId"].as_str().unwrap();
+    let previous = app.store.lock().unwrap().session_by_id(id).unwrap();
+    close_store(&app);
+    fs::remove_file(temp.path().join("deck/.db.forge")).unwrap();
+    let db = temp.path().join("deck/db");
+    *app.store.lock().unwrap() = Store::open(&db, &app.project).unwrap();
+    let warning = configure(&app, Value::Null).await.unwrap();
+    assert_eq!(warning["uncertain"], true);
+    let mut new = args.clone();
+    new["key"] = json!("new");
+    assert_eq!(
+        scope(&app, &args)
+            .dispatch(&app, "session.create", &new)
+            .await,
+        Err("UNKNOWN_OUTCOME")
+    );
+    let action = json!({"action":"reauthorize","host":warning["host"]});
+    configure(&app, action.clone()).await.unwrap();
+    assert!(matches!(configure(&app, action).await, Err(Error::Stale)));
+    close_store(&app);
+    *app.store.lock().unwrap() = Store::open(&db, &app.project).unwrap();
+    let store = app.store.lock().unwrap();
+    let marker = storage::Marker::current(&store.conn).unwrap();
+    assert!(!marker.uncertain);
+    assert_ne!(marker.host, warning["host"]);
+    let parent = store.project_by_id(&projects::id(&app.project)).unwrap();
+    assert!(Scope::work_revision(&store, &parent, &marker.host).is_err());
+    assert_eq!(json!(store.session_by_id(id).unwrap()), json!(previous));
+}
+
+#[tokio::test]
+async fn settings_origin_and_forge_compare_failure() {
+    let (_temp, app, state, body) = settings_fixture();
+    assert!(
+        std::process::Command::new("/usr/bin/git")
+            .current_dir(&app.project)
+            .args(["remote", "add", "origin", "git@github.com:team/demo.git"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let data = configure(&app, Value::Null).await.unwrap();
+    assert_eq!(data["repository"], "team/demo");
+    let choices = configure(&app, json!({"action":"lookup","repository":"team/demo"}))
+        .await
+        .unwrap();
+    assert_eq!(choices["target"], "main");
+    assert_eq!(choices["labels"][0]["name"], "approved");
+    fs::write(state.join("interrupt"), "stale").unwrap();
+    assert!(matches!(configure(&app, body).await, Err(Error::Stale)));
+    assert!(!state.join("config").exists());
+}
+
+#[tokio::test]
+async fn settings_missing_binary_does_not_change_authorization() {
+    let (_temp, app, _, _) = authorized();
+    let binary = &app.forge.development.get().unwrap().binary;
+    fs::remove_file(binary).unwrap();
+    assert!(matches!(
+        configure(&app, json!({"action":"disable","expectedRevision":1})).await,
+        Err(Error::Unavailable)
+    ));
+    let store = app.store.lock().unwrap();
+    let parent = store.project_by_id(&projects::id(&app.project)).unwrap();
+    let marker = storage::Marker::current(&store.conn).unwrap();
+    assert_eq!(Scope::work_revision(&store, &parent, &marker.host), Ok(1));
 }

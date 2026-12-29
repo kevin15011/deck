@@ -2,6 +2,8 @@
 mod admission;
 mod binding;
 mod creation;
+mod github;
+pub(crate) mod settings;
 mod storage;
 mod wire;
 
@@ -39,7 +41,8 @@ pub(crate) struct Runtime {
     development: OnceLock<Launch>,
     slot: Arc<Mutex<()>>,
     #[cfg(test)]
-    pub(crate) fake: OnceLock<tokio::sync::mpsc::UnboundedSender<(String, tokio::sync::oneshot::Sender<()>)>>,
+    pub(crate) fake:
+        OnceLock<tokio::sync::mpsc::UnboundedSender<(String, tokio::sync::oneshot::Sender<()>)>>,
     #[cfg(test)]
     admitting: tokio::sync::Notify,
 }
@@ -146,7 +149,21 @@ impl Launch {
 
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Error {
+pub(super) enum Error {
+    Unknown,
+    Stale,
+    Unauthorized,
+    GithubUnavailable,
+    GhMissing,
+    SignIn,
+    Repository,
+    Label,
+    Person,
+    Organization,
+    Model,
+    Storage,
+    Restricted,
+    NotGit,
     Unavailable,
     Incompatible,
     Crashed,
@@ -185,7 +202,7 @@ async fn run(app: &App, cursor: Option<&String>) -> Result<Value> {
 
 // Reserved for the internal reconciler. No installed release or HTTP route can request work.
 async fn invoke(app: &App, cursor: Option<&String>, work: bool) -> Result<Value> {
-    let launch = app.forge.development.get().ok_or(Error::Unavailable)?;
+    app.forge.development.get().ok_or(Error::Unavailable)?;
     let permit = app
         .forge
         .slot
@@ -198,9 +215,11 @@ async fn invoke(app: &App, cursor: Option<&String>, work: bool) -> Result<Value>
         if !store.trusted_project(&app.project).unwrap_or(false) {
             return Err(Error::Unavailable);
         }
-        let host = storage::Marker::current(&store.conn)
-            .map_err(|_| Error::Unavailable)?
-            .host;
+        let marker = storage::Marker::current(&store.conn).map_err(|_| Error::Unavailable)?;
+        if work && marker.uncertain {
+            return Err(Error::Unavailable);
+        }
+        let host = marker.host;
         let binding = store
             .project_by_id(&project)
             .map_err(|_| Error::Unavailable)?;
@@ -217,6 +236,9 @@ async fn invoke(app: &App, cursor: Option<&String>, work: bool) -> Result<Value>
         };
         (binding, scope)
     };
+    if binding.root != app.project {
+        return Err(Error::Unavailable);
+    }
     projects::validate(&binding).map_err(|_| Error::Unavailable)?;
     let mut args = json!({"projectId":project,"limit":100});
     if work {
@@ -227,21 +249,42 @@ async fn invoke(app: &App, cursor: Option<&String>, work: bool) -> Result<Value>
             return Err(Error::Invalid);
         }
     }
+    rpc(
+        app,
+        scope,
+        if work { "run" } else { "status" },
+        args,
+        Arc::new(permit),
+    )
+    .await
+}
+
+async fn rpc(
+    app: &App,
+    scope: Scope<'_>,
+    op: &str,
+    args: Value,
+    permit: Arc<dyn Send + Sync>,
+) -> Result<Value> {
+    let launch = app.forge.development.get().ok_or(Error::Unavailable)?;
     let mut cmd = launch
-        .command(Path::new(&binding.root), &project)
+        .command(Path::new(&app.project), scope.project)
         .inspect_err(|_| {
             eprintln!("Forge launch refused. Its binary, state directory or project changed.");
         })?;
+    if op == "enabled.set" && args["enabled"] == true {
+        github::github_env(&mut cmd);
+    }
     let deadline = Instant::now() + Duration::from_secs(3);
     let (mut child, group) = PROBE_RESERVATION
-        .sync_scope(Arc::new(permit), || ProbeGroup::spawn(&mut cmd, false))
+        .sync_scope(permit, || ProbeGroup::spawn(&mut cmd, false))
         .map_err(|error| {
             eprintln!("Forge child could not start: {error}");
             Error::Unavailable
         })?;
     let mut input = child.stdin.take().unwrap();
     let mut output = BufReader::new(child.stdout.take().unwrap());
-    let result = exchange(app, scope, args, deadline, &mut output, &mut input).await;
+    let result = exchange(app, scope, op, args, deadline, &mut output, &mut input).await;
     drop(input);
     group.finish(child).await.map_err(|_| Error::Crashed)?;
     result
@@ -257,6 +300,7 @@ fn unexpected(next: std::io::Result<&[u8]>) -> Error {
 async fn exchange(
     app: &App,
     scope: Scope<'_>,
+    op: &str,
     args: Value,
     deadline: Instant,
     reader: &mut (impl AsyncBufRead + Unpin),
@@ -266,7 +310,7 @@ async fn exchange(
     let cap = secret();
     let project = scope.project;
     let mode = if scope.work { "work" } else { "read" };
-    let op = if scope.work { "run" } else { "status" };
+    let settings = !matches!(op, "run" | "status");
     let handshake = async {
         let hello = json!({
             "v":1, "id":"d1", "op":"hello", "args":{
@@ -278,12 +322,12 @@ async fn exchange(
         let msg = wire::read(reader).await?;
         wire::response(&msg, "d1")?;
         wire::hello(&msg["result"], &nonce)?;
-        if scope.work
+        if (scope.work || settings)
             && !msg["result"]["features"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|f| f == "run")
+                .any(|f| f == op)
         {
             return Err(Error::Incompatible);
         }
@@ -295,14 +339,14 @@ async fn exchange(
     if Instant::now() >= deadline {
         return Err(Error::Timeout);
     }
-    let deadline = Instant::now() + Duration::from_secs(if scope.work { 300 } else { 10 });
+    let deadline = Instant::now() + Duration::from_secs(if op == "run" { 300 } else { 10 });
     let call = async {
         let status = json!({"v":1,"id":"d2","op":op,"args":args,"cap":cap});
         // Reject unsolicited frames already queued alongside hello.
         tokio::select! {
             biased;
             next = reader.fill_buf() => return Err(unexpected(next)),
-            sent = wire::send(writer, status) => sent?,
+            sent = wire::send(writer, status.clone()) => sent?,
         }
         let mut seen = HashSet::new();
         let mut profiles = None;
@@ -314,7 +358,9 @@ async fn exchange(
             if msg.get("op").is_none() {
                 wire::response(&msg, "d2")?;
                 let page = msg["result"].take();
-                let valid = if scope.work {
+                let valid = if settings {
+                    settings::valid(op, &page, &status["args"])
+                } else if scope.work {
                     wire::run(&page)
                 } else {
                     wire::status(&page)
@@ -323,6 +369,9 @@ async fn exchange(
                     return Err(Error::Invalid);
                 }
                 return Ok(page);
+            }
+            if settings {
+                return Err(Error::Invalid);
             }
             let id = msg["id"].as_str().ok_or(Error::Invalid)?;
             if !wire::object(&msg, &["id", "v", "op", "cap", "args"], &[])

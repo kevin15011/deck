@@ -71,6 +71,15 @@ impl Marker {
         Ok(marker)
     }
 
+    pub fn reauthorize(mut self, db: &Connection) -> Result<(), &'static str> {
+        if !self.uncertain {
+            return Err("STALE");
+        }
+        self.host = uuid::Uuid::new_v4().to_string();
+        self.uncertain = false;
+        self.write(db)
+    }
+
     pub fn advance(
         mut self,
         db: &Connection,

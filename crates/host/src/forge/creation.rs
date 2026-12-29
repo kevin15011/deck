@@ -216,7 +216,7 @@ impl Scope<'_> {
         }
         c.worktree().links(state, &common)?;
         let marker = Marker::current(&tx)?;
-        if marker.host != self.host {
+        if marker.uncertain || marker.host != self.host {
             return Err("UNKNOWN_OUTCOME");
         }
         let profile = store

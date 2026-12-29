@@ -140,6 +140,11 @@ pub(super) fn response(msg: &Value, expected: &str) -> Result<()> {
         return Err(Error::Invalid);
     }
     Err(match e["code"].as_str() {
+        Some("INVALID") => Error::Invalid,
+        Some("UNKNOWN_OUTCOME") => Error::Unknown,
+        Some("STALE") => Error::Stale,
+        Some("UNAUTHORIZED") => Error::Unauthorized,
+        Some("GITHUB_UNAVAILABLE") => Error::GithubUnavailable,
         Some("INCOMPATIBLE") => Error::Incompatible,
         Some("BUSY")
             if e["retryable"] == true
@@ -149,20 +154,15 @@ pub(super) fn response(msg: &Value, expected: &str) -> Result<()> {
             Error::Busy
         }
         Some(
-            "INVALID"
-            | "UNAUTHORIZED"
-            | "DISABLED"
-            | "STALE"
+            "DISABLED"
             | "CONFLICT"
             | "NOT_FOUND"
             | "PROFILE_UNAVAILABLE"
             | "MODEL_UNAVAILABLE"
             | "APPROVAL_REQUIRED"
             | "RATE_LIMITED"
-            | "GITHUB_UNAVAILABLE"
             | "STORAGE"
             | "UNSAFE"
-            | "UNKNOWN_OUTCOME"
             | "UNSUPPORTED",
         ) => Error::Unavailable,
         _ => Error::Invalid,
