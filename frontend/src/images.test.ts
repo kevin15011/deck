@@ -1,6 +1,6 @@
 import {test,expect} from 'bun:test';
 import {readFileSync} from 'node:fs';
-import {imageProblem} from './images';
+import {imageLimitProblem,imageProblem} from './images';
 // Execute the actual hook with only React scheduling and browser transport/storage faked.
 // Oracle Q01: removal remains durable until acknowledgment, never becomes submit input.
 function fixture(saved=new Map<string,string>(),fetchUpload:typeof fetch=fetch){
@@ -94,4 +94,18 @@ test('TIFF previews wait for the stored PNG and count its size on subsequent add
  expect(a.images.visible('scope')[0].attachment.mime).toBe('image/png');
  expect(a.images.add('scope','session',[files[0]])).toEqual([]);
  expect(a.errors[0]).toContain('20 MiB');
+});
+
+test('recalled images beyond a message limit stay in the draft and block sending until removed',()=>{
+ const mb=1024*1024,recalled=(count:number,size:number)=>{
+  const a=fixture();
+  a.images.recall('scope',Array.from({length:count},(_,i)=>({id:'image-'+i,size})));
+  return a.images.visible('scope');
+ };
+ const nine=recalled(9,1);
+ expect(nine).toHaveLength(9);
+ expect(imageLimitProblem(nine)).toContain('up to 8 images and this one has 9. Remove 1');
+ expect(imageLimitProblem(nine.slice(1))).toBeUndefined();
+ expect(imageLimitProblem(recalled(4,5*mb))).toBeUndefined();
+ expect(imageLimitProblem(recalled(5,5*mb))).toContain('20 MiB');
 });

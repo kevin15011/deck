@@ -8,7 +8,7 @@ import { InputQueue } from './input-queue-view';
 import { DictationControl, type DraftStore } from './dictation/composer';
 import { ComposerQuota, useQuota } from './quota';
 import { composerEnterSubmits } from './composer-keyboard';
-import { useImages, ImagePicker, imageURL, isSupportedImage, imagesTooLarge, type Preview } from './images';
+import { useImages, ImagePicker, imageURL, isSupportedImage, imageLimitProblem, type Preview } from './images';
 import type { ContentMode } from './preferences';
 import React from 'react';
 import { receipt, type Workspace, type Receipt, type Mode } from './api';
@@ -272,7 +272,7 @@ export function SessionComposer({
        </li>
       ))}
      </ul>
-     {imagesTooLarge(imageDrafts) && <p role="alert" className="image-error">Images exceed 20 MiB. Remove an image before sending.</p>}
+     {imageLimitProblem(imageDrafts) && <p role="alert" className="image-error">{imageLimitProblem(imageDrafts)}</p>}
     </section>
     <div
      ref={statusRef}

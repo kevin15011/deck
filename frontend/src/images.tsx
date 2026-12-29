@@ -17,7 +17,13 @@ const hasExtension=(file:{name:string;type:string},extension:RegExp)=>(!file.typ
 export const isTiff=(file:{name:string;type:string})=>['image/tiff','image/x-tiff','image/tif'].includes(file.type)||hasExtension(file,/\.tiff?$/i);
 export const isSupportedImage=(file:{name:string;type:string})=>isTiff(file)||['image/png','image/jpeg','image/webp'].includes(file.type)||hasExtension(file,/\.(png|jpe?g|webp)$/i);
 const messageImageLimit=20*1024*1024;
-export const imagesTooLarge=(items:ImageDraft[])=>items.reduce((total,item)=>total+(item.attachment?.size??0),0)>messageImageLimit;
+const messageImageCount=8;
+/** Recalled images join the draft unchecked so none are lost; the draft must fit these limits before sending. */
+export function imageLimitProblem(items:ImageDraft[]):string|undefined{
+ if(items.length>messageImageCount)return `A message can have up to ${messageImageCount} images and this one has ${items.length}. Remove ${items.length-messageImageCount} before sending.`;
+ // Pending uploads already block sending and their stored size is still unknown.
+ if(items.reduce((total,item)=>total+(item.attachment?.size??0),0)>messageImageLimit)return 'Images exceed 20 MiB. Remove an image before sending.';
+}
 /** Say which limit an image missed, so the user knows what to change. */
 export function imageProblem(file:{name:string;type:string;size:number},count:number,total:number):string|undefined{
  const name=file.name?`"${file.name.slice(0,160)}"`:'The image';
@@ -27,7 +33,7 @@ export function imageProblem(file:{name:string;type:string;size:number},count:nu
  }
  if(!file.size)return `${name}${notAttached}the file is empty.`;
  if(file.size>5*1024*1024)return `${name}${notAttached}it is ${mib(file.size)} and the limit is 5 MiB per image.`;
- if(count>=8)return `${name}${notAttached}a message can have up to 8 images.`;
+ if(count>=messageImageCount)return `${name}${notAttached}a message can have up to ${messageImageCount} images.`;
  if(total+file.size>messageImageLimit)return `${name}${notAttached}the images in this message would total ${mib(total+file.size)} and the limit is 20 MiB.`;
 }
 export function useImages(onError:(message:string)=>void){
