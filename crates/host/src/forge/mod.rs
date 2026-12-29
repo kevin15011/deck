@@ -1,10 +1,12 @@
 //! One bounded RPC per owned child. No installed Forge release is admitted yet.
+mod admission;
 mod binding;
 mod creation;
 mod storage;
 mod wire;
 
 use creation::Scope;
+pub(crate) use admission::startup_receipt;
 
 use crate::{
     forge_profiles,
@@ -37,6 +39,10 @@ use tokio::{
 pub(crate) struct Runtime {
     development: OnceLock<Launch>,
     slot: Arc<Mutex<()>>,
+    #[cfg(test)]
+    pub(crate) fake: OnceLock<tokio::sync::mpsc::UnboundedSender<(String, tokio::sync::oneshot::Sender<()>)>>,
+    #[cfg(test)]
+    admitting: tokio::sync::Notify,
 }
 
 struct Launch {

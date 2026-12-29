@@ -74,7 +74,30 @@ pub(super) fn directory(path: &Path, inode: &str) -> Reply<()> {
     Ok(())
 }
 
+#[derive(PartialEq)]
+pub(super) struct Worktree {
+    pub work_id: String,
+    pub worktree_path: String,
+    pub root_identity: String,
+    pub common_identity: String,
+    pub branch: String,
+    pub base_oid: String,
+}
+
 impl Create {
+    pub fn worktree(&self) -> Worktree {
+        Worktree {
+            work_id: self.work_id.clone(),
+            worktree_path: self.worktree_path.clone(),
+            root_identity: self.root_identity.clone(),
+            common_identity: self.common_identity.clone(),
+            branch: self.branch.clone(),
+            base_oid: self.base_oid.clone(),
+        }
+    }
+}
+
+impl Worktree {
     pub fn links(&self, state: &Path, common: &Path) -> Reply<()> {
         let root = Path::new(&self.worktree_path);
         let bucket = root.parent().ok_or("UNSAFE")?;
@@ -104,7 +127,13 @@ impl Create {
         )
     }
 
-    pub async fn verify(&self, state: &Path, parent: &Path, common: &Path) -> Reply<()> {
+    pub async fn verify(
+        &self,
+        state: &Path,
+        parent: &Path,
+        common: &Path,
+        initial: bool,
+    ) -> Reply<()> {
         self.links(state, common)?;
         let root = Path::new(&self.worktree_path);
         let dirs = [
@@ -119,8 +148,17 @@ impl Create {
             }
         }
         if git(root, &["symbolic-ref", "HEAD"]).await? != format!("refs/heads/{}\n", self.branch)
-            || git(root, &["rev-parse", "--verify", "HEAD^{commit}"]).await?
-                != format!("{}\n", self.base_oid)
+            || if initial {
+                git(root, &["rev-parse", "--verify", "HEAD^{commit}"]).await?
+                    != format!("{}\n", self.base_oid)
+            } else {
+                git(
+                    root,
+                    &["merge-base", "--is-ancestor", &self.base_oid, "HEAD"],
+                )
+                .await?
+                    != ""
+            }
         {
             return Err("UNSAFE");
         }

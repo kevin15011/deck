@@ -11,13 +11,22 @@ use super::runtime::PREPARATION_STOP;
 use super::startup::{AcquiredNative, BridgeSetup, NativeRunModes, acquire_native, admitted_native_provenance, attach_native_runtime, configure_native_run, select_native_context, start_bridge_role, validate_native_admission};
 
 async fn run_selected(app: &App, id: &str, cancel: &mut watch::Receiver<bool>) -> Result<(), String> {
+    let receipt = crate::forge::startup_receipt(app, id).await?;
     #[cfg(test)]
-    if crate::claude_fixture::is_admitted(&app.receipt(id)?) {
+    if crate::runner_updates::lead_runner(receipt.configuration.as_ref()) == "forge-fake" {
+        let (done, wait) = tokio::sync::oneshot::channel();
+        app.change(id, |r| { r.phase = Phase::Running; r.dispatch_ms = Some(crate::now()); })?;
+        app.forge.fake.get().ok_or("No fake worker")?.send((id.to_owned(), done)).map_err(|_| "Fake worker closed")?;
+        wait.await.map_err(|_| "Fake worker interrupted")?;
+        return app.change(id, |r| r.phase = Phase::Completed);
+    }
+    #[cfg(test)]
+    if crate::claude_fixture::is_admitted(&receipt) {
         let transport = app.claude_transport.lock().unwrap().clone().ok_or("Claude fixture transport unavailable")?;
         return crate::claude_fixture::lead(app, id, cancel, transport).await;
     }
     let path = app.execution_binary(id)?;
-    match crate::member_integration::Integration::for_receipt(&app.receipt(id)?)? {
+    match crate::member_integration::Integration::for_receipt(&receipt)? {
         crate::member_integration::Integration::Codex => run_inner(app, id, &path, cancel).await,
         crate::member_integration::Integration::OpenCode => crate::connected_opencode::execution::lead(app, id, cancel).await,
         crate::member_integration::Integration::Claude => crate::claude::lead(app, id, &path, cancel).await,

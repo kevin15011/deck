@@ -85,6 +85,13 @@ impl Store {
 }
 
 impl App {
+    pub(crate) fn session_must_queue(&self, store: &Store, session: &str, capacity: bool) -> Result<bool, String> {
+        let waiting = store.pending_receipts()?.iter().any(|r| r.session == session && r.phase == Phase::Queued);
+        let blocked = store.member_blocks_root(&Mode::SessionV1, session);
+        let maintenance = crate::runner_updates::session_blocker(self, store, session);
+        Ok(!capacity || waiting || !matches!(blocked, Ok(false)) || !matches!(maintenance, Ok(None)))
+    }
+
     // The caller holds admission then Store. Live worker keys extend durable
     // ownership through process drain; unknown/legacy workers remain exclusive.
     // The Antigravity account probe occupies no Lead slot.

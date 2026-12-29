@@ -613,3 +613,372 @@ async fn unavailable_storage_blocks_creation() {
     );
     assert_eq!(app.store.lock().unwrap().sessions().unwrap(), before);
 }
+
+async fn bound(fake: bool) -> (tempfile::TempDir, App, Value, Value) {
+    let (temp, app, _, args) = authorized();
+    let created = scope(&app, &args)
+        .dispatch(&app, "session.create", &args)
+        .await
+        .unwrap();
+    let id = created["sessionId"].as_str().unwrap();
+    let revision = {
+        let mut store = app.store.lock().unwrap();
+        if fake {
+            let mut session = store.session_by_id(id).unwrap();
+            for assignment in session.contract.as_mut().unwrap().members.values_mut() {
+                assignment.runner_id = "forge-fake".into();
+            }
+            store.save_session(&session).unwrap();
+        }
+        store.forge_contract_revision(id).unwrap()
+    };
+    let send = json!({"sessionId":id,"workId":args["workId"],"key":"turn:w:initial","kind":"initial","instructions":"fix it","expectedLastCommandId":null,"expectedContractRevision":revision});
+    (temp, app, args, send)
+}
+
+#[tokio::test]
+async fn send_refuses_real_and_storage_loss() {
+    let (_temp, app, args, send) = bound(false).await;
+    let s = scope(&app, &args);
+    assert_eq!(
+        s.dispatch(&app, "session.send", &send).await,
+        Err("APPROVAL_REQUIRED")
+    );
+    app.storage_failed();
+    assert_eq!(
+        s.dispatch(&app, "session.send", &send).await,
+        Err("STORAGE")
+    );
+    assert!(app.store.lock().unwrap().all().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn send_lost_reply() {
+    let (temp, app, args, mut send) = bound(true).await;
+    let s = scope(&app, &args);
+    let first = s.dispatch(&app, "session.send", &send).await.unwrap();
+    // deck-forge protocol-v1.jsonl vectors 3 and 6, substituting durable identities and time.
+    let query = json!({"key":"turn:w:initial","operation":"session.send"});
+    let accepted = s.dispatch(&app, "operation.get", &query).await.unwrap();
+    assert_eq!(
+        accepted,
+        json!({"state":"accepted","operation":"session.send","sessionId":send["sessionId"],"commandId":first["commandId"],
+        "result":{"commandId":first["commandId"],"sessionId":send["sessionId"],"phase":"queued","acceptedAt":first["acceptedAt"],"duplicate":false}})
+    );
+    assert!(first["acceptedAt"].as_u64().unwrap() > 0);
+    close_store(&app);
+    *app.store.lock().unwrap() = Store::open(&temp.path().join("deck/db"), &app.project).unwrap();
+    assert_eq!(
+        s.dispatch(&app, "session.send", &send).await.unwrap(),
+        first
+    );
+    assert_eq!(app.store.lock().unwrap().all().unwrap().len(), 1);
+    let result = s.dispatch(&app, "operation.get", &query).await.unwrap();
+    assert_eq!(result["result"], first);
+    assert_eq!(result["commandId"], first["commandId"]);
+    send["instructions"] = json!("changed");
+    assert_eq!(
+        s.dispatch(&app, "session.send", &send).await,
+        Err("CONFLICT")
+    );
+    {
+        let mut db = app.store.lock().unwrap();
+        db.recover().unwrap();
+        db.remove_session(send["sessionId"].as_str().unwrap())
+            .unwrap();
+    }
+    assert_eq!(
+        s.dispatch(&app, "operation.get", &query).await.unwrap(),
+        json!({"operation":"session.send","state":"unknown"})
+    );
+}
+
+#[tokio::test]
+async fn send_fences() {
+    let (_temp, app, args, mut send) = bound(true).await;
+    let s = scope(&app, &args);
+    let get = json!({"sessionId":send["sessionId"]});
+    assert_eq!(
+        s.dispatch(&app, "session.get", &get).await.unwrap()["canSubmit"],
+        true
+    );
+    send["expectedLastCommandId"] = json!("stale");
+    send["kind"] = json!("followup");
+    assert_eq!(s.dispatch(&app, "session.send", &send).await, Err("STALE"));
+    send["expectedLastCommandId"] = Value::Null;
+    send["kind"] = json!("initial");
+    for mode in ["yolo", "relay"] {
+        app.store
+            .lock()
+            .unwrap()
+            .set_approvals(send["sessionId"].as_str().unwrap(), mode)
+            .unwrap();
+    }
+    assert_eq!(s.dispatch(&app, "session.send", &send).await, Err("STALE"));
+}
+
+fn user(send: &Value) -> deck2_shared::ScopedSubmit {
+    deck2_shared::ScopedSubmit {
+        api: deck2_shared::API,
+        id: "user-message".into(),
+        session: send["sessionId"].as_str().unwrap().into(),
+        prompt: "user".into(),
+        mode: deck2_shared::Mode::SessionV1,
+        queue: true,
+        fresh: false,
+        attachments: vec![],
+    }
+}
+
+#[tokio::test]
+async fn send_restore() {
+    let (temp, app, args, send) = bound(true).await;
+    let copy = temp.path().join("backup");
+    app.store
+        .lock()
+        .unwrap()
+        .conn
+        .backup("main", &copy, None)
+        .unwrap();
+    scope(&app, &args)
+        .dispatch(&app, "session.send", &send)
+        .await
+        .unwrap();
+    close_store(&app);
+    let db = temp.path().join("deck/db");
+    fs::copy(copy, &db).unwrap();
+    *app.store.lock().unwrap() = Store::open(&db, &app.project).unwrap();
+    let s = scope(&app, &args);
+    for key in ["turn:w:initial", "different"] {
+        assert_eq!(
+            s.dispatch(
+                &app,
+                "operation.get",
+                &json!({"key":key,"operation":"session.send"})
+            )
+            .await
+            .unwrap()["state"],
+            "unknown"
+        );
+    }
+}
+
+#[tokio::test]
+async fn send_interruption_and_queue() {
+    let (temp, app, args, send) = bound(true).await;
+    let s = scope(&app, &args);
+    let turn = s.dispatch(&app, "session.send", &send).await.unwrap();
+    let get = json!({"sessionId":send["sessionId"],"commandId":turn["commandId"]});
+    let query = json!({"key":send["key"],"operation":"session.send"});
+    {
+        let mut db = app.store.lock().unwrap();
+        let mut r = db
+            .get(turn["commandId"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        r.phase = deck2_shared::Phase::Running;
+        r.dispatch_ms = Some(crate::now());
+        db.save(&mut r).unwrap();
+        db.admit(&user(&send)).unwrap();
+    }
+    close_store(&app);
+    *app.store.lock().unwrap() = Store::open(&temp.path().join("deck/db"), &app.project).unwrap();
+    for stopped in [false, true] {
+        if stopped {
+            app.store.lock().unwrap().recover().unwrap();
+        }
+        let view = s.dispatch(&app, "session.get", &get).await.unwrap();
+        assert_eq!(view["activeAttempt"]["stopped"], stopped);
+        assert_eq!(view["pendingInput"], true);
+        assert_eq!(view["command"]["outcome"], "unknown");
+        assert_eq!(view["canSubmit"], false);
+        assert_eq!(
+            s.dispatch(&app, "operation.get", &query).await.unwrap()["state"],
+            "interrupted"
+        );
+        let mut db = app.store.lock().unwrap();
+        assert_eq!(
+            db.claim_next().unwrap().map(|r| r.id),
+            stopped.then(|| user(&send).id)
+        );
+        assert!(db.claim_next().unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn send_busy_and_decision() {
+    let (_temp, app, args, send) = bound(true).await;
+    let s = scope(&app, &args);
+    let id = send["sessionId"].as_str().unwrap();
+    let (tx, _rx) = tokio::sync::watch::channel(false);
+    app.active
+        .lock()
+        .unwrap()
+        .insert(format!("session-restart:{id}"), tx);
+    assert_eq!(s.dispatch(&app, "session.send", &send).await, Err("BUSY"));
+    app.active.lock().unwrap().clear();
+    app.store
+        .lock()
+        .unwrap()
+        .conn
+        .execute(
+            "INSERT INTO session_decisions VALUES(?1,'d','{\"state\":\"pending\"}')",
+            [id],
+        )
+        .unwrap();
+    assert!(s.dispatch(&app, "session.send", &send).await.is_err());
+    assert_eq!(
+        s.dispatch(&app, "session.get", &json!({"sessionId":id}))
+            .await
+            .unwrap()["canSubmit"],
+        false
+    );
+    app.store
+        .lock()
+        .unwrap()
+        .conn
+        .execute(
+            "UPDATE session_decisions SET body='{}' WHERE session=?1",
+            [id],
+        )
+        .unwrap();
+    assert_eq!(s.dispatch(&app, "session.send", &send).await, Err("STALE"));
+}
+
+#[tokio::test]
+async fn send_browser_race() {
+    for user_first in [true, false] {
+        let (_temp, app, args, send) = bound(true).await;
+        let s = scope(&app, &args);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.forge.fake.set(tx).unwrap();
+        let mut input = user(&send);
+        input.queue = user_first;
+        let body = json!({"api":input.api,"id":input.id,"session":input.session,"prompt":input.prompt,"mode":input.mode,"queue":input.queue});
+        let browser =
+            || crate::server::sidebar_call(&app, "/api/commands", body.clone(), true, true);
+        let auto = || s.dispatch(&app, "session.send", &send);
+        let next = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<_>| rx.try_recv();
+        if user_first {
+            // Git verification yields with no admission locks held.
+            let (result, response) = tokio::join!(biased;auto(),browser());
+            assert_eq!(response.status(), 200);
+            assert_eq!(result, Err("STALE"));
+        } else {
+            // The browser is waiting when Forge takes the shared lock.
+            // Run the RPC on another thread so both contenders can progress.
+            let rpc = {
+                let (app, args, send) = (app.clone(), args.clone(), send.clone());
+                tokio::task::spawn_blocking(move || {
+                    tokio::runtime::Handle::current().block_on(async {
+                        scope(&app, &args)
+                            .dispatch(&app, "session.send", &send)
+                            .await
+                    })
+                })
+            };
+            timeout(Duration::from_secs(10), app.forge.admitting.notified())
+                .await
+                .unwrap();
+            assert_eq!(browser().await.status(), 200);
+            let receipt = rpc.await.unwrap().unwrap();
+            let (id, done) = timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(receipt["commandId"], id);
+            assert_eq!(
+                s.dispatch(&app, "session.send", &send).await.unwrap(),
+                receipt
+            );
+            assert_eq!(
+                app.receipt(&input.id).unwrap().phase,
+                deck2_shared::Phase::Queued
+            );
+            assert!(next(&mut rx).is_err());
+            done.send(()).unwrap();
+        }
+        let (id, done) = timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(id, input.id);
+        assert_eq!(browser().await.status(), 200);
+        done.send(()).unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(
+            app.receipt(&id).unwrap().phase,
+            deck2_shared::Phase::Completed
+        );
+        assert!(next(&mut rx).is_err());
+        assert_eq!(
+            app.store.lock().unwrap().all().unwrap().len(),
+            if user_first { 1 } else { 2 }
+        );
+    }
+}
+
+#[tokio::test]
+async fn send_steering_and_binding() {
+    let (_temp, app, args, mut send) = bound(true).await;
+    let s = scope(&app, &args);
+    let turn = s.dispatch(&app, "session.send", &send).await.unwrap();
+    let id = turn["commandId"].as_str().unwrap();
+    let mut r = app.store.lock().unwrap().get(id).unwrap().unwrap();
+    r.phase = deck2_shared::Phase::Completed;
+    r.steering.push(serde_json::from_value(json!({"id":"steer001","text":"new","session":r.session,"threadId":"t","expectedTurnId":"a","state":"accepted","admittedMs":1})).unwrap());
+    app.store.lock().unwrap().save(&mut r).unwrap();
+    send["key"] = json!("next");
+    send["kind"] = json!("followup");
+    send["expectedLastCommandId"] = json!(id);
+    assert!(s.dispatch(&app, "session.send", &send).await.is_err());
+    let queued = app.store.lock().unwrap().admit(&user(&send)).unwrap();
+    fs::write(
+        Path::new(args["worktreePath"].as_str().unwrap()).join(".git"),
+        "invalid",
+    )
+    .unwrap();
+    let claimed = app.store.lock().unwrap().claim_next().unwrap().unwrap();
+    assert_eq!(claimed.id, queued.id);
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    crate::native::run(app.clone(), claimed.id.clone(), app.binary.clone(), rx).await;
+    let result = app.receipt(&claimed.id).unwrap();
+    assert!(result.dispatch_ms.is_none());
+    assert!(result.detail.contains("Forge"));
+}
+
+#[tokio::test]
+async fn send_operation_failure_rolls_back_and_followup_tracks_previous_turn() {
+    let (_temp, app, args, mut send) = bound(true).await;
+    let s = scope(&app, &args);
+    app.store.lock().unwrap().conn.execute_batch("CREATE TEMP TRIGGER fail_send BEFORE INSERT ON forge_operations BEGIN SELECT RAISE(ABORT,'full'); END;").unwrap();
+    assert_eq!(
+        s.dispatch(&app, "session.send", &send).await,
+        Err("STORAGE")
+    );
+    {
+        let store = app.store.lock().unwrap();
+        assert!(store.all().unwrap().is_empty());
+        store.conn.execute_batch("DROP TRIGGER fail_send").unwrap();
+    }
+    let first = s.dispatch(&app, "session.send", &send).await.unwrap();
+    let id = first["commandId"].as_str().unwrap();
+    app.change(id, |r| r.phase = deck2_shared::Phase::Completed)
+        .unwrap();
+    send["key"] = json!("turn:w:fix:1");
+    send["kind"] = json!("followup");
+    send["expectedLastCommandId"] = json!(id);
+    let second = s.dispatch(&app, "session.send", &send).await.unwrap();
+    assert_ne!(first, second);
+    let view = s
+        .dispatch(
+            &app,
+            "session.get",
+            &json!({"sessionId":send["sessionId"],"commandId":id}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(view["command"]["phase"], "completed");
+    assert_eq!(view["lastCommandId"], second["commandId"]);
+    assert_eq!(view["activeAttempt"]["stopped"], false);
+}

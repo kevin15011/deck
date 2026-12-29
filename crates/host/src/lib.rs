@@ -1228,6 +1228,8 @@ impl Store {
                     )?;
                 }
                 #[cfg(test)]
+                "forge-fake" => {},
+                #[cfg(test)]
                 crate::claude_fixture::RUNNER
                     if std::env::var_os("DECK2_CLAUDE_FIXTURE_CHILD").is_some() =>
                 {

@@ -12,6 +12,8 @@ pub(super) struct Marker {
     project: String,
     key: String,
     digest: String,
+    #[serde(default)]
+    send: bool,
     pub uncertain: bool,
 }
 
@@ -75,11 +77,13 @@ impl Marker {
         project: &str,
         key: &str,
         digest: &str,
+        send: bool,
     ) -> Result<(), &'static str> {
         self.counter = self.counter.checked_add(1).ok_or("STORAGE")?;
         self.project = project.into();
         self.key = key.into();
         self.digest = digest.into();
+        self.send = send;
         self.write(db)
     }
 }
@@ -103,6 +107,19 @@ impl Store {
         let old = Marker::database(db)?;
         let disk = file(db)?.and_then(|(dir, name)| read(&dir, &name));
         let provisioned=db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='forge_operations')",[],|r|r.get::<_,bool>(0)).map_err(|_|"Cannot inspect Forge schema")?;
+        // Install new fences on existing 10A bindings as well as first creation.
+        if provisioned
+            && db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='forge_sessions')",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(|_| "Cannot inspect Forge bindings")?
+        {
+            db.execute_batch(include_str!("sessions.sql"))
+                .map_err(|_| "Cannot upgrade Forge bindings")?;
+        }
         let count: i64 = if !provisioned {
             0
         } else {
@@ -127,8 +144,17 @@ impl Store {
             self.provision_forge()?;
             db.execute(
                 "INSERT OR IGNORE INTO forge_operations(project,key,operation,digest,removed)
-                 VALUES(?1,?2,'session.create',?3,1)",
-                params![m.project, m.key, m.digest],
+                 VALUES(?1,?2,?3,?4,1)",
+                params![
+                    m.project,
+                    m.key,
+                    if m.send {
+                        "session.send"
+                    } else {
+                        "session.create"
+                    },
+                    m.digest
+                ],
             )
             .map_err(|_| "Cannot fence uncertain operation")?;
         }
@@ -138,6 +164,7 @@ impl Store {
             project: String::new(),
             key: String::new(),
             digest: String::new(),
+            send: false,
             uncertain: installed || old.is_some() || disk.is_some() || count != 0,
         };
         // A read-only or damaged marker directory must not disable ordinary Deck.

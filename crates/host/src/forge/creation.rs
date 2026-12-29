@@ -82,7 +82,7 @@ impl Scope<'_> {
         Ok(revision)
     }
 
-    fn lookup(
+    pub(super) fn lookup(
         &self,
         db: &Connection,
         key: &str,
@@ -122,6 +122,9 @@ impl Scope<'_> {
             if result["sessionId"] != id {
                 return Ok(unknown);
             }
+            if operation == "session.send" {
+                return super::admission::operation(db, &id, result);
+            }
             return Ok(
                 json!({"operation":operation,"state":"completed","sessionId":id,"result":result}),
             );
@@ -133,22 +136,24 @@ impl Scope<'_> {
     }
 
     pub async fn dispatch(&self, app: &App, op: &str, args: &Value) -> Reply<Value> {
-        if op == "operation.get" && args["operation"] != "session.send" {
-            if args["operation"] != "session.create"
-                || !wire::object(args, &["key", "operation"], &[])
-                || !wire::id(&args["key"])
-            {
+        if op == "operation.get" {
+            let operation = match args["operation"].as_str() {
+                Some("session.send") if !self.work => return Err("UNSUPPORTED"),
+                Some(operation @ ("session.send" | "session.create")) => operation,
+                _ => return Err("INVALID"),
+            };
+            if !wire::object(args, &["key", "operation"], &[]) || !wire::id(&args["key"]) {
                 return Err("INVALID");
             }
             let store = app.store.lock().unwrap();
-            let tx = store.conn.unchecked_transaction().map_err(|_| "STORAGE")?;
-            return self.lookup(&tx, args["key"].as_str().unwrap(), "session.create", None);
-        }
-        if op == "session.send" || (op == "operation.get" && args["operation"] == "session.send") {
-            if let Some(key) = args["key"].as_str() {
-                self.lookup(&app.store.lock().unwrap().conn, key, "session.send", None)?;
+            if operation == "session.send" && !app.persistence_available() {
+                return Ok(json!({"operation":operation,"state":"unknown"}));
             }
-            return Err("UNSUPPORTED");
+            let tx = store.conn.unchecked_transaction().map_err(|_| "STORAGE")?;
+            return self.lookup(&tx, args["key"].as_str().unwrap(), operation, None);
+        }
+        if self.work && matches!(op, "session.send" | "session.get") {
+            return self.turn(app, op, args).await;
         }
         if op != "session.create" {
             return Err("UNSUPPORTED");
@@ -173,7 +178,9 @@ impl Scope<'_> {
             }
             self.check(&store, app, &c)?.1
         };
-        c.verify(state, Path::new(&app.project), &common).await?;
+        c.worktree()
+            .verify(state, Path::new(&app.project), &common, true)
+            .await?;
         self.commit(app, c, hash, state, common)
     }
 
@@ -207,7 +214,7 @@ impl Scope<'_> {
         if current != common {
             return Err("UNSAFE");
         }
-        c.links(state, &common)?;
+        c.worktree().links(state, &common)?;
         let marker = Marker::current(&tx)?;
         if marker.host != self.host {
             return Err("UNKNOWN_OUTCOME");
@@ -308,7 +315,7 @@ impl Scope<'_> {
             ],
         )
         .map_err(|_| "STORAGE")?;
-        marker.advance(&tx, self.project, &c.key, &hash)?;
+        marker.advance(&tx, self.project, &c.key, &hash, false)?;
         tx.commit().map_err(|_| "UNKNOWN_OUTCOME")?;
         Ok(receipt)
     }

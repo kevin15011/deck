@@ -246,7 +246,7 @@ async fn workspace_stream_authorizes_and_replays_commit_between_bootstrap_and_su
     );
 }
 
-async fn sidebar_call(
+pub(crate) async fn sidebar_call(
     app: &App,
     path: &str,
     body: serde_json::Value,

@@ -43,3 +43,13 @@ WHEN json_valid(new.body) AND json_valid(old.body)
 BEGIN
     UPDATE forge_sessions SET revision=revision+1 WHERE session=json_extract(new.body,'$.session');
 END;
+
+-- A user can settle a decision while a correction is being prepared. Even
+-- after the blocker disappears, its pre-decision revision must stay stale.
+CREATE TRIGGER IF NOT EXISTS forge_decision_insert AFTER INSERT ON session_decisions BEGIN
+    UPDATE forge_sessions SET revision=revision+1 WHERE session=new.session;
+END;
+CREATE TRIGGER IF NOT EXISTS forge_decision_update AFTER UPDATE OF body ON session_decisions
+WHEN old.body IS NOT new.body BEGIN
+    UPDATE forge_sessions SET revision=revision+1 WHERE session=new.session;
+END;

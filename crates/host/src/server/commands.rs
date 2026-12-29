@@ -198,13 +198,10 @@ pub(super) async fn submit(
     // Decide under the same admission lock as worker reservations and retries.
     // Do not let an idle-looking session jump ahead of its older queued input.
     if !existing && command.mode == deck2_shared::Mode::SessionV1 && !command.queue {
-        let waiting = match store.pending_receipts() {
-            Ok(rows) => rows.iter().any(|r| r.session == command.session && r.phase == deck2_shared::Phase::Queued),
+        command.queue = match app.session_must_queue(&store, &command.session, matches!(capacity, Ok(true))) {
+            Ok(queue) => queue,
             Err(e) => return problem(StatusCode::SERVICE_UNAVAILABLE, "storage", e),
         };
-        let blocked = store.member_blocks_root(&command.mode, &command.session);
-        let maintenance = crate::runner_updates::session_blocker(&app, &store, &command.session);
-        command.queue = !matches!(capacity, Ok(true)) || waiting || !matches!(blocked, Ok(false)) || !matches!(maintenance, Ok(None));
     }
     if !existing && !command.queue && !matches!(capacity, Ok(true)) {
         return (StatusCode::CONFLICT, Json(json!({"api":API,"code":"command_not_accepted","id":command.id,"session":command.session,"message":"Project process ownership is still active; queue the next input"}))).into_response();
