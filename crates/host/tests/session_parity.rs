@@ -896,7 +896,7 @@ async fn forge_profiles_snapshot_defaults_and_preserve_pins() {
             if list[0]["available"] == true {
                 assert_eq!(list[0]["revision"], 2);
                 assert_eq!(list[0]["approvals"], "yolo");
-                assert_eq!(list[0]["coordinatorAvailable"], false);
+                assert!(list[0].get("coordinatorAvailable").is_none());
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;

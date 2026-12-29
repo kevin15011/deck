@@ -7,11 +7,11 @@ import subprocess
 import sys
 import time
 
-# hello, operation.get and model.analyze from deck-forge protocol-v1.jsonl
-# ce7fd25c166e0d0caf468acd9df3c3ddebc0d6e3 (replace invocation-specific fields).
+# Private protocol-v1 frames with invocation-specific fields.
 hello = {"v":1,"id":"d1","ok":True,"result":{"protocol":1,"version":"0.1.0","nonce":"n1","features":["config.get","config.set","enabled.set","run","status","work.inspect","work.create","cleanup.plan","cleanup.apply","issue.approve","work.resume"]}}
+hello["result"]["features"].extend(["work.list","work.context","work.decide","issue.create"])
 request1 = {"v":1,"id":"f1","cap":"00000000000000000000000000000000","op":"operation.get","args":{"key":"turn:w:initial","operation":"session.send"}}
-request2 = {"v":1,"id":"f2","cap":"00000000000000000000000000000000","op":"model.analyze","args":{"projectId":"p1","key":"analysis:k","profileId":"agent","profileRevision":1,"purpose":"planning","schemaVersion":1,"input":"{\"untrustedIssue\":{\"issueId\":\"I_1\",\"title\":\"Repair title\",\"body\":\"\"},\"knownWork\":[]}"}}
+request2 = dict(request1, id="f2")
 
 
 def send(message):
@@ -30,6 +30,24 @@ mode = pathlib.Path("mode").read_text()
 h = receive()
 a = h["args"]
 cap = a["cap"]
+if mode == "tools":
+    hello["result"]["nonce"] = a["nonce"]
+    send(hello)
+    req = receive()
+    op, args = req["op"], req["args"]
+    assert req["cap"] == cap and args["projectId"] == project == a["scope"]["project"]
+    assert a["scope"]["mode"] == ("read" if op in ("work.list","work.context") else "work")
+    with open("calls", "a") as log:
+        print(json.dumps(args), file=log)
+    reply = json.loads(pathlib.Path("reply").read_text())
+    if reply == "lost":
+        sys.exit()
+    if isinstance(reply, str):
+        send(dict(v=1,id=req["id"],ok=False,error=dict(code=reply,message=reply,
+             retryable=reply=="BUSY",retryAfterMs=100,outcome="not_applied")))
+    else:
+        send(dict(v=1,id=req["id"],ok=True,result=reply))
+    sys.exit()
 if mode == "identity":
     pathlib.Path("host").write_text(a["hostId"])
     mode = "status"
@@ -191,8 +209,8 @@ elif mode == "normal":
     profiles = first["profiles"] + last["profiles"]
     assert [p["name"] for p in profiles] == ["A", "B"]
     for p in profiles:
-        assert set(p) == {"name", "id", "revision", "available", "coordinatorAvailable"}
-        assert not p["coordinatorAvailable"] and isinstance(p["available"], bool)
+        assert set(p) == {"name", "id", "revision", "available"}
+        assert isinstance(p["available"], bool)
     space = dict(total=2, available=1)
     send(dict(v=1, id=s["id"], ok=True, result=dict(health="ok", revision=1,
          counts=dict(worktrees=0), resources=dict(taken=0, busy=0, memory=space, disk=space), items=[])))

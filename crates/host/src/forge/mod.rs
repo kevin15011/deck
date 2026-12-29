@@ -2,6 +2,8 @@
 mod admission;
 mod binding;
 mod creation;
+pub(crate) mod coordinator;
+pub(crate) mod tools;
 mod github;
 pub(crate) mod settings;
 mod storage;
@@ -152,6 +154,9 @@ impl Launch {
 pub(super) enum Error {
     Unknown,
     Stale,
+    Conflict,
+    NotFound,
+    GithubRejected,
     Unauthorized,
     GithubUnavailable,
     GhMissing,
@@ -272,8 +277,11 @@ async fn rpc(
         .inspect_err(|_| {
             eprintln!("Forge launch refused. Its binary, state directory or project changed.");
         })?;
-    if op == "enabled.set" && args["enabled"] == true {
+    if op == "issue.create" || (op == "enabled.set" && args["enabled"] == true) {
+        #[cfg(not(test))]
         github::github_env(&mut cmd);
+        #[cfg(test)]
+        cmd.env("HOME", &launch.state).env("PATH", &launch.state);
     }
     let deadline = Instant::now() + Duration::from_secs(3);
     let (mut child, group) = PROBE_RESERVATION
@@ -358,7 +366,9 @@ async fn exchange(
             if msg.get("op").is_none() {
                 wire::response(&msg, "d2")?;
                 let page = msg["result"].take();
-                let valid = if settings {
+                let valid = if matches!(op, "work.list" | "work.context" | "work.decide" | "issue.create") {
+                    tools::valid(op, &page, &status["args"])
+                } else if settings {
                     settings::valid(op, &page, &status["args"])
                 } else if scope.work {
                     wire::run(&page)

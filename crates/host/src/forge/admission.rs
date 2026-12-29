@@ -380,7 +380,7 @@ impl Scope<'_> {
                 return Err("BUSY");
             }
             if app.runner_unavailable(&store, id).is_some() {
-                return Err("MODEL_UNAVAILABLE");
+                return Err("PROFILE_UNAVAILABLE");
             }
             app.retain_auth_scope().map_err(|_| "BUSY")?;
             retained = true;

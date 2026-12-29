@@ -369,7 +369,7 @@ pub(crate) fn summaries(app: &App, include_approvals: bool) -> Result<Vec<Value>
             let available = fresh && contract::validate_inventory(&cache.data, &p.members).is_ok();
             let mut summary = json!({
                 "id": p.id, "name": p.name, "revision": p.revision,
-                "available": available, "coordinatorAvailable": false
+                "available": available
             });
             if include_approvals {
                 summary["approvals"] = json!(p.approvals);

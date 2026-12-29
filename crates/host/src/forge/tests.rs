@@ -1460,3 +1460,4 @@ async fn settings_missing_binary_does_not_change_authorization() {
     let marker = storage::Marker::current(&store.conn).unwrap();
     assert_eq!(Scope::work_revision(&store, &parent, &marker.host), Ok(1));
 }
+mod tools_test;

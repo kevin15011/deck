@@ -125,7 +125,7 @@ fn table(store: &Store, name: &str) -> Result<bool> {
         |r| r.get(0),
     )?)
 }
-fn trusted(store: &Store, root: &str) -> Result<ProjectBinding> {
+pub(super) fn trusted(store: &Store, root: &str) -> Result<ProjectBinding> {
     let p = store
         .project_by_id(&projects::id(root))
         .map_err(|_| Error::Restricted)?;

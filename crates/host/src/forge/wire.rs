@@ -143,6 +143,9 @@ pub(super) fn response(msg: &Value, expected: &str) -> Result<()> {
         Some("INVALID") => Error::Invalid,
         Some("UNKNOWN_OUTCOME") => Error::Unknown,
         Some("STALE") => Error::Stale,
+        Some("CONFLICT") => Error::Conflict,
+        Some("NOT_FOUND") => Error::NotFound,
+        Some("GITHUB_REJECTED") => Error::GithubRejected,
         Some("UNAUTHORIZED") => Error::Unauthorized,
         Some("GITHUB_UNAVAILABLE") => Error::GithubUnavailable,
         Some("INCOMPATIBLE") => Error::Incompatible,
@@ -155,10 +158,7 @@ pub(super) fn response(msg: &Value, expected: &str) -> Result<()> {
         }
         Some(
             "DISABLED"
-            | "CONFLICT"
-            | "NOT_FOUND"
             | "PROFILE_UNAVAILABLE"
-            | "MODEL_UNAVAILABLE"
             | "APPROVAL_REQUIRED"
             | "RATE_LIMITED"
             | "STORAGE"

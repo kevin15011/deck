@@ -329,7 +329,7 @@ async fn fixture_with_store(
     let b = Bridge::start(&app, "coordination-root").await.unwrap();
     (d, app, b)
 }
-async fn call(config: Value, name: &str, args: Value) -> Value {
+pub(crate) async fn call(config: Value, name: &str, args: Value) -> Value {
     reqwest::Client::new().post(config["url"].as_str().unwrap()).header("authorization",config["http_headers"]["Authorization"].as_str().unwrap()).json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}})).send().await.unwrap().json().await.unwrap()
 }
 const FIXTURE_COOKIE: &str = "share-image-fixture-browser";
