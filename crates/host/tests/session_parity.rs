@@ -968,5 +968,15 @@ async fn forge_profiles_reject_untrusted_or_invalid_saves() {
             .0,
         413
     );
-    assert_eq!(assignment_http(&app, path, body).await.0, 200);
+    let (code, saved) = assignment_http(&app, path, body.clone()).await;
+    assert_eq!(code, 200);
+    app.storage_failed();
+    let profile = format!("{path}/{}", saved["id"].as_str().unwrap());
+    for (path, body) in [
+        (path.to_owned(), body.clone()),
+        (profile.clone(), body),
+        (format!("{profile}/retire"), json!({"expectedRevision":1})),
+    ] {
+        assert_eq!(assignment_http(&app, &path, body).await.0, 503, "{path}");
+    }
 }
