@@ -56,6 +56,9 @@ enum Cmd {
         project: Option<PathBuf>,
         #[arg(long)]
         state_dir: Option<PathBuf>,
+        /// Enable DECK_FORGE_BIN for local development with a separate private Forge directory.
+        #[arg(long, requires_all = ["foreground", "state_dir"], conflicts_with_all = ["background_child", "restart_child", "activation_stdio"])]
+        forge_dev_state_dir: Option<PathBuf>,
         #[arg(long, default_value = "codex")]
         codex: PathBuf,
         #[arg(long)]
@@ -479,6 +482,7 @@ async fn run(cli: Cli, deferred: &mut Option<DeferredRestart>) -> Result<(), Str
             foreground: _, background_child, restart_child, activation_stdio, update_activation,
             project,
             state_dir,
+            forge_dev_state_dir,
             codex,
             no_open,
             opencode,
@@ -606,6 +610,9 @@ async fn run(cli: Cli, deferred: &mut Option<DeferredRestart>) -> Result<(), Str
                 launcher::recovery(&p),
                 browser_cookie,
             );
+            if let Some(state) = forge_dev_state_dir {
+                app.enable_forge_development(&p, &default_state(), &state);
+            }
             app.restart.enable(launcher_path.clone());
             let app=app.project_context(&deck2::projects::id(&project)).unwrap_or(app);
             let remote_engine = deck2::remote_access::engine::Engine::production(

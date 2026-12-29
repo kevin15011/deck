@@ -245,6 +245,10 @@ pub(crate) struct Inventory {
 }
 
 async fn list(ProjectState(app): ProjectState<App>) -> Result<Json<Vec<Value>>, Response> {
+    summaries(&app).map(Json)
+}
+
+pub(crate) fn summaries(app: &App) -> Result<Vec<Value>, Response> {
     let profiles = app
         .store
         .lock()
@@ -252,7 +256,7 @@ async fn list(ProjectState(app): ProjectState<App>) -> Result<Json<Vec<Value>>, 
         .current_profiles()
         .map_err(|_| failure())?;
     if profiles.is_empty() {
-        return Ok(Json(vec![]));
+        return Ok(vec![]);
     }
     let runners: BTreeSet<_> = profiles
         .iter()
@@ -291,7 +295,7 @@ async fn list(ProjectState(app): ProjectState<App>) -> Result<Json<Vec<Value>>, 
             })
         })
         .collect();
-    Ok(Json(summaries))
+    Ok(summaries)
 }
 
 async fn exact(

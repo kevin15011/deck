@@ -1,0 +1,139 @@
+#!/usr/bin/python3 -I
+"""Private pipe fixture. Never print received values or assertion details."""
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import time
+
+# hello, operation.get and model.analyze from deck-forge protocol-v1.jsonl
+# ce7fd25c166e0d0caf468acd9df3c3ddebc0d6e3 (replace invocation-specific fields).
+hello = {"v":1,"id":"d1","ok":True,"result":{"protocol":1,"version":"0.1.0","nonce":"n1","features":["config.get","config.set","enabled.set","run","status","work.inspect","work.create","cleanup.plan","cleanup.apply","issue.approve","work.resume"]}}
+request1 = {"v":1,"id":"f1","cap":"00000000000000000000000000000000","op":"operation.get","args":{"key":"turn:w:initial","operation":"session.send"}}
+request2 = {"v":1,"id":"f2","cap":"00000000000000000000000000000000","op":"model.analyze","args":{"projectId":"p1","key":"analysis:k","profileId":"agent","profileRevision":1,"purpose":"planning","schemaVersion":1,"input":"{\"untrustedIssue\":{\"issueId\":\"I_1\",\"title\":\"Repair title\",\"body\":\"\"},\"knownWork\":[]}"}}
+
+
+def send(message):
+    print(json.dumps(message), flush=True)
+
+
+def receive():
+    return json.loads(input())
+
+
+assert sys.argv[1] == "rpc"
+assert sys.argv[2::2] == ["--state-dir", "--project-id", "--project"]
+state, project, root = sys.argv[3::2]
+assert os.getcwd() == state and os.path.isabs(root)
+mode = pathlib.Path("mode").read_text()
+h = receive()
+a = h["args"]
+cap = a["cap"]
+assert a["scope"] == dict(project=project, mode="read", revision=1)
+assert h["op"] == "hello" and h["v"] == a["min"] == a["max"] == 1
+assert len(cap) >= 32 and cap != a["nonce"]
+assert set(os.environ) <= {"PATH", "LC_CTYPE"}
+for secret in (cap, "admin-sentinel", "launcher.json"):
+    assert secret not in repr([sys.argv, dict(os.environ)])
+if os.path.isdir("/proc/self/fd"):
+    for fd in os.listdir("/proc/self/fd"):
+        if int(fd) > 2:
+            assert not os.path.exists("/proc/self/fd/" + fd)
+print("forge-secret:" + cap, file=sys.stderr, flush=True)  # Must go to /dev/null.
+hello["id"] = h["id"]
+hello["result"]["nonce"] = a["nonce"]
+hello["result"]["features"].append("future.operation")  # Newer releases may add features.
+if mode == "late":
+    time.sleep(5)
+if mode == "version":
+    hello["result"]["protocol"] = 2
+if mode == "nonce":
+    hello["result"]["nonce"] = "wrong"
+if mode == "premature":
+    # A response before Deck sends status cannot match any outstanding call.
+    failure = dict(code="STORAGE", message="", retryable=False, outcome="not_applied")
+    print(json.dumps(hello) + "\n" + json.dumps(dict(v=1, id="d2", ok=False, error=failure)), flush=True)
+    if sys.stdin.readline():
+        pathlib.Path("unexpected").touch()
+    sys.exit()
+send(hello)
+s = receive()
+assert s["id"] != h["id"] and s["op"] == "status" and s["cap"] == cap
+assert s["args"]["projectId"] == project
+if mode == "stall":
+    child = subprocess.Popen(["/bin/sleep", "60"])
+    pathlib.Path("pids").write_text(f"{os.getpid()} {child.pid}")
+    time.sleep(60)
+if mode == "crash":
+    os._exit(1)
+if mode == "duplicate":
+    print('{"v":1,"\\u0076":1,"id":"f1","op":"profiles.list","args":{},"cap":"' + cap + '"}', flush=True)
+elif mode == "huge":
+    print(" " * 1048577, flush=True)
+elif mode == "deep":
+    print("[" * 33 + "]" * 33, flush=True)
+elif mode == "bad":
+    print("{", flush=True)
+elif mode == "budget":
+    for i in range(1024):
+        send(dict(request1, cap=cap, id=f"f{i}"))
+        assert receive()["id"] == f"f{i}"
+    send(dict(request1, cap=cap, id="f1024"))
+elif mode == "window":
+    print("\n".join(json.dumps(dict(r, cap=cap)) for r in (request1, request2)), flush=True)
+elif mode == "extra":
+    send(dict(request1, cap=cap, extra=True))
+elif mode == "wrong":
+    send(dict(request1, cap="x" * 64))
+elif mode == "repeat":
+    send(dict(request1, cap=cap))
+    receive()
+    send(dict(request1, cap=cap))
+elif mode == "error":
+    send(dict(v=1, id=s["id"], ok=False, error=dict(code="STORAGE", message=cap,
+         retryable=False, outcome="not_applied")))
+elif mode == "hello":
+    send(hello)
+elif mode in ("status", "leak"):
+
+    space = dict(total=2, available=1)
+    item = dict(id="w", path=cap if mode == "leak" else "untrusted", branch="b", target="main", state="ready",
+                head="", target_oid="", ahead=0, behind=0, locked=False, changes=[],
+                session=None, pr=None)
+    send(dict(v=1, id=s["id"], ok=True, result=dict(health="ok", revision=1,
+         counts=dict(worktrees=1), resources=dict(taken=0, busy=0, memory=space, disk=space), items=[item])))
+elif mode == "normal":
+    for req in (request1, request2):
+        if "projectId" in req["args"]:
+            req["args"]["projectId"] = project
+        send(dict(req, cap=cap))
+        assert receive()["error"]["code"] == "UNSUPPORTED"
+    for op in ("session.create", "session.send", "session.get"):
+        send(dict(v=1, id="f"+op, op=op, args={}, cap=cap))
+        assert receive()["error"]["code"] == "UNSUPPORTED"
+
+    def page(i, **args):
+        send(dict(v=1, id="fp"+str(i), op="profiles.list", cap=cap, args=args))
+        reply = receive()
+        assert reply["id"] == "fp"+str(i)
+        return reply
+
+    assert page(1, projectId="foreign")["error"]["code"] == "UNAUTHORIZED"
+    assert page(2, projectId=project, limit=101)["error"]["code"] == "INVALID"
+    first = page(3, projectId=project, limit=1)["result"]
+    last = page(4, projectId=project, cursor=first["nextCursor"])["result"]
+    assert "nextCursor" not in last
+    profiles = first["profiles"] + last["profiles"]
+    assert [p["name"] for p in profiles] == ["A", "B"]
+    for p in profiles:
+        assert set(p) == {"name", "id", "revision", "available", "coordinatorAvailable"}
+        assert not p["coordinatorAvailable"] and isinstance(p["available"], bool)
+    space = dict(total=2, available=1)
+    send(dict(v=1, id=s["id"], ok=True, result=dict(health="ok", revision=1,
+         counts=dict(worktrees=0), resources=dict(taken=0, busy=0, memory=space, disk=space), items=[])))
+else:
+    raise AssertionError()
+# A rejected envelope must never get a reply.
+if sys.stdin.readline():
+    pathlib.Path("unexpected").touch()

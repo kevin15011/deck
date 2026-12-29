@@ -970,3 +970,23 @@ async fn forge_profiles_reject_untrusted_or_invalid_saves() {
     );
     assert_eq!(assignment_http(&app, path, body).await.0, 200);
 }
+
+#[tokio::test]
+async fn forge_status_requires_device_and_fails_closed_without_release() {
+    let (_dir, app, _) = boundary_fixture();
+    for (authenticated, expected) in [(false, 403), (true, 200)] {
+        let (code, data) = profile_request(
+            &app, "GET", "/api/forge/status", json!(null), authenticated,
+            "http://127.0.0.1:32123",
+        ).await;
+        assert_eq!(code, expected);
+        if authenticated {
+            assert_eq!(data["status"], "unavailable");
+        }
+    }
+    let input = serde_json::from_value(json!({
+        "api":API, "id":"ordinary", "session":"session-boundary",
+        "mode":"session_v1", "prompt":"Current user input"
+    })).unwrap();
+    app.store.lock().unwrap().admit(&input).unwrap();
+}

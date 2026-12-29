@@ -501,3 +501,11 @@ mod lifeline {
         }
     }
 }
+
+/// Keep only stdin, stdout and stderr across exec, including when Deck
+/// itself inherited descriptors without FD_CLOEXEC.
+pub(crate) fn private_stdio(cmd: &mut Command) {
+    let bound = super::process::fd_bound();
+    // SAFETY: only async-signal-safe descriptor operations run after fork.
+    unsafe { cmd.pre_exec(move || super::imp::private_stdio(bound)); }
+}

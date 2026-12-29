@@ -78,6 +78,7 @@ mod terminal;
 mod previews;
 pub mod web_push;
 pub mod host_team_defaults;
+mod forge;
 mod forge_profiles;
 pub mod notification_store;
 pub mod skill_registry;
