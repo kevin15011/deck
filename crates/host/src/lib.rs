@@ -748,8 +748,9 @@ impl Store {
             ).map_err(|_| "Cannot publish state compatibility version")?;
         }
         store.init_lead_image_shares()?;
-        store.init_forge_profiles()?;
+        // Initialize the revision 3 incarnation before profiles publish revision 4.
         store.init_forge_operations()?;
+        store.init_forge_profiles()?;
         Self::inspect(&store.conn, project)?;
         store.conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS receipts_pending ON receipts(id)

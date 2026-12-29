@@ -479,7 +479,7 @@ impl App {
         let store = self.store.lock().unwrap();
         self.release_auth_if_settled(&active, &store);
     }
-    pub(super) fn release_auth_if_settled(
+    pub(crate) fn release_auth_if_settled(
         &self,
         active: &HashMap<String, watch::Sender<bool>>,
         store: &Store,

@@ -852,6 +852,7 @@ async fn forge_profiles_snapshot_defaults_and_preserve_pins() {
     let body = json!({"name":"Team","members":{"investigate":lead}});
     let (status, saved) = assignment_http(&app, path, body.clone()).await;
     assert_eq!(status, 200, "{saved}");
+    assert_eq!(saved["approvals"], "relay");
     assert_eq!(saved["members"]["quality"], lead);
     assert_eq!(saved["members"]["architect"], worker);
     assert_eq!(saved["members"]["investigate"], lead);
@@ -883,17 +884,18 @@ async fn forge_profiles_snapshot_defaults_and_preserve_pins() {
         .unwrap()
         .set_host_team_defaults(&Default::default())
         .unwrap();
-    let edit = json!({"expectedRevision":1,"name":"Updated","members":{"lead":{"runnerId":"codex","modelId":"gpt-6.1-sol","thinking":"high"}}});
+    let mut edit = json!({"expectedRevision":1,"approvals":"yolo","name":"Updated","members":{"lead":{"runnerId":"codex","modelId":"gpt-6.1-sol","thinking":"high"}}});
     assert_eq!(
         assignment_http(&app, &item, edit.clone()).await.1["revision"],
         2
     );
-    assert_eq!(assignment_http(&app, &item, edit).await.0, 409);
+    assert_eq!(assignment_http(&app, &item, edit.clone()).await.0, 409);
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             let (_, list) = get(path.into()).await;
             if list[0]["available"] == true {
                 assert_eq!(list[0]["revision"], 2);
+                assert_eq!(list[0]["approvals"], "yolo");
                 assert_eq!(list[0]["coordinatorAvailable"], false);
                 break;
             }
@@ -916,11 +918,19 @@ async fn forge_profiles_snapshot_defaults_and_preserve_pins() {
         .0,
         409
     );
+    edit["expectedRevision"] = json!(2);
+    edit["approvals"] = json!("invalid");
+    assert_eq!(assignment_http(&app, &item, edit.clone()).await.0, 400);
+    edit["approvals"] = json!("relay");
+    let (status, revised) = assignment_http(&app, &item, edit).await;
+    assert_eq!(status, 200);
+    assert_eq!(revised["revision"], 3);
+    assert_eq!(revised["approvals"], "relay");
     assert_eq!(
         assignment_http(
             &app,
             &format!("{item}/retire"),
-            json!({"expectedRevision":2})
+            json!({"expectedRevision":3})
         )
         .await
         .0,
@@ -928,6 +938,7 @@ async fn forge_profiles_snapshot_defaults_and_preserve_pins() {
     );
     assert_eq!(get(path.into()).await.1, json!([]));
     assert_eq!(get(format!("{item}/1")).await.1, saved);
+    assert_eq!(get(format!("{item}/2")).await.1["approvals"], "yolo");
     assert_eq!(get(format!("{item}/2")).await.1["name"], "Updated");
 }
 

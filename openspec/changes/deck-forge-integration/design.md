@@ -30,6 +30,7 @@ Deck stores a small authorization record per project and leaves the workflow led
 | Record | Content |
 |---|---|
 | `forge_profiles` | Profile ID, revision, name, fully resolved assignments, creation time, retirement |
+| `meta`, key `forge-approvals:<profile>:<revision>` | Approval mode of that profile revision. A missing entry means `relay` |
 | `forge_authorizations` | Project binding and filesystem identity, policy revision, enabled state, configuration digest, permitted effects |
 | `forge_sessions` | Parent project, work ID, execution project, session ID, profile revision, worktree and Git identities, branch, base, policy revision |
 | `forge_operations` | Scope, key, operation, typed payload digest, receipt identity, state, settlement evidence |

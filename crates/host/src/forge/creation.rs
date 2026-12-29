@@ -249,16 +249,16 @@ impl Scope<'_> {
             )
             .map_err(|_| "STORAGE")?
         {
-            if store.project_by_id(&project.id).ok().as_ref() != Some(&project)
-                || store.trusted_project(&project.root).unwrap_or(true)
-            {
+            if store.project_by_id(&project.id).ok().as_ref() != Some(&project) {
                 return Err("UNSAFE");
             }
+            tx.execute("UPDATE projects SET trusted=1 WHERE id=?1", [&project.id])
+                .map_err(|_| "STORAGE")?;
         } else {
             projects::insert_project(
                 &tx,
                 &project,
-                false,
+                true,
                 store
                     .configuration_for(&parent.root)
                     .map_err(|_| "STORAGE")?,
@@ -275,7 +275,7 @@ impl Scope<'_> {
                 project_id: Some(project.id.clone()),
                 title,
                 members: Some(profile.members),
-                approvals: Some("relay".into()),
+                approvals: Some(profile.approvals),
             })
             .map_err(|_| "STORAGE")?;
         tx.execute(

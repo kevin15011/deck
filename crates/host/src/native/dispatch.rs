@@ -11,7 +11,7 @@ use super::runtime::PREPARATION_STOP;
 use super::startup::{AcquiredNative, BridgeSetup, NativeRunModes, acquire_native, admitted_native_provenance, attach_native_runtime, configure_native_run, select_native_context, start_bridge_role, validate_native_admission};
 
 async fn run_selected(app: &App, id: &str, cancel: &mut watch::Receiver<bool>) -> Result<(), String> {
-    let receipt = crate::forge::startup_receipt(app, id).await?;
+    let receipt = app.receipt(id)?;
     #[cfg(test)]
     if crate::runner_updates::lead_runner(receipt.configuration.as_ref()) == "forge-fake" {
         let (done, wait) = tokio::sync::oneshot::channel();

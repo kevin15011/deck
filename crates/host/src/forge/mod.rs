@@ -6,7 +6,6 @@ mod storage;
 mod wire;
 
 use creation::Scope;
-pub(crate) use admission::startup_receipt;
 
 use crate::{
     forge_profiles,
@@ -408,7 +407,7 @@ async fn list(
         let app = app.clone();
         *snapshot = Some(
             tokio::task::spawn_blocking(move || {
-                forge_profiles::summaries(&app).map_err(|_| "STORAGE")
+                forge_profiles::summaries(&app, false).map_err(|_| "STORAGE")
             })
             .await
             .map_err(|_| "STORAGE")??,

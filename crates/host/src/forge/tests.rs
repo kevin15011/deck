@@ -4,6 +4,10 @@ use std::{fs, os::unix::fs::PermissionsExt};
 use tokio::time::{sleep, timeout};
 
 fn fixture() -> (tempfile::TempDir, App, PathBuf) {
+    fixture_with_store(false)
+}
+
+fn fixture_with_store(persistent: bool) -> (tempfile::TempDir, App, PathBuf) {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let base = temp.path().canonicalize().unwrap();
     let deck = base.join("deck");
@@ -18,7 +22,11 @@ fn fixture() -> (tempfile::TempDir, App, PathBuf) {
     fs::write(&binary, include_bytes!("../../tests/fake_forge.py")).unwrap();
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
     let project = root.to_str().unwrap();
-    let mut store = Store::open_memory(project).unwrap();
+    let mut store = if persistent {
+        Store::open(&deck.join("db"), project).unwrap()
+    } else {
+        Store::open_memory(project).unwrap()
+    };
     store.set_trust(project, true).unwrap();
     for name in ["A", "B"] {
         store
@@ -32,7 +40,9 @@ fn fixture() -> (tempfile::TempDir, App, PathBuf) {
     let app = App::new(
         store,
         "127.0.0.1:32123".into(),
-        "/missing".into(),
+        std::env::var_os("DECK2_FORGE_TEST_HOME")
+            .map(|d| PathBuf::from(d).join("codex"))
+            .unwrap_or_else(|| "/usr/bin/true".into()),
         None,
         "admin-sentinel".into(),
         "recover".into(),
@@ -288,26 +298,24 @@ async fn read_scope_cannot_create_even_with_valid_arguments() {
 }
 
 fn authorized() -> (tempfile::TempDir, App, PathBuf, Value) {
-    let (temp, app, state) = fixture();
+    authorized_runner("claude", "test")
+}
+
+fn authorized_runner(runner: &str, model: &str) -> (tempfile::TempDir, App, PathBuf, Value) {
+    let (temp, app, state) = fixture_with_store(true);
     let args = checkout(&app, &state);
-    let mut store = Store::open(&temp.path().join("deck/db"), &app.project).unwrap();
-    store.set_trust(&app.project, true).unwrap();
+    let store = app.store.lock().unwrap();
     store.provision_forge().unwrap();
     let parent = store.project_by_id(&projects::id(&app.project)).unwrap();
     let host = storage::Marker::current(&store.conn).unwrap().host;
     let members: serde_json::Map<_, _> = crate::session_contract::MEMBERS
         .iter()
-        .map(|id| {
-            (
-                id.to_string(),
-                json!({"runnerId":"claude","modelId":"test"}),
-            )
-        })
+        .map(|id| (id.to_string(), json!({"runnerId":runner,"modelId":model})))
         .collect();
     store
         .conn
         .execute(
-            "INSERT INTO forge_profiles VALUES('A',1,'A',?1,0,NULL,'A')",
+            "UPDATE forge_profiles SET members=?1 WHERE id='A'",
             [Value::Object(members).to_string()],
         )
         .unwrap();
@@ -324,10 +332,10 @@ fn authorized() -> (tempfile::TempDir, App, PathBuf, Value) {
             ],
         )
         .unwrap();
-    *app.store.lock().unwrap() = store;
+    drop(store);
     forge_profiles::fixture_inventory(
         &app,
-        json!({"runners":[{"runnerId":"claude","available":true,"models":[{"modelId":"test"}]}]}),
+        json!({"runners":[{"runnerId":runner,"available":true,"models":[{"modelId":model,"thinkingLevels":[]}]}]}),
     );
     (temp, app, state, args)
 }
@@ -361,11 +369,12 @@ async fn lost_creation_reopens_without_profile_or_turn_and_removal_is_unknown() 
     ));
     assert_eq!(sessions().len(), before + 1);
     let session = sessions().pop().unwrap();
+    assert_eq!(session.contract.as_ref().unwrap().approvals, "relay");
     assert_eq!(session.project.root, args["worktreePath"]);
     assert_eq!(session.contract.unwrap().members["lead"].model_id, "test");
     {
         let store = app.store.lock().unwrap();
-        assert!(!store.trusted_project(&session.project.root).unwrap());
+        assert!(store.trusted_project(&session.project.root).unwrap());
         assert!(store.all().unwrap().is_empty());
         store
             .conn
@@ -614,10 +623,41 @@ async fn unavailable_storage_blocks_creation() {
     assert_eq!(app.store.lock().unwrap().sessions().unwrap(), before);
 }
 
-async fn bound(fake: bool) -> (tempfile::TempDir, App, Value, Value) {
+type Workers = tokio::sync::mpsc::UnboundedReceiver<(String, tokio::sync::oneshot::Sender<()>)>;
+
+fn workers(app: &App) -> Workers {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    app.forge.fake.set(tx).unwrap();
+    rx
+}
+
+async fn finish(app: &App, rx: &mut Workers, id: &str) {
+    timeout(Duration::from_secs(5), async {
+        let (started, done) = rx.recv().await.unwrap();
+        assert_eq!(started, id);
+        done.send(()).unwrap();
+        while app.active.lock().unwrap().contains_key(id) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        app.receipt(id).unwrap().phase,
+        deck2_shared::Phase::Completed
+    );
+}
+
+async fn bound() -> (tempfile::TempDir, App, Value, Value, Workers) {
     let (temp, app, _, args) = authorized();
-    let created = scope(&app, &args)
-        .dispatch(&app, "session.create", &args)
+    let send = create_bound(&app, &args, true).await;
+    let rx = workers(&app);
+    (temp, app, args, send, rx)
+}
+
+async fn create_bound(app: &App, args: &Value, fake: bool) -> Value {
+    let created = scope(app, args)
+        .dispatch(app, "session.create", args)
         .await
         .unwrap();
     let id = created["sessionId"].as_str().unwrap();
@@ -632,18 +672,17 @@ async fn bound(fake: bool) -> (tempfile::TempDir, App, Value, Value) {
         }
         store.forge_contract_revision(id).unwrap()
     };
-    let send = json!({"sessionId":id,"workId":args["workId"],"key":"turn:w:initial","kind":"initial","instructions":"fix it","expectedLastCommandId":null,"expectedContractRevision":revision});
-    (temp, app, args, send)
+    json!({"sessionId":id,"workId":args["workId"],"key":"turn:w:initial","kind":"initial","instructions":"fix it","expectedLastCommandId":null,"expectedContractRevision":revision})
 }
 
 #[tokio::test]
-async fn send_refuses_real_and_storage_loss() {
-    let (_temp, app, args, send) = bound(false).await;
+async fn send_refuses_auth_contention_and_storage_loss() {
+    let (temp, app, args, send, _rx) = bound().await;
     let s = scope(&app, &args);
-    assert_eq!(
-        s.dispatch(&app, "session.send", &send).await,
-        Err("APPROVAL_REQUIRED")
-    );
+    *app.scope_root.lock().unwrap() = Some(temp.path().join("scope"));
+    let login = app.scope_lock(true).unwrap();
+    assert_eq!(s.dispatch(&app, "session.send", &send).await, Err("BUSY"));
+    drop(login);
     app.storage_failed();
     assert_eq!(
         s.dispatch(&app, "session.send", &send).await,
@@ -654,7 +693,7 @@ async fn send_refuses_real_and_storage_loss() {
 
 #[tokio::test]
 async fn send_lost_reply() {
-    let (temp, app, args, mut send) = bound(true).await;
+    let (temp, app, args, mut send, _rx) = bound().await;
     let s = scope(&app, &args);
     let first = s.dispatch(&app, "session.send", &send).await.unwrap();
     // deck-forge protocol-v1.jsonl vectors 3 and 6, substituting durable identities and time.
@@ -663,7 +702,7 @@ async fn send_lost_reply() {
     assert_eq!(
         accepted,
         json!({"state":"accepted","operation":"session.send","sessionId":send["sessionId"],"commandId":first["commandId"],
-        "result":{"commandId":first["commandId"],"sessionId":send["sessionId"],"phase":"queued","acceptedAt":first["acceptedAt"],"duplicate":false}})
+        "result":{"commandId":first["commandId"],"sessionId":send["sessionId"],"phase":"running","acceptedAt":first["acceptedAt"],"duplicate":false}})
     );
     assert!(first["acceptedAt"].as_u64().unwrap() > 0);
     close_store(&app);
@@ -695,7 +734,7 @@ async fn send_lost_reply() {
 
 #[tokio::test]
 async fn send_fences() {
-    let (_temp, app, args, mut send) = bound(true).await;
+    let (_temp, app, args, mut send, _rx) = bound().await;
     let s = scope(&app, &args);
     let get = json!({"sessionId":send["sessionId"]});
     assert_eq!(
@@ -732,7 +771,7 @@ fn user(send: &Value) -> deck2_shared::ScopedSubmit {
 
 #[tokio::test]
 async fn send_restore() {
-    let (temp, app, args, send) = bound(true).await;
+    let (temp, app, args, send, _rx) = bound().await;
     let copy = temp.path().join("backup");
     app.store
         .lock()
@@ -765,23 +804,19 @@ async fn send_restore() {
 
 #[tokio::test]
 async fn send_interruption_and_queue() {
-    let (temp, app, args, send) = bound(true).await;
+    let (temp, app, args, send, mut rx) = bound().await;
     let s = scope(&app, &args);
     let turn = s.dispatch(&app, "session.send", &send).await.unwrap();
     let get = json!({"sessionId":send["sessionId"],"commandId":turn["commandId"]});
     let query = json!({"key":send["key"],"operation":"session.send"});
-    {
-        let mut db = app.store.lock().unwrap();
-        let mut r = db
-            .get(turn["commandId"].as_str().unwrap())
-            .unwrap()
-            .unwrap();
-        r.phase = deck2_shared::Phase::Running;
-        r.dispatch_ms = Some(crate::now());
-        db.save(&mut r).unwrap();
-        db.admit(&user(&send)).unwrap();
-    }
+    let (started, _done) = timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(turn["commandId"], started);
+    app.store.lock().unwrap().admit(&user(&send)).unwrap();
     close_store(&app);
+    app.active.lock().unwrap().clear();
     *app.store.lock().unwrap() = Store::open(&temp.path().join("deck/db"), &app.project).unwrap();
     for stopped in [false, true] {
         if stopped {
@@ -807,7 +842,7 @@ async fn send_interruption_and_queue() {
 
 #[tokio::test]
 async fn send_busy_and_decision() {
-    let (_temp, app, args, mut send) = bound(true).await;
+    let (_temp, app, args, mut send, _rx) = bound().await;
     let s = scope(&app, &args);
     let id = send["sessionId"].as_str().unwrap().to_owned();
     let id = id.as_str();
@@ -852,10 +887,8 @@ async fn send_busy_and_decision() {
 #[tokio::test]
 async fn send_browser_race() {
     for user_first in [true, false] {
-        let (_temp, app, args, send) = bound(true).await;
+        let (_temp, app, args, send, mut rx) = bound().await;
         let s = scope(&app, &args);
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        app.forge.fake.set(tx).unwrap();
         let mut input = user(&send);
         input.queue = user_first;
         let body = json!({"api":input.api,"id":input.id,"session":input.session,"prompt":input.prompt,"mode":input.mode,"queue":input.queue});
@@ -923,37 +956,70 @@ async fn send_browser_race() {
 }
 
 #[tokio::test]
-async fn send_steering_and_binding() {
-    let (_temp, app, args, mut send) = bound(true).await;
+async fn send_refuses_pending_steering() {
+    let (_temp, app, args, mut send, mut rx) = bound().await;
     let s = scope(&app, &args);
     let turn = s.dispatch(&app, "session.send", &send).await.unwrap();
     let id = turn["commandId"].as_str().unwrap();
+    finish(&app, &mut rx, id).await;
     let mut r = app.store.lock().unwrap().get(id).unwrap().unwrap();
-    r.phase = deck2_shared::Phase::Completed;
     r.steering.push(serde_json::from_value(json!({"id":"steer001","text":"new","session":r.session,"threadId":"t","expectedTurnId":"a","state":"accepted","admittedMs":1})).unwrap());
     app.store.lock().unwrap().save(&mut r).unwrap();
     send["key"] = json!("next");
     send["kind"] = json!("followup");
     send["expectedLastCommandId"] = json!(id);
     assert!(s.dispatch(&app, "session.send", &send).await.is_err());
-    let queued = app.store.lock().unwrap().admit(&user(&send)).unwrap();
-    fs::write(
-        Path::new(args["worktreePath"].as_str().unwrap()).join(".git"),
-        "invalid",
-    )
-    .unwrap();
-    let claimed = app.store.lock().unwrap().claim_next().unwrap().unwrap();
-    assert_eq!(claimed.id, queued.id);
-    let (_tx, rx) = tokio::sync::watch::channel(false);
-    crate::native::run(app.clone(), claimed.id.clone(), app.binary.clone(), rx).await;
-    let result = app.receipt(&claimed.id).unwrap();
-    assert!(result.dispatch_ms.is_none());
-    assert!(result.detail.contains("Forge"));
+}
+
+#[tokio::test]
+async fn browser_starts_after_branch_change_and_without_forge() {
+    for loaded in [true, false] {
+        let (temp, app, args, send, _rx) = bound().await;
+        let (app, mut rx) = if loaded {
+            assert!(
+                std::process::Command::new("/usr/bin/git")
+                    .current_dir(args["worktreePath"].as_str().unwrap())
+                    .env_clear()
+                    .args(["branch", "-m", "different"])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert_eq!(
+                scope(&app, &args)
+                    .dispatch(&app, "session.send", &send)
+                    .await,
+                Err("UNSAFE")
+            );
+            (app, _rx)
+        } else {
+            close_store(&app);
+            let app = App::new(
+                Store::open(&temp.path().join("deck/db"), &app.project).unwrap(),
+                "127.0.0.1:32123".into(),
+                app.binary.clone(),
+                None,
+                "admin-sentinel".into(),
+                "recover".into(),
+            );
+            let rx = workers(&app);
+            (app, rx)
+        };
+        let input = user(&send);
+        let body = json!({"api":input.api,"id":input.id,"session":input.session,"prompt":input.prompt,"mode":input.mode,"queue":false});
+        assert_eq!(
+            crate::server::sidebar_call(&app, "/api/commands", body, true, true)
+                .await
+                .status(),
+            200
+        );
+        finish(&app, &mut rx, &input.id).await;
+    }
 }
 
 #[tokio::test]
 async fn send_operation_failure_rolls_back_and_followup_tracks_previous_turn() {
-    let (_temp, app, args, mut send) = bound(true).await;
+    let (_temp, app, args, mut send, mut rx) = bound().await;
     let s = scope(&app, &args);
     app.store.lock().unwrap().conn.execute_batch("CREATE TEMP TRIGGER fail_send BEFORE INSERT ON forge_operations BEGIN SELECT RAISE(ABORT,'full'); END;").unwrap();
     assert_eq!(
@@ -964,11 +1030,12 @@ async fn send_operation_failure_rolls_back_and_followup_tracks_previous_turn() {
         let store = app.store.lock().unwrap();
         assert!(store.all().unwrap().is_empty());
         store.conn.execute_batch("DROP TRIGGER fail_send").unwrap();
+        assert!(app.active.lock().unwrap().is_empty());
+        assert!(app.auth_scope.lock().unwrap().is_none());
     }
     let first = s.dispatch(&app, "session.send", &send).await.unwrap();
     let id = first["commandId"].as_str().unwrap();
-    app.change(id, |r| r.phase = deck2_shared::Phase::Completed)
-        .unwrap();
+    finish(&app, &mut rx, id).await;
     send["key"] = json!("turn:w:fix:1");
     send["kind"] = json!("followup");
     send["expectedLastCommandId"] = json!(id);
@@ -989,13 +1056,10 @@ async fn send_operation_failure_rolls_back_and_followup_tracks_previous_turn() {
 
 #[tokio::test]
 async fn send_follows_new_commits_but_not_rewritten_history_or_revoked_authority() {
-    let (_temp, app, args, mut send) = bound(true).await;
+    let (_temp, app, args, mut send, mut rx) = bound().await;
     let s = scope(&app, &args);
     let first = s.dispatch(&app, "session.send", &send).await.unwrap();
-    app.change(first["commandId"].as_str().unwrap(), |r| {
-        r.phase = deck2_shared::Phase::Completed
-    })
-    .unwrap();
+    finish(&app, &mut rx, first["commandId"].as_str().unwrap()).await;
     send["key"] = json!("turn:w:fix:1");
     send["kind"] = json!("followup");
     send["expectedLastCommandId"] = first["commandId"].clone();
@@ -1043,4 +1107,145 @@ async fn send_follows_new_commits_but_not_rewritten_history_or_revoked_authority
     let revision = app.store.lock().unwrap().forge_contract_revision(id);
     send["expectedContractRevision"] = json!(revision.unwrap());
     s.dispatch(&app, "session.send", &send).await.unwrap();
+}
+
+#[tokio::test]
+async fn ordinary_workers() {
+    let Some(home) = std::env::var_os("DECK2_FORGE_TEST_HOME").map(PathBuf::from) else {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let home = dir.path();
+        crate::test_python::write_script(
+            &home.join("codex"),
+            include_str!("../../tests/fake_session_native.py"),
+        );
+        crate::test_python::write_script(
+            &home.join("opencode"),
+            include_str!("../../tests/fake_connected_opencode.py"),
+        );
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "forge::tests::ordinary_workers", "--nocapture"])
+            .env_clear()
+            .env("XDG_DATA_HOME", home.join("data"))
+            .env("HOME", home)
+            .env("DECK2_FORGE_TEST_HOME", home)
+            .env("PATH", format!("{}:/usr/bin:/bin", home.display()))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    };
+    for (runner, model, log, method) in [
+        ("codex", "gpt-6.1-sol", "native-protocol", "turn/start"),
+        (
+            "opencode",
+            "a/model/revision",
+            "opencode-wire",
+            "session/prompt",
+        ),
+    ] {
+        let (_temp, app, _, args) = authorized_runner(runner, model);
+        let mut send = create_bound(&app, &args, false).await;
+        if runner == "codex" {
+            send["instructions"] = json!("Native command");
+        }
+        let s = scope(&app, &args);
+        app.store.lock().unwrap().conn.execute_batch("CREATE TEMP TRIGGER fail_send BEFORE INSERT ON forge_operations BEGIN SELECT RAISE(ABORT,'full'); END;").unwrap();
+        assert_eq!(
+            s.dispatch(&app, "session.send", &send).await,
+            Err("STORAGE")
+        );
+        assert!(app.active.lock().unwrap().is_empty());
+        app.store
+            .lock()
+            .unwrap()
+            .conn
+            .execute_batch("DROP TRIGGER fail_send")
+            .unwrap();
+        let first = s.dispatch(&app, "session.send", &send).await.unwrap();
+        assert_eq!(
+            s.dispatch(&app, "session.send", &send).await.unwrap(),
+            first
+        );
+        let id = first["commandId"].as_str().unwrap();
+        if runner == "codex" {
+            timeout(Duration::from_secs(15), async {
+                loop {
+                    let r = app.receipt(id).unwrap();
+                    assert_ne!(r.phase, deck2_shared::Phase::Failed, "{}", r.detail);
+                    if r.decisions
+                        .iter()
+                        .any(|d| d.state == deck2_shared::DecisionState::Pending)
+                    {
+                        break;
+                    }
+                    sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let view = s
+                .dispatch(
+                    &app,
+                    "session.get",
+                    &json!({"sessionId":send["sessionId"],"commandId":id}),
+                )
+                .await
+                .unwrap();
+            assert_eq!(view["phase"], "waiting_approval");
+            assert_eq!(view["command"]["phase"], "waiting_approval");
+            assert_eq!(view["canSubmit"], false);
+            app.active.lock().unwrap()[id].send(true).unwrap();
+        }
+        timeout(Duration::from_secs(15), async {
+            while app.active.lock().unwrap().contains_key(id) {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let r = app.receipt(id).unwrap();
+        if runner == "opencode" {
+            assert_eq!(r.phase, deck2_shared::Phase::Completed, "{}", r.detail);
+        }
+        assert_eq!(
+            s.dispatch(&app, "session.send", &send).await.unwrap(),
+            first
+        );
+        assert_eq!(
+            fs::read_to_string(home.join(log))
+                .unwrap()
+                .lines()
+                .filter(|line| serde_json::from_str::<Value>(line).unwrap()["method"] == method)
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn pinned_approvals_and_existing_project_trust() {
+    for trusted in [true, false] {
+        let (_temp, app, _, args) = authorized();
+        let root = args["worktreePath"].as_str().unwrap();
+        {
+            let mut store = app.store.lock().unwrap();
+            store.register_project(root).unwrap();
+            store.set_trust(root, trusted).unwrap();
+            store.conn.execute_batch("INSERT INTO meta VALUES('forge-approvals:A:1','yolo');
+                UPDATE forge_profiles SET active_name=NULL;
+                INSERT INTO forge_profiles SELECT id,2,name,members,created_ms,NULL,name FROM forge_profiles WHERE id='A';").unwrap();
+        }
+        let send = create_bound(&app, &args, false).await;
+        let store = app.store.lock().unwrap();
+        assert!(store.trusted_project(root).unwrap());
+        let session = store
+            .session_by_id(send["sessionId"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(session.contract.unwrap().approvals, "yolo");
+    }
 }

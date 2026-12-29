@@ -22,7 +22,7 @@ use std::{
 };
 
 type Members = BTreeMap<String, MemberAssignment>;
-const REVISION: u32 = 2;
+const REVISION: u32 = 4;
 const MAX_PROFILES: i64 = 128;
 
 #[derive(Serialize)]
@@ -31,6 +31,7 @@ pub(crate) struct Profile {
     pub revision: u64,
     pub name: String,
     pub members: Members,
+    pub approvals: String,
 }
 
 #[derive(Deserialize)]
@@ -38,6 +39,8 @@ pub(crate) struct Profile {
 struct Save {
     name: String,
     members: Members,
+    #[serde(default = "relay")]
+    approvals: String,
     expected_revision: Option<u64>,
 }
 
@@ -45,6 +48,10 @@ struct Save {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Retire {
     expected_revision: u64,
+}
+
+fn relay() -> String {
+    "relay".into()
 }
 
 fn valid_assignment(a: &MemberAssignment) -> bool {
@@ -117,7 +124,9 @@ impl Store {
     ) -> rusqlite::Result<Option<Profile>> {
         self.conn
             .query_row(
-                "SELECT id,revision,name,members FROM forge_profiles WHERE id=?1 AND revision=?2",
+                "SELECT id,revision,name,members,coalesce(meta.value,'relay')
+                 FROM forge_profiles LEFT JOIN meta ON meta.key='forge-approvals:'||id||':'||revision
+                 WHERE id=?1 AND revision=?2",
                 params![id, revision],
                 profile,
             )
@@ -125,7 +134,9 @@ impl Store {
     }
 
     fn current_profiles(&self) -> rusqlite::Result<Vec<Profile>> {
-        self.conn.prepare("SELECT id,revision,name,members FROM forge_profiles WHERE active_name IS NOT NULL ORDER BY active_name")?.query_map([],profile)?.collect()
+        self.conn.prepare("SELECT id,revision,name,members,coalesce(meta.value,'relay')
+                 FROM forge_profiles LEFT JOIN meta ON meta.key='forge-approvals:'||id||':'||revision
+                 WHERE active_name IS NOT NULL ORDER BY active_name")?.query_map([],profile)?.collect()
     }
 
     fn save_profile(
@@ -133,6 +144,9 @@ impl Store {
         target: Option<String>,
         input: Save,
     ) -> Result<Json<Profile>, Response> {
+        if !matches!(input.approvals.as_str(), "relay" | "yolo") {
+            return Err(invalid("Invalid approval mode"));
+        }
         let name = input.name.trim();
         if name.is_empty() || name.len() > 160 || name.chars().any(char::is_control) {
             return Err(invalid("Invalid profile name"));
@@ -202,12 +216,19 @@ impl Store {
             ));
         }
         tx.execute("INSERT INTO forge_profiles(id,revision,name,members,created_ms,active_name) VALUES(?1,?2,?3,?4,?5,?6)",params![id,revision,name,body,crate::now(),key]).map_err(|_|failure())?;
+        // Keep legacy profile rows readable without allocating a table in every Deck store.
+        tx.execute(
+            "INSERT INTO meta(key,value) VALUES(?1,?2)",
+            params![format!("forge-approvals:{id}:{revision}"), input.approvals],
+        )
+        .map_err(|_| failure())?;
         tx.commit().map_err(|_| failure())?;
         Ok(Json(Profile {
             id,
             revision,
             name: name.into(),
             members,
+            approvals: input.approvals,
         }))
     }
 }
@@ -220,6 +241,7 @@ fn profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<Profile> {
         id: row.get(0)?,
         revision: row.get(1)?,
         name: row.get(2)?,
+        approvals: row.get(4)?,
         members,
     })
 }
@@ -246,10 +268,10 @@ pub(crate) struct Inventory {
 }
 
 async fn list(ProjectState(app): ProjectState<App>) -> Result<Json<Vec<Value>>, Response> {
-    summaries(&app).map(Json)
+    summaries(&app, true).map(Json)
 }
 
-pub(crate) fn summaries(app: &App) -> Result<Vec<Value>, Response> {
+pub(crate) fn summaries(app: &App, include_approvals: bool) -> Result<Vec<Value>, Response> {
     let profiles = app
         .store
         .lock()
@@ -296,10 +318,14 @@ pub(crate) fn summaries(app: &App) -> Result<Vec<Value>, Response> {
         .into_iter()
         .map(|p| {
             let available = fresh && contract::validate_inventory(&cache.data, &p.members).is_ok();
-            json!({
+            let mut summary = json!({
                 "id": p.id, "name": p.name, "revision": p.revision,
                 "available": available, "coordinatorAvailable": false
-            })
+            });
+            if include_approvals {
+                summary["approvals"] = json!(p.approvals);
+            }
+            summary
         })
         .collect();
     Ok(summaries)

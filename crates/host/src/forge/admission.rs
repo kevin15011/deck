@@ -83,50 +83,6 @@ impl Binding {
     }
 }
 
-// Use the same receipt read for transport selection and binding verification.
-// Only a bound session needs a second lock after the Git checks.
-pub(crate) async fn startup_receipt(app: &App, id: &str) -> Result<Receipt, String> {
-    let message = "Forge worktree binding changed or unavailable";
-    let (r, binding) = {
-        let store = crate::latency::locked_checked(&app.store).map_err(|_| "State lock failed")?;
-        let r = store.get(id)?.ok_or("Unknown command identity")?;
-        let Some(binding) = store.bound_session(&r.session).map_err(|_| message)? else {
-            return Ok(r);
-        };
-        (r, binding)
-    };
-    binding.verify(app, false).await.map_err(|_| message)?;
-    let store = app.store.lock().unwrap();
-    let _snapshot = store.conn.unchecked_transaction().map_err(|_| message)?;
-    if store
-        .bound_session(&r.session)
-        .map_err(|_| message)?
-        .as_ref()
-        != Some(&binding)
-        || r.configuration.as_ref().map(|c| &c.project) != Some(&binding.execution)
-    {
-        return Err(message.into());
-    }
-    Ok(r)
-}
-
-fn qualified(store: &Store, id: &str) -> bool {
-    #[cfg(test)]
-    return store
-        .session_by_id(id)
-        .ok()
-        .and_then(|s| s.contract)
-        .is_some_and(|c| {
-            c.members.contains_key("lead")
-                && c.members.values().all(|a| a.runner_id == "forge-fake")
-        });
-    #[cfg(not(test))]
-    {
-        let _ = (store, id);
-        false
-    }
-}
-
 fn phase(db: &Connection, r: &Receipt) -> Reply<&'static str> {
     // Settlement releases a slot by changing Uncertain to Failed. The event
     // ledger preserves the interruption even after the process is gone.
@@ -270,7 +226,6 @@ fn projection(
             .unwrap_or(false)
     });
     let can = authorized
-        && qualified(store, id)
         && !attention
         && stopped
         && !queued
@@ -368,10 +323,14 @@ impl Scope<'_> {
             b
         };
         before.verify(app, send && initial).await?;
-        #[allow(unused_mut)]
+        let app = App {
+            inner: app.inner.clone(),
+            project: before.execution.root.clone(),
+        };
         let mut active = app.active.lock().unwrap();
-        #[cfg(test)]
+        let history = send.then(|| app.history.lock().unwrap());
         let mut start = None;
+        let mut retained = false;
         #[cfg(test)]
         app.forge.admitting.notify_one();
         let mut store = app.store.lock().unwrap();
@@ -398,7 +357,7 @@ impl Scope<'_> {
                 && !marker.uncertain;
             let live = app.live_roots(&active, &store, id).ok();
             let view = projection(
-                app,
+                &app,
                 &store,
                 &b,
                 id,
@@ -406,14 +365,11 @@ impl Scope<'_> {
                 live.as_ref(),
                 authorized,
             )?;
-            if !send {
+            let Some(history) = history.as_deref() else {
                 return Ok(view);
-            }
+            };
             if !authorized {
                 return Err("UNAUTHORIZED");
-            }
-            if !qualified(&store, id) {
-                return Err("APPROVAL_REQUIRED");
             }
             if view["contractRevision"] != args["expectedContractRevision"]
                 || view["lastCommandId"] != args["expectedLastCommandId"]
@@ -423,6 +379,12 @@ impl Scope<'_> {
             if view["canSubmit"] != true {
                 return Err("BUSY");
             }
+            if app.runner_unavailable(&store, id).is_some() {
+                return Err("MODEL_UNAVAILABLE");
+            }
+            app.retain_auth_scope().map_err(|_| "BUSY")?;
+            retained = true;
+            App::check_session_context(&store, history, id).map_err(|_| "CONFLICT")?;
             let input = ScopedSubmit {
                 api: API,
                 mode: Mode::SessionV1,
@@ -438,35 +400,26 @@ impl Scope<'_> {
             if !app.persistence_available() {
                 return Err("STORAGE");
             }
-            let turn = json!({"sessionId":id,"commandId":r.id,"phase":"queued","duplicate":false,"acceptedAt":r.accepted_ms});
+            let turn = json!({"sessionId":id,"commandId":r.id,"phase":phase(&store.conn, &r)?,"duplicate":false,"acceptedAt":r.accepted_ms});
             store.conn.execute("INSERT INTO forge_operations(project,key,operation,digest,session,receipt) VALUES(?,?,'session.send',?,?,?)",params![self.project,key,hash,id,turn.to_string()]).map_err(|_|"STORAGE")?;
             marker.advance(&store.conn, self.project, key, &hash, true)?;
-            #[cfg(test)]
-            {
-                start = Some(r.id);
-            }
+            start = Some(r.id);
             Ok(turn)
         })();
         if result.is_ok() && store.conn.execute_batch("COMMIT").is_ok() {
-            drop(store);
-            // The only qualified transport in this slice is the test worker.
-            #[cfg(test)]
-            if let Some(id) = start
-                && app.forge.fake.get().is_some()
-            {
-                let (sender, receiver) = tokio::sync::watch::channel(false);
-                active.insert(id.clone(), sender);
-                tokio::spawn(crate::native::run(
-                    app.clone(),
-                    id,
-                    app.binary.clone(),
-                    receiver,
-                ));
+            if let Some(id) = start {
+                let worker = app.register_worker(&mut active, id);
+                drop(store);
+                drop(history);
+                drop(active);
+                tokio::spawn(worker);
             }
             return result;
         }
         if store.conn.execute_batch("ROLLBACK").is_err() {
             app.storage_failed()
+        } else if retained {
+            app.release_auth_if_settled(&active, &store);
         }
         result.and(Err("UNKNOWN_OUTCOME"))
     }
