@@ -48,12 +48,17 @@ impl App {
     /// Called only by an explicit foreground development launch. Ordinary
     /// launches never resolve the override, search PATH or create Forge state.
     pub fn enable_forge_development(&self, deck: &Path, default: &Path, state: &Path) {
-        let Some(binary) = std::env::var_os("DECK_FORGE_BIN") else {
+        let launch = std::env::var_os("DECK_FORGE_BIN")
+            .and_then(|binary| Launch::development(deck, default, state, Path::new(&binary)));
+        let Some(launch) = launch else {
+            eprintln!(
+                "Forge development launch refused. DECK_FORGE_BIN and the Forge state directory must \
+                 be existing absolute paths, and Deck needs a state directory other than its default. \
+                 The directories cannot overlap or contain each other."
+            );
             return;
         };
-        if let Some(launch) = Launch::development(deck, default, state, Path::new(&binary)) {
-            let _ = self.forge.development.set(launch);
-        }
+        let _ = self.forge.development.set(launch);
     }
 }
 
