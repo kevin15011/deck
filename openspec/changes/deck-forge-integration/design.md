@@ -88,10 +88,38 @@ The runner may use its worktree, private scratch space and the Git metadata need
 
 Deck qualifies one runner first, with real confinement tests on each platform. A runner that is not qualified gets `APPROVAL_REQUIRED` for automatic work. Deck never falls back to an unrestricted mode or YOLO. If confinement prevents a safe commit, Deck adds a narrow local commit operation and does not open the shared Git directory.
 
+### Execution origin
+
+The binding says where a session runs. It does not say who authorized a turn, because the user can also write in a bound session. Each receipt and member attempt therefore carries an immutable origin, stored under its own ID.
+
+| Input | Origin |
+|---|---|
+| `session.send` from Forge | Automatic, captured at admission |
+| Delegated member | Inherited from the attempt that delegated it |
+| Continuation after a member finishes | Inherited from the originating receipt |
+| Browser message | User |
+
+An automatic origin never gains permissions from a user message, and a user message never inherits the automatic restrictions. Neither origin resumes or reuses the other's runner process or native thread. A record that should have an origin and does not is refused. Recovery reads the stored origin and never infers it.
+
+### First candidate
+
+Codex `app-server`, in a new process for each attempt, with its native commands disabled and a closed set of tools supplied by Deck. Deck already runs a scoped Codex this way for read-only investigation. None of the four installed runners qualifies today, and native permission rules or Deck's own permission relay are not confinement.
+
+Deck makes the local commit. The runner never reaches Git metadata, because a linked worktree shares its objects and most of its refs with the user's repository. The commit runs no hooks, filters or signing, advances only the bound branch from the expected parent, and records its intent so an interrupted commit is reconciled and not repeated.
+
+Fast checks such as a version string do not qualify a runner. Qualification is tied to the exact executable, operating system, provider and policy, and is proved by operations that must succeed and operations that must fail.
+
+### Open decisions
+
+These need the user, and 10C.1 and 10C.4 do not depend on them.
+
+1. **Model provider.** The runner either signs in with the user's existing Codex account, which its own process can read, or uses a local model that needs no credential.
+2. **Project commands.** The first version either runs no project commands and relies on the pull request's checks, or adds a separate confined environment for them.
+
 ## Coordinator
 
 One bounded inference through a qualified provider, with no tools, project access, persistence or visible session. Record the validated result under its key before answering. A replay returns the recorded result. An analysis changes nothing outside Deck, so when no result was recorded and the earlier process is proven stopped, the call may run again. The first recorded result wins.
 
 ## Order
 
-Tasks 9A to 13 in `tasks.md` are separate pull requests. Automatic execution stays unavailable until 10C passes.
+Tasks 9A to 13 in `tasks.md` are separate pull requests. Automatic execution stays unavailable until 10C.5 passes.

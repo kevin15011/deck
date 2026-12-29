@@ -115,6 +115,19 @@ Automatic work SHALL run only with a runner whose restrictions have been demonst
 - **WHEN** the selected runner cannot enforce the restrictions
 - **THEN** automatic work asks for the user and does not run with wider permissions
 
+#### Scenario: Origin inherited
+- **GIVEN** an automatic turn that delegated work
+- **WHEN** the member runs, finishes and queues its continuation
+- **THEN** the member and the continuation keep the automatic origin and its restrictions
+
+#### Scenario: User writes in a bound session
+- **WHEN** the user sends a message in a session that Forge created
+- **THEN** it runs with the user's ordinary permissions and does not change the origin of automatic work
+
+#### Scenario: Missing origin
+- **WHEN** Deck cannot find the origin of an attempt in a bound session
+- **THEN** the attempt does not start
+
 ### Requirement: Tool-free coordinator (FI-07)
 The coordinator SHALL run one bounded inference without tools, project access or a visible session.
 
