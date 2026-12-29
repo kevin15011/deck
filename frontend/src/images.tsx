@@ -13,13 +13,15 @@ const mib=(bytes:number)=>(Math.ceil(bytes/1024/1024*10)/10)+' MiB';
 const retained=' Your text is retained.';
 const notAttached=' was not attached: ';
 export const isImageRejection=(message:string)=>message.includes(notAttached)&&message.endsWith(retained);
-export const isTiff=(file:{name:string;type:string})=>file.type==='image/tiff'||(!file.type&&/\.tiff?$/i.test(file.name));
+const hasExtension=(file:{name:string;type:string},extension:RegExp)=>(!file.type||file.type==='application/octet-stream')&&extension.test(file.name);
+export const isTiff=(file:{name:string;type:string})=>['image/tiff','image/x-tiff','image/tif'].includes(file.type)||hasExtension(file,/\.tiff?$/i);
+export const isSupportedImage=(file:{name:string;type:string})=>isTiff(file)||['image/png','image/jpeg','image/webp'].includes(file.type)||hasExtension(file,/\.(png|jpe?g|webp)$/i);
 const messageImageLimit=20*1024*1024;
 export const imagesTooLarge=(items:ImageDraft[])=>items.reduce((total,item)=>total+(item.attachment?.size??0),0)>messageImageLimit;
 /** Say which limit an image missed, so the user knows what to change. */
 export function imageProblem(file:{name:string;type:string;size:number},count:number,total:number):string|undefined{
  const name=file.name?`"${file.name.slice(0,160)}"`:'The image';
- if(!isTiff(file)&&!(['image/png','image/jpeg','image/webp'].includes(file.type)||(!file.type&&/\.(png|jpe?g|webp)$/i.test(file.name)))){
+ if(!isSupportedImage(file)){
   const format=(file.type.startsWith('image/')?file.type.slice(6).replace(/^x-|\+xml$/g,''):/\.([a-z0-9]{1,8})$/i.exec(file.name)?.[1]||'').toUpperCase();
   return `${name}${notAttached}${format?format+' is not supported':'its format is not supported'}. Use PNG, JPEG, WebP or TIFF.`;
  }

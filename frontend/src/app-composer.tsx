@@ -8,7 +8,7 @@ import { InputQueue } from './input-queue-view';
 import { DictationControl, type DraftStore } from './dictation/composer';
 import { ComposerQuota, useQuota } from './quota';
 import { composerEnterSubmits } from './composer-keyboard';
-import { useImages, ImagePicker, imageURL, isTiff, imagesTooLarge, type Preview } from './images';
+import { useImages, ImagePicker, imageURL, isSupportedImage, imagesTooLarge, type Preview } from './images';
 import type { ContentMode } from './preferences';
 import React from 'react';
 import { receipt, type Workspace, type Receipt, type Mode } from './api';
@@ -314,7 +314,7 @@ export function SessionComposer({
        const files = Array.from(e.clipboardData.items)
         .filter((v) => v.kind === 'file')
         .map((v) => v.getAsFile())
-        .filter((v): v is File => !!v && (v.type.startsWith('image/') || isTiff(v)));
+        .filter((v): v is File => !!v && (v.type.startsWith('image/') || isSupportedImage(v)));
        if (files.length) {
         const clipboard = e.clipboardData.getData('text/plain');
         if (!clipboard) e.preventDefault();

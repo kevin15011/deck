@@ -70,6 +70,14 @@ test('a rejected image names the file, the limit it missed and what to use',()=>
  expect(imageProblem(file('shot.PNG',''),0,0)).toBeUndefined();
 });
 
+test('supported images are accepted under alternate or generic types',()=>{
+ const problem=(name:string,type:string)=>imageProblem({name,type,size:1},0,0);
+ for(const type of ['image/x-tiff','image/tif'])expect(problem('scan',type)).toBeUndefined();
+ for(const name of ['scan.tif','scan.TIFF','shot.png','photo.jpg','photo.jpeg','art.webp'])expect(problem(name,'application/octet-stream')).toBeUndefined();
+ expect(problem('photo.heic','application/octet-stream')).toContain('HEIC is not supported');
+ expect(problem('notes.tiff','text/plain')).toBeDefined();
+});
+
 test('rejected files share one message and accepted files still attach',()=>{
  const a=fixture(new Map(), (()=>new Promise(()=>{})) as unknown as typeof fetch);
  expect(a.images.add('scope','session',[new File(['x'],'a.heic',{type:'image/heic'}),new File(['x'],'b.png',{type:'image/png'}),new File(['x'],'c.gif',{type:'image/gif'})])).toEqual([1]);
