@@ -206,8 +206,38 @@ export function Sidebar({terminalsSelected,terminalCount,onTerminals,meta,setMet
  const visibleSelection=h.selection?.session??selected;
  const unread=useSidebarUnread(connected,w?.host_id,visibleSelection);
  const open=expansion??[];
+ const [search,setSearch]=useState<string>();
+ const [folded,setFolded]=useState<string[]>([]);
+ const searchInput=useRef<HTMLInputElement>(null);
+ const searchButton=useRef<HTMLButtonElement>(null);
+ const searching=search!==undefined;
+ useEffect(()=>{
+  if(!searching)return;
+  // Capture even stopped clicks, but keep temporary matches mounted through activation.
+  let pending:number|undefined;
+  function dismissOutside(event:MouseEvent){
+   if(!(event.target instanceof Node)||searchInput.current?.contains(event.target)||searchButton.current?.contains(event.target))return;
+   window.clearTimeout(pending);
+   pending=window.setTimeout(()=>updateSearch(),0);
+  }
+  document.addEventListener('click',dismissOutside,true);
+  return()=>{
+   document.removeEventListener('click',dismissOutside,true);
+   window.clearTimeout(pending);
+  };
+ },[searching]);
+ const query=search?.trim().toLowerCase()??'';
  const naturalProjects=sidebarProjects(w,h,meta);
  const projects=orderedRows(naturalProjects,meta.project_order,p=>p.id);
+ const projectTitle=(p:typeof projects[number])=>meta.projects[p.id]?.title??p.name;
+ const matches=(title:string)=>title.toLowerCase().includes(query);
+ const namedProjects=query?new Set(projects.filter(p=>matches(projectTitle(p))).map(p=>p.id)):undefined;
+ const sessions=namedProjects?w?.sessions.filter(s=>s.project&&!s.original&&!s.imported_history&&
+  (namedProjects.has(s.project.id)||matches(s.title))):w?.sessions;
+ const visibleProjects=namedProjects?projects.filter(p=>w?.projects?.some(v=>v.id===p.id)&&(
+  namedProjects.has(p.id)||sessions?.some(s=>s.project?.id===p.id)
+ )):projects;
+ const expanded=(id:string)=>query?!folded.includes(id):open.includes(id);
  const projectOrder={keys:projects.map(p=>p.id)};
  const ordering=useSidebarOrder(async ({project,keys})=>{
   try{
@@ -215,7 +245,7 @@ export function Sidebar({terminalsSelected,terminalCount,onTerminals,meta,setMet
    setMeta(previous=>acceptNavigation(previous,{...previous,...orderPreferences(result)}));
    setError('');
   }catch(e){setError(String(e));throw e;}
- },!connected||busy||collapsed);
+ },!connected||busy||collapsed||!!query);
  useEffect(()=>{
   if(expansion!==undefined||!projects.length)return;
   const owner=projects.find(p=>w?.sessions.some(s=>s.id===visibleSelection&&s.project?.id===p.id))?.id??h.selection?.project??projects[0]!.id;
@@ -242,12 +272,43 @@ export function Sidebar({terminalsSelected,terminalCount,onTerminals,meta,setMet
  if(next)onSelect(next.id);else h.select(undefined);
  }
  }}
- function toggle(id:string){const next=open.includes(id)?open.filter(v=>v!==id):[...open,id];setOpen(next);save('sidebar-expanded',JSON.stringify(next));if(!h.pages[id]&&h.projects.some(p=>p.projectId===id))void h.sessions(id);}
- useEffect(()=>{const id=open.find(id=>h.projects.some(p=>p.projectId===id)&&!h.pages[id]);if(id&&!h.busy&&connected)void h.sessions(id);},[open,h.pages,h.busy,connected]);
+ function updateSearch(value?:string){
+  setSearch(value);
+  setFolded([]);
+ }
+ function persistExpansion(next:string[]){
+  setOpen(next);
+  save('sidebar-expanded',JSON.stringify(next));
+ }
+ function toggle(id:string){
+  if(query){
+   setFolded(expanded(id)?[...folded,id]:folded.filter(v=>v!==id));
+   return;
+  }
+  persistExpansion(open.includes(id)?open.filter(v=>v!==id):[...open,id]);
+  if(!h.pages[id]&&h.projects.some(p=>p.projectId===id))void h.sessions(id);}
+ useEffect(()=>{if(query)return;const id=open.find(id=>h.projects.some(p=>p.projectId===id)&&!h.pages[id]);if(id&&!h.busy&&connected)void h.sessions(id);},[query,open,h.pages,h.busy,connected]);
 
  useEffect(()=>{for(const [key,value] of Object.entries(meta.sessions)){try{const [kind,source,project,id]=JSON.parse(key);if(kind==='history'&&source===h.source&&value.title)h.rename(project,id,value.title);}catch{/* Ambiguous legacy keys cannot target a session safely. */}}},[meta.sessions,h.pages,h.source]);
+ const searchLabel=search===undefined?'Search projects and sessions':'Clear search';
  const fresh=connected&&Date.now()-checked<10000;
- return <div ref={ref} className="project-navigation"><button type="button" className="quiet terminal-nav" aria-current={terminalsSelected?'page':undefined} aria-label={`Terminals · ${terminalCount} open ${terminalCount===1?'terminal':'terminals'}`} onClick={onTerminals}>Terminals <small aria-hidden="true">{terminalCount}</small></button><div className="project-toolbar"><h2>Projects</h2><button type="button" className="quiet navigation-add" disabled={!connected||busy} onClick={()=>setMutation({kind:'add',action:'rename',id:'',title:''})}><NavigationIcon kind="plus"/>Add project</button></div>{attention.length>0&&<section className="sidebar-attention" aria-labelledby="sidebar-attention-heading">
+ return <div ref={ref} className="project-navigation"><button type="button" className="quiet terminal-nav" aria-current={terminalsSelected?'page':undefined} aria-label={`Terminals · ${terminalCount} open ${terminalCount===1?'terminal':'terminals'}`} onClick={onTerminals}>Terminals <small aria-hidden="true">{terminalCount}</small></button>
+ <div className="project-toolbar">
+  {search===undefined?<h2>Projects</h2>:<input ref={searchInput} type="search" autoFocus aria-label="Search projects and sessions" placeholder="Search" value={search}
+   onChange={event=>updateSearch(event.target.value)}
+   onKeyDown={event=>{
+    if(event.key!=='Escape'||event.nativeEvent.isComposing)return;
+    event.preventDefault();
+    event.stopPropagation();
+    updateSearch();
+    searchButton.current?.focus();
+   }}/>}
+  <button ref={searchButton} type="button" className="quiet" aria-label={searchLabel}
+   onClick={()=>updateSearch(search===undefined?'':undefined)}><NavigationIcon kind={search===undefined?'search':'close'}/></button>
+  <button type="button" className="quiet" aria-label="Collapse all projects"
+   disabled={!visibleProjects.some(p=>expanded(p.id))} onClick={()=>{updateSearch();persistExpansion([]);}}><NavigationIcon kind="collapse"/></button>
+  <button type="button" className="quiet navigation-add" aria-label="Add project" disabled={!connected||busy} onClick={()=>setMutation({kind:'add',action:'rename',id:'',title:''})}><NavigationIcon kind="plus"/></button>
+ </div>{attention.length>0&&<section className="sidebar-attention" aria-labelledby="sidebar-attention-heading">
   <h2 id="sidebar-attention-heading">Needs attention</h2>
   <ul>{attention.map(row=>{
    const current=row.id===visibleSelection;
@@ -257,17 +318,18 @@ export function Sidebar({terminalsSelected,terminalCount,onTerminals,meta,setMet
     <span className="sidebar-attention-count"><span className="sr-only">Actions pending: </span>{row.count}</span>
    </button></li>;
   })}</ul>
- </section>}<div className="navigation-scroll" ref={ordering.scroll}><ul className="project-tree">{projects.map(p=>{
- const title=meta.projects[p.id]?.title??p.name;
- const historical=h.pages[p.id]?.sessions??[];
- const naturalRows=[...historical.filter(s=>!s.removed).map(s=>({id:s.sessionId,title:s.title,history:true,orderKey:historyKey(h.source,p.id,s.sessionId)})),...(w?.sessions??[]).filter(s=>s.project?.id===p.id&&!s.imported_history?.hidden&&!(s.original&&historical.some(o=>o.sessionId===s.id))).map(s=>({id:s.id,title:s.title,history:!!s.original,orderKey:s.original?meta.adopted_order_keys?.[s.id]:JSON.stringify(['local',p.id,s.id])}))].filter(s=>!s.history||!meta.sessions[historyKey(h.source,p.id,s.id)]?.hidden);
+ </section>}<div className="navigation-scroll" ref={ordering.scroll}>{query&&!visibleProjects.length&&<p className="activity-meta" role="status">No matching projects or sessions</p>}
+ <ul className="project-tree">{visibleProjects.map(p=>{
+ const title=projectTitle(p);
+ const historical=query?[]:h.pages[p.id]?.sessions??[];
+ const naturalRows=[...historical.filter(s=>!s.removed).map(s=>({id:s.sessionId,title:s.title,history:true,orderKey:historyKey(h.source,p.id,s.sessionId)})),...(sessions??[]).filter(s=>s.project?.id===p.id&&!s.imported_history?.hidden&&!(s.original&&historical.some(o=>o.sessionId===s.id))).map(s=>({id:s.id,title:s.title,history:!!s.original,orderKey:s.original?meta.adopted_order_keys?.[s.id]:JSON.stringify(['local',p.id,s.id])}))].filter(s=>!s.history||!meta.sessions[historyKey(h.source,p.id,s.id)]?.hidden);
  const rowKey=(s:{id:string;history:boolean;orderKey?:string})=>s.orderKey??historyKey(h.source,p.id,s.id);
  const rows=orderedRows(naturalRows,meta.session_order?.[p.id],rowKey);
  const sessionOrder={project:p.id,keys:rows.filter(s=>s.orderKey).map(rowKey)};
  const statuses=rows.filter(s=>w?.sessions.some(x=>x.id===s.id&&x.project?.id===p.id&&!!x.original===s.history)).map(s=>sessionStatus(w!,s.id,meta.decisions?.[s.id]));
- return <ProjectGroup key={p.id} id={p.id} title={title} path={p.root} orderRow={ordering.row(projectOrder,p.id)} orderHandle={ordering.handle(projectOrder,p.id,'project '+title)} available={p.available} open={open.includes(p.id)} onToggle={()=>toggle(p.id)} onNew={()=>onNew(p.id)} canCreate={connected&&!busy&&p.available&&!!w?.projects?.some(v=>v.id===p.id)} onSettings={()=>setSettings({name:title,root:p.root})} onAction={action=>setMutation({kind:'project',action,id:p.id,title})} busy={busy||!connected} indicators={statuses.length?<ProjectIndicators status={{summary:projectStatus(p.id,statuses),checkedAt:checked,stale:!fresh}}/>:undefined}>
+ return <ProjectGroup key={p.id} id={p.id} title={title} path={p.root} orderRow={ordering.row(projectOrder,p.id)} orderHandle={ordering.handle(projectOrder,p.id,'project '+title)} available={p.available} open={expanded(p.id)} onToggle={()=>toggle(p.id)} onNew={()=>onNew(p.id)} canCreate={connected&&!busy&&p.available&&!!w?.projects?.some(v=>v.id===p.id)} onSettings={()=>setSettings({name:title,root:p.root})} onAction={action=>setMutation({kind:'project',action,id:p.id,title})} busy={busy||!connected} indicators={statuses.length?<ProjectIndicators status={{summary:projectStatus(p.id,statuses),checkedAt:checked,stale:!fresh}}/>:undefined}>
  {rows.map(s=>{const name=(s.history?meta.sessions[historyKey(h.source,p.id,s.id)]?.title:undefined)??s.title;const live=w?.sessions.find(v=>v.id===s.id&&v.project?.id===p.id&&!!v.original===s.history),status=live?sessionStatus(w!,s.id,meta.decisions?.[s.id]):undefined;const isSelected=h.selection? s.history&&h.selection.project===p.id&&h.selection.session===s.id:!!live&&selected===s.id;return <div key={(s.history?'history:':'local:')+s.id} className="session-row" {...ordering.row(sessionOrder,rowKey(s))}>{ordering.handle(sessionOrder,rowKey(s),'session '+name)}<button type="button" className={'session quiet'+(isSelected?' selected':'')} aria-current={isSelected?'page':undefined} onClick={()=>s.history?onHistory({project:p.id,session:s.id}):onSelect(s.id)} aria-label={name} title={name}><span className="session-label"><strong>{name}</strong></span><SessionIndicators session={status??{preparationStatus:'unknown'}} unread={unread.has(s.id)} fresh={!!status&&fresh}/></button><NavigationActions label={'session '+name} menuName={'Session '+name} busy={!connected||busy} renameLabel="Rename session" removeLabel="Remove session" removeDescription="Remove after active work settles" onRename={()=>setMutation({kind:s.history?'history':'session',action:'rename',id:s.id,title:name,project:p.id})} onRemove={()=>setMutation({kind:s.history&&(!live||s.orderKey!==meta.adopted_order_keys?.[s.id])?'history':'session',action:'remove',id:s.id,title:name,project:p.id})}/></div>;})}
- {h.busy===p.id&&<p className="activity-meta" role="status">Loading history…</p>}{h.pages[p.id]?.error&&<button type="button" className="quiet" onClick={()=>void h.sessions(p.id)}>Retry conversations</button>}{h.pages[p.id]?.nextCursor&&<button type="button" className="quiet history-more" disabled={!!h.busy} onClick={()=>void h.sessions(p.id,true)}>More conversations</button>}
+ {!query&&<>{h.busy===p.id&&<p className="activity-meta" role="status">Loading history…</p>}{h.pages[p.id]?.error&&<button type="button" className="quiet" onClick={()=>void h.sessions(p.id)}>Retry conversations</button>}{h.pages[p.id]?.nextCursor&&<button type="button" className="quiet history-more" disabled={!!h.busy} onClick={()=>void h.sessions(p.id,true)}>More conversations</button>}</>}
  </ProjectGroup>;
  })}</ul><span className="sidebar-order-announcement" role="status">{ordering.announcement}</span>{error&&<p role="alert" className="error">{error}</p>}</div>{settings&&w&&createPortal(<ProjectSettings name={settings.name} root={settings.root} w={w} connected={connected} onChanged={onChanged} onClose={()=>setSettings(undefined)}/>,document.body)}{mutation&&createPortal(<MutationDialog value={mutation} onClose={()=>setMutation(undefined)} onSave={mutate}/>,document.body)}</div>;
 }
