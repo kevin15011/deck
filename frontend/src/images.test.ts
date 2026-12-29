@@ -65,6 +65,7 @@ test('a rejected image names the file, the limit it missed and what to use',()=>
  expect(imageProblem(file('big.png','image/png',5*mb+1),0,0)).toContain('it is 5.1 MiB and the limit is 5 MiB per image');
  expect(imageProblem(file('ninth.png','image/png'),8,0)).toContain('up to 8 images');
  expect(imageProblem(file('last.png','image/png',4*mb),5,17*mb)).toContain('would total 21 MiB and the limit is 20 MiB');
+ expect(imageProblem(file('late.tiff','image/tiff',4*mb),5,25*mb)).toContain('would total 25 MiB');
  expect(imageProblem(file('empty.png','image/png',0),0,0)).toContain('the file is empty');
  expect(imageProblem(file('edge.png','image/png',5*mb),7,15*mb)).toBeUndefined();
  expect(imageProblem(file('shot.PNG',''),0,0)).toBeUndefined();

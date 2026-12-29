@@ -36,7 +36,7 @@ export function imageProblem(file:{name:string;type:string;size:number},count:nu
  if(!file.size)return `${name}${notAttached}the file is empty.`;
  if(file.size>5*1024*1024)return `${name}${notAttached}it is ${mib(file.size)} and the limit is 5 MiB per image.`;
  if(count>=messageImageCount)return `${name}${notAttached}a message can have up to ${messageImageCount} images.`;
- if(total+knownSize(file)>messageImageLimit)return `${name}${notAttached}the images in this message would total ${mib(total+file.size)} and the limit is 20 MiB.`;
+ if(total+knownSize(file)>messageImageLimit)return `${name}${notAttached}the images in this message would total ${mib(total+knownSize(file))} and the limit is 20 MiB.`;
 }
 export function useImages(onError:(message:string)=>void){
  const [drafts,setDrafts]=useState<Record<string,ImageDraft[]>>({}),current=useRef(drafts),alive=useRef(true),removals=useRef(new Set<string>()),sessions=useRef(new Map<string,string>()),controllers=useRef(new Map<string,AbortController>()),urls=useRef(new Map<string,string>());
