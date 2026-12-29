@@ -1,7 +1,77 @@
 /* Reference density and the original SVG selection plane; scoped to navigation. */
-.project-navigation .project-toolbar{min-height:32px}
-.project-navigation .navigation-add{color:var(--muted);font-size:11px;gap:4px}
-.project-navigation .navigation-add .navigation-icon{width:14px;height:14px}
+.project-navigation .terminal-nav{margin-bottom:6px;padding-inline:8px;font-size:13px}
+.project-navigation .terminal-nav small{width:14px;text-align:center}
+.project-navigation .project-toolbar{
+ --action-size:32px;
+ position:relative;
+ display:grid;
+ grid-template-columns:minmax(0,1fr) repeat(3,var(--action-size));
+ gap:2px;
+ margin-bottom:2px;
+}
+.project-navigation div.project-toolbar h2{margin:0;padding-left:8px;font-size:13px}
+.project-navigation .project-toolbar button.quiet{
+ width:var(--action-size);
+ height:var(--action-size);
+ padding:0;
+ color:var(--muted);
+}
+.project-navigation .project-toolbar :focus-visible{outline-offset:-2px}
+/* Anchor labels to the whole row so even the longest fits inside the sidebar. */
+.project-toolbar button:disabled{opacity:1}
+.project-toolbar button:disabled svg{opacity:.5}
+.project-toolbar button::after{
+ content:attr(aria-label);
+ position:absolute;
+ z-index:20;
+ bottom:calc(100% + 4px);
+ right:var(--tip-offset,0px);
+ width:max-content;
+ max-width:calc(100% - var(--tip-offset,0px));
+ box-sizing:border-box;
+ padding:5px 9px;
+ border:1px solid var(--overlay-edge);
+ border-radius:var(--control-radius);
+ background:var(--surface);
+ box-shadow:var(--floating-shadow);
+ color:var(--ink);
+ font-size:12px;
+ font-weight:500;
+ line-height:1.4;
+ pointer-events:none;
+ opacity:0;
+}
+.project-toolbar button:nth-last-child(2)::after{--tip-offset:var(--action-size)}
+.project-toolbar input+button::after{--tip-offset:calc(2 * var(--action-size) + 4px)}
+.project-toolbar button:focus-visible::after{opacity:1}
+@media(hover:hover){
+ .project-toolbar:has(button:hover) button:focus-visible:not(:hover)::after{opacity:0}
+ .project-toolbar button:hover::after{opacity:1}
+}
+@media(prefers-reduced-motion:no-preference){
+ .project-toolbar button:is(:hover,:focus-visible)::after{transition:opacity 100ms ease-out}
+}
+.project-navigation .project-toolbar input{
+ grid-area:1 / 1 / 2 / 3;
+ width:100%;
+ min-width:0;
+ height:var(--action-size);
+ padding:0 var(--action-size) 0 8px;
+ font-size:13px;
+}
+.project-navigation .project-toolbar input::placeholder{color:var(--muted);opacity:1}
+.project-navigation .project-toolbar input::-webkit-search-cancel-button{display:none}
+.project-navigation .project-toolbar input+button.quiet{
+ grid-area:1 / 2;
+ background:transparent;
+ box-shadow:none;
+}
+.project-navigation .project-toolbar input+button.quiet:hover{color:var(--ink)}
+@media(max-width:1000px),(pointer:coarse){
+ .project-navigation .project-toolbar{--action-size:44px}
+ .project-navigation .terminal-nav small{width:26px}
+ .project-navigation .project-toolbar input{font-size:16px}
+}
 .project-navigation .project-tree{margin:4px 0}
 .project-navigation .project-group{margin-bottom:8px}
 .project-navigation .project-row{height:34px}

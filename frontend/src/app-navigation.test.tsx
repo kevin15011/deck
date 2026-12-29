@@ -727,3 +727,188 @@ test('TIFF paste waits for the host PNG before enabling preview', async () => {
   await page.close();
  }
 });
+
+test('sidebar search temporarily reveals active matches and collapse all persists without switching sessions', async () => {
+ const page = await browser.newPage({viewport:{width:1440,height:800}, reducedMotion:'reduce'});
+ page.setDefaultTimeout(3000);
+ const second = {...project,id:'second',root:'/fixture/second'};
+ try {
+  await page.route(url => url.pathname === '/api/workspace', route => route.fulfill({json:{
+   ...workspace,projects:[project,second],sessions:[session,{...otherSession,project:second},
+    {...session,id:'import',title:'Archived import',imported_history:{hidden:false,lifecycle:'retained',order:null}}],
+  },headers:{'x-deck-workspace-cursor':'0'.repeat(32)+':1'}}));
+  await page.route(url=>url.pathname==='/api/history/projects',route=>route.fulfill({json:{projects:[
+   {projectId:project.id,path:project.root,name:'Fixture',available:true},
+   {projectId:'archive',path:'/archive',name:'Archived project',available:true},
+  ],issues:[]}}));
+  await page.route(url=>url.pathname==='/api/history/projects/project/sessions',route=>route.fulfill({json:{
+   sessions:[{sessionId:'old',title:'Archived conversation',createdAt:'2026-02-01',members:{lead:{runnerId:'codex',modelId:'old'}}}],
+  }}));
+  await page.goto(server.url.href,{waitUntil:'commit'});
+  const nav=page.locator('.project-navigation');
+  const button=(name:string)=>nav.getByRole('button',{name,exact:true});
+  const search=nav.getByRole('searchbox');
+  const collapse=button('Collapse all projects');
+  const expanded=nav.locator('.project-toggle[aria-expanded=true]');
+  await button('Archived conversation').waitFor();
+  await button('Search projects and sessions').click();
+  expect(await search.evaluate(node=>node===document.activeElement)).toBe(true);
+  await search.fill('ARCHIVED');
+  expect(await nav.locator('.project-group').count()).toBe(0);
+  expect(await collapse.isDisabled()).toBe(true);
+  await search.fill('FiXtUrE');
+  expect(await nav.locator('.session').allTextContents()).toEqual([session.title]);
+  await search.fill('oTHER');
+  expect(await button(otherSession.title).isVisible()).toBe(true);
+  await search.press('Escape');
+  expect(await button('Archived conversation').isVisible()).toBe(true);
+  expect(await button(otherSession.title).isVisible()).toBe(false);
+  await button('Search projects and sessions').click();
+  const draft=page.getByRole('textbox',{name:'Ask a read-only question'});
+  await search.fill('other');
+  await draft.evaluate(node=>node.addEventListener('click',event=>event.stopPropagation(),{once:true}));
+  await draft.click();
+  await search.waitFor({state:'hidden'});
+  expect(await draft.evaluate(node=>node===document.activeElement)).toBe(true);
+  await button('Search projects and sessions').click();
+  await search.fill('other');
+  await search.click();
+  await button(otherSession.title).click();
+  await page.getByRole('heading',{name:otherSession.title,exact:true}).waitFor();
+  await search.waitFor({state:'hidden'});
+  expect(await button('Archived conversation').isVisible()).toBe(true);
+  expect(await button(otherSession.title).isVisible()).toBe(false);
+  await button(session.title).click();
+  await page.getByRole('heading',{name:session.title,exact:true}).waitFor();
+  const secondToggle=nav.getByTitle(second.root,{exact:true});
+  for(const initiallyOpen of [false,true]){
+   if(initiallyOpen)await secondToggle.click();
+   expect(await secondToggle.getAttribute('aria-expanded')).toBe(String(initiallyOpen));
+   await button('Search projects and sessions').click();
+   await search.fill('other');
+   expect(await secondToggle.getAttribute('aria-expanded')).toBe('true');
+   await secondToggle.click();
+   await search.waitFor({state:'hidden'});
+   expect(await secondToggle.getAttribute('aria-expanded')).toBe('false');
+   expect(await button(session.title).isVisible()).toBe(true);
+   await page.reload({waitUntil:'commit'});
+   await button(session.title).waitFor();
+   expect(await secondToggle.getAttribute('aria-expanded')).toBe('false');
+  }
+  await button('Search projects and sessions').click();
+  await search.fill('session');
+  expect(await expanded.count()).toBe(2);
+  await collapse.click();
+  expect(await expanded.count()).toBe(0);
+  expect(await collapse.isDisabled()).toBe(true);
+  expect(await page.getByRole('heading',{name:session.title,exact:true}).isVisible()).toBe(true);
+  await page.reload({waitUntil:'commit'});
+  await nav.locator('.project-toggle').first().waitFor();
+  expect(await expanded.count()).toBe(0);
+  await nav.getByTitle(project.root,{exact:true}).click();
+  expect(await button(session.title).getAttribute('aria-current')).toBe('page');
+ } finally {await page.close();}
+},15000);
+
+test('project toolbar fits docked and touch navigation and clears search in place', async () => {
+ for(const hasTouch of [false,true]){
+  const page=await browser.newPage({hasTouch,viewport:{width:hasTouch?320:1440,height:800},reducedMotion:'reduce'});
+  page.setDefaultTimeout(3000);
+  try {
+   await page.goto(server.url.href,{waitUntil:'commit'});
+   if(hasTouch)await page.getByRole('button',{name:'Open projects and sessions'}).tap();
+   const toolbar=page.locator('.project-toolbar');
+   const action=(name:string)=>toolbar.getByRole('button',{name});
+   const fits=()=>toolbar.evaluate((node,touch)=>{
+    const bounds=node.getBoundingClientRect();
+    return [...node.children].every(child=>{
+     const rect=child.getBoundingClientRect();
+     return rect.left>=bounds.left && rect.right<=bounds.right &&
+      (!touch || !(child instanceof HTMLButtonElement) || Math.min(rect.width,rect.height)>=44);
+    });
+   },hasTouch);
+   await action('Search projects and sessions').waitFor();
+   expect(await fits()).toBe(true);
+   await action('Search projects and sessions').click();
+   const add=action('Add project');
+   if(hasTouch)await add.tap();
+   else await add.click();
+   const dialog=page.getByRole('dialog',{name:'Add project'});
+   await dialog.getByRole('button',{name:'Cancel'}).click();
+   await toolbar.getByRole('searchbox').waitFor({state:'hidden'});
+   await action('Search projects and sessions').click();
+   await toolbar.getByRole('searchbox').fill('no such session');
+   expect(await fits()).toBe(true);
+   await action('Clear search').click();
+   expect(await page.getByRole('button',{name:session.title,exact:true}).isVisible()).toBe(true);
+  } finally {await page.close();}
+ }
+},15000);
+
+test('sidebar search distinguishes resumed imports and adoptions from retained history', async () => {
+ const page=await browser.newPage({reducedMotion:'reduce'});
+ page.setDefaultTimeout(3000);
+ const native={thread:'legacy',mode:'session_v1'};
+ const original={fingerprint:'snapshot',task:'lead',attempt:1,thread:native.thread,model:'codex'};
+ const imported=(id:string,title:string,hidden=false)=>({id,title,project,native,imported_history:{hidden,lifecycle:'completed',order:null}});
+ const adopted=(id:string,title:string)=>({id,title,project,native,original});
+ const key=(id:string)=>JSON.stringify(['history','source',project.id,id]);
+ const fingerprintKey=(id:string)=>JSON.stringify(['adopted',original.fingerprint,project.id,id]);
+ const sessions=[session,adopted('fallback','Previous title'),adopted('concealed','Archived concealed'),
+  imported('import','Resumed import'),adopted('adopt','Old name'),
+  imported('retained','Archived import'),adopted('opened','Archived adoption'),
+  imported('queued','Queued import'),imported('cancelled','Archived cancelled'),
+  imported('hidden','Archived hidden import',true),adopted('removed','Archived hidden adoption')];
+ const receipts=['fallback','concealed','import','adopt','hidden','removed','queued','cancelled'].map(id=>({
+  fresh:false,id:'turn-'+id,session:id,prompt:'Archived prompt',phase:id==='queued'||id==='cancelled'?id:'completed',text:'',detail:'',
+  native_pid:null,model:null,local_tool_calls:0,thread:native.thread,turn:'turn',accepted_ms:1,
+  handshake_ms:null,dispatch_ms:id==='queued'||id==='cancelled'?null:2,first_output_ms:null,revision:1,policy:'fixture',runner:'codex',delivery:'observed',
+ }));
+ try {
+  await page.route(url=>url.pathname==='/api/workspace',route=>route.fulfill({json:{...workspace,sessions,receipts},
+   headers:{'x-deck-workspace-cursor':'0'.repeat(32)+':1'}}));
+  await page.route('**/api/sidebar',route=>route.fulfill({json:{projects:{},
+   adopted_order_keys:{adopt:key('adopt'),fallback:fingerprintKey('fallback'),concealed:fingerprintKey('concealed')},
+   session_order:{[project.id]:[fingerprintKey('fallback'),key('adopt')]},
+   sessions:{
+   [fingerprintKey('fallback')]:{hidden:false,title:'Resumed fallback'},
+   [fingerprintKey('concealed')]:{hidden:true},
+   [key('fallback')]:{hidden:true},[key('concealed')]:{hidden:false,title:'Archived unrelated'},
+   [key('adopt')]:{hidden:false,title:'Resumed adoption'},[key('removed')]:{hidden:true},
+  }}}));
+  await page.route(url=>url.pathname==='/api/history/projects',route=>route.fulfill({json:{
+   source:'source',adopted:true,projects:[{projectId:project.id,path:project.root,name:'Fixture',available:true}],issues:[],
+  }}));
+  await page.route(url=>url.pathname==='/api/history/projects/project/sessions',route=>route.fulfill({json:{
+   sessions:['opened','adopt','old','fallback'].map(sessionId=>({sessionId,title:'Archived '+sessionId,
+    createdAt:'2026-02-01',members:{lead:{runnerId:'codex',modelId:'codex'}}})),
+  }}));
+  await page.goto(server.url.href,{waitUntil:'commit'});
+  const nav=page.locator('.project-navigation');
+  const button=(name:string)=>nav.getByRole('button',{name,exact:true});
+  await button('Archived old').waitFor();
+  await button('Resumed adoption').waitFor();
+  const matched=nav.locator('.session').filter({hasText:'Resumed'});
+  expect(await matched.allTextContents()).toEqual(['Resumed fallback','Resumed adoption','Resumed import']);
+  expect(await button('Archived unrelated').count()).toBe(0);
+  expect(await button('Archived concealed').count()).toBe(0);
+  await button('Resumed fallback').click();
+  await page.getByRole('heading',{name:'Previous title',exact:true}).waitFor();
+  await button('Search projects and sessions').click();
+  const search=nav.getByRole('searchbox');
+  await search.fill('resumed');
+  expect(await matched.allTextContents()).toEqual(['Resumed fallback','Resumed adoption','Resumed import']);
+  expect(await button('Resumed import').isVisible()).toBe(true);
+  expect(await button('Resumed adoption').isVisible()).toBe(true);
+  for(const query of ['archived','old name','previous title']){
+   await search.fill(query);
+   expect(await nav.locator('.project-group').count()).toBe(0);
+  }
+  await search.fill('fixture');
+  expect(await button('Queued import').isVisible()).toBe(true);
+  expect(await nav.locator('.session').count()).toBe(5);
+  await button('Resumed adoption').click();
+  await search.waitFor({state:'hidden'});
+  expect(await button('Resumed adoption').getAttribute('aria-current')).toBe('page');
+ } finally {await page.close();}
+},15000);
