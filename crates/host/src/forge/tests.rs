@@ -1004,7 +1004,12 @@ async fn send_follows_new_commits_but_not_rewritten_history_or_revoked_authority
             .current_dir(args["worktreePath"].as_str().unwrap())
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
-            .args(["-c", "user.email=test@example.invalid", "-c", "user.name=test"])
+            .args([
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "user.name=test",
+            ])
             .args(list)
             .output()
             .unwrap();

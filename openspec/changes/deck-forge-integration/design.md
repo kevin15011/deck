@@ -43,7 +43,7 @@ Forge must detect that Deck's database was restored or replaced, because a missi
 
 Keep the incarnation ID and a counter in the database, and the same pair in a private file outside it. Write the higher counter to the file, durably, before each operation record commits. When Deck opens the store, a file counter ahead of the database by more than the one permitted unfinished write, a different ID or a missing side means that continuity is uncertain. Deck then creates a new incarnation. Forge already refuses to look up an attempt under a changed host, so uncertain work goes to attention.
 
-A counter exactly one ahead is ambiguous: it can be an unfinished write or a restore from just before the last commit. Record the operation key and digest in the file with the counter. Rotate, unless the operation is replayed with that same key and digest, in which case it is answered as `unknown`.
+A counter exactly one ahead is ambiguous: it can be an unfinished write or a restore from just before the last commit. Record the operation type, key and digest in the file with the counter. Rotate, unless the operation is replayed with that same key and digest, in which case it is answered as `unknown`.
 
 Every writable open maintains the incarnation, so ordinary Deck keeps one small private file beside its database. The authorization and receipt tables are created only when Forge is enabled, and the binding indexes and triggers with the first bound session. Read-only status never creates them.
 
@@ -72,9 +72,11 @@ Start `deck-forge rpc --state-dir <absolute> --project-id <opaque> --project <ab
 
 The binding covers: parent project and filesystem identity, common Git directory identity, worktree identity, branch, base, work ID, execution project, session, profile revision and policy revision. Deck checks the identities itself and compares them with those Forge sends. It checks again at admission, queue claim, native startup, member launch and before tools that change files.
 
+A first send requires the branch to be exactly at the recorded base. A later one requires the recorded base to be an ancestor of the branch head, so new commits are accepted and rewritten history is refused. The startup check also applies to messages the user sends in a bound session, and it needs the Forge state directory. While Forge is not loaded, or after the worktree changes branch, those messages fail with an explanation. 12A decides how the user takes such a session over.
+
 `session.send` shares one admission core with the browser. The operation record commits with the normal receipt before any worker starts. No model call, network access or child process runs under those locks.
 
-`expectedContractRevision` is an effective Forge revision. It advances when assignments, approval mode, generation, grants or restricted policy change. Returning a setting to its earlier value does not restore an earlier revision.
+`expectedContractRevision` is an effective Forge revision. It advances when assignments, approval mode, generation, grants or restricted policy change. Returning a setting to its earlier value does not restore an earlier revision. Opening or resolving a decision also advances it, so a correction prepared before the decision is refused.
 
 `canSubmit` requires current authorization, the expected revision, no newer user message or steering, no queued input or blocking decision, a proven stop of any previous attempt, and available capacity. Compare durable admission order, never clock times. The same projection serves `session.get` and the final check inside admission. A user message always wins.
 
