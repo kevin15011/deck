@@ -65,9 +65,9 @@ Deck SHALL create at most one visible session per Forge creation key, bound to o
 - **WHEN** the path, Git directory, branch, base, profile or work differs from the binding
 - **THEN** no session is created and no work starts
 
-#### Scenario: Trust stays separate
-- **WHEN** a bound session is created
-- **THEN** its project keeps ordinary trust off and no turn starts
+#### Scenario: Trust follows the project
+- **WHEN** Deck creates a session for a trusted project
+- **THEN** the worktree has the same trust and no turn starts
 
 ### Requirement: Durable admission (FI-04)
 Deck SHALL record each Forge operation with its effect and SHALL NOT report absence that it cannot prove.
@@ -104,29 +104,25 @@ A user message or decision SHALL take precedence over automatic work.
 - **WHEN** a turn is interrupted and its process is proven stopped
 - **THEN** capacity is released, queued user input runs once and the interrupted turn is not resent
 
-### Requirement: Restricted execution (FI-06)
-Automatic work SHALL run only with a runner whose restrictions have been demonstrated.
+### Requirement: Ordinary execution (FI-06)
+Forge work SHALL run in ordinary Deck sessions, with the runner, account and approval mode the user chose, and without restrictions that ordinary sessions do not have.
 
-#### Scenario: Escape attempts
-- **WHEN** the runner, a member or a descendant tries to reach credentials, other worktrees, host state or GitHub changes
-- **THEN** the attempt fails
+#### Scenario: Any runner
+- **GIVEN** a profile that uses any runner available to ordinary sessions
+- **WHEN** Forge sends work
+- **THEN** the session runs it with that runner and its existing sign-in
 
-#### Scenario: Unqualified runner
-- **WHEN** the selected runner cannot enforce the restrictions
-- **THEN** automatic work asks for the user and does not run with wider permissions
+#### Scenario: Approval mode
+- **WHEN** a profile saves `relay` or `yolo`
+- **THEN** its new sessions start in that mode and the user can change it in the session
 
-#### Scenario: Origin inherited
-- **GIVEN** an automatic turn that delegated work
-- **WHEN** the member runs, finishes and queues its continuation
-- **THEN** the member and the continuation keep the automatic origin and its restrictions
+#### Scenario: Permission prompt
+- **WHEN** a session asks for permission
+- **THEN** it waits for the user as an ordinary session does, and Forge does not answer
 
-#### Scenario: User writes in a bound session
+#### Scenario: User writes in the session
 - **WHEN** the user sends a message in a session that Forge created
-- **THEN** it runs with the user's ordinary permissions and does not change the origin of automatic work
-
-#### Scenario: Missing origin
-- **WHEN** Deck cannot find the origin of an attempt in a bound session
-- **THEN** the attempt does not start
+- **THEN** it runs as in any other session, even if Forge is off or the worktree changed branch
 
 ### Requirement: Tool-free coordinator (FI-07)
 The coordinator SHALL run one bounded inference without tools, project access or a visible session.

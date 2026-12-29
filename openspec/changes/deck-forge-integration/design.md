@@ -9,7 +9,7 @@ Paths starting with `H/` are under `crates/host/src/`, and `F/` under `frontend/
 | Installation, integrity and binary selection | Worktree creation and Git reconciliation |
 | Browser authentication and explicit authorization | Project configuration and queue |
 | Profile revisions and provider credentials | Eligibility, GitHub evidence and publication |
-| Restricted bindings, session admission and receipts | Correction budgets and readiness |
+| Worktree bindings, session admission and receipts | Correction budgets and readiness |
 | Timer, cancellation and shutdown | Next wake time |
 
 Deck stores a small authorization record per project and leaves the workflow ledger to Forge.
@@ -17,11 +17,10 @@ Deck stores a small authorization record per project and leaves the workflow led
 ## Findings that shape the design
 
 1. `launcher.json` holds an administrator credential (`H/main.rs:127-185`). Forge receives neither that file nor its path, any cookie or a generic authenticated client.
-2. Registering a project leaves it untrusted (`H/projects.rs:429-452`). Trust is per project. Forge execution uses its own session-bound authorization and never sets project trust.
+2. Registering a project leaves it untrusted (`H/projects.rs:429-452`). Trust is per project. A worktree project takes its parent's trust.
 3. `set_approvals` changes the approval mode without advancing the contract revision (`H/session_contract.rs:66-81`). An optimistic check on that revision is not enough.
 4. Removing a session deletes its receipts (`H/sessions.rs:466-506`). A missing receipt does not prove that nothing was admitted.
 5. A settled receipt can still have a live worker. A terminal phase does not prove that execution stopped.
-6. `relay` does not confine a runner to its worktree. Trusted external access and earlier consent can release operations.
 7. No tool-free inference call exists. Claude's `accountRead` only reads account data.
 
 ## Storage
@@ -61,7 +60,7 @@ Start `deck-forge rpc --state-dir <absolute> --project-id <opaque> --project <ab
 
 - Follow the framing, limits and deadlines in Forge's `protocol-v1.md`. Test against the shared vectors generated from its grammar.
 - Create a fresh nonce and capability per invocation. The capability travels only in hello and in later request envelopes. It never appears in arguments, environment, logs, stored state or errors.
-- Pass an allowlisted environment. GitHub credentials reach Forge through the user's `gh` configuration. They never reach a runner child or a model.
+- Pass an allowlisted environment. GitHub credentials reach Forge through the user's `gh` configuration. Forge never puts them in a prompt or a model call.
 - Serve Forge's requests while waiting for its answer. A nested call does not extend the original deadline.
 - Cancel by terminating and reaping the whole process group. The outcome of an unanswered change stays unknown until reconciled.
 - Production starts only a verified, admitted release. `DECK_FORGE_BIN` works only in an explicit development launch with separate Deck and Forge state.
@@ -70,56 +69,36 @@ Start `deck-forge rpc --state-dir <absolute> --project-id <opaque> --project <ab
 
 `session.create` validates the authorization, the profile revision and the worktree, then commits the execution project, session and operation record in one transaction. It starts no turn.
 
-The binding covers: parent project and filesystem identity, common Git directory identity, worktree identity, branch, base, work ID, execution project, session, profile revision and policy revision. Deck checks the identities itself and compares them with those Forge sends. It checks again at admission, queue claim, native startup, member launch and before tools that change files.
+The binding covers: parent project and filesystem identity, common Git directory identity, worktree identity, branch, base, work ID, execution project, session, profile revision and policy revision. Deck checks the identities itself and compares them with those Forge sends, when it creates the session and before it admits each Forge message.
 
-A first send requires the branch to be exactly at the recorded base. A later one requires the recorded base to be an ancestor of the branch head, so new commits are accepted and rewritten history is refused. The startup check also applies to messages the user sends in a bound session, and it needs the Forge state directory. While Forge is not loaded, or after the worktree changes branch, those messages fail with an explanation. 12A decides how the user takes such a session over.
+A first send requires the branch to be exactly at the recorded base. A later one requires the recorded base to be an ancestor of the branch head, so new commits are accepted and rewritten history is refused. These checks run when Forge sends. They never block a message the user writes in the session, whether or not Forge is loaded.
 
 `session.send` shares one admission core with the browser. The operation record commits with the normal receipt before any worker starts. No model call, network access or child process runs under those locks.
 
-`expectedContractRevision` is an effective Forge revision. It advances when assignments, approval mode, generation, grants or restricted policy change. Returning a setting to its earlier value does not restore an earlier revision. Opening or resolving a decision also advances it, so a correction prepared before the decision is refused.
+`expectedContractRevision` is an effective Forge revision. It advances when assignments, approval mode, generation, grants or Forge policy change. Returning a setting to its earlier value does not restore an earlier revision. Opening or resolving a decision also advances it, so a correction prepared before the decision is refused.
 
 `canSubmit` requires current authorization, the expected revision, no newer user message or steering, no queued input or blocking decision, a proven stop of any previous attempt, and available capacity. Compare durable admission order, never clock times. The same projection serves `session.get` and the final check inside admission. A user message always wins.
 
 Same key and payload returns the original receipt. Same key with a different payload or operation returns `CONFLICT`. Operation records survive session removal.
 
-## Restricted execution
+## Execution
 
-The runner may use its worktree, private scratch space and the Git metadata needed for a local commit. It gets no credentials, host configuration, launcher record, Forge state, other worktrees, GitHub changes, unrestricted MCP servers, hooks or plugins. The limits cover delegated members and descendants, and survive resume and process reuse. Ordinary session consent does not apply.
+Deck runs the work and Forge does not. Forge uses `git` and `gh` to manage worktrees, issues and pull requests. A Forge session is an ordinary Deck session whose directory is the worktree:
 
-Deck qualifies one runner first, with real confinement tests on each platform. A runner that is not qualified gets `APPROVAL_REQUIRED` for automatic work. Deck never falls back to an unrestricted mode or YOLO. If confinement prevents a safe commit, Deck adds a narrow local commit operation and does not open the shared Git directory.
+- The user chooses any runner and model that ordinary sessions offer. The runner uses the account it is already signed in to.
+- The profile stores the approval mode with the same two choices as an ordinary session, `relay` or `yolo`. New profiles start in `relay`. The user can change the mode in the session at any time.
+- The worktree project takes the parent project's trust when it is created. The parent must be trusted for Forge to be enabled.
+- Tools, commands, delegation, permission prompts and process reuse follow the ordinary rules. There is no separate sandbox, tool list, runner qualification or extra consent.
+- A permission prompt waits for the user in the session, as it always does. Forge sees `waiting_approval` and moves on with other work.
 
-### Execution origin
+The instructions ask the session to commit in its branch and leave the push and the pull request to Forge.
 
-The binding says where a session runs. It does not say who authorized a turn, because the user can also write in a bound session. Each receipt and member attempt therefore carries an immutable origin, stored under its own ID.
-
-| Input | Origin |
-|---|---|
-| `session.send` from Forge | Automatic, captured at admission |
-| Delegated member | Inherited from the attempt that delegated it |
-| Continuation after a member finishes | Inherited from the originating receipt |
-| Browser message | User |
-
-An automatic origin never gains permissions from a user message, and a user message never inherits the automatic restrictions. Neither origin resumes or reuses the other's runner process or native thread. A record that should have an origin and does not is refused. Recovery reads the stored origin and never infers it.
-
-### First candidate
-
-Codex `app-server`, in a new process for each attempt, with its native commands disabled and a closed set of tools supplied by Deck. Deck already runs a scoped Codex this way for read-only investigation. None of the four installed runners qualifies today, and native permission rules or Deck's own permission relay are not confinement.
-
-Deck makes the local commit. The runner never reaches Git metadata, because a linked worktree shares its objects and most of its refs with the user's repository. The commit runs no hooks, filters or signing, advances only the bound branch from the expected parent, and records its intent so an interrupted commit is reconciled and not repeated.
-
-Fast checks such as a version string do not qualify a runner. Qualification is tied to the exact executable, operating system, provider and policy, and is proved by operations that must succeed and operations that must fail.
-
-### Open decisions
-
-These need the user, and 10C.1 and 10C.4 do not depend on them.
-
-1. **Model provider.** The runner either signs in with the user's existing Codex account, which its own process can read, or uses a local model that needs no credential.
-2. **Project commands.** The first version either runs no project commands and relies on the pull request's checks, or adds a separate confined environment for them.
+This replaces an earlier plan to confine the runner and qualify one at a time. The user rejected it on 2026-12-29: ordinary sessions already have a permission model, and extra blocks made Deck worse in the past.
 
 ## Coordinator
 
-One bounded inference through a qualified provider, with no tools, project access, persistence or visible session. Record the validated result under its key before answering. A replay returns the recorded result. An analysis changes nothing outside Deck, so when no result was recorded and the earlier process is proven stopped, the call may run again. The first recorded result wins.
+One bounded call to the Lead model of the project's profile, through the runner and account the user already has. It has no tools, project access or visible session. Record the validated result under its key before answering. A replay returns the recorded result. An analysis changes nothing outside Deck, so when no result was recorded and the earlier process is proven stopped, the call may run again. The first recorded result wins.
 
 ## Order
 
-Tasks 9A to 13 in `tasks.md` are separate pull requests. Automatic execution stays unavailable until 10C.5 passes.
+Tasks 9A to 13 in `tasks.md` are separate pull requests.

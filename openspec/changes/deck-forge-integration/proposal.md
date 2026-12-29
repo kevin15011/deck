@@ -9,7 +9,7 @@ People want Deck to work on several tasks at once without mixing their changes, 
 - An experimental Deck Forge entry in settings. It is off after installation, and each project is enabled separately.
 - Named assignment profiles that the host stores as immutable revisions, so work continues with the profile it started with while the browser is closed.
 - A private channel to bounded `deck-forge rpc` child processes. Deck owns the timer. There is no daemon and no listening port.
-- Visible Deck sessions bound to one Forge worktree, with restricted permissions and durable admission.
+- Visible Deck sessions bound to one Forge worktree, with the ordinary permission choices and durable admission.
 - A coordinator model call without tools.
 
 ## What does not change
