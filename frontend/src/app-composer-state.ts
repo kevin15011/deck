@@ -227,7 +227,7 @@ export function pendingInputCallbacks({
    !pendingCommands(localStorage, owner, p.session).some((saved) => JSON.stringify(saved) === JSON.stringify(p))
   )
    return;
-  images.consume(owner, p.attachments);
+  const positions = images.consume(owner, p.attachments);
   const durableDraft = load(owner + '.draft');
   const volatileDraft = volatileDrafts.current.get(owner);
   const submittedDraft = volatileDraft?.text ?? durableDraft;
@@ -235,6 +235,7 @@ export function pendingInputCallbacks({
    p,
    scope.current === owner ? draftRef.current : submittedDraft,
    submittedDraft,
+   positions,
   );
   if (remaining !== undefined) {
    if (!volatileDraft || durableDraft === volatileDraft.baseline) {

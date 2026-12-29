@@ -1,3 +1,4 @@
+import {recallPositions,remapMarkers} from './image-markers';
 import {imageAttachment,type Receipt} from './api';
 import {recoverDraft} from './draft-storage';
 export function escapeInput(receipts:Receipt[]):{kind:'recall'|'interrupt';input:Receipt}|undefined {
@@ -29,23 +30,25 @@ function records(storage:Storage,owner:string,session:string){
  }
  return entries;
 }
-function finishRecall(storage:Storage,owner:string,key:string,record:Recovery,publish:(text:string)=>void,images:(input:RecoveryInput)=>void){
- const text=recoverDraft(storage,'deck2.'+owner+'.draft',identity(record.input),record.input.prompt);
+function finishRecall(storage:Storage,owner:string,key:string,record:Recovery,publish:(text:string)=>void,images:(input:RecoveryInput)=>void,existing?:()=>Array<string|undefined>){
+ const positions=recallPositions(existing?.()??[],record.input.attachments.map(image=>image.id));
+ const prompt=remapMarkers(record.input.prompt,positions);
+ const text=recoverDraft(storage,'deck2.'+owner+'.draft',identity(record.input),prompt);
  publish(text);images(record.input);
  // Text has an atomic applied marker; images merge by attachment identity.
  // A failure at any point leaves the intent available for another reconciliation.
  storage.removeItem(key);
 }
-export function reconcileRecalls(storage:Storage,owner:string,session:string,receipts:Receipt[],publish:(text:string)=>void,images:(input:RecoveryInput)=>void){
+export function reconcileRecalls(storage:Storage,owner:string,session:string,receipts:Receipt[],publish:(text:string)=>void,images:(input:RecoveryInput)=>void,existing?:()=>Array<string|undefined>){
  for(const {key,record} of records(storage,owner,session)){
   const input=receipts.find(r=>identity(r)===identity(record.input));
   if(!record.confirmed&&input?.recalled_ms===undefined)continue;
   if(input&&(input.prompt!==record.input.prompt||JSON.stringify(input.attachments)!==JSON.stringify(record.input.attachments)))throw Error('Recall receipt differs from saved input. Browser storage preserved.');
-  finishRecall(storage,owner,key,record,publish,images);
+  finishRecall(storage,owner,key,record,publish,images,existing);
  }
 }
 /** Save intent before the network effect; only exact acknowledgement or durable projection restores it. */
-export async function restoreInput(storage:Storage,owner:string,input:Receipt,cancel:()=>Promise<unknown>,publish:(text:string)=>void,images:(input:RecoveryInput)=>void):Promise<boolean>{
+export async function restoreInput(storage:Storage,owner:string,input:Receipt,cancel:()=>Promise<unknown>,publish:(text:string)=>void,images:(input:RecoveryInput)=>void,existing?:()=>Array<string|undefined>):Promise<boolean>{
  retainRecall(storage,owner,input);
  const reply=await cancel();
  if(!reply||typeof reply!=='object'||!('id' in reply)||reply.id!==input.id||!('session' in reply)||reply.session!==input.session||!('attempt' in reply)||reply.attempt!==input.attempt||!('state' in reply)||reply.state!=='cancelled')return false;
@@ -54,5 +57,5 @@ export async function restoreInput(storage:Storage,owner:string,input:Receipt,ca
  if(raw===null)return true;
  const record=JSON.parse(raw) as Recovery;record.confirmed=true;
  storage.setItem(key,JSON.stringify(record));
- finishRecall(storage,owner,key,record,publish,images);return true;
+ finishRecall(storage,owner,key,record,publish,images,existing);return true;
 }

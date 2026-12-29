@@ -2,6 +2,7 @@
 //! command admission. Receipt references pin bytes; staging is never auto-evicted.
 use crate::Store;
 use deck2_shared::{ImageAttachment, LeadImage, Mode, ProjectBinding, Receipt};
+use image::GenericImageView;
 use rusqlite::{OptionalExtension, params};
 use std::{
     collections::HashMap,
@@ -302,6 +303,48 @@ pub fn validate(bytes: &[u8]) -> Result<ImageAttachment, String> {
         image::ImageFormat::WebP => "image/webp",
         _ => return Err("Only PNG, JPEG and WebP images are supported".into()),
     };
+    let (width, height) = decode_pixels(bytes, format)?.dimensions();
+    Ok(ImageAttachment {
+        id: uuid::Uuid::new_v4().to_string(),
+        digest: crate::tasks::digest(bytes),
+        mime: mime.into(),
+        size: bytes.len() as u64,
+        width,
+        height,
+    })
+}
+
+pub(crate) const PNG_TOO_LARGE: &str =
+    "The converted TIFF exceeds 5 MiB as a PNG. Reduce the image size and try again.";
+
+// Called inside decode_image's blocking task and semaphore, before validate hashes the stored bytes.
+pub(crate) fn browser_image(bytes: axum::body::Bytes) -> Result<axum::body::Bytes, String> {
+    if bytes.len() > MAX_IMAGE {
+        return Err("Image exceeds 5 MiB".into());
+    }
+    if image::guess_format(&bytes).ok() != Some(image::ImageFormat::Tiff) {
+        return Ok(bytes);
+    }
+    let pixels = decode_pixels(&bytes, image::ImageFormat::Tiff)?;
+    let pixels = match pixels.color() {
+        image::ColorType::Rgb32F => image::DynamicImage::ImageRgb8(pixels.into_rgb8()),
+        image::ColorType::Rgba32F => image::DynamicImage::ImageRgba8(pixels.into_rgba8()),
+        _ => pixels,
+    };
+    // Allow one overflow byte so even a truncated PNG trailer is detected.
+    let mut png = vec![0; MAX_IMAGE + 1];
+    let mut output = Cursor::new(png.as_mut_slice());
+    let result = pixels.write_to(&mut output, image::ImageFormat::Png);
+    let written = output.position() as usize;
+    if written > MAX_IMAGE {
+        return Err(PNG_TOO_LARGE.into());
+    }
+    result.map_err(|_| "Cannot encode TIFF as PNG")?;
+    png.truncate(written);
+    Ok(png.into())
+}
+
+fn decode_pixels(bytes: &[u8], format: image::ImageFormat) -> Result<image::DynamicImage, String> {
     let reader = || {
         let mut r = image::ImageReader::with_format(Cursor::new(bytes), format);
         let mut limits = image::Limits::default();
@@ -325,16 +368,9 @@ pub fn validate(bytes: &[u8]) -> Result<ImageAttachment, String> {
     // Decode sequentially with an allocation ceiling, not just a trusted header.
     reader()
         .decode()
-        .map_err(|_| "Malformed or unsupported image data")?;
-    Ok(ImageAttachment {
-        id: uuid::Uuid::new_v4().to_string(),
-        digest: crate::tasks::digest(bytes),
-        mime: mime.into(),
-        size: bytes.len() as u64,
-        width,
-        height,
-    })
+        .map_err(|_| "Malformed or unsupported image data".into())
 }
+
 impl Store {
     pub(crate) fn init_images(&self) -> Result<(), String> {
         self.conn.execute_batch("CREATE TABLE IF NOT EXISTS images (id TEXT PRIMARY KEY, session TEXT NOT NULL, upload TEXT NOT NULL, metadata TEXT NOT NULL, bytes BLOB NOT NULL, UNIQUE(session,upload)); CREATE TABLE IF NOT EXISTS image_cancellations (session TEXT NOT NULL, upload TEXT NOT NULL, PRIMARY KEY(session,upload));").map_err(|_|"Cannot initialize private image storage".into())

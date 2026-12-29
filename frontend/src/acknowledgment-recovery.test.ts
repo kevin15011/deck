@@ -15,7 +15,7 @@ function fixture(){
  const volatileDrafts={current:new Map<string,{text:string;baseline:string}>()};
  const load=(k:string)=>readDraft(localStorage,'deck2.'+k),save=(k:string,v:string)=>writeDraft(localStorage,'deck2.'+k,v);
  const imagesByOwner=new Map<string,ImageAttachment[]>();
- const images={consume:(owner:string,ids:string[])=>imagesByOwner.set(owner,(imagesByOwner.get(owner)||[]).filter(a=>!ids.includes(a.id)))};
+ const images={consume:(owner:string,ids:string[])=>{imagesByOwner.set(owner,(imagesByOwner.get(owner)||[]).filter(a=>!ids.includes(a.id)));return ids.map(()=>0);}};
  const setDraft=(v:string)=>{draftRef.current=v;};
  const clearPending=(p:PendingCommand,owner=scope.current)=>forgetCommand(localStorage,owner,p);
  let cleared=0;const onDraftCleared=()=>{cleared++;};
