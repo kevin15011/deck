@@ -244,3 +244,38 @@ pub(super) fn status(v: &Value) -> bool {
             .is_some_and(|a| a.len() <= 100 && a.iter().all(worktree))
         && v.get("nextCursor").is_none_or(id)
 }
+
+pub(super) fn run(v: &Value) -> bool {
+    object(
+        v,
+        &[
+            "runId",
+            "coalesced",
+            "partial",
+            "examined",
+            "queued",
+            "started",
+            "blocked",
+            "actions",
+        ],
+        &["nextWakeAt", "reason"],
+    ) && id(&v["runId"])
+        && v["coalesced"].is_boolean()
+        && v["partial"].is_boolean()
+        && ["examined", "queued", "started", "blocked"]
+            .iter()
+            .all(|k| uint(&v[*k]))
+        && v.get("nextWakeAt")
+            .is_none_or(|t| t.as_i64().is_some_and(|n| n > 0))
+        && v.get("reason").is_none_or(id)
+        && v["actions"].as_array().is_some_and(|a| {
+            a.iter().all(|x| {
+                object(x, &["issueId", "number", "reason"], &["workId", "detail"])
+                    && (x["issueId"].is_null() || id(&x["issueId"]))
+                    && (x["number"].is_null() || x["number"].as_i64().is_some_and(|n| n > 0))
+                    && id(&x["reason"])
+                    && x.get("workId").is_none_or(id)
+                    && x.get("detail").is_none_or(Value::is_string)
+            })
+        })
+}

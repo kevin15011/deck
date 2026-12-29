@@ -749,6 +749,7 @@ impl Store {
         }
         store.init_lead_image_shares()?;
         store.init_forge_profiles()?;
+        store.init_forge_operations()?;
         Self::inspect(&store.conn, project)?;
         store.conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS receipts_pending ON receipts(id)

@@ -356,3 +356,24 @@ pub(crate) fn routes() -> Router<App> {
         .route("/api/forge/profiles/{id}/{revision}", get(exact))
         .layer(DefaultBodyLimit::max(16 * 1024))
 }
+
+pub(crate) fn available(app: &App, profile: &Profile) -> bool {
+    let cache = app.forge_inventory.lock().unwrap();
+    profile.members.len() == contract::MEMBERS.len()
+        && profile.members.values().all(valid_assignment)
+        && cache.project == app.project
+        && cache
+            .checked
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(30))
+        && contract::validate_inventory(&cache.data, &profile.members).is_ok()
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_inventory(app: &App, data: Value) {
+    *app.forge_inventory.lock().unwrap() = Inventory {
+        project: app.project.clone(),
+        checked: Some(Instant::now()),
+        data,
+        ..Inventory::default()
+    };
+}

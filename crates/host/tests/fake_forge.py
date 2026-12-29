@@ -30,7 +30,11 @@ mode = pathlib.Path("mode").read_text()
 h = receive()
 a = h["args"]
 cap = a["cap"]
-assert a["scope"] == dict(project=project, mode="read", revision=1)
+if mode == "identity":
+    pathlib.Path("host").write_text(a["hostId"])
+    mode = "status"
+work = mode in ("lost", "recover")
+assert a["scope"] == dict(project=project, mode="work" if work else "read", revision=1)
 assert h["op"] == "hello" and h["v"] == a["min"] == a["max"] == 1
 assert len(cap) >= 32 and cap != a["nonce"]
 assert set(os.environ) <= {"PATH", "LC_CTYPE"}
@@ -59,8 +63,28 @@ if mode == "premature":
     sys.exit()
 send(hello)
 s = receive()
-assert s["id"] != h["id"] and s["op"] == "status" and s["cap"] == cap
+assert s["id"] != h["id"] and s["op"] == ("run" if work else "status") and s["cap"] == cap
 assert s["args"]["projectId"] == project
+if work:
+    assert s["args"]["trigger"] == "reconcile" and not s["args"]["dryRun"]
+    args = json.loads(pathlib.Path("request").read_text())
+    send(dict(v=1, id="f1", op="session.create", args=args, cap=cap))
+    reply = receive()
+    assert reply["ok"]
+    if mode == "lost":
+        os._exit(1)
+    send(dict(v=1, id="f2", op="operation.get", args=dict(key=args["key"], operation="session.create"), cap=cap))
+    record = receive()["result"]
+    assert record["operation"] == "session.create" and record["state"] == "completed"
+    assert record["result"] == reply["result"] and record["sessionId"] == reply["result"]["sessionId"]
+    pathlib.Path("receipt").write_text(json.dumps(reply["result"]))
+    send(dict(v=1, id=s["id"], ok=True, result=dict(runId="r", coalesced=False, partial=False,
+         examined=1, queued=0, started=0, blocked=0, actions=[])))
+    sys.exit()
+if mode == "read-create":
+    send(dict(v=1, id="fcreate", op="session.create", cap=cap, args=json.loads(pathlib.Path("request").read_text())))
+    assert receive()["error"]["code"] == "UNAUTHORIZED"
+    mode = "status"
 if mode == "stall":
     child = subprocess.Popen(["/bin/sleep", "60"])
     pathlib.Path("pids").write_text(f"{os.getpid()} {child.pid}")

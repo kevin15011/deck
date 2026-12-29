@@ -1,5 +1,10 @@
-//! One read-only RPC per owned child. No installed Forge release is admitted yet.
+//! One bounded RPC per owned child. No installed Forge release is admitted yet.
+mod binding;
+mod creation;
+mod storage;
 mod wire;
+
+use creation::Scope;
 
 use crate::{
     forge_profiles,
@@ -52,6 +57,12 @@ impl App {
             return;
         };
         if let Some(launch) = Launch::development(deck, default, state, Path::new(&binary)) {
+            self.install_development(launch);
+        }
+    }
+
+    fn install_development(&self, launch: Launch) {
+        if self.store.lock().unwrap().provision_forge().is_ok() {
             let _ = self.forge.development.set(launch);
         }
     }
@@ -157,6 +168,11 @@ pub(crate) async fn status(
 }
 
 async fn run(app: &App, cursor: Option<&String>) -> Result<Value> {
+    invoke(app, cursor, false).await
+}
+
+// Reserved for the internal reconciler. No installed release or HTTP route can request work.
+async fn invoke(app: &App, cursor: Option<&String>, work: bool) -> Result<Value> {
     let launch = app.forge.development.get().ok_or(Error::Unavailable)?;
     let permit = app
         .forge
@@ -165,18 +181,35 @@ async fn run(app: &App, cursor: Option<&String>) -> Result<Value> {
         .try_lock_owned()
         .map_err(|_| Error::Busy)?;
     let project = projects::id(&app.project);
-    let binding = {
+    let (binding, scope) = {
         let store = app.store.lock().unwrap();
         if !store.trusted_project(&app.project).unwrap_or(false) {
             return Err(Error::Unavailable);
         }
-        store
-            .project_by_id(&project)
+        let host = storage::Marker::current(&store.conn)
             .map_err(|_| Error::Unavailable)?
+            .host;
+        let binding = store
+            .project_by_id(&project)
+            .map_err(|_| Error::Unavailable)?;
+        let revision = if work {
+            Scope::work_revision(&store, &binding, &host).map_err(|_| Error::Unavailable)?
+        } else {
+            1
+        };
+        let scope = Scope {
+            project: &project,
+            host,
+            revision,
+            work,
+        };
+        (binding, scope)
     };
     projects::validate(&binding).map_err(|_| Error::Unavailable)?;
     let mut args = json!({"projectId":project,"limit":100});
-    if let Some(cursor) = cursor {
+    if work {
+        args = json!({"projectId":project,"key":uuid::Uuid::new_v4().to_string(),"trigger":"reconcile","dryRun":false});
+    } else if let Some(cursor) = cursor {
         args["cursor"] = json!(cursor);
         if !wire::id(&args["cursor"]) {
             return Err(Error::Invalid);
@@ -189,7 +222,7 @@ async fn run(app: &App, cursor: Option<&String>) -> Result<Value> {
         .map_err(|_| Error::Unavailable)?;
     let mut input = child.stdin.take().unwrap();
     let mut output = BufReader::new(child.stdout.take().unwrap());
-    let result = exchange(app, &project, args, deadline, &mut output, &mut input).await;
+    let result = exchange(app, scope, args, deadline, &mut output, &mut input).await;
     drop(input);
     group.finish(child).await.map_err(|_| Error::Crashed)?;
     result
@@ -204,7 +237,7 @@ fn unexpected(next: std::io::Result<&[u8]>) -> Error {
 
 async fn exchange(
     app: &App,
-    project: &str,
+    scope: Scope<'_>,
     args: Value,
     deadline: Instant,
     reader: &mut (impl AsyncBufRead + Unpin),
@@ -212,19 +245,30 @@ async fn exchange(
 ) -> Result<Value> {
     let nonce = secret();
     let cap = secret();
-    // No operation store exists in 9B. Assert continuity only within this
-    // invocation. Never grant work scope with this ephemeral identity.
+    let project = scope.project;
+    let mode = if scope.work { "work" } else { "read" };
+    let op = if scope.work { "run" } else { "status" };
     let handshake = async {
         let hello = json!({
             "v":1, "id":"d1", "op":"hello", "args":{
-                "min":1, "max":1, "nonce":nonce, "cap":cap, "hostId":secret(),
-                "scope":{"project":project, "mode":"read", "revision":1}, "dryRun":false
+                "min":1, "max":1, "nonce":nonce, "cap":cap, "hostId":scope.host,
+                "scope":{"project":project, "mode":mode, "revision":scope.revision}, "dryRun":false
             }
         });
         wire::send(writer, hello).await?;
         let msg = wire::read(reader).await?;
         wire::response(&msg, "d1")?;
-        wire::hello(&msg["result"], &nonce)
+        wire::hello(&msg["result"], &nonce)?;
+        if scope.work
+            && !msg["result"]["features"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f == "run")
+        {
+            return Err(Error::Incompatible);
+        }
+        Ok(())
     };
     timeout_at(deadline, handshake)
         .await
@@ -232,9 +276,9 @@ async fn exchange(
     if Instant::now() >= deadline {
         return Err(Error::Timeout);
     }
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(if scope.work { 300 } else { 10 });
     let call = async {
-        let status = json!({"v":1,"id":"d2","op":"status","args":args,"cap":cap});
+        let status = json!({"v":1,"id":"d2","op":op,"args":args,"cap":cap});
         // Reject unsolicited frames already queued alongside hello.
         tokio::select! {
             biased;
@@ -251,7 +295,12 @@ async fn exchange(
             if msg.get("op").is_none() {
                 wire::response(&msg, "d2")?;
                 let page = msg["result"].take();
-                if !wire::status(&page) || page.to_string().contains(&cap) {
+                let valid = if scope.work {
+                    wire::run(&page)
+                } else {
+                    wire::status(&page)
+                };
+                if !valid || page.to_string().contains(&cap) {
                     return Err(Error::Invalid);
                 }
                 return Ok(page);
@@ -266,6 +315,7 @@ async fn exchange(
                 || !wire::id(&msg["op"])
                 || msg["op"] == "hello"
                 || !msg["args"].is_object()
+                || msg["args"].to_string().contains(&cap)
                 || seen.len() == 1024
                 || !seen.insert(id.to_owned())
             {
@@ -275,19 +325,25 @@ async fn exchange(
             let reply = tokio::select! {
                 biased;
                 next = reader.fill_buf() => return Err(unexpected(next)),
-                result = async {
+                result = timeout_at(deadline.min(Instant::now()+Duration::from_secs(10)),async {
                     if msg["op"]=="profiles.list" {
                         list(app,project,&msg["args"],&mut profiles).await
                     } else {
-                        Err("UNSUPPORTED")
+                        scope.dispatch(app,msg["op"].as_str().unwrap(),&msg["args"]).await
                     }
-                } => result,
+                }) => result.map_err(|_|Error::Timeout)?,
             };
             if Instant::now() >= deadline {
                 return Err(Error::Timeout);
             }
             let answer = match reply {
                 Ok(result) => json!({"v":1,"id":id,"ok":true,"result":result}),
+                Err("BUSY") => {
+                    json!({"v":1,"id":id,"ok":false,"error":{"code":"BUSY","message":"BUSY","retryable":true,"outcome":"not_applied","retryAfterMs":100}})
+                }
+                Err("UNKNOWN_OUTCOME") => {
+                    json!({"v":1,"id":id,"ok":false,"error":{"code":"UNKNOWN_OUTCOME","message":"UNKNOWN_OUTCOME","retryable":false,"outcome":"unknown"}})
+                }
                 Err(code) => json!({"v":1,"id":id,"ok":false,"error":{
                     "code":code,"message":code,"retryable":false,"outcome":"not_applied"
                 }}),
