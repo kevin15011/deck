@@ -780,6 +780,21 @@ test('sidebar search temporarily reveals active matches and collapse all persist
   expect(await button(otherSession.title).isVisible()).toBe(false);
   await button(session.title).click();
   await page.getByRole('heading',{name:session.title,exact:true}).waitFor();
+  const secondToggle=nav.getByTitle(second.root,{exact:true});
+  for(const initiallyOpen of [false,true]){
+   if(initiallyOpen)await secondToggle.click();
+   expect(await secondToggle.getAttribute('aria-expanded')).toBe(String(initiallyOpen));
+   await button('Search projects and sessions').click();
+   await search.fill('other');
+   expect(await secondToggle.getAttribute('aria-expanded')).toBe('true');
+   await secondToggle.click();
+   await search.waitFor({state:'hidden'});
+   expect(await secondToggle.getAttribute('aria-expanded')).toBe('false');
+   expect(await button(session.title).isVisible()).toBe(true);
+   await page.reload({waitUntil:'commit'});
+   await button(session.title).waitFor();
+   expect(await secondToggle.getAttribute('aria-expanded')).toBe('false');
+  }
   await button('Search projects and sessions').click();
   await search.fill('session');
   expect(await expanded.count()).toBe(2);

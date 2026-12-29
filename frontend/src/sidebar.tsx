@@ -207,7 +207,6 @@ export function Sidebar({terminalsSelected,terminalCount,onTerminals,meta,setMet
  const unread=useSidebarUnread(connected,w?.host_id,visibleSelection);
  const open=expansion??[];
  const [search,setSearch]=useState<string>();
- const [folded,setFolded]=useState<string[]>([]);
  const searchInput=useRef<HTMLInputElement>(null);
  const searchButton=useRef<HTMLButtonElement>(null);
  const searching=search!==undefined;
@@ -218,7 +217,7 @@ export function Sidebar({terminalsSelected,terminalCount,onTerminals,meta,setMet
   function dismissOutside(event:MouseEvent){
    if(!(event.target instanceof Node)||searchInput.current?.contains(event.target)||searchButton.current?.contains(event.target))return;
    window.clearTimeout(pending);
-   pending=window.setTimeout(()=>updateSearch(),0);
+   pending=window.setTimeout(()=>setSearch(undefined),0);
   }
   document.addEventListener('click',dismissOutside,true);
   return()=>{
@@ -237,7 +236,7 @@ export function Sidebar({terminalsSelected,terminalCount,onTerminals,meta,setMet
  const visibleProjects=namedProjects?projects.filter(p=>w?.projects?.some(v=>v.id===p.id)&&(
   namedProjects.has(p.id)||sessions?.some(s=>s.project?.id===p.id)
  )):projects;
- const expanded=(id:string)=>query?!folded.includes(id):open.includes(id);
+ const expanded=(id:string)=>!!query||open.includes(id);
  const projectOrder={keys:projects.map(p=>p.id)};
  const ordering=useSidebarOrder(async ({project,keys})=>{
   try{
@@ -272,20 +271,16 @@ export function Sidebar({terminalsSelected,terminalCount,onTerminals,meta,setMet
  if(next)onSelect(next.id);else h.select(undefined);
  }
  }}
- function updateSearch(value?:string){
-  setSearch(value);
-  setFolded([]);
- }
  function persistExpansion(next:string[]){
   setOpen(next);
   save('sidebar-expanded',JSON.stringify(next));
  }
  function toggle(id:string){
+  persistExpansion(expanded(id)?open.filter(v=>v!==id):[...open,id]);
   if(query){
-   setFolded(expanded(id)?[...folded,id]:folded.filter(v=>v!==id));
+   setSearch(undefined);
    return;
   }
-  persistExpansion(open.includes(id)?open.filter(v=>v!==id):[...open,id]);
   if(!h.pages[id]&&h.projects.some(p=>p.projectId===id))void h.sessions(id);}
  useEffect(()=>{if(query)return;const id=open.find(id=>h.projects.some(p=>p.projectId===id)&&!h.pages[id]);if(id&&!h.busy&&connected)void h.sessions(id);},[query,open,h.pages,h.busy,connected]);
 
@@ -295,18 +290,18 @@ export function Sidebar({terminalsSelected,terminalCount,onTerminals,meta,setMet
  return <div ref={ref} className="project-navigation"><button type="button" className="quiet terminal-nav" aria-current={terminalsSelected?'page':undefined} aria-label={`Terminals · ${terminalCount} open ${terminalCount===1?'terminal':'terminals'}`} onClick={onTerminals}>Terminals <small aria-hidden="true">{terminalCount}</small></button>
  <div className="project-toolbar">
   {search===undefined?<h2>Projects</h2>:<input ref={searchInput} type="search" autoFocus aria-label="Search projects and sessions" placeholder="Search" value={search}
-   onChange={event=>updateSearch(event.target.value)}
+   onChange={event=>setSearch(event.target.value)}
    onKeyDown={event=>{
     if(event.key!=='Escape'||event.nativeEvent.isComposing)return;
     event.preventDefault();
     event.stopPropagation();
-    updateSearch();
+    setSearch(undefined);
     searchButton.current?.focus();
    }}/>}
   <button ref={searchButton} type="button" className="quiet" aria-label={searchLabel}
-   onClick={()=>updateSearch(search===undefined?'':undefined)}><NavigationIcon kind={search===undefined?'search':'close'}/></button>
+   onClick={()=>setSearch(search===undefined?'':undefined)}><NavigationIcon kind={search===undefined?'search':'close'}/></button>
   <button type="button" className="quiet" aria-label="Collapse all projects"
-   disabled={!visibleProjects.some(p=>expanded(p.id))} onClick={()=>{updateSearch();persistExpansion([]);}}><NavigationIcon kind="collapse"/></button>
+   disabled={!visibleProjects.some(p=>expanded(p.id))} onClick={()=>{setSearch(undefined);persistExpansion([]);}}><NavigationIcon kind="collapse"/></button>
   <button type="button" className="quiet navigation-add" aria-label="Add project" disabled={!connected||busy} onClick={()=>setMutation({kind:'add',action:'rename',id:'',title:''})}><NavigationIcon kind="plus"/></button>
  </div>{attention.length>0&&<section className="sidebar-attention" aria-labelledby="sidebar-attention-heading">
   <h2 id="sidebar-attention-heading">Needs attention</h2>
