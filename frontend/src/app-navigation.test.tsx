@@ -643,3 +643,87 @@ test('reconnection is never submitted by opening or cancelling the dialog', asyn
   await page.close();
  }
 },20000);
+
+test('pasted image positions follow visible previews and submitted attachment order', async () => {
+ const page = await browser.newPage({viewport: {width: 1100, height: 780}, reducedMotion: 'reduce'});
+ page.setDefaultTimeout(4000);
+ try {
+  const ids: string[] = [];
+  await page.route('**/uploads/*', route => {
+   if (route.request().method() === 'DELETE') return route.fulfill({json: {}});
+   const id = crypto.randomUUID();
+   ids.push(id);
+   return route.fulfill({json: {id, digest: 'a'.repeat(64), mime: 'image/png', width: 10, height: 10, size: 500}});
+  });
+  await page.goto(server.url.href, {waitUntil: 'commit'});
+  const prompt = page.locator('#prompt');
+  await prompt.fill('Compare before with after.');
+  const png = Buffer.from(await Bun.file('scripts/fixtures/s8c-synthetic.png').arrayBuffer()).toString('base64');
+  async function paste(at: number) {
+   await prompt.evaluate((element, {at, png}) => {
+    const input = element as HTMLTextAreaElement;
+    input.setSelectionRange(at, at);
+    const data = new DataTransfer();
+    data.items.add(new File([Uint8Array.from(atob(png), c => c.charCodeAt(0))], 'view.png', {type: 'image/png'}));
+    input.dispatchEvent(new ClipboardEvent('paste', {clipboardData: data, bubbles: true, cancelable: true}));
+   }, {at, png});
+  }
+  await paste(14);
+  expect(await prompt.inputValue()).toBe('Compare before [Image 1] with after.');
+  expect(await prompt.evaluate(element => (element as HTMLTextAreaElement).selectionStart)).toBe(24);
+  await paste(35);
+  expect(await prompt.inputValue()).toBe('Compare before [Image 1] with after [Image 2].');
+  await page.getByText('Ready', {exact: true}).nth(1).waitFor();
+  if (process.env.DECK2_EVIDENCE_DIR)
+   await page.locator('.composer-wrap').screenshot({path: process.env.DECK2_EVIDENCE_DIR + '/composer.png'});
+  await prompt.press('ControlOrMeta+z');
+  expect(await prompt.inputValue()).toBe('Compare before [Image 1] with after.');
+  expect(await page.locator('.image-draft').count()).toBe(2);
+  await prompt.press('ControlOrMeta+Shift+z');
+  expect(await prompt.inputValue()).toBe('Compare before [Image 1] with after [Image 2].');
+  await page.getByRole('button', {name: 'Remove attached image 1'}).click();
+  expect(await prompt.inputValue()).toBe('Compare before with after [Image 1].');
+  await paste(14);
+  await page.getByText('Ready', {exact: true}).nth(1).waitFor();
+  await page.reload({waitUntil: 'commit'});
+  await page.getByText('Ready', {exact: true}).nth(1).waitFor();
+  const sent = page.waitForRequest('**/api/commands');
+  await prompt.press('Enter');
+  expect((await sent).postDataJSON()).toMatchObject({
+   prompt: 'Compare before [Image 2] with after [Image 1].', attachments: [ids[1], ids[2]],
+  });
+ } finally {
+  await page.close();
+ }
+}, 15000);
+
+test('TIFF paste waits for the host PNG before enabling preview', async () => {
+ const page = await browser.newPage();
+ page.setDefaultTimeout(4000);
+ try {
+  const id = crypto.randomUUID();
+  const upload = Promise.withResolvers<void>();
+  await page.route('**/uploads/*', async route => {
+   await upload.promise;
+   await route.fulfill({json: {id, digest:'a'.repeat(64), mime:'image/png', width:10, height:10, size:500}});
+  });
+  await page.route('**/images/' + id, route => route.fulfill({path:'scripts/fixtures/s8c-synthetic.png'}));
+  await page.goto(server.url.href, {waitUntil:'commit'});
+  const prompt = page.locator('#prompt');
+  await prompt.focus();
+  await prompt.evaluate(input => {
+   const data = new DataTransfer();
+   data.items.add(new File(['tiff'], 'capture.tif'));
+   input.dispatchEvent(new ClipboardEvent('paste', {clipboardData:data, bubbles:true, cancelable:true}));
+  });
+  const preview = page.getByRole('button', {name:'Preview attached image 1'});
+  expect(await prompt.inputValue()).toBe('[Image 1]');
+  expect(await preview.isDisabled()).toBe(true);
+  expect(await preview.locator('img').count()).toBe(0);
+  upload.resolve();
+  await preview.locator('img').evaluate(element => (element as HTMLImageElement).decode());
+  expect(await preview.isEnabled()).toBe(true);
+ } finally {
+  await page.close();
+ }
+});

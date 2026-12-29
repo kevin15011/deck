@@ -58,3 +58,9 @@ test('default request transport admits real receipt JSON and preserves rejection
   expect(pendingCommands(storage,scope,input.session)).toEqual([input]);
  }finally{globalThis.fetch=originalFetch;}
 });
+
+test('acknowledgement removes consumed markers from edits and renumbers later images',()=>{
+ const sent={...input,prompt:'look [Image 1]',attachments:['sent']};
+ const edited='please look [Image 1] here [Image 2]';
+ expect(acknowledgedDraft(sent,edited,edited,[0,1])).toBe('please look here [Image 1]');
+});

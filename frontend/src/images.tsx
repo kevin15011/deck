@@ -9,6 +9,25 @@ export function recalledImages(scope:string):ImageDraft[]{
  return value.map(v=>{if(!v||typeof v.id!=='string'||typeof v.name!=='string'||typeof v.size!=='number')throw Error();return {...v,attachment:v.attachment?imageAttachment(v.attachment):undefined,status:v.attachment?'ready':'error',error:v.attachment?undefined:'Upload was interrupted. Remove this draft and select the image again.'};});
  }catch{return [{id:'invalid-saved-image',name:'Saved image draft',size:0,status:'error',error:'Saved image draft is invalid. Preserve browser storage and reconnect with a compatible client.'}];}
 }
+const mib=(bytes:number)=>(Math.ceil(bytes/1024/1024*10)/10)+' MiB';
+const retained=' Your text is retained.';
+const notAttached=' was not attached: ';
+export const isImageRejection=(message:string)=>message.includes(notAttached)&&message.endsWith(retained);
+export const isTiff=(file:{name:string;type:string})=>file.type==='image/tiff'||(!file.type&&/\.tiff?$/i.test(file.name));
+const messageImageLimit=20*1024*1024;
+export const imagesTooLarge=(items:ImageDraft[])=>items.reduce((total,item)=>total+(item.attachment?.size??0),0)>messageImageLimit;
+/** Say which limit an image missed, so the user knows what to change. */
+export function imageProblem(file:{name:string;type:string;size:number},count:number,total:number):string|undefined{
+ const name=file.name?`"${file.name.slice(0,160)}"`:'The image';
+ if(!isTiff(file)&&!(['image/png','image/jpeg','image/webp'].includes(file.type)||(!file.type&&/\.(png|jpe?g|webp)$/i.test(file.name)))){
+  const format=(file.type.startsWith('image/')?file.type.slice(6).replace(/^x-|\+xml$/g,''):/\.([a-z0-9]{1,8})$/i.exec(file.name)?.[1]||'').toUpperCase();
+  return `${name}${notAttached}${format?format+' is not supported':'its format is not supported'}. Use PNG, JPEG, WebP or TIFF.`;
+ }
+ if(!file.size)return `${name}${notAttached}the file is empty.`;
+ if(file.size>5*1024*1024)return `${name}${notAttached}it is ${mib(file.size)} and the limit is 5 MiB per image.`;
+ if(count>=8)return `${name}${notAttached}a message can have up to 8 images.`;
+ if(total+file.size>messageImageLimit)return `${name}${notAttached}the images in this message would total ${mib(total+file.size)} and the limit is 20 MiB.`;
+}
 export function useImages(onError:(message:string)=>void){
  const [drafts,setDrafts]=useState<Record<string,ImageDraft[]>>({}),current=useRef(drafts),alive=useRef(true),removals=useRef(new Set<string>()),sessions=useRef(new Map<string,string>()),controllers=useRef(new Map<string,AbortController>()),urls=useRef(new Map<string,string>());
  const persist=(scope:string,items:ImageDraft[])=>save(key(scope),JSON.stringify(items.map(({file,src,...v})=>v)));
@@ -38,22 +57,40 @@ export function useImages(onError:(message:string)=>void){
   }catch(e){if(!controller.signal.aborted&&alive.current){try{update(scope,items=>items.map(v=>v.id===item.id?{...v,status:'error',error:String(e)}:v));}catch(error){onError(String(error));}}}
   finally{if(controllers.current.get(item.id)===controller)controllers.current.delete(item.id);}
  }
- function add(scope:string,session:string,files:File[]){restore(scope,session);try{if((current.current[scope]||[]).length>=128)throw Error('Pending image removals must finish before adding more images. Reconnect to retry cleanup.');const old=(current.current[scope]||[]).filter(v=>!v.removing);let size=old.reduce((n,v)=>n+v.size,0);const items:ImageDraft[]=[];
-  for(const file of files){if(!(['image/png','image/jpeg','image/webp'].includes(file.type)||(!file.type&&/\.(png|jpe?g|webp)$/i.test(file.name)))||!file.size||file.size>5*1024*1024||old.length+items.length>=8||size+file.size>20*1024*1024){onError('Use up to 8 PNG, JPEG or WebP images, 5 MiB each and 20 MiB total. Your text is retained.');continue;}
-   size+=file.size;const id=crypto.randomUUID(),src=URL.createObjectURL(file);urls.current.set(id,src);items.push({id,name:file.name.slice(0,160)||'Image',size:file.size,file,src,status:'uploading'});
+ function add(scope:string,session:string,files:File[]){restore(scope,session);try{if((current.current[scope]||[]).length>=128)throw Error('Pending image removals must finish before adding more images. Reconnect to retry cleanup.');const old=(current.current[scope]||[]).filter(v=>!v.removing);let size=old.reduce((n,v)=>n+(v.attachment?.size??v.size),0);const items:ImageDraft[]=[];
+  const rejected:string[]=[];
+  for(const file of files){const problem=imageProblem(file,old.length+items.length,size);if(problem){rejected.push(problem);continue;}
+   size+=file.size;const id=crypto.randomUUID(),src=isTiff(file)?undefined:URL.createObjectURL(file);if(src)urls.current.set(id,src);items.push({id,name:file.name.slice(0,160)||'Image',size:file.size,file,src,status:'uploading'});
   }
   update(scope,v=>[...v,...items]);items.forEach(item=>void upload(scope,session,item));
+  if(rejected.length)onError([...new Set(rejected)].join(' ')+retained);
+  return items.map((_,i)=>old.length+i+1);
  }catch(e){onError(String(e));}}
- function recall(scope:string,attachments:ImageAttachment[]){update(scope,items=>{const ids=new Set(items.map(v=>v.attachment?.id));return [...items,...attachments.filter(a=>!ids.has(a.id)).map(a=>({id:crypto.randomUUID(),name:'Recalled image',size:a.size,status:'ready' as const,attachment:a}))];});}
- function consume(scope:string,ids:string[]){try{update(scope,v=>v.filter(item=>item.removing||!ids.includes(item.attachment?.id||'')));for(const [id,url] of urls.current){if(!Object.values(current.current).flat().some(v=>v.id===id)){URL.revokeObjectURL(url);urls.current.delete(id);}}}catch(e){onError(String(e));throw e;}}
- function remove(scope:string,session:string,id:string){try{update(scope,v=>v.map(v=>v.id===id?{...v,removing:session}:v));dispose(id);void cleanup(scope,session,id);}catch(e){onError(String(e));}}
+ function visible(scope:string){return (current.current[scope]??recalledImages(scope)).filter(item=>!item.removing);}
+ function recall(scope:string,attachments:ImageAttachment[]){
+  const ids=new Set(visible(scope).map(item=>item.attachment?.id));
+  const added:ImageDraft[]=[];
+  for(const attachment of attachments){
+   if(ids.has(attachment.id))continue;
+   ids.add(attachment.id);
+   added.push({id:crypto.randomUUID(),name:'Recalled image',size:attachment.size,status:'ready',attachment});
+  }
+  update(scope,items=>[...items,...added]);
+ }
+ function consume(scope:string,ids:string[]){try{
+  let next=0;
+  const positions=visible(scope).map(item=>ids.includes(item.attachment?.id||'')?0:++next);
+  update(scope,v=>v.filter(item=>item.removing||!ids.includes(item.attachment?.id||'')));for(const [id,url] of urls.current){if(!Object.values(current.current).flat().some(v=>v.id===id)){URL.revokeObjectURL(url);urls.current.delete(id);}}
+  return positions;
+ }catch(e){onError(String(e));throw e;}}
+ function remove(scope:string,session:string,id:string){try{update(scope,v=>v.map(v=>v.id===id?{...v,removing:session}:v));dispose(id);void cleanup(scope,session,id);return true;}catch(e){onError(String(e));}}
  function retry(scope:string,session:string,id:string){const item=current.current[scope]?.find(v=>v.id===id);if(!item?.file){onError('Select the image again to retry an interrupted upload.');return;}try{update(scope,v=>v.map(v=>v.id===id?{...v,status:'uploading',error:undefined}:v));void upload(scope,session,item);}catch(e){onError(String(e));}}
  useEffect(()=>{alive.current=true;const reconcile=()=>{for(const [scope,session] of sessions.current)restore(scope,session);};window.addEventListener('online',reconcile);const timer=window.setInterval(reconcile,10000);return()=>{window.removeEventListener('online',reconcile);window.clearInterval(timer);alive.current=false;controllers.current.forEach(c=>c.abort());urls.current.forEach(url=>URL.revokeObjectURL(url));};},[]);
- return {drafts:Object.fromEntries(Object.entries(drafts).map(([scope,items])=>[scope,items.filter(v=>!v.removing)])),restore,recall,add,remove,retry,consume};
+ return {drafts:Object.fromEntries(Object.entries(drafts).map(([scope,items])=>[scope,items.filter(v=>!v.removing)])),visible,restore,recall,add,remove,retry,consume};
 }
 export function ImagePicker({owner,disabled,onFiles}:{owner:string;disabled:boolean;onFiles:(files:File[],owner:string)=>void}){
  const input=useRef<HTMLInputElement>(null),source=useRef('');
- return <><input ref={input} type="file" className="sr-only" aria-label="Choose images" accept="image/png,image/jpeg,image/webp" multiple tabIndex={-1} onChange={e=>{onFiles(Array.from(e.currentTarget.files||[]),source.current||owner);source.current='';e.currentTarget.value='';}}/><button type="button" className="quiet" aria-label="Attach images" title="Attach PNG, JPEG or WebP images · 8 maximum, 5 MiB each" disabled={disabled} onClick={()=>{source.current=owner;input.current?.click();}}><svg className="navigation-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="2" y="2" width="12" height="12" rx="1.5"/><circle cx="5.5" cy="5.5" r="1"/><path d="m2 11 4-4 3 3 2-2 3 3"/></svg></button></>;
+ return <><input ref={input} type="file" className="sr-only" aria-label="Choose images" accept="image/png,image/jpeg,image/webp,image/tiff,.tif,.tiff" multiple tabIndex={-1} onChange={e=>{onFiles(Array.from(e.currentTarget.files||[]),source.current||owner);source.current='';e.currentTarget.value='';}}/><button type="button" className="quiet" aria-label="Attach images" title="Attach PNG, JPEG, WebP or TIFF images · 8 maximum, 5 MiB each" disabled={disabled} onClick={()=>{source.current=owner;input.current?.click();}}><svg className="navigation-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="2" y="2" width="12" height="12" rx="1.5"/><circle cx="5.5" cy="5.5" r="1"/><path d="m2 11 4-4 3 3 2-2 3 3"/></svg></button></>;
 }
 export interface Preview {src:string;name:string}
 export function LeadScreenshots({session,images,onPreview}:{session:string;images:LeadImage[];onPreview:(image:Preview)=>void}){

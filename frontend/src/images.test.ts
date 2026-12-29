@@ -1,5 +1,6 @@
 import {test,expect} from 'bun:test';
 import {readFileSync} from 'node:fs';
+import {imageProblem} from './images';
 // Execute the actual hook with only React scheduling and browser transport/storage faked.
 // Oracle Q01: removal remains durable until acknowledgment, never becomes submit input.
 function fixture(saved=new Map<string,string>(),fetchUpload:typeof fetch=fetch){
@@ -37,4 +38,52 @@ test('late upload completion retries removal and never revives the removed input
  expect(a.calls.filter(v=>v.method==='DELETE').length).toBeGreaterThanOrEqual(2);
  a.reconnect();await Bun.sleep(0);
  expect(JSON.parse(a.saved.get('scope.images')!)).toEqual([]);
+});
+
+test('only accepted files receive positions, pending removals are excluded, recall deduplicates',()=>{
+ const a=fixture(new Map(), (()=>new Promise(()=>{})) as unknown as typeof fetch);
+ const file=(type:string)=>new File(['x'],'image',{type});
+ const files=[file('image/gif'),file('image/png'),file('image/jpeg')];
+ expect(a.images.add('scope','session',files)).toEqual([1,2]);
+ const first=a.images.visible('scope')[0];
+ a.images.remove('scope','session',first.id);
+ expect(a.images.add('scope','session',Array.from({length:8},()=>file('image/png')))).toEqual([2,3,4,5,6,7,8]);
+ expect(a.images.add('scope','session',[file('image/png')])).toEqual([]);
+ const image={id:'server',size:1};
+ a.images.recall('other',[image,image]);
+ a.images.recall('other',[image]);
+ expect(a.images.visible('other')).toHaveLength(1);
+});
+
+test('a rejected image names the file, the limit it missed and what to use',()=>{
+ const mb=1024*1024,file=(name:string,type:string,size=1)=>({name,type,size});
+ expect(imageProblem(file('shot.tiff','image/tiff'),0,0)).toBeUndefined();
+ expect(imageProblem(file('shot.TIF',''),0,0)).toBeUndefined();
+ expect(imageProblem(file('shot.tiff',''),0,0)).toBeUndefined();
+ expect(imageProblem(file('shot.heic','image/heic'),0,0)).toBe('"shot.heic" was not attached: HEIC is not supported. Use PNG, JPEG, WebP or TIFF.');
+ expect(imageProblem(file('photo.heic',''),0,0)).toContain('HEIC is not supported');
+ expect(imageProblem(file('big.png','image/png',5*mb+1),0,0)).toContain('it is 5.1 MiB and the limit is 5 MiB per image');
+ expect(imageProblem(file('ninth.png','image/png'),8,0)).toContain('up to 8 images');
+ expect(imageProblem(file('last.png','image/png',4*mb),5,17*mb)).toContain('would total 21 MiB and the limit is 20 MiB');
+ expect(imageProblem(file('empty.png','image/png',0),0,0)).toContain('the file is empty');
+ expect(imageProblem(file('edge.png','image/png',5*mb),7,15*mb)).toBeUndefined();
+ expect(imageProblem(file('shot.PNG',''),0,0)).toBeUndefined();
+});
+
+test('rejected files share one message and accepted files still attach',()=>{
+ const a=fixture(new Map(), (()=>new Promise(()=>{})) as unknown as typeof fetch);
+ expect(a.images.add('scope','session',[new File(['x'],'a.heic',{type:'image/heic'}),new File(['x'],'b.png',{type:'image/png'}),new File(['x'],'c.gif',{type:'image/gif'})])).toEqual([1]);
+ expect(a.errors).toEqual(['"a.heic" was not attached: HEIC is not supported. Use PNG, JPEG, WebP or TIFF. "c.gif" was not attached: GIF is not supported. Use PNG, JPEG, WebP or TIFF. Your text is retained.']);
+});
+
+test('TIFF previews wait for the stored PNG and count its size on subsequent additions',async()=>{
+ const mb=1024*1024;
+ const a=fixture(new Map(),(async()=>Response.json({id:crypto.randomUUID(),size:5*mb,mime:'image/png'})) as unknown as typeof fetch);
+ const files=Array.from({length:4},()=>new File(['x'],'shot.tif',{type:'image/tiff'}));
+ expect(a.images.add('scope','session',files)).toEqual([1,2,3,4]);
+ expect(a.images.visible('scope')[0].src).toBeUndefined();
+ await Bun.sleep(0);
+ expect(a.images.visible('scope')[0].attachment.mime).toBe('image/png');
+ expect(a.images.add('scope','session',[files[0]])).toEqual([]);
+ expect(a.errors[0]).toContain('20 MiB');
 });

@@ -64,7 +64,7 @@ fn scoped_idempotency_pinning_queue_and_restart() {
             .is_err()
     );
     s.create_session(&deck2_shared::SessionCommand {
-            project_id: None,
+        project_id: None,
         members: None,
         approvals: None,
         api: API,
@@ -125,6 +125,9 @@ async fn call(
     if path == "/api/commands" {
         req = req.header("content-type", "application/json");
     }
+    if path.ends_with("/upload-tiff") {
+        req = req.header("content-type", "image/jpeg");
+    }
     if let Some(cookie) = cookie {
         req = req.header("cookie", cookie);
     }
@@ -135,33 +138,7 @@ async fn call(
 }
 #[tokio::test]
 async fn authenticated_image_route_and_separate_body_limit() {
-    let s = Store::open_memory("/fixture").unwrap();
-    let session = s.session.clone();
-    let app = App::new(
-        s,
-        "127.0.0.1:12345".into(),
-        "/missing".into(),
-        None,
-        "admin".into(),
-        "recovery".into(),
-    );
-    let origin = "http://127.0.0.1:12345";
-    let response = call(
-        &app,
-        "POST",
-        "/auth",
-        app.issue_launch().into_bytes(),
-        None,
-        origin,
-    )
-    .await;
-    let cookie = response.headers()["set-cookie"]
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_string();
+    let (app, session, cookie, origin) = authenticated_app().await;
     let url = format!("/api/sessions/{session}/uploads/upload-http");
     assert_eq!(
         call(&app, "POST", &url, png(), None, origin).await.status(),
@@ -222,9 +199,16 @@ async fn authenticated_image_route_and_separate_body_limit() {
         StatusCode::PAYLOAD_TOO_LARGE
     );
     assert_eq!(
-        call(&app, "POST", &url, vec![0; image_only_size], Some(&cookie), origin)
-            .await
-            .status(),
+        call(
+            &app,
+            "POST",
+            &url,
+            vec![0; image_only_size],
+            Some(&cookie),
+            origin
+        )
+        .await
+        .status(),
         StatusCode::UNPROCESSABLE_ENTITY
     );
 }
@@ -290,4 +274,125 @@ fn cancellation_ledger_has_no_capacity_limit() {
         .expect("removals continue past any former ledger limit");
     s.cancel_upload(&session, "removed-0")
         .expect("durable cancellation must remain acknowledgeable");
+}
+
+async fn authenticated_app() -> (App, String, String, &'static str) {
+    let s = Store::open_memory("/fixture").unwrap();
+    let session = s.session.clone();
+    let app = App::new(
+        s,
+        "127.0.0.1:12345".into(),
+        "/missing".into(),
+        None,
+        "admin".into(),
+        "recovery".into(),
+    );
+    let origin = "http://127.0.0.1:12345";
+    let response = call(
+        &app,
+        "POST",
+        "/auth",
+        app.issue_launch().into_bytes(),
+        None,
+        origin,
+    )
+    .await;
+    let cookie = response.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    (app, session, cookie, origin)
+}
+
+fn tiff(image: image::DynamicImage) -> Vec<u8> {
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image
+        .write_to(&mut bytes, image::ImageFormat::Tiff)
+        .unwrap();
+    bytes.into_inner()
+}
+
+#[tokio::test]
+async fn browser_tiff_is_stored_as_png_by_contents() {
+    let (app, session, cookie, origin) = authenticated_app().await;
+    let url = format!("/api/sessions/{session}/uploads/upload-tiff");
+    let pixels = image::RgbaImage::from_fn(7, 9, |x, y| image::Rgba([x as u8, y as u8, 81, 123]));
+    let bytes = tiff(pixels.clone().into());
+    assert!(validate(&bytes).is_err(), "Lead must not accept TIFF");
+    for invalid in [
+        bytes[..12].to_vec(),
+        tiff(image::DynamicImage::new_rgb8(16385, 1)),
+    ] {
+        let r = call(&app, "POST", &url, invalid, Some(&cookie), origin).await;
+        assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let mut previous = None;
+    for _ in 0..2 {
+        let r = call(&app, "POST", &url, bytes.clone(), Some(&cookie), origin).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let a: ImageAttachment =
+            serde_json::from_slice(&r.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!((a.width, a.height, a.mime.as_str()), (7, 9, "image/png"));
+        let path = format!("/api/sessions/{session}/images/{}", a.id);
+        let served = call(&app, "GET", &path, vec![], Some(&cookie), origin).await;
+        assert_eq!(served.headers()["content-type"], "image/png");
+        let png = served.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(a.size, png.len() as u64);
+        assert_eq!(a.digest, validate(&png).unwrap().digest);
+        assert_eq!(image::load_from_memory(&png).unwrap().to_rgba8(), pixels);
+        if let Some(first) = previous.replace(a.clone()) {
+            assert_eq!(first, a);
+        }
+    }
+}
+
+#[tokio::test]
+async fn tiff_float_alpha_survives_conversion() {
+    let (app, session, cookie, origin) = authenticated_app().await;
+    let url = format!("/api/sessions/{session}/uploads/upload-float");
+    let pixels = image::Rgba32FImage::from_pixel(2, 1, image::Rgba([1.0, 0.0, 0.0, 0.5]));
+    let r = call(
+        &app,
+        "POST",
+        &url,
+        tiff(pixels.into()),
+        Some(&cookie),
+        origin,
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let a: ImageAttachment =
+        serde_json::from_slice(&r.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let path = format!("/api/sessions/{session}/images/{}", a.id);
+    let served = call(&app, "GET", &path, vec![], Some(&cookie), origin).await;
+    let png = served.into_body().collect().await.unwrap().to_bytes();
+    let pixels = image::load_from_memory(&png).unwrap().to_rgba8();
+    assert_eq!(pixels.get_pixel(0, 0).0, [255, 0, 0, 128]);
+}
+
+#[tokio::test]
+async fn tiff_that_expands_past_png_limit_is_rejected() {
+    let (app, session, cookie, origin) = authenticated_app().await;
+    let url = format!("/api/sessions/{session}/uploads/upload-noise");
+    // Incompressible rows leave no room for PNG's extra filter byte per scanline.
+    let mut state = 1u32;
+    let pixels = image::GrayImage::from_fn(640, 8190, |_, _| {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        image::Luma([state as u8])
+    });
+    let bytes = tiff(pixels.into());
+    assert!(bytes.len() <= MAX_IMAGE);
+    let r = call(&app, "POST", &url, bytes, Some(&cookie), origin).await;
+    assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let body = r.into_body().collect().await.unwrap().to_bytes();
+    assert!(
+        std::str::from_utf8(&body)
+            .unwrap()
+            .contains("exceeds 5 MiB")
+    );
 }

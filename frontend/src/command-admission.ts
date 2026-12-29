@@ -1,3 +1,4 @@
+import {remapMarkers} from './image-markers';
 import {API,receipt,request,type Receipt} from './api';
 import {retainCommand,matchesCommand,type PendingCommand} from './command-pending';
 export type CommandTransport=(method:string,path:string,body?:unknown)=>Promise<unknown>;
@@ -11,9 +12,11 @@ export async function admitCommand(storage:Storage,owner:string,p:PendingCommand
  return accepted;
 }
 /** Undefined means keep the editable draft, including changes from another tab. */
-export function acknowledgedDraft(p:PendingCommand,current:string,saved:string):string|undefined{
- if(current!==saved||!current.startsWith(p.prompt))return undefined;
- if(!p.prompt)return current;
+export function acknowledgedDraft(p:PendingCommand,current:string,saved:string,positions:number[]=[]):string|undefined{
+ if(current!==saved)return undefined;
+ const matches=current.startsWith(p.prompt);
  // Remove a single separating line break and keep the suffix's indentation.
- return current.slice(p.prompt.length).replace(/^\r?\n/,'');
+ const rest=matches&&p.prompt?current.slice(p.prompt.length).replace(/^\r?\n/,''):current;
+ const text=positions.includes(0)?remapMarkers(rest,positions):rest;
+ return matches||text!==current?text:undefined;
 }

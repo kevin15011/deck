@@ -4,7 +4,7 @@ import { useLiveSteering } from './live-steering';
 import { admitCommand } from './command-admission';
 import { useComposerKeyboard } from './composer-keyboard';
 import { escapeInput, restoreInput, reconcileRecalls } from './input-recall';
-import { useImages, type Preview } from './images';
+import { useImages, imagesTooLarge, type Preview } from './images';
 import React, { useEffect, useRef, useState } from 'react';
 import {
  API,
@@ -148,7 +148,7 @@ export function useComposerActions({
   (mode === 'team' && !!selectedTeamAvailability);
  const imageDrafts = images.drafts[scope.current] || [];
  const attachmentIds = imageDrafts.flatMap((v) => (v.attachment ? [v.attachment.id] : []));
- const incompleteImages = imageDrafts.some((v) => v.status !== 'ready');
+ const incompleteImages = imagesTooLarge(imageDrafts) || imageDrafts.some((v) => v.status !== 'ready');
  const stopMode = (!!stopTarget || stoppingHere) && !pending && !draft.trim() && !imageDrafts.length;
  const queuedSend =
   working ||
@@ -266,6 +266,7 @@ export function useComposerActions({
    next.receipts,
    (text) => publishRecovery(owner, text),
    (input) => images.recall(owner, input.attachments),
+   () => images.visible(owner).map(item => item.attachment?.id),
   );
  }
  async function recallOrInterrupt(target: NonNullable<ReturnType<typeof escapeInput>>, explicitStop = false) {
@@ -297,6 +298,7 @@ export function useComposerActions({
      }),
     (text) => publishRecovery(owner, text),
     (input) => images.recall(owner, input.attachments),
+    () => images.visible(owner).map(item => item.attachment?.id),
    );
    if (restored) {
     recalled.current.add(input.id);
@@ -371,6 +373,7 @@ export function useComposerActions({
    } else {
     if (messageBytes(draftRef.current) > messageByteLimit) return;
     if (!draftRef.current.trim() && !imageDrafts.length) return;
+    if (imagesTooLarge(imageDrafts)) return;
     if (incompleteImages)
      throw Error('Finish or remove incomplete image uploads before sending. Your text is retained.');
     if (imageDrafts.length && mode !== 'session_v1' && mode !== 'read_only' && !mode.startsWith('ordinary_'))

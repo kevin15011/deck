@@ -1,3 +1,4 @@
+import { insertMarkers, markerSpacing, remapMarkers } from './image-markers';
 import { messageByteLimit, messageBytes } from './message-size';
 import { useActivity, LiveActivity } from './activity';
 import { useOriginalHistory } from './history';
@@ -7,7 +8,7 @@ import { InputQueue } from './input-queue-view';
 import { DictationControl, type DraftStore } from './dictation/composer';
 import { ComposerQuota, useQuota } from './quota';
 import { composerEnterSubmits } from './composer-keyboard';
-import { useImages, ImagePicker, imageURL, type Preview } from './images';
+import { useImages, ImagePicker, imageURL, isTiff, imagesTooLarge, type Preview } from './images';
 import type { ContentMode } from './preferences';
 import React from 'react';
 import { receipt, type Workspace, type Receipt, type Mode } from './api';
@@ -137,6 +138,17 @@ export function SessionComposer({
  const bytes = React.useMemo(() => messageBytes(draft), [draft]);
  const oversized = bytes > messageByteLimit;
  const statusLine = narrow ? mobileStatus : undefined;
+ // Remember which spaces paste added while the original file is in memory.
+ const padding = React.useRef(new WeakMap<File, ReturnType<typeof markerSpacing>>());
+ function editDraft(value: string) {
+  setDraft(value);
+  draftRef.current = value;
+  try {
+   store('draft', value);
+  } catch (err) {
+   setError(String(err));
+  }
+ }
  const acceptsImages = !pending && (mode === 'session_v1' || mode === 'read_only' || mode.startsWith('ordinary_'));
 
  return (
@@ -204,6 +216,7 @@ export function SessionComposer({
         <button
          type="button"
          className="quiet image-thumbnail"
+         disabled={!v.src && !v.attachment}
          aria-label={`Preview attached image ${i + 1}`}
          onClick={() =>
           setPreview({ src: v.src || (v.attachment ? imageURL(selected, v.attachment.id) : ''), name: v.name })
@@ -212,6 +225,7 @@ export function SessionComposer({
          {(v.src || v.attachment) && (
           <img src={v.src || imageURL(selected, v.attachment!.id)} alt="" width="56" height="56" />
          )}
+         <span className="image-number" aria-hidden="true">{i + 1}</span>
          <span>{v.name}</span>
         </button>
         <button
@@ -221,7 +235,17 @@ export function SessionComposer({
          disabled={busy || !!pending}
          onClick={(e) => {
           removeImageMotion(e.currentTarget.closest('li'));
-          images.remove(scope.current, selected, v.id);
+          if (images.remove(scope.current, selected, v.id)) {
+           const positions = imageDrafts.map((_, index) => index === i ? 0 : index < i ? index + 1 : index);
+           const group = v.file && padding.current.get(v.file);
+           const samePaste = (item: typeof v) => group && item.file && padding.current.get(item.file) === group;
+           // Keep the outer padding until the last image from a multi-file paste is removed.
+           const spacing = i + 1 < imageDrafts.length && samePaste(imageDrafts[i + 1])
+            ? { left: false, right: true }
+            : i > 0 && samePaste(imageDrafts[i - 1]) ? { left: true, right: false } : group;
+           const text = remapMarkers(draftRef.current, positions, spacing);
+           if (text !== draftRef.current) editDraft(text);
+          }
           document.getElementById('prompt')?.focus({ preventScroll: true });
          }}
         >
@@ -239,6 +263,7 @@ export function SessionComposer({
          <button
           type="button"
           className="quiet image-retry"
+          aria-label={`Retry upload for image ${i + 1}`}
           onClick={() => images.retry(scope.current, selected, v.id)}
          >
           Retry upload
@@ -247,6 +272,7 @@ export function SessionComposer({
        </li>
       ))}
      </ul>
+     {imagesTooLarge(imageDrafts) && <p role="alert" className="image-error">Images exceed 20 MiB. Remove an image before sending.</p>}
     </section>
     <div
      ref={statusRef}
@@ -286,18 +312,38 @@ export function SessionComposer({
       ref={bindComposerInput}
       onPaste={(e) => {
        const files = Array.from(e.clipboardData.items)
-        .filter((v) => v.kind === 'file' && v.type.startsWith('image/'))
+        .filter((v) => v.kind === 'file')
         .map((v) => v.getAsFile())
-        .filter((v): v is File => !!v);
+        .filter((v): v is File => !!v && (v.type.startsWith('image/') || isTiff(v)));
        if (files.length) {
-        if (!e.clipboardData.getData('text/plain')) e.preventDefault();
+        const clipboard = e.clipboardData.getData('text/plain');
+        if (!clipboard) e.preventDefault();
         if (!acceptsImages) {
          setError(
           'Resolve pending input and choose read-only or a configured developer session before attaching images.',
          );
          return;
         }
-        images.add(scope.current, selectedRef.current, files);
+        const input = e.currentTarget;
+        const positions = images.add(scope.current, selectedRef.current, files);
+        if (!positions?.length) return;
+        e.preventDefault();
+        const { text, caret } = insertMarkers(input.value, input.selectionStart, input.selectionEnd, positions, clipboard);
+        const spacing = markerSpacing(input.value.slice(0, input.selectionStart) + clipboard, input.value.slice(input.selectionEnd));
+        const visible = images.visible(scope.current);
+        for (const position of positions) {
+         const file = visible[position - 1].file;
+         if (file) padding.current.set(file, spacing);
+        }
+        const scroll = input.scrollTop;
+        // A native edit keeps the paste undoable and updates the draft through onChange.
+        const inserted = text.slice(input.selectionStart, caret);
+        if (!document.execCommand('insertText', false, inserted) || input.value !== text) {
+         input.value = text;
+         input.setSelectionRange(caret, caret);
+         editDraft(text);
+        }
+        input.scrollTop = scroll;
        }
       }}
       id="prompt"
@@ -305,16 +351,7 @@ export function SessionComposer({
       aria-invalid={oversized}
       placeholder={mode === 'session_v1' ? 'Message your team…' : 'Describe what you want to understand…'}
       value={draft}
-      onChange={(e) => {
-       const value = e.target.value;
-       setDraft(value);
-       draftRef.current = value;
-       try {
-        store('draft', value);
-       } catch (err) {
-        setError(String(err));
-       }
-      }}
+      onChange={(e) => editDraft(e.target.value)}
       onKeyDown={(e) => {
        if (
         composerEnterSubmits(

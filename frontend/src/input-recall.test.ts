@@ -63,3 +63,17 @@ test('late acknowledgement cannot restore again after polling completed and user
  writeDraft(s,key,'changed after reconnect');finish(ack(r));
  expect(await run).toBe(true);expect(readDraft(s,key)).toBe('changed after reconnect');expect(images).toBe(1);
 });
+
+test('late recall numbers against the draft at acknowledgement and merges duplicate images', async()=>{
+ const s=storage(),a=crypto.randomUUID(),b=crypto.randomUUID();
+ const r=input('recalled','queued',{prompt:'[Image 1] and [Image 2]',attachments:[a,b].map(id=>({
+  id,size:1,digest:'a'.repeat(64),mime:'image/png',width:1,height:1,
+ }))});
+ const existing:string[]=[];
+ await restoreInput(s,owner,r,async()=>{
+  existing.push(b);
+  writeDraft(s,key,'typed [Image 1]');
+  return ack(r);
+ },()=>{},()=>{},()=>existing);
+ expect(readDraft(s,key)).toBe('[Image 2] and [Image 1]\n\ntyped [Image 1]');
+});

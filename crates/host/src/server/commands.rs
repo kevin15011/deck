@@ -87,13 +87,17 @@ async fn upload_image(
             "Persistence unavailable",
         );
     }
-    let (metadata, bytes) = match crate::images::decode_image(move || Ok(bytes)).await {
+    let decoded = crate::images::decode_image(move || crate::images::browser_image(bytes)).await;
+    let (metadata, bytes) = match decoded {
         Ok(decoded) => decoded,
-        Err(_) => return problem(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "image_rejected",
-            "Malformed, unsupported or oversized image (PNG/JPEG/WebP, 5 MiB, 16384px/40MP maximum)",
-        ),
+        Err(error) => {
+            let message = if error == crate::images::PNG_TOO_LARGE {
+                crate::images::PNG_TOO_LARGE
+            } else {
+                "Malformed, unsupported or oversized image (PNG/JPEG/WebP/TIFF, 5 MiB, 16384px/40MP maximum)"
+            };
+            return problem(StatusCode::UNPROCESSABLE_ENTITY, "image_rejected", message);
+        }
     };
     if let Some(r) = crate::web_identity::effect_denied() { return r; }
     let store = app.store.lock().unwrap();

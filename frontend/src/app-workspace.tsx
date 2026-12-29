@@ -1,3 +1,4 @@
+import { isImageRejection } from './images';
 import { PairingCodeForm } from './remote-access';
 import React, { useEffect, useRef, useState } from 'react';
 import { startWorkspaceFeed } from './workspace-feed';
@@ -196,6 +197,7 @@ export function WorkspaceNotice({
  workspaceUpdating,
  denied,
 }: WorkspaceNoticeProps) {
+ const rejectedImage = !workspaceError && isImageRejection(error);
  return (
   <div className="workspace-notice">
    {pairingRequired && (
@@ -221,12 +223,12 @@ export function WorkspaceNotice({
        onClick={() => {
         if (workspaceError) setWorkspaceError('');
         else setError('');
-        if (!denied.current) setRetry((v) => v + 1);
+        if (!rejectedImage && !denied.current) setRetry((v) => v + 1);
        }}
       >
        Dismiss
       </button>
-      <button
+      {!rejectedImage && <button
        className="quiet"
        onClick={() => {
         if (error === authError) setError('');
@@ -235,7 +237,7 @@ export function WorkspaceNotice({
        }}
       >
        Reconnect
-      </button>
+      </button>}
      </div>
     </div>
    )}
