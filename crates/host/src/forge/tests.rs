@@ -599,3 +599,17 @@ async fn failed_commit_leaves_no_partial_session_or_false_absence() {
         before
     );
 }
+
+#[tokio::test]
+async fn unavailable_storage_blocks_creation() {
+    let (_temp, app, _, args) = authorized();
+    let before = app.store.lock().unwrap().sessions().unwrap();
+    app.storage_failed();
+    assert_eq!(
+        scope(&app, &args)
+            .dispatch(&app, "session.create", &args)
+            .await,
+        Err("STORAGE")
+    );
+    assert_eq!(app.store.lock().unwrap().sessions().unwrap(), before);
+}

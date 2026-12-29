@@ -101,7 +101,8 @@ impl Store {
         if Self::schema_revision(&self.conn)? < REVISION {
             self.conn
                 .execute(
-                    "UPDATE meta SET value=?1 WHERE key='schema_revision'",
+                    "INSERT INTO meta VALUES('schema_revision',?1)
+                     ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                     [REVISION.to_string()],
                 )
                 .map_err(|_| "Cannot publish profile revision")?;
@@ -272,10 +273,16 @@ pub(crate) fn summaries(app: &App) -> Result<Vec<Value>, Response> {
         cache.refreshing = true;
         let app = app.clone();
         tokio::spawn(async move {
-            let ids = runners.iter().map(String::as_str).collect::<Vec<_>>();
-            let data = contract::model_data_for(&app, &ids)
-                .await
-                .unwrap_or_default();
+            // A separate task contains a panic, so `refreshing` is always cleared.
+            let (host, wanted) = (app.clone(), runners.clone());
+            let data = tokio::spawn(async move {
+                let ids = wanted.iter().map(String::as_str).collect::<Vec<_>>();
+                contract::model_data_for(&host, &ids)
+                    .await
+                    .unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default();
             *app.forge_inventory.lock().unwrap() = Inventory {
                 project: app.project.clone(),
                 runners,
@@ -317,14 +324,26 @@ async fn exact(
         })
 }
 
+fn writable(app: &App) -> Result<(), Response> {
+    if let Some(r) = crate::web_identity::effect_denied() {
+        return Err(r);
+    }
+    if !app.persistence_available() {
+        return Err(problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "storage",
+            "Host profiles cannot be saved while persistence is unavailable",
+        ));
+    }
+    Ok(())
+}
+
 async fn save(
     State(app): State<App>,
     path: Option<Path<String>>,
     Json(body): Json<Save>,
 ) -> Result<Json<Profile>, Response> {
-    if let Some(r) = crate::web_identity::effect_denied() {
-        return Err(r);
-    }
+    writable(&app)?;
     app.store
         .lock()
         .unwrap()
@@ -336,9 +355,7 @@ async fn retire(
     Path(id): Path<String>,
     Json(body): Json<Retire>,
 ) -> Result<Json<Value>, Response> {
-    if let Some(r) = crate::web_identity::effect_denied() {
-        return Err(r);
-    }
+    writable(&app)?;
     release(
         &app.store.lock().unwrap().conn,
         &id,
