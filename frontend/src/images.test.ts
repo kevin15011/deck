@@ -92,8 +92,23 @@ test('TIFF previews wait for the stored PNG and count its size on subsequent add
  expect(a.images.visible('scope')[0].src).toBeUndefined();
  await Bun.sleep(0);
  expect(a.images.visible('scope')[0].attachment.mime).toBe('image/png');
- expect(a.images.add('scope','session',[files[0]])).toEqual([]);
+ expect(a.images.add('scope','session',[new File(['x'],'shot.png',{type:'image/png'})])).toEqual([]);
  expect(a.errors[0]).toContain('20 MiB');
+});
+
+test('a TIFF counts toward the message limit by its stored PNG size, not its source size',async()=>{
+ const mb=1024*1024,stored=[mb,4*mb];
+ const a=fixture(new Map(),(async()=>Response.json({id:crypto.randomUUID(),size:stored.shift(),mime:'image/png'})) as unknown as typeof fetch);
+ const tiff=()=>new File([new Uint8Array(4*mb)],'shot.tiff',{type:'image/tiff'});
+ a.images.recall('scope',[5,5,5,2].map((size,i)=>({id:'image-'+i,size:size*mb})));
+ expect(a.images.add('scope','session',[tiff()])).toEqual([5]);
+ expect(imageProblem({name:'next.png',type:'image/png',size:4*mb},5,17*mb)).toContain('20 MiB');
+ await Bun.sleep(0);
+ expect(imageLimitProblem(a.images.visible('scope'))).toBeUndefined();
+ expect(a.images.add('scope','session',[tiff()])).toEqual([6]);
+ await Bun.sleep(0);
+ expect(imageLimitProblem(a.images.visible('scope'))).toContain('20 MiB');
+ expect(a.errors).toEqual([]);
 });
 
 test('recalled images beyond a message limit stay in the draft and block sending until removed',()=>{

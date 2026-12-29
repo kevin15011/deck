@@ -18,6 +18,8 @@ export const isTiff=(file:{name:string;type:string})=>['image/tiff','image/x-tif
 export const isSupportedImage=(file:{name:string;type:string})=>isTiff(file)||['image/png','image/jpeg','image/webp'].includes(file.type)||hasExtension(file,/\.(png|jpe?g|webp)$/i);
 const messageImageLimit=20*1024*1024;
 const messageImageCount=8;
+// A TIFF is stored as a PNG of unknown size; imageLimitProblem checks it once the upload finishes.
+const knownSize=(file:{name:string;type:string;size:number})=>isTiff(file)?0:file.size;
 /** Recalled images join the draft unchecked so none are lost; the draft must fit these limits before sending. */
 export function imageLimitProblem(items:ImageDraft[]):string|undefined{
  if(items.length>messageImageCount)return `A message can have up to ${messageImageCount} images and this one has ${items.length}. Remove ${items.length-messageImageCount} before sending.`;
@@ -34,7 +36,7 @@ export function imageProblem(file:{name:string;type:string;size:number},count:nu
  if(!file.size)return `${name}${notAttached}the file is empty.`;
  if(file.size>5*1024*1024)return `${name}${notAttached}it is ${mib(file.size)} and the limit is 5 MiB per image.`;
  if(count>=messageImageCount)return `${name}${notAttached}a message can have up to ${messageImageCount} images.`;
- if(total+file.size>messageImageLimit)return `${name}${notAttached}the images in this message would total ${mib(total+file.size)} and the limit is 20 MiB.`;
+ if(total+knownSize(file)>messageImageLimit)return `${name}${notAttached}the images in this message would total ${mib(total+file.size)} and the limit is 20 MiB.`;
 }
 export function useImages(onError:(message:string)=>void){
  const [drafts,setDrafts]=useState<Record<string,ImageDraft[]>>({}),current=useRef(drafts),alive=useRef(true),removals=useRef(new Set<string>()),sessions=useRef(new Map<string,string>()),controllers=useRef(new Map<string,AbortController>()),urls=useRef(new Map<string,string>());
@@ -65,10 +67,10 @@ export function useImages(onError:(message:string)=>void){
   }catch(e){if(!controller.signal.aborted&&alive.current){try{update(scope,items=>items.map(v=>v.id===item.id?{...v,status:'error',error:String(e)}:v));}catch(error){onError(String(error));}}}
   finally{if(controllers.current.get(item.id)===controller)controllers.current.delete(item.id);}
  }
- function add(scope:string,session:string,files:File[]){restore(scope,session);try{if((current.current[scope]||[]).length>=128)throw Error('Pending image removals must finish before adding more images. Reconnect to retry cleanup.');const old=(current.current[scope]||[]).filter(v=>!v.removing);let size=old.reduce((n,v)=>n+(v.attachment?.size??v.size),0);const items:ImageDraft[]=[];
+ function add(scope:string,session:string,files:File[]){restore(scope,session);try{if((current.current[scope]||[]).length>=128)throw Error('Pending image removals must finish before adding more images. Reconnect to retry cleanup.');const old=(current.current[scope]||[]).filter(v=>!v.removing);let size=old.reduce((n,v)=>n+(v.attachment?.size??(v.file?knownSize(v.file):v.size)),0);const items:ImageDraft[]=[];
   const rejected:string[]=[];
   for(const file of files){const problem=imageProblem(file,old.length+items.length,size);if(problem){rejected.push(problem);continue;}
-   size+=file.size;const id=crypto.randomUUID(),src=isTiff(file)?undefined:URL.createObjectURL(file);if(src)urls.current.set(id,src);items.push({id,name:file.name.slice(0,160)||'Image',size:file.size,file,src,status:'uploading'});
+   size+=knownSize(file);const id=crypto.randomUUID(),src=isTiff(file)?undefined:URL.createObjectURL(file);if(src)urls.current.set(id,src);items.push({id,name:file.name.slice(0,160)||'Image',size:file.size,file,src,status:'uploading'});
   }
   update(scope,v=>[...v,...items]);items.forEach(item=>void upload(scope,session,item));
   if(rejected.length)onError([...new Set(rejected)].join(' ')+retained);
