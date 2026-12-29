@@ -269,10 +269,16 @@ async fn list(ProjectState(app): ProjectState<App>) -> Result<Json<Vec<Value>>, 
         cache.refreshing = true;
         let app = app.clone();
         tokio::spawn(async move {
-            let ids = runners.iter().map(String::as_str).collect::<Vec<_>>();
-            let data = contract::model_data_for(&app, &ids)
-                .await
-                .unwrap_or_default();
+            // A separate task contains a panic, so `refreshing` is always cleared.
+            let (host, wanted) = (app.clone(), runners.clone());
+            let data = tokio::spawn(async move {
+                let ids = wanted.iter().map(String::as_str).collect::<Vec<_>>();
+                contract::model_data_for(&host, &ids)
+                    .await
+                    .unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default();
             *app.forge_inventory.lock().unwrap() = Inventory {
                 project: app.project.clone(),
                 runners,
