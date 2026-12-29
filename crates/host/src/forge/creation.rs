@@ -200,6 +200,9 @@ impl Scope<'_> {
         if let Some(result) = self.replay(&tx, &c, &hash)? {
             return Ok(result);
         }
+        if !app.persistence_available() {
+            return Err("STORAGE");
+        }
         let (parent, current) = self.check(&store, app, &c)?;
         if current != common {
             return Err("UNSAFE");
