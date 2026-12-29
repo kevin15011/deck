@@ -844,3 +844,56 @@ test('project toolbar fits docked and touch navigation and clears search in plac
   } finally {await page.close();}
  }
 },15000);
+
+test('sidebar search distinguishes resumed imports and adoptions from retained history', async () => {
+ const page=await browser.newPage({reducedMotion:'reduce'});
+ page.setDefaultTimeout(3000);
+ const native={thread:'legacy',mode:'session_v1'};
+ const original={fingerprint:'snapshot',task:'lead',attempt:1,thread:native.thread,model:'codex'};
+ const imported=(id:string,title:string,hidden=false)=>({id,title,project,native,imported_history:{hidden,lifecycle:'completed',order:null}});
+ const adopted=(id:string,title:string)=>({id,title,project,native,original});
+ const key=(id:string)=>JSON.stringify(['history','source',project.id,id]);
+ const sessions=[session,imported('import','Resumed import'),adopted('adopt','Old name'),
+  imported('retained','Archived import'),adopted('opened','Archived adoption'),
+  imported('queued','Queued import'),imported('cancelled','Archived cancelled'),
+  imported('hidden','Archived hidden import',true),adopted('removed','Archived hidden adoption')];
+ const receipts=['import','adopt','hidden','removed','queued','cancelled'].map(id=>({
+  fresh:false,id:'turn-'+id,session:id,prompt:'Archived prompt',phase:id==='queued'||id==='cancelled'?id:'completed',text:'',detail:'',
+  native_pid:null,model:null,local_tool_calls:0,thread:native.thread,turn:'turn',accepted_ms:1,
+  handshake_ms:null,dispatch_ms:id==='queued'||id==='cancelled'?null:2,first_output_ms:null,revision:1,policy:'fixture',runner:'codex',delivery:'observed',
+ }));
+ try {
+  await page.route(url=>url.pathname==='/api/workspace',route=>route.fulfill({json:{...workspace,sessions,receipts},
+   headers:{'x-deck-workspace-cursor':'0'.repeat(32)+':1'}}));
+  await page.route('**/api/sidebar',route=>route.fulfill({json:{projects:{},sessions:{
+   [key('adopt')]:{hidden:false,title:'Resumed adoption'},[key('removed')]:{hidden:true},
+  }}}));
+  await page.route(url=>url.pathname==='/api/history/projects',route=>route.fulfill({json:{
+   source:'source',adopted:true,projects:[{projectId:project.id,path:project.root,name:'Fixture',available:true}],issues:[],
+  }}));
+  await page.route(url=>url.pathname==='/api/history/projects/project/sessions',route=>route.fulfill({json:{
+   sessions:['opened','adopt','old'].map(sessionId=>({sessionId,title:'Archived '+sessionId,
+    createdAt:'2026-02-01',members:{lead:{runnerId:'codex',modelId:'codex'}}})),
+  }}));
+  await page.goto(server.url.href,{waitUntil:'commit'});
+  const nav=page.locator('.project-navigation');
+  const button=(name:string)=>nav.getByRole('button',{name,exact:true});
+  await button('Archived old').waitFor();
+  await button('Resumed adoption').waitFor();
+  await button('Search projects and sessions').click();
+  const search=nav.getByRole('searchbox');
+  await search.fill('resumed');
+  expect(await button('Resumed import').isVisible()).toBe(true);
+  expect(await button('Resumed adoption').isVisible()).toBe(true);
+  for(const query of ['archived','old name']){
+   await search.fill(query);
+   expect(await nav.locator('.project-group').count()).toBe(0);
+  }
+  await search.fill('fixture');
+  expect(await button('Queued import').isVisible()).toBe(true);
+  expect(await nav.locator('.session').count()).toBe(4);
+  await button('Resumed adoption').click();
+  await search.waitFor({state:'hidden'});
+  expect(await button('Resumed adoption').getAttribute('aria-current')).toBe('page');
+ } finally {await page.close();}
+},15000);
