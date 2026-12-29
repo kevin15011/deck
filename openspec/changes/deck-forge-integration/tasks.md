@@ -2,7 +2,7 @@
 
 Each item is one reviewable pull request. The numbers match `deck-forge-v0-1`.
 
-- [ ] 9A. Host profile snapshots: storage, resolution, revisions and authenticated endpoints (FI-01). The settings screen arrives with 12A
+- [x] 9A. Host profile snapshots: storage, resolution, revisions and authenticated endpoints (FI-01). The settings screen arrives with 12A
 - [ ] 9B. Private supervised channel, profile discovery and read-only status (FI-02). Depends on 9A
 - [ ] 10A. Worktree binding, storage incarnation and recoverable session creation (FI-03, FI-04). Depends on 9B
 - [ ] 10B. Shared admission, durable send, session projection and recovery, against a fake runner (FI-04, FI-05). Depends on 10A

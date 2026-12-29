@@ -1,0 +1,354 @@
+//! Host-wide snapshots. Only the active name reservation and retirement
+//! timestamp change. Pinned reads never consult defaults or discovery.
+use crate::{
+    Store,
+    server::{App, ProjectState, problem},
+    session_contract as contract,
+};
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, Path, State},
+    http::StatusCode,
+    response::Response,
+    routing::{get, post},
+};
+use deck2_shared::MemberAssignment;
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::{Duration, Instant},
+};
+
+type Members = BTreeMap<String, MemberAssignment>;
+const REVISION: u32 = 2;
+const MAX_PROFILES: i64 = 128;
+
+#[derive(Serialize)]
+pub(crate) struct Profile {
+    pub id: String,
+    pub revision: u64,
+    pub name: String,
+    pub members: Members,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Save {
+    name: String,
+    members: Members,
+    expected_revision: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Retire {
+    expected_revision: u64,
+}
+
+fn valid_assignment(a: &MemberAssignment) -> bool {
+    let id = &a.model_id;
+    let atom = |s: &str| {
+        !s.is_empty()
+            && !matches!(s, "." | "..")
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.-:+".contains(&b))
+    };
+    if !a.thinking.as_deref().is_none_or(atom) {
+        return false;
+    }
+    match a.runner_id.as_str() {
+        "codex" => {
+            let raw = crate::codex_protocol::native_model_id(id);
+            atom(raw) && !raw.contains([':', '+'])
+        }
+        "opencode" => id.contains('/') && id.split('/').all(atom),
+        crate::claude::RUNNER => crate::claude::valid_model(id),
+        crate::agy::RUNNER => crate::agy::valid_id(id, 160) && id.split('/').all(atom),
+        _ => false,
+    }
+}
+
+fn failure() -> Response {
+    problem(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "profile_storage",
+        "Cannot access host profiles",
+    )
+}
+fn invalid(message: &str) -> Response {
+    problem(StatusCode::BAD_REQUEST, "invalid_profile", message)
+}
+fn conflict() -> Response {
+    problem(
+        StatusCode::CONFLICT,
+        "profile_conflict",
+        "Profile changed or retired. Reload profiles.",
+    )
+}
+
+impl Store {
+    pub(crate) fn init_forge_profiles(&self) -> Result<(), String> {
+        self.conn
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS forge_profiles(
+              id TEXT NOT NULL, revision INTEGER NOT NULL, name TEXT NOT NULL,
+              members TEXT NOT NULL, created_ms INTEGER NOT NULL, retired_ms INTEGER,
+              active_name TEXT UNIQUE, PRIMARY KEY(id,revision)) WITHOUT ROWID;",
+            )
+            .map_err(|_| "Cannot initialize host profiles")?;
+        if Self::schema_revision(&self.conn)? < REVISION {
+            self.conn
+                .execute(
+                    "UPDATE meta SET value=?1 WHERE key='schema_revision'",
+                    [REVISION.to_string()],
+                )
+                .map_err(|_| "Cannot publish profile revision")?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn forge_profile(
+        &self,
+        id: &str,
+        revision: u64,
+    ) -> rusqlite::Result<Option<Profile>> {
+        self.conn
+            .query_row(
+                "SELECT id,revision,name,members FROM forge_profiles WHERE id=?1 AND revision=?2",
+                params![id, revision],
+                profile,
+            )
+            .optional()
+    }
+
+    fn current_profiles(&self) -> rusqlite::Result<Vec<Profile>> {
+        self.conn.prepare("SELECT id,revision,name,members FROM forge_profiles WHERE active_name IS NOT NULL ORDER BY active_name")?.query_map([],profile)?.collect()
+    }
+
+    fn save_profile(
+        &mut self,
+        target: Option<String>,
+        input: Save,
+    ) -> Result<Json<Profile>, Response> {
+        let name = input.name.trim();
+        if name.is_empty() || name.len() > 160 || name.chars().any(char::is_control) {
+            return Err(invalid("Invalid profile name"));
+        }
+        if target.is_some() != input.expected_revision.is_some() {
+            return Err(invalid("Only edits require expectedRevision"));
+        }
+        let mut members = self.host_team_defaults().map_err(|_| failure())?.members;
+        members.extend(input.members);
+        let Some(lead) = members.get("lead").cloned() else {
+            return Err(invalid("Choose a Lead assignment"));
+        };
+        if !matches!(
+            lead.runner_id.as_str(),
+            crate::claude::RUNNER | crate::agy::RUNNER
+        ) {
+            for role in contract::MEMBERS {
+                members
+                    .entry((*role).into())
+                    .or_insert_with(|| lead.clone());
+            }
+        }
+        if members.len() != contract::MEMBERS.len()
+            || !contract::valid_members(&members)
+            || !members.values().all(valid_assignment)
+        {
+            return Err(invalid("Provide valid assignments for all canonical roles"));
+        }
+        let body = serde_json::to_string(&members).map_err(|_| failure())?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| failure())?;
+        let (id, revision) = if let (Some(id), Some(expected)) = (target, input.expected_revision) {
+            release(&tx, &id, expected, None)?;
+            (id, expected + 1)
+        } else {
+            let count: i64 = tx
+                .query_row(
+                    "SELECT count(*) FROM forge_profiles WHERE active_name IS NOT NULL",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|_| failure())?;
+            if count >= MAX_PROFILES {
+                return Err(problem(
+                    StatusCode::CONFLICT,
+                    "profile_limit",
+                    "Retire a profile before adding another",
+                ));
+            }
+            (uuid::Uuid::new_v4().to_string(), 1)
+        };
+        let key = name.to_lowercase();
+        if tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM forge_profiles WHERE active_name=?1)",
+                [&key],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(|_| failure())?
+        {
+            return Err(problem(
+                StatusCode::CONFLICT,
+                "profile_exists",
+                "A profile with this name already exists. Reload profiles.",
+            ));
+        }
+        tx.execute("INSERT INTO forge_profiles(id,revision,name,members,created_ms,active_name) VALUES(?1,?2,?3,?4,?5,?6)",params![id,revision,name,body,crate::now(),key]).map_err(|_|failure())?;
+        tx.commit().map_err(|_| failure())?;
+        Ok(Json(Profile {
+            id,
+            revision,
+            name: name.into(),
+            members,
+        }))
+    }
+}
+
+fn profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<Profile> {
+    let members = serde_json::from_str(&row.get::<_, String>(3)?).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    Ok(Profile {
+        id: row.get(0)?,
+        revision: row.get(1)?,
+        name: row.get(2)?,
+        members,
+    })
+}
+
+fn release(
+    conn: &rusqlite::Connection,
+    id: &str,
+    expected: u64,
+    retired: Option<u64>,
+) -> Result<(), Response> {
+    if expected>i64::MAX as u64 || conn.execute("UPDATE forge_profiles SET active_name=NULL,retired_ms=?3 WHERE id=?1 AND revision=?2 AND active_name IS NOT NULL",params![id,expected,retired]).map_err(|_|failure())?!=1 {return Err(conflict())}
+    Ok(())
+}
+
+// Discovery can launch runner processes. Keep a single bounded, project-scoped
+// snapshot and fail closed while a cold or expired inventory refreshes.
+#[derive(Default)]
+pub(crate) struct Inventory {
+    project: String,
+    runners: BTreeSet<String>,
+    checked: Option<Instant>,
+    data: Value,
+    refreshing: bool,
+}
+
+async fn list(ProjectState(app): ProjectState<App>) -> Result<Json<Vec<Value>>, Response> {
+    let profiles = app
+        .store
+        .lock()
+        .unwrap()
+        .current_profiles()
+        .map_err(|_| failure())?;
+    if profiles.is_empty() {
+        return Ok(Json(vec![]));
+    }
+    let runners: BTreeSet<_> = profiles
+        .iter()
+        .flat_map(|p| p.members.values().map(|a| a.runner_id.clone()))
+        .collect();
+    let mut cache = app.forge_inventory.lock().unwrap();
+    let fresh = cache.project == app.project
+        && runners.is_subset(&cache.runners)
+        && cache
+            .checked
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(30));
+    if !fresh && !cache.refreshing {
+        cache.refreshing = true;
+        let app = app.clone();
+        tokio::spawn(async move {
+            let ids = runners.iter().map(String::as_str).collect::<Vec<_>>();
+            let data = contract::model_data_for(&app, &ids)
+                .await
+                .unwrap_or_default();
+            *app.forge_inventory.lock().unwrap() = Inventory {
+                project: app.project.clone(),
+                runners,
+                checked: Some(Instant::now()),
+                data,
+                refreshing: false,
+            };
+        });
+    }
+    let summaries = profiles
+        .into_iter()
+        .map(|p| {
+            let available = fresh && contract::validate_inventory(&cache.data, &p.members).is_ok();
+            json!({
+                "id": p.id, "name": p.name, "revision": p.revision,
+                "available": available, "coordinatorAvailable": false
+            })
+        })
+        .collect();
+    Ok(Json(summaries))
+}
+
+async fn exact(
+    State(app): State<App>,
+    Path((id, revision)): Path<(String, u64)>,
+) -> Result<Json<Profile>, Response> {
+    app.store
+        .lock()
+        .unwrap()
+        .forge_profile(&id, revision)
+        .map_err(|_| failure())?
+        .map(Json)
+        .ok_or_else(|| {
+            problem(
+                StatusCode::NOT_FOUND,
+                "profile_missing",
+                "Unknown profile revision",
+            )
+        })
+}
+
+async fn save(
+    State(app): State<App>,
+    path: Option<Path<String>>,
+    Json(body): Json<Save>,
+) -> Result<Json<Profile>, Response> {
+    if let Some(r) = crate::web_identity::effect_denied() {
+        return Err(r);
+    }
+    app.store
+        .lock()
+        .unwrap()
+        .save_profile(path.map(|p| p.0), body)
+}
+
+async fn retire(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    Json(body): Json<Retire>,
+) -> Result<Json<Value>, Response> {
+    if let Some(r) = crate::web_identity::effect_denied() {
+        return Err(r);
+    }
+    release(
+        &app.store.lock().unwrap().conn,
+        &id,
+        body.expected_revision,
+        Some(crate::now()),
+    )?;
+    Ok(Json(json!({"retired":true})))
+}
+
+pub(crate) fn routes() -> Router<App> {
+    Router::new()
+        .route("/api/forge/profiles", get(list).post(save))
+        .route("/api/forge/profiles/{id}", post(save))
+        .route("/api/forge/profiles/{id}/retire", post(retire))
+        .route("/api/forge/profiles/{id}/{revision}", get(exact))
+        .layer(DefaultBodyLimit::max(16 * 1024))
+}

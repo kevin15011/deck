@@ -584,13 +584,17 @@ async fn assignment_catalog_accepts_original_alias() {
 }
 
 async fn assignment_http(app: &deck2::server::App, path: &str, body: serde_json::Value) -> (u16,serde_json::Value) {
+    profile_request(app,"POST",path,body,true,"http://127.0.0.1:32123").await
+}
+
+async fn profile_request(app:&deck2::server::App,method:&str,path:&str,body:serde_json::Value,authenticated:bool,origin:&str)->(u16,serde_json::Value){
     use axum::{body::Body,http::Request};
     use http_body_util::BodyExt;
     use tower::ServiceExt;
     let token=app.issue_launch();
     let response=deck2::server::router(app.clone()).oneshot(Request::builder().method("POST").uri("/auth").header("host","127.0.0.1:32123").header("origin","http://127.0.0.1:32123").body(Body::from(token)).unwrap()).await.unwrap();
     let cookie=response.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_owned();
-    let response=deck2::server::router(app.clone()).oneshot(Request::builder().method("POST").uri(path).header("host","127.0.0.1:32123").header("origin","http://127.0.0.1:32123").header("cookie",cookie).header("content-type","application/json").body(Body::from(body.to_string())).unwrap()).await.unwrap();
+    let response=deck2::server::router(app.clone()).oneshot(Request::builder().method(method).uri(path).header("host","127.0.0.1:32123").header("origin",origin).header("cookie",if authenticated {cookie} else {String::new()}).header("content-type","application/json").body(Body::from(body.to_string())).unwrap()).await.unwrap();
     let status=response.status().as_u16();
     let bytes=response.into_body().collect().await.unwrap().to_bytes();
     (status,serde_json::from_slice(&bytes).unwrap_or_default())
@@ -828,4 +832,141 @@ async fn antigravity_retains_native_context_with_a_live_session_bridge() {
     assert_eq!(second.text, "finished");
     assert_ne!(first.turn, second.turn);
     app.retire_native().await.unwrap();
+}
+
+#[tokio::test]
+async fn forge_profiles_snapshot_defaults_and_preserve_pins() {
+    let (_dir, app, _) = boundary_fixture();
+    let path = "/api/forge/profiles";
+    let lead = json!({"runnerId":"codex","modelId":"offline"});
+    let worker = json!({"runnerId":"codex","modelId":"configured"});
+    let defaults = serde_json::from_value(
+        json!({"members":{"lead":lead,"architect":worker,"investigate":worker}}),
+    )
+    .unwrap();
+    app.store
+        .lock()
+        .unwrap()
+        .set_host_team_defaults(&defaults)
+        .unwrap();
+    let body = json!({"name":"Team","members":{"investigate":lead}});
+    let (status, saved) = assignment_http(&app, path, body.clone()).await;
+    assert_eq!(status, 200, "{saved}");
+    assert_eq!(saved["members"]["quality"], lead);
+    assert_eq!(saved["members"]["architect"], worker);
+    assert_eq!(saved["members"]["investigate"], lead);
+    assert_eq!(
+        assignment_http(&app, path, json!({"name":"TEAM","members":{}}))
+            .await
+            .0,
+        409
+    );
+    let id = saved["id"].as_str().unwrap();
+    let item = format!("{path}/{id}");
+    let get = |path: String| {
+        let app = &app;
+        async move {
+            profile_request(
+                app,
+                "GET",
+                &path,
+                json!(null),
+                true,
+                "http://127.0.0.1:32123",
+            )
+            .await
+        }
+    };
+    assert_eq!(get(path.into()).await.1[0]["available"], false);
+    app.store
+        .lock()
+        .unwrap()
+        .set_host_team_defaults(&Default::default())
+        .unwrap();
+    let edit = json!({"expectedRevision":1,"name":"Updated","members":{"lead":{"runnerId":"codex","modelId":"gpt-6.1-sol","thinking":"high"}}});
+    assert_eq!(
+        assignment_http(&app, &item, edit.clone()).await.1["revision"],
+        2
+    );
+    assert_eq!(assignment_http(&app, &item, edit).await.0, 409);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let (_, list) = get(path.into()).await;
+            if list[0]["available"] == true {
+                assert_eq!(list[0]["revision"], 2);
+                assert_eq!(list[0]["coordinatorAvailable"], false);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("fake runner should confirm the exact revised model");
+    assert_eq!(
+        get(format!("{item}/2")).await.1["members"]["quality"]["modelId"],
+        "gpt-6.1-sol"
+    );
+    assert_eq!(
+        assignment_http(
+            &app,
+            &format!("{item}/retire"),
+            json!({"expectedRevision":1})
+        )
+        .await
+        .0,
+        409
+    );
+    assert_eq!(
+        assignment_http(
+            &app,
+            &format!("{item}/retire"),
+            json!({"expectedRevision":2})
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(get(path.into()).await.1, json!([]));
+    assert_eq!(get(format!("{item}/1")).await.1, saved);
+    assert_eq!(get(format!("{item}/2")).await.1["name"], "Updated");
+}
+
+#[tokio::test]
+async fn forge_profiles_reject_untrusted_or_invalid_saves() {
+    let (_dir, app, _) = boundary_fixture();
+    let path = "/api/forge/profiles";
+    let lead = json!({"runnerId":"codex","modelId":"offline"});
+    let body = json!({"name":"Team","members":{"lead":lead}});
+    for (auth, origin) in [
+        (false, "http://127.0.0.1:32123"),
+        (true, "http://other.test"),
+    ] {
+        assert_eq!(
+            profile_request(&app, "POST", path, body.clone(), auth, origin)
+                .await
+                .0,
+            403
+        );
+    }
+    for members in [
+        json!({"lead":lead,"unknown":lead}),
+        json!({"lead":{"runnerId":"codex","modelId":"/bin/tool"}}),
+        json!({"lead":{"runnerId":"codex","modelId":"a","token":"private"}}),
+        json!({}),
+    ] {
+        assert!(
+            (400..500).contains(
+                &assignment_http(&app, path, json!({"name":"Team","members":members}))
+                    .await
+                    .0
+            )
+        );
+    }
+    assert_eq!(
+        assignment_http(&app, path, json!({"name":"x".repeat(20000),"members":{}}))
+            .await
+            .0,
+        413
+    );
+    assert_eq!(assignment_http(&app, path, body).await.0, 200);
 }

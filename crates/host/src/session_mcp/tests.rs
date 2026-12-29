@@ -516,7 +516,10 @@ async fn lead_image_shares_project_retry_and_retention() {
     );
     crate::images::inspect(&store.conn).unwrap();
     let reopened = Store::open(&db, dir.path().to_str().unwrap()).unwrap();
-    assert_eq!(reopened.schema_identity().unwrap(), (18, 1));
+    let (schema, revision) = reopened.schema_identity().unwrap();
+    assert_eq!(schema, 18);
+    assert!(revision >= 1);
+    assert_eq!(store.schema_identity().unwrap(), (schema, revision));
     assert_eq!(
         reopened.lead_image_projection(Some(root)).unwrap()[root][0].image_id,
         id

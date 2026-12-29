@@ -288,6 +288,7 @@ async fn helper_cancel(ProjectState(app): ProjectState<App>, Path(id): Path<Stri
 pub(super) fn routes() -> Router<App> {
     Router::new()
         .merge(crate::runner_management::routes())
+        .merge(crate::forge_profiles::routes())
         .merge(crate::standalone_skills::routes())
         .merge(crate::dictation::setup::routes())
         .route("/api/dictation", get(crate::dictation::summary))

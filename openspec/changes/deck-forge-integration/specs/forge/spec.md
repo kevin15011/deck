@@ -23,6 +23,14 @@ Deck SHALL store the profiles used by Forge on the host as immutable revisions.
 - **WHEN** a stored assignment's model is unavailable
 - **THEN** the profile is reported as unavailable and no other model is substituted
 
+#### Scenario: Availability not known yet
+- **WHEN** no recent runner discovery exists for the project
+- **THEN** the profile is reported as unavailable while discovery refreshes in the background
+
+#### Scenario: Unresolved role
+- **WHEN** a role has no explicit assignment, no host default and no inheritance rule for the lead's runner
+- **THEN** the save fails and nothing is stored
+
 #### Scenario: Defaults change later
 - **WHEN** host or project defaults change after a revision is stored
 - **THEN** that revision keeps its assignments

@@ -33,3 +33,20 @@ test('rejects identical snapshots under different names and identifies the exist
  // A reasoning change is a distinct configuration.
  expect(addProfile(profiles, 'Deep review', {...members,quality:{...members.quality,thinking:'low'}})).toHaveLength(2);
 });
+
+test('saving a browser profile sends only assignment fields and leaves local data intact', async () => {
+ const {saveForgeProfile} = await import('./api');
+ const profile = readProfiles('[{"name":"Daily","members":{"lead":{"runnerId":"codex","modelId":"a","extra":"private"}}}]')[0];
+ const before = JSON.stringify(profile);
+ const original = globalThis.fetch;
+ let sent:unknown;
+ try {
+  globalThis.fetch = (async (_url, options) => {
+   sent = JSON.parse(String(options?.body));
+   return Response.json({id:'abc',revision:1});
+  }) as typeof fetch;
+  await saveForgeProfile(profile);
+  expect(sent).toEqual({name:'Daily',members:{lead:{runnerId:'codex',modelId:'a'}}});
+  expect(JSON.stringify(profile)).toBe(before);
+ } finally {globalThis.fetch = original;}
+});

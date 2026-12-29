@@ -78,6 +78,7 @@ mod terminal;
 mod previews;
 pub mod web_push;
 pub mod host_team_defaults;
+mod forge_profiles;
 pub mod notification_store;
 pub mod skill_registry;
 mod session_codebase;
@@ -746,6 +747,7 @@ impl Store {
             ).map_err(|_| "Cannot publish state compatibility version")?;
         }
         store.init_lead_image_shares()?;
+        store.init_forge_profiles()?;
         Self::inspect(&store.conn, project)?;
         store.conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS receipts_pending ON receipts(id)

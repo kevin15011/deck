@@ -187,7 +187,7 @@ async fn account_read(launch: Launch, project: Option<&Path>, operation: &str) -
     Ok(frame)
 }
 
-fn valid_model(model: &str) -> bool {
+pub(crate) fn valid_model(model: &str) -> bool {
     !model.is_empty()
         && model.len() <= 160
         && !model.starts_with('-')
