@@ -52,7 +52,7 @@ Once continuity is uncertain, a missing record is answered as `unknown` and no n
 
 Browser profiles stay as they are. The user explicitly saves one to the host. The host resolves inherited defaults, validates every resolved assignment and stores an immutable revision. Editing a profile creates a revision and requires the revision being replaced. Existing work keeps its revision. An unavailable model is shown as unavailable and never substituted.
 
-Validity and availability are separate. Unknown roles and malformed assignments are rejected. A well-formed assignment whose model is unavailable today can be stored and is reported as unavailable. `coordinatorAvailable` stays false until task 11 qualifies a provider.
+Validity and availability are separate. Unknown roles and malformed assignments are rejected. A well-formed assignment whose model is unavailable today can be stored and is reported as unavailable. Coordinator availability follows ordinary runner and model discovery for the selected profile's Lead assignment. No separate provider qualification or inference interface is required.
 
 ## Private channel
 
@@ -95,9 +95,52 @@ The instructions ask the session to commit in its branch and leave the push and 
 
 This replaces an earlier plan to confine the runner and qualify one at a time. The user rejected it on 2026-12-29: ordinary sessions already have a permission model, and extra blocks made Deck worse in the past.
 
-## Coordinator
+## Coordinator and project tools
 
-One bounded call to the Lead model of the project's profile, through the runner and account the user already has. It has no tools, project access or visible session. Record the validated result under its key before answering. A replay returns the recorded result. An analysis changes nothing outside Deck, so when no result was recorded and the earlier process is proven stopped, the call may run again. The first recorded result wins.
+An enabled project has at most one current visible coordinator session.
+Deck creates it lazily through ordinary session creation using the selected
+profile, approval mode and existing runner sign-in. It belongs to the
+parent project and has no Forge worktree binding.
+
+Deck exposes deck_forge_list, deck_forge_read, deck_forge_start,
+deck_forge_follow_up, deck_forge_resolve and deck_forge_create_issue
+through the existing session MCP inventory for ordinary Lead sessions of
+the enabled project. The coordinator uses that same inventory.
+
+Resolve the live project from session authority and check enablement at
+invocation. The caller supplies no project root, credentials, runner
+executable or target session ID. Use the private Forge channel for
+work.list, work.context, work.decide and issue.create. Retain existing
+Forge callbacks for actual worker creation, admission and observation.
+
+The timer performs scans and reconciliation without a model. A new or
+due decision schedules one coalesced coordinator turn. A stable wake
+identity and the ordinary command receipt commit together before worker
+dispatch. Hold no private RPC invocation lock while the model runs.
+
+The turn receives bounded work and decision references, shipped defaults
+and the project's optional coordinator instructions. The model reads
+evidence, inspects the project and requests starts, fixes, waits or user
+decisions. Automatic turns do not create speculative issues.
+
+While busy or awaiting user input, preserve pending decisions. Respect
+ordinary user precedence. After closure or context exhaustion, reuse
+ordinary continuation or create a visible replacement only after the
+previous execution is settled. Never automatically resend an interrupted
+turn. Preserve uncertain outcomes for recovery.
+
+Unavailable runners leave decisions queued and visible. No substitution
+occurs. Unchanged scans, pending checks and routine progress produce no
+model calls. No coordinator process needs to remain running while idle.
+
+The project switch enables scheduling and Forge tools together. Turning
+it off prevents new automatic admissions while preserving ordinary
+sessions, history and outstanding-effect recovery.
+
+Issue creation is available for user-described needs. The model follows
+repository templates, checks existing issues, inspects relevant code and
+writes verifiable acceptance criteria. Forge creates the issue without
+approval. The user applies the configured management label on GitHub.
 
 ## Order
 

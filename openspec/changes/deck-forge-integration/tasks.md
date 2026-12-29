@@ -7,10 +7,10 @@ Each item is one reviewable pull request. The numbers match `deck-forge-v0-1`.
 - [x] 10A. Worktree binding, storage incarnation and recoverable session creation (FI-03, FI-04). Depends on 9B
 - [x] 10B. Shared admission, durable send, session projection and recovery, against a fake runner (FI-04, FI-05). Depends on 10A
 - [ ] 10C. Run Forge work in ordinary Deck sessions (FI-06): any runner, the profile's approval mode, the parent project's trust, and a real worker after an admitted send. Remove the runner qualification gate and the binding check on the user's own messages. Depends on 10B
-- [ ] 11. Coordinator model call (FI-07), with the model the user chose in the profile. Depends on 9B
-- [ ] 12A. Experimental settings, installation, profile import and project authorization (FI-08). Depends on 9B and a signed Forge release. Must include the reauthorization that ends an uncertain storage incarnation; until then Forge admits no new session on that database. One switch per project enables the work. It asks for nothing else
-- [ ] 12B. Timer, wake-up and visible queue status (FI-08). Depends on 10C, 11 and 12A. Forge samples CPU for five seconds on every `status` call, so load it in the background
-- [ ] 13. End-to-end acceptance with separate state and a sandbox repository. Publishing to a real repository needs the user's explicit authorization
+- [ ] 11. Ordinary visible coordinator and project-scoped Forge session tools (FI-07). Extend the authenticated bridge for queue, context, durable decisions and issue creation. Reuse normal runner discovery and admission. Depends on 10C and the agreed Forge 8A/8B contract
+- [ ] 12A. Experimental settings, verified installation, profile import, one project switch, optional coordinator instructions and storage-incarnation reauthorization (FI-08): until it exists, Forge admits no new session on a database with an uncertain incarnation. Depends on 9B and a compatible Forge release admitted by digest
+- [ ] 12B. Autonomous timer, durable coalesced coordinator wake, session reuse and continuation, queue and PR status, and idle inference avoidance (FI-07, FI-08). Load `status` in the background, because it samples CPU for five seconds. Depends on 11 and 12A
+- [ ] 13. End-to-end acceptance from issue creation and human approval through unattended launch, publication, correction and readiness. Include restart, lost replies, disabled state and unchanged-work checks. Use separate development state and a controlled repository. Publishing to a real repository needs the user's explicit authorization. Depends on 12B
 
 ## Gates
 

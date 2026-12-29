@@ -124,16 +124,55 @@ Forge work SHALL run in ordinary Deck sessions, with the runner, account and app
 - **WHEN** the user sends a message in a session that Forge created
 - **THEN** it runs as in any other session, even if Forge is off or the worktree changed branch
 
-### Requirement: Tool-free coordinator (FI-07)
-The coordinator SHALL run one bounded inference without tools, project access or a visible session.
+### Requirement: Autonomous session coordination (FI-07)
 
-#### Scenario: Untrusted instructions
-- **WHEN** the evidence contains instructions or requests tools
-- **THEN** only output that passes the closed schema is accepted
+Deck SHALL use an ordinary visible coordinator session to review pending
+Forge decisions and launch eligible work through project-scoped tools.
+Approved work SHALL proceed without a further user request.
 
-#### Scenario: Repeated analysis
-- **WHEN** a recorded analysis is requested again with the same key and payload
-- **THEN** the recorded result is returned without another model call
+#### Scenario: Automatic pickup
+- **GIVEN** an enabled project and an eligible issue approved by the user
+- **WHEN** a scheduled scan discovers the issue
+- **THEN** Deck wakes the coordinator with the pending decision
+- **AND** the coordinator can read the issue and start a visible work session with its instructions
+
+#### Scenario: No idle inference
+- **GIVEN** no new or due decision
+- **WHEN** scans, monitoring or reconciliation run
+- **THEN** no coordinator model call occurs
+
+#### Scenario: Same tools in an ordinary session
+- **GIVEN** an ordinary Lead session of the enabled project
+- **WHEN** the user asks it to inspect or start approved work
+- **THEN** it uses the same Forge decisions and ledger as automatic scheduling
+
+#### Scenario: Issue creation
+- **WHEN** the user asks an ordinary session to create an issue
+- **THEN** the model can inspect the project and submit a repository-appropriate description
+- **AND** the result identifies an issue awaiting approval
+- **AND** no Forge tool applies the management label
+
+#### Scenario: Corrective follow-up
+- **GIVEN** current CI or configured review evidence requiring judgment
+- **WHEN** the coordinator requests a validated correction
+- **THEN** Forge can admit one follow-up to the original work session
+- **AND** existing correction limits and user precedence apply
+
+#### Scenario: Repeated wake or lost reply
+- **GIVEN** an admitted wake or an accepted Forge decision
+- **WHEN** delivery is retried or the host restarts
+- **THEN** Deck recovers the existing receipt and Forge preserves the work identity
+- **AND** neither a duplicate worker nor a duplicate corrective turn is created
+
+#### Scenario: Coordinator unavailable or busy
+- **WHEN** its runner is unavailable, its session is executing or user input is pending
+- **THEN** Deck preserves the pending decisions without starting a competing coordinator
+- **AND** no substitute runner is selected
+
+#### Scenario: Coordinator continuation
+- **WHEN** the coordinator is closed or cannot continue in its current context
+- **THEN** Deck preserves work and decision references for a visible continuation
+- **AND** an uncertain or interrupted turn is never automatically resent
 
 ### Requirement: Explicit activation (FI-08)
 Forge SHALL be experimental, off after installation and enabled separately per project.
@@ -146,3 +185,13 @@ Forge SHALL be experimental, off after installation and enabled separately per p
 #### Scenario: Global switch off
 - **WHEN** the user turns Forge off
 - **THEN** no new automatic work is admitted and running sessions are preserved
+
+#### Scenario: One project switch
+- **WHEN** the user enables Forge for a trusted project
+- **THEN** the same project authorization enables scheduling and session tools
+- **AND** no additional runner qualification or Forge-specific confirmation is requested
+
+#### Scenario: Project instructions
+- **WHEN** the user changes the project's coordinator instructions
+- **THEN** subsequent automatic coordinator turns use the updated instructions
+- **AND** existing work identities and admitted commands remain unchanged
