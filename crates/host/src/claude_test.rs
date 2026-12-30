@@ -161,7 +161,12 @@ async fn wait_for(app: &App, id: &str, until: impl Fn(&Receipt) -> bool) -> Rece
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("Claude SDK receipt {id} did not reach the requested state"))
+    .unwrap_or_else(|_| {
+        panic!(
+            "Claude SDK receipt {id} did not reach the requested state: {:?}",
+            app.receipt(id).map(|r| (r.phase, r.detail))
+        )
+    })
 }
 
 fn send_command(id: &str, prompt: &str) -> Value {
@@ -1203,6 +1208,112 @@ async fn claude_sdk_batches_rapid_deltas_and_reuses_lead_process() {
 }
 
 #[tokio::test]
+async fn claude_interactive_reservation() {
+    if BRIDGE.is_empty() {
+        return;
+    }
+    let dir = sdk_fixture();
+    crate::test_python::write_script(
+        &dir.path().join("codex"),
+        include_str!("../tests/fake_session_native.py"),
+    );
+    run_sdk_case(dir.path(), "interactive-reservation").await;
+}
+
+async fn verify_interactive_reservation(host: &App, dir: &Path) {
+    host.store
+        .lock()
+        .unwrap()
+        .select_project_folder_with_trust(host.project.as_str(), true)
+        .unwrap();
+    let browser = Browser::open(host).await;
+    let marker = |name: &str| std::fs::write(dir.join(name), "").unwrap();
+    marker("hold-outcomes");
+    let mut outcomes = Vec::new();
+    for key in ["alpha", "bravo", "charlie"] {
+        let session = format!("automatic-{key}");
+        browser
+            .request(
+                "POST",
+                "/api/sessions",
+                json!({
+                    "api": API, "id": session, "title": key,
+                    "members": {
+                        "lead": {"runnerId":"codex","modelId":"gpt-6.1-sol"},
+                        "apply-deep": {"runnerId":"codex","modelId":"gpt-6.1-sol"}
+                    }
+                }),
+            )
+            .await;
+        let id = format!("seed-{key}");
+        let mut seed = send_command(&id, &format!("Waiting-policy seed {key}"));
+        seed["session"] = json!(session);
+        browser.request("POST", "/api/commands", seed).await;
+        wait_for(host, &id, |r| r.phase == Phase::Completed).await;
+        let outcome = timeout(Duration::from_secs(8), async {
+            loop {
+                if let Some(r) = host
+                    .store
+                    .lock()
+                    .unwrap()
+                    .all()
+                    .unwrap()
+                    .into_iter()
+                    .find(|r| r.session == session && r.continuation.is_some())
+                {
+                    break r.id;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("missing automatic continuation");
+        if key != "charlie" {
+            wait_for(host, &outcome, |r| r.phase == Phase::Running).await;
+        }
+        outcomes.push(outcome);
+    }
+    host.pump_queue();
+    assert_eq!(host.receipt(&outcomes[2]).unwrap().phase, Phase::Queued);
+    browser
+        .request(
+            "POST",
+            "/api/sessions",
+            json!({
+                "api": API, "id": SESSION, "title": "Interactive Claude",
+                "members": {"lead": {"runnerId":"claude","modelId":"default"}}
+            }),
+        )
+        .await;
+    let id = "interactive-claude";
+    let admitted = browser
+        .request(
+            "POST",
+            "/api/commands",
+            send_command(id, "Provider retry fixture"),
+        )
+        .await;
+    assert_eq!(admitted["phase"], "accepted");
+    wait_for(host, id, |r| r.phase == Phase::Running).await;
+    for outcome in &outcomes[..2] {
+        assert_eq!(host.receipt(outcome).unwrap().phase, Phase::Running);
+    }
+    assert_eq!(host.receipt(&outcomes[2]).unwrap().phase, Phase::Queued);
+    for release in [
+        "provider-retry-resume",
+        "provider-retry-answer",
+        "provider-retry-finish",
+        "release-outcomes",
+    ] {
+        marker(release);
+    }
+    wait_for(host, id, |r| r.phase == Phase::Completed).await;
+    for outcome in outcomes {
+        wait_for(host, &outcome, |r| r.phase == Phase::Completed).await;
+    }
+}
+
+#[tokio::test]
 async fn claude_sdk_lead_coordinates_with_codex() {
     if BRIDGE.is_empty() {
         return;
@@ -1348,6 +1459,10 @@ async fn claude_sdk_normal_entrypoint_streams_stops_and_resumes_once() {
     }
     if action == "lead-activity" {
         verify_lead_activity(&host, &dir).await;
+        return;
+    }
+    if action == "interactive-reservation" {
+        verify_interactive_reservation(&host, &dir).await;
         return;
     }
     if action == "coordination" {
