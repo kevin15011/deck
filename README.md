@@ -21,7 +21,7 @@ OpenCode sessions require 2.x. See [upgrading and verifying OpenCode](docs/openc
 
 ## Install
 
-Install the latest stable Deck v2 release on GNU/Linux x86-64 or macOS Apple Silicon. The installer verifies the SHA-256 checksum and installs to `~/.local/bin/deck` by default.
+Install the newest available stable Deck v2 build for GNU/Linux x86-64 or macOS Apple Silicon. Linux releases can ship first. When the latest release lacks a Mac build, the installer uses Python 3 to find a compatible release. The installer verifies the SHA-256 checksum and installs to `~/.local/bin/deck` by default.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/kevin15011/deck/main/scripts/install.sh | bash
