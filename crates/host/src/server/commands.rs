@@ -195,7 +195,7 @@ pub(super) async fn submit(
     };
     if !existing && app.shutdown_requested.load(Ordering::SeqCst) {return problem(StatusCode::CONFLICT,"shutting_down","Host is shutting down; new input was not accepted");}
     let capacity = app.live_roots(&active, &store).and_then(|live| {
-        if live.fenced_sessions.contains(&command.session) { return Ok(false); }
+        if live.exclusive.is_some() || live.fenced_sessions.contains_key(&command.session) { return Ok(false); }
         let cap = store.lead_limit()?;
         store.root_available(&command.mode, &command.session, &live.workers, cap)
     });

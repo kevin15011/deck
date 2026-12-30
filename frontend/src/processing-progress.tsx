@@ -14,7 +14,12 @@ function selectProcessingReceipt(rows:Receipt[]){
  return {receipt,queuedMessage};
 }
 
-export function runnerMaintenanceWait(detail: string) {
+function schedulerWait(detail:string){
+ return detail.startsWith('Waiting for a Lead slot ')||detail.startsWith('Waiting for subagent ');
+}
+
+export function queuedWaitDetail(detail: string) {
+ if(schedulerWait(detail))return true;
  return /^Waiting for (codex|claude|agy) (update|qualification)(:|$)/.test(detail);
 }
 
@@ -34,8 +39,7 @@ export function processingState(rows:Receipt[],connected:boolean,sending:boolean
  if(receipt.context&&typeof receipt.context==='object'&&'compacting' in receipt.context&&receipt.context.compacting)return {phase:'compacting',label:'Compacting context…'};
  if(receipt.phase==='queued'){
   if(receipt.claude_startup_retry)return {phase:'waiting',label:'Claude startup retry queued'};
-  if(runnerMaintenanceWait(receipt.detail))return {phase:'waiting',label:receipt.detail};
-  if(receipt.detail.startsWith('Waiting for subagent '))return {phase:'waiting',label:'Waiting for a subagent to settle'};
+  if(queuedWaitDetail(receipt.detail))return {phase:'waiting',label:receipt.detail};
   return {phase:'waiting',label:receipt.continuation?'Subagent result queued for Lead':'Message queued'};
  }
  if(receipt.phase==='cancelling')return {phase:'waiting',label:'Stopping Lead…'};
@@ -52,5 +56,5 @@ export function processingState(rows:Receipt[],connected:boolean,sending:boolean
 export function ProcessingProgress({rows,connected,sending,unconfirmed,children}:{rows:Receipt[];connected:boolean;sending:boolean;unconfirmed?:boolean;children:React.ReactNode}){
  const {phase,label}=processingState(rows,connected,sending,unconfirmed),ref=useRef<HTMLSpanElement>(null);
  useLayoutEffect(()=>{const node=ref.current;if(!node||phase==='idle')return;const media=gsap.matchMedia();media.add('(prefers-reduced-motion: no-preference)',()=>{gsap.to(node,{opacity:.35,duration:.8,repeat:-1,yoyo:true,ease:'sine.inOut'});});return()=>{media.revert();};},[phase]);
- return <div className="lead-progress" data-phase={phase}><span className="lead-progress-status" role="status" aria-live="polite" aria-atomic="true"><span ref={ref} className="lead-progress-dot" aria-hidden="true"/><span className="lead-progress-label">{label}</span></span>{children}</div>;
+ return <div className="lead-progress" data-phase={phase}><span className="lead-progress-status" role="status" aria-live="polite" aria-atomic="true"><span ref={ref} className="lead-progress-dot" aria-hidden="true"/><span className="lead-progress-label" data-scheduler-wait={schedulerWait(label)||undefined}>{label}</span></span>{children}</div>;
 }
