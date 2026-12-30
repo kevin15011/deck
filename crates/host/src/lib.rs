@@ -186,11 +186,10 @@ impl Store {
                     .map_err(|_| "Cannot inspect state database read-only")?;
             Self::inspect(&read, project)?;
         }
-        Self::init(
-            Connection::open(path).map_err(|_| "Cannot open state database")?,
-            project,
-            !existing,
-        )
+        let conn = Connection::open(path).map_err(|_| "Cannot open state database")?;
+        conn.busy_timeout(std::time::Duration::from_millis(5000))
+            .map_err(|_| "Cannot configure state database busy timeout")?;
+        Self::init(conn, project, !existing)
     }
     /// Read the initialized storage compatibility level and additive revision.
     pub fn schema_identity(&self) -> Result<(u32, u32), String> {
@@ -768,6 +767,8 @@ impl Store {
             .conn
             .execute_batch("COMMIT")
             .map_err(|_| "Cannot commit state migration")?;
+        // FULL keeps dispatch reservations, consent decisions and steering settlements
+        // durable across power loss even before the next WAL checkpoint.
         store
             .conn
             .execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")
