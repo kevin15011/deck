@@ -720,6 +720,8 @@ for line in sys.stdin:
                 while not (home / "release-delayed-echo").exists():
                     assert time.monotonic() < end, "release-delayed-echo"
                     time.sleep(.01)
+            if text == "finish delayed-private":
+                wait_for("release-delayed-echo")
             if "echo-withheld" not in text:
                 emit({"type": "user", "message": message["message"], "session_id": thread,
                       "parent_tool_use_id": None, "uuid": message["uuid"], "isReplay": True})
@@ -745,7 +747,7 @@ for line in sys.stdin:
                 if "next-turn-consumed" in text:
                     emit({"type": "user", "message": message["message"], "session_id": thread,
                           "parent_tool_use_id": None, "uuid": message["uuid"], "isReplay": True})
-                    emit({**result, "user_message_uuids": [message["uuid"]]})
+                    emit({**result, "result": "Unrelated later result", "user_message_uuids": [message["uuid"]]})
                 break
             continue
         initial_uuid = message.get("uuid")

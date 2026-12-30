@@ -275,6 +275,14 @@ async function runNative(
     steers.set(id, 'acked');
     emit({type: 'steer_ack', session_id: thread, id});
   }
+  function acknowledge(event: {type: string}, consumed: unknown, primary: unknown) {
+    if (Array.isArray(consumed)) {
+      for (const id of consumed) if (typeof id === 'string') settleSteer(id);
+    }
+    if (typeof primary === 'string') settleSteer(primary);
+    if (event.type === 'user' && 'isReplay' in event && event.isReplay &&
+        'uuid' in event && typeof event.uuid === 'string') settleSteer(event.uuid);
+  }
   const queuedUsers: SDKUserMessage[] = [];
   let waitingUser: ((result: IteratorResult<SDKUserMessage>) => void) | undefined;
   let userStreamClosed = false;
@@ -684,7 +692,11 @@ async function runNative(
     try {
       for await (const event of native) {
         const sdkReceivedMs = Date.now();
-        if (!turnActive || !sent || !('session_id' in event)) continue;
+        if (!('session_id' in event)) continue;
+        // Only the host's bounded drain can still be listening after a result.
+        // A later native turn can prove consumption, never produce Deck output.
+        const draining = !member && steerEvidence && !turnActive;
+        if (!draining && (!turnActive || !sent)) continue;
         if (event.session_id !== thread) {
           if (member && (event.type === 'result' || (event.type === 'system' && event.subtype === 'init'))) {
             emit({type: 'session_mismatch'});
@@ -696,6 +708,10 @@ async function runNative(
         const {user_message_uuids: consumed, user_message_uuid: primary} = event as
           {user_message_uuids?: unknown; user_message_uuid?: unknown};
         const mainThread = !('parent_tool_use_id' in event) || !event.parent_tool_use_id;
+        if (draining) {
+          if (mainThread) acknowledge(event, consumed, primary);
+          continue;
+        }
         if (event.type === 'system' && event.subtype === 'init') {
           const deckServers = event.mcp_servers.filter(candidate => candidate.name === deckServer);
           // A missing or starting server is allowed. A duplicate reserved
@@ -723,10 +739,7 @@ async function runNative(
               typeof event.uuid === 'string' && event.uuid === currentInitialId))) {
           ensureReusedInit();
         }
-        if (mainThread && Array.isArray(consumed)) {
-          for (const id of consumed) if (typeof id === 'string') settleSteer(id);
-        }
-        if (mainThread && typeof primary === 'string') settleSteer(primary);
+        if (mainThread) acknowledge(event, consumed, primary);
         if (event.type === 'system' && event.subtype === 'api_retry') {
           providerRetry = true;
           emit({type: 'provider_retry', session_id: thread, http_status: event.error_status,
@@ -738,9 +751,7 @@ async function runNative(
           emit({type: 'provider_resumed', session_id: thread});
         }
         observeActivity(event);
-        if (mainThread && event.type === 'user' && 'isReplay' in event && event.isReplay && typeof event.uuid === 'string') {
-          settleSteer(event.uuid);
-        } else if (!member && event.type === 'stream_event' && !event.parent_tool_use_id &&
+        if (!member && event.type === 'stream_event' && !event.parent_tool_use_id &&
             event.event.type === 'content_block_start' && event.event.content_block.type === 'text') {
           emit({type: 'text_start', session_id: thread});
         } else if (event.type === 'stream_event' && !event.parent_tool_use_id &&
