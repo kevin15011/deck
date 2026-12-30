@@ -24,7 +24,8 @@ use std::{
 use tokio::sync::watch;
 
 const COLLECTIONS: [&str; 3] = ["sessions", "receipts", "tasks"];
-const REPLAY_FRAMES: usize = 32;
+// Allow several seconds of small streaming deltas even at 10 ms per refresh.
+const REPLAY_FRAMES: usize = 512;
 const REPLAY_BYTES: usize = 4 * 1024 * 1024;
 const BATCH_LIMIT: usize = 64;
 
@@ -258,7 +259,6 @@ impl Updates {
     fn read_update(&self, app: &App, snapshot: Option<&Snapshot>) -> Update {
         let mut trace = crate::latency::Trace::new("workspace_rows");
         let active = trace.lock(&app.active, crate::latency::Lock::Active);
-        let history = trace.lock(&app.history, crate::latency::Lock::History);
         let store = trace.lock(&app.store, crate::latency::Lock::Store);
         let rows = match std::mem::take(&mut *self.0.pending.lock().unwrap()) {
             Scope::Clean => return Update::Clean,
@@ -289,7 +289,6 @@ impl Updates {
             .collect::<Option<Vec<_>>>();
         trace.release();
         drop(store);
-        drop(history);
         drop(active);
 
         let patches = raw.and_then(|rows| {
@@ -777,6 +776,51 @@ mod bench;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn scoped_replay_survives_64_updates_then_resyncs_after_eviction() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store =
+            crate::Store::open(&dir.path().join("state.db"), dir.path().to_str().unwrap()).unwrap();
+        let mut session = bench::seed(&mut store, 1).remove(0).session;
+        let app = App::new(
+            store,
+            "127.0.0.1:1234".into(),
+            "/missing".into(),
+            None,
+            "admin".into(),
+            "recover".into(),
+        );
+        let updates = &app.workspace_updates;
+        let (_, cursor) = updates.refresh(&app, true).unwrap().unwrap();
+        let start = updates.0.parse_cursor(&cursor).unwrap();
+        let rename = |session: &mut Session, revision| {
+            session.title = format!("Title {revision}");
+            app.store.lock().unwrap().save_session(session).unwrap();
+            updates.refresh(&app, false).unwrap();
+        };
+        for revision in 1..=64 {
+            rename(&mut session, revision);
+        }
+        let mut replay = bench::subscribe(&app, &cursor).await;
+        for revision in 1..=64 {
+            let frame = replay.next().await.unwrap().unwrap();
+            let id = updates.0.cursor(start + revision);
+            assert!(frame.starts_with(format!("id: {id}\nevent: delta\n").as_bytes()));
+        }
+        for revision in 65..=REPLAY_FRAMES as u64 + 1 {
+            rename(&mut session, revision);
+        }
+        let mut expired = bench::subscribe(&app, &cursor).await;
+        assert!(
+            expired
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .starts_with(b"event: resync")
+        );
+    }
 
     #[test]
     fn scoped_updates_match_canonical_workspace() {

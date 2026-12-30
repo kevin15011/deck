@@ -152,7 +152,7 @@ impl Writer {
     }
 }
 
-async fn subscribe(
+pub(super) async fn subscribe(
     app: &App,
     cursor: &str,
 ) -> impl futures_util::Stream<Item = Result<Bytes, axum::Error>> + Unpin + use<> {
@@ -264,6 +264,16 @@ async fn workspace_four_writers() {
         .await
         .expect("missing SSE publication");
     }
+    // The measured bursts can now fit in replay. Exercise byte eviction after
+    // the last sample, independently of how many commits were coalesced.
+    runtime.publish(Some(
+        json!({
+            "fields": {"availability": "x".repeat(REPLAY_BYTES)},
+            "removed": [],
+            "collections": {}
+        })
+        .to_string(),
+    ));
     assert!(
         lagging
             .next()
