@@ -92,13 +92,6 @@ fn issue_id(store: &Store, a: &mut Value) -> Result<String> {
 }
 
 async fn attempt(app: &App, op: &str, mut args: Value) -> Result<Value> {
-    let permit = Arc::new(
-        app.forge
-            .slot
-            .clone()
-            .try_lock_owned()
-            .map_err(|_| Error::Busy)?,
-    );
     let (project, host, revision, key) = {
         let store = app.store.lock().unwrap();
         let (project, host, revision) = coordinator::enabled(&store, &app.project)?;
@@ -116,7 +109,10 @@ async fn attempt(app: &App, op: &str, mut args: Value) -> Result<Value> {
         revision,
         work: matches!(op, "work.decide" | "issue.create"),
     };
-    let result = rpc(app, scope, op, args, permit.clone()).await;
+    let result = rpc(app, scope, op, args, Arc::new(())).await;
+    if op == "work.decide" && result.is_ok() {
+        app.forge.timer.prompt(&project.id);
+    }
     if let Some(key) = key
         && matches!(result, Err(Error::GithubRejected))
     {
@@ -130,7 +126,7 @@ async fn attempt(app: &App, op: &str, mut args: Value) -> Result<Value> {
 
 fn advice(error: Error) -> String {
     match error {
-        Error::Busy=>"BUSY. Reconciliation may take up to five minutes. Try again later with identical arguments.",
+        Error::Busy|Error::Retry(_)=>"BUSY. Reconciliation may take up to five minutes. Try again later with identical arguments.",
         Error::Stale=>"STALE. Refresh the pending list and read the latest decision. For issues, check repository settings.",
         Error::Conflict=>"CONFLICT. Retry only the original payload or refresh work and inspect what was recorded.",
         Error::Invalid=>"INVALID request or response. Check fields, byte limits and evidence IDs. If submission is uncertain retry unchanged.",
@@ -155,7 +151,9 @@ pub(crate) async fn invoke(
             return Err(advice(Error::Unauthorized));
         }
         match attempt(app, op, args.clone()).await {
-            Err(Error::Busy) if retry == 0 => tokio::time::sleep(Duration::from_millis(250)).await,
+            Err(Error::Retry(ms)) if retry == 0 && ms <= 2000 => {
+                tokio::time::sleep(Duration::from_millis(ms)).await
+            }
             Err(e) => return Err(advice(e)),
             Ok(mut page) => {
                 page["guidance"] = json!(match page["state"].as_str() {

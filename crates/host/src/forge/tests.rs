@@ -1391,7 +1391,8 @@ async fn settings_refuse_untrusted_and_execution_projects() {
 
 #[tokio::test]
 async fn settings_reauthorization_fences_old_grants_preserves_session() {
-    let (temp, app, _, args) = authorized();
+    let (temp, app, state, args) = authorized();
+    fs::write(state.join("mode"), "settings").unwrap();
     let send = create_bound(&app, &args, false).await;
     let id = send["sessionId"].as_str().unwrap();
     let previous = app.store.lock().unwrap().session_by_id(id).unwrap();
@@ -1461,3 +1462,4 @@ async fn settings_missing_binary_does_not_change_authorization() {
     assert_eq!(Scope::work_revision(&store, &parent, &marker.host), Ok(1));
 }
 mod tools_test;
+mod autonomy;

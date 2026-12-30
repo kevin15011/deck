@@ -1,12 +1,13 @@
 //! One bounded RPC per owned child. No installed Forge release is admitted yet.
 mod admission;
 mod binding;
-mod creation;
 pub(crate) mod coordinator;
-pub(crate) mod tools;
+mod creation;
 mod github;
+mod scheduler;
 pub(crate) mod settings;
 mod storage;
+pub(crate) mod tools;
 mod wire;
 
 use creation::Scope;
@@ -42,6 +43,8 @@ use tokio::{
 pub(crate) struct Runtime {
     development: OnceLock<Launch>,
     slot: Arc<Mutex<()>>,
+    timer: scheduler::Timer,
+    settings: Arc<Mutex<()>>,
     #[cfg(test)]
     pub(crate) fake:
         OnceLock<tokio::sync::mpsc::UnboundedSender<(String, tokio::sync::oneshot::Sender<()>)>>,
@@ -158,6 +161,7 @@ pub(super) enum Error {
     NotFound,
     GithubRejected,
     Unauthorized,
+    HostChanged,
     GithubUnavailable,
     GhMissing,
     SignIn,
@@ -173,6 +177,8 @@ pub(super) enum Error {
     Incompatible,
     Crashed,
     Busy,
+    #[serde(rename = "busy")]
+    Retry(#[serde(skip)] u64),
     Timeout,
     Invalid,
 }
@@ -277,7 +283,7 @@ async fn rpc(
         .inspect_err(|_| {
             eprintln!("Forge launch refused. Its binary, state directory or project changed.");
         })?;
-    if op == "issue.create" || (op == "enabled.set" && args["enabled"] == true) {
+    if matches!(op, "issue.create" | "run") || (op == "enabled.set" && args["enabled"] == true) {
         #[cfg(not(test))]
         github::github_env(&mut cmd);
         #[cfg(test)]
@@ -290,10 +296,20 @@ async fn rpc(
             eprintln!("Forge child could not start: {error}");
             Error::Unavailable
         })?;
+    let running = if op == "run" {
+        Some(scheduler::Running::register(
+            app,
+            &scope,
+            child.id().ok_or(Error::Crashed)?,
+        )?)
+    } else {
+        None
+    };
     let mut input = child.stdin.take().unwrap();
     let mut output = BufReader::new(child.stdout.take().unwrap());
     let result = exchange(app, scope, op, args, deadline, &mut output, &mut input).await;
     drop(input);
+    drop(running);
     group.finish(child).await.map_err(|_| Error::Crashed)?;
     result
 }
@@ -347,7 +363,12 @@ async fn exchange(
     if Instant::now() >= deadline {
         return Err(Error::Timeout);
     }
-    let deadline = Instant::now() + Duration::from_secs(if op == "run" { 300 } else { 10 });
+    let deadline = Instant::now()
+        + Duration::from_secs(match (op, args["trigger"].as_str()) {
+            ("run", Some("reconcile")) => 300,
+            ("run", _) => 60,
+            _ => 10,
+        });
     let call = async {
         let status = json!({"v":1,"id":"d2","op":op,"args":args,"cap":cap});
         // Reject unsolicited frames already queued alongside hello.
@@ -366,7 +387,10 @@ async fn exchange(
             if msg.get("op").is_none() {
                 wire::response(&msg, "d2")?;
                 let page = msg["result"].take();
-                let valid = if matches!(op, "work.list" | "work.context" | "work.decide" | "issue.create") {
+                let valid = if matches!(
+                    op,
+                    "work.list" | "work.context" | "work.decide" | "issue.create"
+                ) {
                     tools::valid(op, &page, &status["args"])
                 } else if settings {
                     settings::valid(op, &page, &status["args"])

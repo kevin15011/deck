@@ -13,7 +13,7 @@ use super::startup::{AcquiredNative, BridgeSetup, NativeRunModes, acquire_native
 async fn run_selected(app: &App, id: &str, cancel: &mut watch::Receiver<bool>) -> Result<(), String> {
     let receipt = app.receipt(id)?;
     #[cfg(test)]
-    if crate::runner_updates::lead_runner(receipt.configuration.as_ref()) == "forge-fake" {
+    if crate::runner_updates::lead_runner(receipt.configuration.as_ref()) == "forge-fake" || (id.starts_with("forge-") && app.forge.fake.get().is_some()) {
         let (done, wait) = tokio::sync::oneshot::channel();
         app.change(id, |r| { r.phase = Phase::Running; r.dispatch_ms = Some(crate::now()); })?;
         app.forge.fake.get().ok_or("No fake worker")?.send((id.to_owned(), done)).map_err(|_| "Fake worker closed")?;
@@ -38,6 +38,7 @@ pub async fn run(app: App, id: String, _binary: PathBuf, mut cancel: watch::Rece
     let result = crate::latency::scoped(Box::pin(run_selected(&app, &id, &mut cancel))).await;
     let refresh_agy = finish_execution(&app, &id, result);
     app.clear_active(&id);
+    app.forge_settled();
     if refresh_agy {
         crate::quota::refresh_agy_after_turn(app);
     }

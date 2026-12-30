@@ -453,6 +453,34 @@ pub(crate) fn available(app: &App, profile: &Profile) -> bool {
     inventory_available(app, &profile.members)
 }
 
+// An unattended callback cannot depend on a browser warming discovery.
+// Keep the result local: another project's refresh may replace the cache.
+pub(crate) async fn ensure_available(app: &App, profile: &Profile) -> bool {
+    available(app, profile)
+        || (profile.members.values().all(valid_assignment)
+            && contract::validate_available(app, &profile.members)
+                .await
+                .is_ok())
+}
+
+pub(crate) async fn warm(app: &App, profile: &Profile) {
+    let runners: BTreeSet<_> = profile
+        .members
+        .values()
+        .map(|m| m.runner_id.clone())
+        .collect();
+    let ids = runners.iter().map(String::as_str).collect::<Vec<_>>();
+    if let Ok(data) = contract::model_data_for(app, &ids).await {
+        *app.forge_inventory.lock().unwrap() = Inventory {
+            project: app.project.clone(),
+            runners,
+            data,
+            checked: Some(Instant::now()),
+            refreshing: false,
+        };
+    }
+}
+
 pub(crate) fn inventory_available(app: &App, members: &Members) -> bool {
     let cache = app.forge_inventory.lock().unwrap();
     members.len() == contract::MEMBERS.len()

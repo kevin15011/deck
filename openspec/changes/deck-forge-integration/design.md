@@ -130,6 +130,12 @@ ordinary continuation or create a visible replacement only after the
 previous execution is settled. Never automatically resend an interrupted
 turn. Preserve uncertain outcomes for recovery.
 
+A decision still pending after a settled turn gets at most three
+automatic turns, spaced by five and then thirty minutes. Each is a new
+turn that rereads the queue, and Forge accepts a decision only once. After
+the third, or when the user cancelled the turn, it needs visible attention.
+An interrupted or failed turn does not block new decisions.
+
 Unavailable runners leave decisions queued and visible. No substitution
 occurs. Unchanged scans, pending checks and routine progress produce no
 model calls. No coordinator process needs to remain running while idle.

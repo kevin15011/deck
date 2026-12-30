@@ -702,6 +702,7 @@ async fn run(cli: Cli, deferred: &mut Option<DeferredRestart>) -> Result<(), Str
             let remote_shutdown = remote_engine.clone();
             let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
                 .map_err(|e| format!("Cannot register host shutdown signal: {e}"))?;
+            let (stop_forge, stopped) = tokio::sync::oneshot::channel();
             let server =
                 axum::serve(listener, server::router(app.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>()).with_graceful_shutdown(async move {
                     tokio::select! {
@@ -709,6 +710,7 @@ async fn run(cli: Cli, deferred: &mut Option<DeferredRestart>) -> Result<(), Str
                         _ = terminate.recv() => {},
                         _ = cloned.stop_request.notified() => {},
                     }
+                    let _ = stop_forge.send(());
                     remote_shutdown.begin_shutdown();
                     cloned.close_workspace_updates();
                     cloned.shutdown();
@@ -733,6 +735,7 @@ async fn run(cli: Cli, deferred: &mut Option<DeferredRestart>) -> Result<(), Str
             deck2::runner_updates::recover_updates(&app)?;
             app.pump_queue();
             app.start_context_mode_lifecycle();
+            let forge = tokio::spawn(app.clone().forge_loop(stopped));
             use std::future::{Future, IntoFuture};
             let mut server = Box::pin(server.into_future());
             let mut serving = false;
@@ -744,6 +747,8 @@ async fn run(cli: Cli, deferred: &mut Option<DeferredRestart>) -> Result<(), Str
                 }
                 poll
             }).await.map_err(|_| "Local host transport failed".to_string());
+            drop(server);
+            let _ = forge.await;
             app.close_terminals().await;
             let remote_cleanup = remote_engine.shutdown().await;
             let plan = app.restart.take();

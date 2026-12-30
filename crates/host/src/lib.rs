@@ -976,7 +976,12 @@ impl Store {
                     params![r.session,r.id], |row| row.get::<_, i64>(0),
                 ).map_err(|_| "Cannot assign receipt ordinal")?,
             };
-            let event = serde_json::json!({"type":"receipt.updated","receiptId":r.id,"taskId":contract.lead_task,"attempt":r.attempt,"attemptNumber":ordinal,"revision":r.revision,"phase":r.phase,"at_ms":now(),"prompt":if prior.is_none(){Some(&r.prompt)}else{None},"delta":r.text.strip_prefix(prior.as_ref().map(|p|p.text.as_str()).unwrap_or("")).unwrap_or(&r.text),"detail":r.detail});
+            let mut event = serde_json::json!({"type":"receipt.updated","receiptId":r.id,"taskId":contract.lead_task,"attempt":r.attempt,"attemptNumber":ordinal,"revision":r.revision,"phase":r.phase,"at_ms":now(),"prompt":if prior.is_none(){Some(&r.prompt)}else{None},"delta":r.text.strip_prefix(prior.as_ref().map(|p|p.text.as_str()).unwrap_or("")).unwrap_or(&r.text),"detail":r.detail});
+            // Keep stop provenance in the same commit as the receipt. Native
+            // settlement can later set cancel_requested for either reason.
+            if let Some(source) = source {
+                event["stopSource"] = source.into();
+            }
             self.conn
                 .execute_batch("SAVEPOINT normal_receipt_event")
                 .map_err(|_| "Cannot begin receipt event")?;

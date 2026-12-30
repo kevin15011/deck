@@ -171,17 +171,43 @@ impl Scope<'_> {
         }
         let hash = digest(&serde_json::to_vec(&c).map_err(|_| "INVALID")?);
         let state = &app.forge.development.get().ok_or("UNAUTHORIZED")?.state;
-        let common = {
+        let (common, profile) = {
             let store = app.store.lock().unwrap();
             if let Some(result) = self.replay(&store.conn, &c, &hash)? {
                 return Ok(result);
             }
-            self.check(&store, app, &c)?.1
+            let common = self.check(&store, app, &c)?.1;
+            let profile = store
+                .forge_profile(&c.profile_id, c.profile_revision as u64)
+                .map_err(|_| "STORAGE")?
+                .ok_or("PROFILE_UNAVAILABLE")?;
+            (common, profile)
         };
+        // Runner discovery can outlast the ten-second callback. Leave
+        // enough time to verify the worktree, or explicitly defer and do
+        // slow discovery outside the next reconciliation's RPC deadline.
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            forge_profiles::ensure_available(app, &profile),
+        )
+        .await
+        {
+            Ok(true) => {}
+            Ok(false) => return Err("PROFILE_UNAVAILABLE"),
+            Err(_) => {
+                app.forge
+                    .timer
+                    .warm
+                    .lock()
+                    .unwrap()
+                    .insert(self.project.to_owned(), (self.revision, profile));
+                return Err("BUSY");
+            }
+        }
         c.worktree()
             .verify(state, Path::new(&app.project), &common, true)
             .await?;
-        self.commit(app, c, hash, state, common)
+        self.commit(app, c, hash, state, common, profile)
     }
 
     // Git runs before taking SQLite's writer lock. Recheck the key, policy and
@@ -193,6 +219,7 @@ impl Scope<'_> {
         hash: String,
         state: &Path,
         common: PathBuf,
+        checked: forge_profiles::Profile,
     ) -> Reply<Value> {
         let store = app.store.lock().unwrap();
         let tx = Transaction::new_unchecked(&store.conn, TransactionBehavior::Immediate).map_err(
@@ -223,7 +250,7 @@ impl Scope<'_> {
             .forge_profile(&c.profile_id, c.profile_revision as u64)
             .map_err(|_| "STORAGE")?
             .ok_or("PROFILE_UNAVAILABLE")?;
-        if !forge_profiles::available(app, &profile) {
+        if profile.members != checked.members || profile.approvals != checked.approvals {
             return Err("PROFILE_UNAVAILABLE");
         }
         let project = ProjectBinding {

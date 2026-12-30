@@ -85,14 +85,17 @@ pub(super) fn valid(op: &str, page: &Value, args: &Value) -> bool {
     if r > 9_007_199_254_740_991 {
         return false;
     }
-    if op != "config.get" && (r < 1 || args["expectedRevision"] != r - 1) {
+    if !matches!(op, "config.get" | "host.rebind") && (r < 1 || args["expectedRevision"] != r - 1) {
         return false;
     }
     match op {
-        "config.get" => {
+        "config.get" | "host.rebind" => {
             wire::object(page, &["revision", "enabled", "config"], &[])
                 && page["enabled"].is_boolean()
-                && (r == 0 && page["enabled"] == false && page["config"].is_null()
+                && (op == "config.get"
+                    && r == 0
+                    && page["enabled"] == false
+                    && page["config"].is_null()
                     || r > 0 && config(&page["config"]))
         }
         "config.set" => {
@@ -118,7 +121,7 @@ impl From<rusqlite::Error> for Error {
     }
 }
 
-fn table(store: &Store, name: &str) -> Result<bool> {
+pub(super) fn table(store: &Store, name: &str) -> Result<bool> {
     Ok(store.conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
         [name],
@@ -168,7 +171,7 @@ impl Project<'_> {
         self.check(&self.app.store.lock().unwrap())?;
         args["projectId"] = json!(self.binding.id);
         let work = op != "config.get";
-        if work {
+        if work && args.get("key").is_none() {
             args["key"] = json!(uuid::Uuid::new_v4().to_string());
         }
         let scope = Scope {
@@ -179,6 +182,54 @@ impl Project<'_> {
         };
         rpc(self.app, scope, op, args, self.permit.clone()).await
     }
+    fn pending(&self, key: &str) -> Result<bool> {
+        Ok(self.app.store.lock().unwrap().conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM meta WHERE key=?1 AND value=?2)",
+            params![key, self.host],
+            |r| r.get(0),
+        )?)
+    }
+
+    async fn rebind(&self, pending: &str) -> Result<Value> {
+        let mut args = json!({"key":digest(format!("{}:{}",pending,self.host).as_bytes())});
+        {
+            let store = self.app.store.lock().unwrap();
+            self.check(&store)?;
+            let tx = store.conn.unchecked_transaction()?;
+            let previous = tx
+                .query_row(
+                    "SELECT host FROM forge_authorizations WHERE project=?1 AND host<>?2",
+                    params![self.binding.id, self.host],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?;
+            if let Some(previous) = previous {
+                args["previousHostId"] = json!(previous);
+            }
+            tx.execute(
+                "UPDATE forge_authorizations SET enabled=0,allow_create=0 WHERE project=?1",
+                [&self.binding.id],
+            )?;
+            self.app.forge.timer.cancel(&self.binding.id)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO meta VALUES(?1,?2)",
+                params![pending, self.host],
+            )?;
+            tx.commit()?;
+        }
+        let reply = self.call("host.rebind", args).await?;
+        if reply["enabled"] != false {
+            return Err(Error::Stale);
+        }
+        self.app
+            .store
+            .lock()
+            .unwrap()
+            .conn
+            .execute("DELETE FROM meta WHERE key=?1", [pending])?;
+        Ok(reply)
+    }
+
     fn meta_key(&self) -> String {
         format!("forge-settings:{}", self.binding.id)
     }
@@ -187,6 +238,14 @@ impl Project<'_> {
         let store = self.app.store.lock().unwrap();
         self.check(&store)?;
         let tx = store.conn.unchecked_transaction()?;
+        // Disable can revoke during config.set even while we hold the permit.
+        if tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM meta WHERE key=?1)",
+            [format!("forge-off:{}", self.binding.id)],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Err(Error::Stale);
+        }
         let c = &saved["config"];
         let expected = saved["revision"]
             .as_i64()
@@ -263,6 +322,9 @@ impl Project<'_> {
                 .optional()?
                 .unwrap_or(false);
         }
+        if enabled {
+            self.app.forge.timer.changed.notify_one();
+        }
         let profile = match (c["profileId"].as_str(), c["profileRevision"].as_u64()) {
             (Some(id), Some(r)) => store.forge_profile(id, r)?,
             _ => None,
@@ -308,18 +370,18 @@ pub(super) async fn handle(app: &App, action: Option<Action>) -> Result<Value> {
     }
     let root = Path::new(&app.project);
     // A slow label lookup must never reserve the bridge needed to disable.
-    let permit = if matches!(&action, Some(Action::Lookup { .. })) {
-        None
-    } else {
-        Some(Arc::new(
-            app.forge
-                .slot
-                .clone()
-                .try_lock_owned()
-                .map_err(|_| Error::Busy)?,
-        ))
+    let lock = |ms| {
+        tokio::time::timeout(
+            Duration::from_millis(ms),
+            app.forge.settings.clone().lock_owned(),
+        )
     };
-    let (binding, host, policy) = {
+    let mut permit = match action {
+        Some(Action::Lookup { .. } | Action::Disable { .. }) => None,
+        _ => Some(Arc::new(lock(1500).await.map_err(|_| Error::Busy)?)),
+    };
+    let mut revoked = None;
+    let (binding, host, policy, rotated) = {
         let store = app.store.lock().unwrap();
         let binding = trusted(&store, &app.project)?;
         let _ = launch.command(root, &binding.id)?;
@@ -330,24 +392,56 @@ pub(super) async fn handle(app: &App, action: Option<Action>) -> Result<Value> {
         {
             return Err(Error::Unavailable);
         }
-        let marker = Marker::current(&store.conn).map_err(|_| Error::Storage)?;
+        let mut marker = Marker::current(&store.conn).map_err(|_| Error::Storage)?;
+        let rotated = marker.uncertain;
         if let Some(Action::Reauthorize { host }) = &action {
-            if !marker.uncertain || *host != marker.host {
+            if *host != marker.host {
                 return Err(Error::Stale);
             }
-            let tx = store.conn.unchecked_transaction()?;
-            if table(&store, "forge_authorizations")? {
-                tx.execute(
-                    "UPDATE forge_authorizations SET enabled=0,allow_create=0",
-                    [],
-                )?;
+            if marker.uncertain {
+                let tx = store.conn.unchecked_transaction()?;
+                if table(&store, "forge_authorizations")? {
+                    tx.execute(
+                        "UPDATE forge_authorizations SET enabled=0,allow_create=0",
+                        [],
+                    )?;
+                }
+                marker.reauthorize(&tx).map_err(|_| Error::Storage)?;
+                tx.commit()?;
+                marker = Marker::current(&store.conn).map_err(|_| Error::Storage)?;
             }
-            marker.reauthorize(&tx).map_err(|_| Error::Storage)?;
-            tx.commit()?;
-            return Ok(json!({"reauthorized":true}));
         }
         if marker.uncertain {
             return Ok(json!({"uncertain":true,"host":marker.host}));
+        }
+        if let Some(Action::Disable { expected_revision }) = &action {
+            let tx = store.conn.unchecked_transaction()?;
+            let revision = tx
+                .query_row(
+                    "SELECT json_extract(value,'$.revision') FROM meta WHERE key=?1",
+                    [format!("forge-settings:{}", binding.id)],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?;
+            if revision == Some(*expected_revision) {
+                tx.execute(
+                    "UPDATE forge_authorizations SET enabled=0,allow_create=0 WHERE project=?1",
+                    [&binding.id],
+                )?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO meta VALUES(?1,?2)",
+                    params![format!("forge-off:{}", binding.id), marker.host],
+                )?;
+                let running = app.forge.timer.cancel(&binding.id)?;
+                tx.commit()?;
+                app.forge.timer.prompt(&binding.id);
+                revoked = Some((
+                    running,
+                    expected_revision.checked_add(1).ok_or(Error::Invalid)?,
+                ));
+            } else if revision.is_some() {
+                return Err(Error::Stale);
+            }
         }
         let policy = if table(&store, "forge_authorizations")? {
             store
@@ -361,10 +455,20 @@ pub(super) async fn handle(app: &App, action: Option<Action>) -> Result<Value> {
         } else {
             None
         };
-        (binding, marker.host, policy.unwrap_or(0))
+        (binding, marker.host, policy.unwrap_or(0), rotated)
     };
     if let Some(Action::Lookup { repository }) = action {
         return lookup(launch, &repository, &[]).await;
+    }
+    if matches!(action, Some(Action::Disable { .. })) {
+        if !matches!(revoked, Some((true, _))) {
+            permit = lock(250).await.ok().map(Arc::new);
+        }
+        if permit.is_none() {
+            let (_, revision) = revoked.ok_or(Error::Busy)?;
+            // The loop will converge enabled.set(false) against the live snapshot.
+            return Ok(json!({"disabled":true,"enabled":false,"revision":revision}));
+        }
     }
     let permit = permit.ok_or(Error::Invalid)?;
     let common = binding::git(
@@ -390,8 +494,60 @@ pub(super) async fn handle(app: &App, action: Option<Action>) -> Result<Value> {
         inode,
         permit,
     };
-    let snapshot = project.call("config.get", json!({})).await?;
+    let off = format!("forge-off:{}", project.binding.id);
+    let reauthorize = matches!(action, Some(Action::Reauthorize { .. }));
+    let pending = format!("forge-rebind:{}", project.binding.id);
+    let retry = project.pending(&pending)?;
+    let snapshot = match project.call("config.get", json!({})).await {
+        Err(Error::HostChanged) if !reauthorize && !retry => {
+            let store = app.store.lock().unwrap();
+            let tx = store.conn.unchecked_transaction()?;
+            tx.execute(
+                "UPDATE forge_authorizations SET enabled=0,allow_create=0 WHERE project=?1",
+                [&project.binding.id],
+            )?;
+            app.forge.timer.cancel(&project.binding.id)?;
+            tx.commit()?;
+            return Ok(json!({"uncertain":true,"host":project.host,"changed":true}));
+        }
+        Err(Error::HostChanged) => project.rebind(&pending).await?,
+        Ok(_) if retry => project.rebind(&pending).await?,
+        Ok(_) if reauthorize && !rotated => return Err(Error::Stale),
+        other => other?,
+    };
+    if reauthorize {
+        return Ok(json!({"reauthorized":true,"revision":snapshot["revision"]}));
+    }
+    let mut snapshot = snapshot;
+    let mut converged = false;
+    if project.pending(&off)? {
+        let revision = snapshot["revision"].clone();
+        if snapshot["enabled"] == true {
+            let disabled = project
+                .call(
+                    "enabled.set",
+                    json!({"enabled":false,"expectedRevision":revision}),
+                )
+                .await?;
+            snapshot["enabled"] = json!(false);
+            snapshot["revision"] = disabled["revision"].clone();
+        }
+        app.store
+            .lock()
+            .unwrap()
+            .conn
+            .execute("DELETE FROM meta WHERE key=?1", [off])?;
+        converged = true;
+    }
     let mut data = project.reconcile(&snapshot)?;
+    // A settings read that held the permit may already have converged our revocation.
+    if (converged && matches!(action, Some(Action::Disable { .. })))
+        || revoked.is_some_and(|(_, revision)| {
+            snapshot["revision"] == revision && snapshot["enabled"] == false
+        })
+    {
+        return Ok(data);
+    }
     let (next_revision, next_enabled) = match action {
         None => {
             if snapshot["config"].is_null()
@@ -502,5 +658,6 @@ pub(super) async fn handle(app: &App, action: Option<Action>) -> Result<Value> {
     if after["revision"] != next_revision || result["enabled"] != next_enabled {
         return Err(Error::Stale);
     }
+    app.forge.timer.prompt(&project.binding.id);
     Ok(result)
 }

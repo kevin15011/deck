@@ -9,7 +9,7 @@ import time
 
 # Private protocol-v1 frames with invocation-specific fields.
 hello = {"v":1,"id":"d1","ok":True,"result":{"protocol":1,"version":"0.1.0","nonce":"n1","features":["config.get","config.set","enabled.set","run","status","work.inspect","work.create","cleanup.plan","cleanup.apply","issue.approve","work.resume"]}}
-hello["result"]["features"].extend(["work.list","work.context","work.decide","issue.create"])
+hello["result"]["features"].extend(["host.rebind","work.list","work.context","work.decide","issue.create"])
 request1 = {"v":1,"id":"f1","cap":"00000000000000000000000000000000","op":"operation.get","args":{"key":"turn:w:initial","operation":"session.send"}}
 request2 = dict(request1, id="f2")
 
@@ -60,7 +60,39 @@ if mode == "settings":
     path = pathlib.Path("config")
     cfg = json.loads(path.read_text()) if path.exists() else dict(revision=0,enabled=False,config=None)
     reply = cfg
-    if op != "config.get":
+    owner = pathlib.Path("owner")
+    if op == "config.get" and owner.exists() and owner.read_text() != a["hostId"]:
+        send(dict(v=1,id=req["id"],ok=False,error=dict(code="UNAUTHORIZED",message="deck_host_changed",retryable=False,outcome="not_applied")))
+        sys.exit()
+    if op == "host.rebind":
+        assert a["scope"]["mode"] == "work"
+        receipt = pathlib.Path("rebind")
+        if receipt.exists():
+            assert json.loads(receipt.read_text()) == args
+        else:
+            assert args["previousHostId"] == owner.read_text()
+            owner.write_text(a["hostId"])
+            cfg.update(revision=cfg["revision"]+1,enabled=False)
+            path.write_text(json.dumps(cfg))
+            receipt.write_text(json.dumps(args))
+            sys.exit()
+    elif op == "run":
+        with open("runs","a") as log:
+            print(args["trigger"],file=log)
+        if pathlib.Path("hang").exists():
+            receive()
+            sys.exit()
+        reply = dict(runId="r",coalesced=False,partial=False,examined=0,queued=0,started=0,blocked=0,actions=[])
+    elif op == "work.decide":
+        assert args["action"] == "wait" and a["scope"]["mode"] == "work"
+        pathlib.Path("pending").write_text("")
+        reply = {k:args[k] for k in ("workId","decisionId","action")}
+    elif op == "work.list":
+        ids = pathlib.Path("pending").read_text().split()
+        import hashlib
+        reply = dict(items=[dict(workId="w"+i,state="queued",number=1,title="",decisionId=i,decisionKind="initial",reason="",sessionId="",prUrl="") for i in ids],
+                     fingerprint=hashlib.sha256(" ".join(sorted(ids)).encode()).hexdigest())
+    elif op != "config.get":
         assert a["scope"]["mode"] == "work"
         assert args["expectedRevision"] == cfg["revision"]
         pathlib.Path(args["key"]).touch(exist_ok=False)
@@ -71,6 +103,7 @@ if mode == "settings":
             sys.exit()
         cfg["revision"] += 1
         if op == "config.set":
+            owner.write_text(a["hostId"])
             config = args["config"]
             assert config["allowedUserIds"] == ["U_alex"]
             if cfg["config"]:
@@ -95,7 +128,11 @@ work = mode in ("lost", "recover")
 assert a["scope"] == dict(project=project, mode="work" if work else "read", revision=1)
 assert h["op"] == "hello" and h["v"] == a["min"] == a["max"] == 1
 assert len(cap) >= 32 and cap != a["nonce"]
-assert set(os.environ) <= {"PATH", "LC_CTYPE"}
+if work:
+    assert os.environ["HOME"] == os.environ["PATH"] == state
+    assert set(os.environ) <= {"PATH","LC_CTYPE","HOME"}
+else:
+    assert set(os.environ) <= {"PATH", "LC_CTYPE"}
 for secret in (cap, "admin-sentinel", "launcher.json"):
     assert secret not in repr([sys.argv, dict(os.environ)])
 if os.path.isdir("/proc/self/fd"):

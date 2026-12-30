@@ -142,10 +142,10 @@ pub(super) fn operation(db: &Connection, id: &str, result: Value) -> Reply<Value
     )
 }
 
-fn projection(
+pub(super) fn projection(
     app: &App,
     store: &Store,
-    b: &Binding,
+    worker: Option<(&str, i64)>,
     id: &str,
     requested: Option<&str>,
     live: Option<&HashSet<String>>,
@@ -188,14 +188,16 @@ fn projection(
     };
     let decision = session_decisions::has_unresolved(store, id).map_err(|_| "STORAGE")?
         || prior.as_ref().is_some_and(|r| {
+            // An uncertain decision on a failed coordinator remains on
+            // the old session when prepare replaces it.
             r.decisions.iter().any(|d| {
                 matches!(
                     d.state,
                     deck2_shared::DecisionState::Pending
                         | deck2_shared::DecisionState::Responded
                         | deck2_shared::DecisionState::Dispatching
-                        | deck2_shared::DecisionState::Uncertain
-                )
+                ) || (d.state == deck2_shared::DecisionState::Uncertain
+                    && (worker.is_some() || r.phase != Phase::Failed))
             })
         });
     let stopped = active.is_none()
@@ -210,11 +212,15 @@ fn projection(
     } else {
         "completed"
     };
-    let steering = prior.as_ref().is_some_and(|r| {
-        r.steering
-            .iter()
-            .any(|s| s.state != deck2_shared::SteeringState::Rejected)
-    });
+    // A worker follow-up preserves user steering. A coordinator can
+    // receive a fresh queue review after a steered turn has settled.
+    let (work, revision) = worker.unwrap_or_default();
+    let steering = worker.is_some()
+        && prior.as_ref().is_some_and(|r| {
+            r.steering
+                .iter()
+                .any(|s| s.state != deck2_shared::SteeringState::Rejected)
+        });
     let attention = decision
         || steering
         || matches!(status, "interrupted" | "failed" | "cancelled")
@@ -246,7 +252,7 @@ fn projection(
         })
         .transpose()?;
     Ok(
-        json!({"sessionId":id,"workId":b.tree.work_id,"contractRevision":b.revision,"lastCommandId":last,"phase":status,"pendingInput":queued,
+        json!({"sessionId":id,"workId":work,"contractRevision":revision,"lastCommandId":last,"phase":status,"pendingInput":queued,
         "command":command,"activeAttempt":prior.map(|_|json!({"stopped":stopped})),"needsAttention":attention,"canSubmit":can}),
     )
 }
@@ -359,7 +365,7 @@ impl Scope<'_> {
             let view = projection(
                 &app,
                 &store,
-                &b,
+                Some((&b.tree.work_id, b.revision)),
                 id,
                 args["commandId"].as_str(),
                 live.as_ref(),

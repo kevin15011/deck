@@ -146,6 +146,7 @@ pub(super) fn response(msg: &Value, expected: &str) -> Result<()> {
         Some("CONFLICT") => Error::Conflict,
         Some("NOT_FOUND") => Error::NotFound,
         Some("GITHUB_REJECTED") => Error::GithubRejected,
+        Some("UNAUTHORIZED") if e["message"] == "deck_host_changed" => Error::HostChanged,
         Some("UNAUTHORIZED") => Error::Unauthorized,
         Some("GITHUB_UNAVAILABLE") => Error::GithubUnavailable,
         Some("INCOMPATIBLE") => Error::Incompatible,
@@ -154,7 +155,7 @@ pub(super) fn response(msg: &Value, expected: &str) -> Result<()> {
                 && e["outcome"] == "not_applied"
                 && e["retryAfterMs"].as_u64().is_some_and(|n| n > 0) =>
         {
-            Error::Busy
+            Error::Retry(e["retryAfterMs"].as_u64().unwrap())
         }
         Some(
             "DISABLED"

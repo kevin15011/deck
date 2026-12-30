@@ -4,10 +4,10 @@ import {AssignmentFields} from './workspace-dialogs';
 import {peopleList,saveAndRead,type Reply} from './forge-state';
 
 type Settings={
- revision:number;enabled:boolean;unmatched?:boolean;repository:string;target:string;label:string;
+ revision:number;enabled:boolean;disabled?:boolean;unmatched?:boolean;repository:string;target:string;label:string;
  ownerType?:string;people:string[];assignment?:MemberAssignment;approvals:'relay'|'yolo';instructions:string;
 };
-type Snapshot=Settings|{uncertain:true;host:string}|{reauthorized:true};
+type Snapshot=Settings|{uncertain:true;host:string;changed?:boolean}|{reauthorized:true};
 type Choices={ownerType:string;target:string;labels:{name:string;id:string}[]};
 type Runners=React.ComponentProps<typeof AssignmentFields>['runners'];
 const messages:Record<string,string>={
@@ -41,7 +41,10 @@ export function ForgeSettings({projectId,trusted,connected}:{projectId:string;tr
   const call=(value?:unknown)=>hostRequest(value?'POST':'GET',path,value) as Promise<Reply<Snapshot>>;
   const result=await saveAndRead(call,body);
   if(result.error==='stale'||result.error==='unknown')setReview(n=>n+1);
-  setSnapshot(result.data);setError(result.error);
+  const data=result.data;
+  setSnapshot(data&&'disabled' in data&&data.disabled&&snapshot&&'revision' in snapshot
+   ?{...snapshot,enabled:false,unmatched:false,revision:data.revision}:data);
+  setError(result.error);
   setBusy(false);
  }
  useEffect(()=>{if(trusted&&connected)void load();},[trusted,connected,version]);
@@ -53,7 +56,7 @@ export function ForgeSettings({projectId,trusted,connected}:{projectId:string;tr
    {busy&&<p role="status">Checking Forge settings…</p>}
    {!busy&&!snapshot&&error!=='unavailable'&&<button type="button" className="quiet" onClick={refresh}>Refresh Forge settings</button>}
    {snapshot&&('uncertain' in snapshot?<div>
-    <p>Deck’s database may have been restored or replaced. Forge can’t start new sessions. Reauthorizing changes this host’s identity and turns Forge off for all projects. Existing sessions and history stay in place.</p>
+    {snapshot.changed?<p>Forge is bound to a previous Deck host. Reauthorize this project to review its settings and turn it on again.</p>:<p>Deck’s database may have been restored or replaced. Forge can’t start new sessions. Reauthorizing changes this host’s identity and turns Forge off for all projects. Existing sessions and history stay in place.</p>}
     <button type="button" disabled={busy} onClick={()=>void load({action:'reauthorize',host:snapshot.host})}>Reauthorize Forge</button>
    </div>:'reauthorized' in snapshot?<div><p>Storage reauthorized. Turn Forge on again for each project you want to use.</p><button type="button" onClick={refresh}>Review settings</button></div>:
    <ForgeForm key={snapshot.revision+':'+version+':'+review} saved={snapshot} query={query} busy={busy} save={load}/>)}
