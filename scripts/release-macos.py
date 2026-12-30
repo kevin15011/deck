@@ -63,12 +63,17 @@ def package_version():
 def checkout(tag):
     if pub.run("git", "status", "--porcelain", capture=True).strip():
         raise ValueError("Use a clean checkout. Preserve local work in a separate worktree.")
+    remote_ref = f"refs/remotes/origin/deck-release-tags/{tag}"
     pub.run("git", "fetch", "--no-tags", "origin", "refs/heads/main:refs/remotes/origin/main",
-            f"refs/tags/{tag}:refs/tags/{tag}")
+            f"+refs/tags/{tag}:{remote_ref}")
     head = pub.run("git", "rev-parse", "HEAD", capture=True).strip()
-    local = pub.run("git", "rev-parse", f"refs/tags/{tag}^{{commit}}", capture=True).strip()
-    if head != local or head != pub.tag_commit(tag) or package_version() != tag[1:]:
-        raise ValueError(f"Check out the exact {tag} commit and matching package version.")
+    remote_tag = pub.run("git", "rev-parse", f"{remote_ref}^{{commit}}", capture=True).strip()
+    expected = pub.tag_commit(tag)
+    if head != remote_tag or head != expected or package_version() != tag[1:]:
+        raise ValueError(
+            f"Check out the exact {tag} commit ({expected}); this checkout is at {head} "
+            f"with package version {package_version()}."
+        )
     pub.run("git", "merge-base", "--is-ancestor", head, "origin/main")
     return head
 

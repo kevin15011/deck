@@ -19,6 +19,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("checksums --target x86_64-unknown-linux-gnu", release)
         self.assertIn("concurrency:", release.split("  publish:")[1])
         self.assertIn("release_publication.py", release)
+        self.assertIn('refs/tags/${expected_tag}^{commit}', release)
+        self.assertIn('"$tagged" != "$head"', release)
 
     def test_delayed_and_current_publications(self):
         for higher in (True, False):

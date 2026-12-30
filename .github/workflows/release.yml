@@ -40,8 +40,15 @@ jobs:
               printf 'Package version %s did not increase in this push to main; skipping release.\n' "$version"
               printf 'should_release=false\nrelease_tag=%s\ncreate_tag=false\n' "$expected_tag" >> "$GITHUB_OUTPUT"
             elif git rev-parse -q --verify "refs/tags/${expected_tag}" >/dev/null; then
-              printf 'Tag %s exists. Verify the existing publication.\n' "$expected_tag"
-              printf 'should_release=true\nrelease_tag=%s\ncreate_tag=false\n' "$expected_tag" >> "$GITHUB_OUTPUT"
+              tagged="$(git rev-parse -q --verify "refs/tags/${expected_tag}^{commit}" || true)"
+              head="$(git rev-parse HEAD)"
+              if [[ "$tagged" != "$head" ]]; then
+                printf 'Tag %s already points at %s, not %s; skipping release.\n' "$expected_tag" "${tagged:-unknown}" "$head"
+                printf 'should_release=false\nrelease_tag=%s\ncreate_tag=false\n' "$expected_tag" >> "$GITHUB_OUTPUT"
+              else
+                printf 'Tag %s exists on HEAD. Verify the existing publication.\n' "$expected_tag"
+                printf 'should_release=true\nrelease_tag=%s\ncreate_tag=false\n' "$expected_tag" >> "$GITHUB_OUTPUT"
+              fi
             else
               printf 'New stable version %s detected on main; scheduling release.\n' "$expected_tag"
               printf 'should_release=true\nrelease_tag=%s\ncreate_tag=true\n' "$expected_tag" >> "$GITHUB_OUTPUT"

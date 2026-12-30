@@ -130,9 +130,13 @@ class MacReleaseTests(unittest.TestCase):
         self.assertFalse(self.uploads)
 
     def test_checkout_key_and_release_preconditions(self):
-        for attr, bad in (("head","b"*40), ("git_status","?? file")):
-            with patch.object(self, attr, bad), self.assertRaises(ValueError):
-                mac.main(["--publish"])
+        with patch.object(self, "head", "b"*40), self.assertRaisesRegex(ValueError, f"{SHA}.*{'b'*40}"):
+            mac.main(["--publish"])
+        self.assertTrue(self.git_fetches)
+        self.assertIn(f"+refs/tags/{TAG}:refs/remotes/origin/deck-release-tags/{TAG}", self.git_fetches[-1])
+        self.assertNotIn(f"refs/tags/{TAG}:refs/tags/{TAG}", self.git_fetches[-1])
+        with patch.object(self, "git_status", "?? file"), self.assertRaises(ValueError):
+            mac.main(["--publish"])
         for field, bad in (("immutable", True), ("draft", True), ("prerelease", True), ("assets", [])):
             with patch.dict(self.release, {field:bad}), self.assertRaises(ValueError):
                 mac.main(["--publish"])
