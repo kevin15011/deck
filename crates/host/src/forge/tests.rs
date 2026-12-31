@@ -1270,9 +1270,9 @@ fn settings_fixture() -> (tempfile::TempDir, App, PathBuf, Value) {
     fs::set_permissions(gh, fs::Permissions::from_mode(0o700)).unwrap();
     forge_profiles::fixture_inventory(
         &app,
-        json!({"runners":[{"runnerId":"codex","available":true,"models":[{"modelId":"gpt-5","thinkingLevels":[]}]}]}),
+        json!({"runners":[{"runnerId":"codex","available":true,"models":[{"modelId":"gpt-5","thinkingLevels":[]},{"modelId":"second","thinkingLevels":[]}]}]}),
     );
-    let body = json!({"action":"enable","expectedRevision":0,"repository":"team/demo","label":"approved","people":["alex"],"target":"main","assignment":{"runnerId":"codex","modelId":"gpt-5"},"approvals":"yolo","instructions":"Check the queue"});
+    let body = json!({"action":"enable","expectedRevision":0,"repository":"team/demo","label":"approved","people":["alex"],"target":"main","members":{"lead":{"runnerId":"codex","modelId":"gpt-5"},"quality":{"runnerId":"codex","modelId":"second"}},"approvals":"yolo","instructions":"Check the queue"});
     (temp, app, state, body)
 }
 
@@ -1280,6 +1280,12 @@ fn settings_fixture() -> (tempfile::TempDir, App, PathBuf, Value) {
 async fn settings_roundtrip_offline_and_stale() {
     let (_temp, app, state, mut body) = settings_fixture();
     let saved = configure(&app, body.clone()).await.unwrap();
+    let read = configure(&app, Value::Null).await.unwrap();
+    assert_eq!(read["members"], saved["members"]);
+    let (session, _) = coordinator::prepare(&app, &[]).unwrap();
+    assert_eq!(json!(session.contract.unwrap().members), saved["members"]);
+    assert_eq!(read["members"]["quality"]["modelId"], "second");
+    assert_eq!(read["members"]["architect"]["modelId"], "gpt-5");
     assert_eq!(saved["enabled"], true);
     assert_eq!(saved["approvals"], "yolo");
     assert_eq!(saved["instructions"], body["instructions"]);

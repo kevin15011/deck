@@ -23,7 +23,7 @@ pub(crate) enum Action {
         label: String,
         people: Vec<String>,
         target: String,
-        assignment: MemberAssignment,
+        members: std::collections::BTreeMap<String, MemberAssignment>,
         approvals: String,
         instructions: String,
     },
@@ -362,7 +362,7 @@ impl Project<'_> {
             "unmatched":snapshot["enabled"]==true&&!enabled, "repository":repository,
             "label":c["label"], "target":c["target"], "ownerType":c["ownerType"],
             "people":people, "instructions":meta["instructions"],
-            "assignment":profile.as_ref().and_then(|p|p.members.get("lead")),
+            "members":profile.as_ref().map(|p| &p.members),
             "approvals":profile.as_ref().map(|p|&p.approvals)
         }))
     }
@@ -589,7 +589,7 @@ pub(super) async fn handle(app: &App, action: Option<Action>) -> Result<Value> {
             label,
             people,
             target,
-            assignment,
+            mut members,
             approvals,
             instructions,
         }) => {
@@ -615,10 +615,10 @@ pub(super) async fn handle(app: &App, action: Option<Action>) -> Result<Value> {
                 .ok_or(Error::Label)?["id"]
                 .clone();
             fields.as_object_mut().unwrap().remove("labels");
-            let members = session_contract::MEMBERS
-                .iter()
-                .map(|role| (role.to_string(), assignment.clone()))
-                .collect();
+            let lead = members.get("lead").cloned().ok_or(Error::Model)?;
+            for role in session_contract::MEMBERS {
+                members.entry(role.to_string()).or_insert_with(|| lead.clone());
+            }
             if !session_contract::valid_members(&members)
                 || !matches!(approvals.as_str(), "relay" | "yolo")
             {

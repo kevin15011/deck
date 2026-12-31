@@ -1,11 +1,13 @@
 import React,{useEffect,useId,useState} from 'react';
-import {hostRequest,type MemberAssignment} from './api';
+import {hostRequest,load,type MemberAssignment} from './api';
+import {profilesKey,readProfiles,matchingProfile} from './assignment-profiles';
+import {lastAssignmentsKey,memberIds,restoreAssignments} from './last-assignments';
 import {AssignmentFields} from './workspace-dialogs';
 import {peopleList,saveAndRead,type Reply} from './forge-state';
 
 type Settings={
  leadLimit:number;attention?:string|null;revision:number;enabled:boolean;disabled?:boolean;unmatched?:boolean;repository:string;target:string;label:string;
- ownerType?:string;people:string[];assignment?:MemberAssignment;approvals:'relay'|'yolo';instructions:string;
+ ownerType?:string;people:string[];members?:Record<string,MemberAssignment>;approvals:'relay'|'yolo';instructions:string;
 };
 type Snapshot=Settings|{uncertain:true;host:string;changed?:boolean}|{reauthorized:true};
 type Choices={ownerType:string;target:string;labels:{name:string;id:string}[]};
@@ -64,11 +66,16 @@ export function ForgeSettings({projectId,trusted,connected}:{projectId:string;tr
  </section>;
 }
 
+function completeTeam(team:Record<string,MemberAssignment>){
+ return Object.fromEntries(memberIds.map(role=>[role,team[role]??team.lead]));
+}
+
 function ForgeForm({saved,query,busy,save}:{saved:Settings;query:string;busy:boolean;save:(body:unknown)=>Promise<void>}){
  const hint=useId();
  const [repository,setRepository]=useState(saved.repository??''),[target,setTarget]=useState(saved.target??''),[label,setLabel]=useState(saved.label??'');
  const [people,setPeople]=useState(saved.people?.join(', ')??''),[instructions,setInstructions]=useState(saved.instructions??'');
- const [assignment,setAssignment]=useState(saved.assignment),[approvals,setApprovals]=useState(saved.approvals??'relay');
+ const [profiles]=useState(()=>readProfiles(load(profilesKey)).filter(p=>p.members.lead).map(p=>({...p,members:completeTeam(p.members)})));
+ const [members,setMembers]=useState(saved.members),[approvals,setApprovals]=useState(saved.approvals??'relay');
  const [modelError,setModelError]=useState(false);
  const [runners,setRunners]=useState<Runners>([]),[choices,setChoices]=useState<Choices>(),[lookupError,setLookupError]=useState('');
  const [retry,setRetry]=useState(0);
@@ -80,7 +87,11 @@ function ForgeForm({saved,query,busy,save}:{saved:Settings;query:string;busy:boo
    if(!Array.isArray(data.runners)||data.runners.some(r=>!r||typeof r.runnerId!=='string'||typeof r.label!=='string'||!Array.isArray(r.models)||r.models.some(m=>!m||typeof m.modelId!=='string'||!Array.isArray(m.thinkingLevels))))throw Error();
    const runner=data.runners.find(r=>r.available&&r.models.length);
    setRunners(data.runners);setModelError(!runner);
-   if(runner)setAssignment(a=>a??{runnerId:runner.runnerId,modelId:runner.models[0].modelId});
+   if(runner){
+    const last=restoreAssignments(load(lastAssignmentsKey),data.runners);
+    last.lead??={runnerId:runner.runnerId,modelId:runner.models[0].modelId};
+    setMembers(team=>team??completeTeam(last));
+   }
   }).catch(()=>{if(!controller.signal.aborted)setModelError(true);});
   return ()=>controller.abort();
  },[query,retry]);
@@ -107,8 +118,15 @@ function ForgeForm({saved,query,busy,save}:{saved:Settings;query:string;busy:boo
  const org=(choices?.ownerType??saved.ownerType)==='Organization';
  const on=saved.enabled||saved.unmatched;
  const tooLong=new TextEncoder().encode(instructions).length>4096;
- const enable=()=>void save({action:'enable',expectedRevision:saved.revision,repository,target,label,people:peopleList(people),assignment,approvals,instructions});
- const ready=!tooLong&&!!(runners.some(r=>r.available&&r.runnerId===assignment?.runnerId&&r.models.some(m=>m.modelId===assignment?.modelId))&&choices?.labels.some(l=>l.name===label)&&target.trim()&&assignment?.modelId&&(!org||peopleList(people).length));
+ const enable=()=>void save({action:'enable',expectedRevision:saved.revision,repository,target,label,people:peopleList(people),members,approvals,instructions});
+ const [custom,setCustom]=useState(false);
+ const profile=members&&!custom?matchingProfile(profiles,members):undefined;
+ const unavailable=memberIds.filter(role=>{
+  const a=members?.[role];
+  const model=runners.find(r=>r.available&&r.runnerId===a?.runnerId)?.models.find(m=>m.modelId===a?.modelId);
+  return !model||!!a?.thinking&&!model.thinkingLevels.includes(a.thinking);
+ });
+ const ready=!tooLong&&!!(!unavailable.length&&choices?.labels.some(l=>l.name===label)&&target.trim()&&(!org||peopleList(people).length));
  return <>
   <div className="settings-row">
    <div><strong>Work on approved issues</strong>
@@ -133,10 +151,28 @@ function ForgeForm({saved,query,busy,save}:{saved:Settings;query:string;busy:boo
    </div>
    {choices&&(!choices.labels.length||label&&!choices.labels.some(l=>l.name===label))&&<p role="alert">Choose an existing label or create one in GitHub. <button type="button" className="quiet" onClick={()=>setRetry(n=>n+1)}>Refresh labels</button></p>}
    <label>Who can approve {org?'(required)':'(optional)'}<input value={people} placeholder="GitHub usernames, separated by commas" onChange={e=>setPeople(e.target.value)}/></label>
-   <h4>Work profile</h4>
+   <p>{org?'Add at least one person who can approve issues for this organization.':'The repository owner can always approve. Leave this empty unless someone else should also be able to approve.'}</p>
+   <label>Work profile<select value={profile?.name??''} disabled={!members} onChange={e=>{
+    const selected=profiles.find(p=>p.name===e.target.value);
+    if(selected)setMembers(selected.members);
+    setCustom(!selected);
+   }}>
+    <option value="">Custom team</option>
+    {profiles.map(p=><option key={p.name}>{p.name}</option>)}
+   </select></label>
+   <p>Forge keeps a copy. Editing or deleting a Deck profile won’t change Forge until you save here again.</p>
+   <p>Lead runs the coordinator and each issue’s main session. The other roles are its subagents.</p>
    {modelError&&<div><p role="alert">No models available. Check your runner sign-in.</p><button type="button" className="quiet" onClick={()=>setRetry(n=>n+1)}>Refresh models</button></div>}
-   <AssignmentFields runners={runners} value={assignment??{runnerId:'',modelId:''}} onChange={setAssignment}/>
-   <label>Approvals<select value={approvals} onChange={e=>setApprovals(e.target.value as Settings['approvals'])}><option value="relay">Ask first · Work pauses until you answer</option><option value="yolo">YOLO · Allow broader permissions</option></select></label>
+   {members&&memberIds.map(role=>{
+    const a=members[role];
+    return <details key={role}>
+     <summary>{role} · {a.runnerId} · {a.modelId} · {a.thinking||'Default reasoning'}</summary>
+     <AssignmentFields runners={runners} value={a} onChange={value=>setMembers({...members,[role]:value})}/>
+    </details>;
+   })}
+   {members&&runners.length>0&&unavailable.map(role=><p key={role} role="alert">Choose an available model and reasoning level for {role}.</p>)}
+   <label>Approvals<select value={approvals} onChange={e=>setApprovals(e.target.value as Settings['approvals'])}><option value="relay">Ask first</option><option value="yolo">YOLO · Allow broader permissions</option></select></label>
+   {approvals==='relay'&&<p>Work pauses and the request appears in the session. Activity in the session header shows how many approvals are pending.</p>}
    <label>Coordinator instructions (optional)<textarea rows={2} maxLength={4096} value={instructions} onChange={e=>setInstructions(e.target.value)}/></label>
    {tooLong&&<p role="alert">Shorten the instructions to 4,096 UTF-8 bytes.</p>}
    {saved.enabled&&<button className="settings-primary" type="button" disabled={!ready} onClick={enable}>Save changes</button>}
