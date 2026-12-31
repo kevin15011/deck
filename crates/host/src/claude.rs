@@ -849,6 +849,7 @@ pub(crate) async fn lead(
             )
         };
     let mut retryable = true;
+    let mut retire_after_turn = false;
     let run = async {
         let ready_ms = if let Some(ready_ms) = ready_ms_prefilled {
             ready_ms
@@ -954,6 +955,7 @@ pub(crate) async fn lead(
             cancel,
             trusted.then_some(&project),
             &bridge,
+            &mut retire_after_turn,
         )
         .await
     }
@@ -963,7 +965,7 @@ pub(crate) async fn lead(
     mcp_proxy.deactivate();
     drop(bridge);
 
-    let can_park = matches!(&run, Ok(Some((Phase::Completed, _, _))))
+    let can_park = !retire_after_turn && matches!(&run, Ok(Some((Phase::Completed, _, _))))
         && !*cancel.borrow()
         && !app.shutdown_requested.load(std::sync::atomic::Ordering::Acquire)
         && child.try_wait().ok().flatten().is_none()
@@ -1134,6 +1136,15 @@ async fn frame(
         .map_err(|_| "Malformed Claude bridge event".into())
 }
 
+// The SDK fixture gates its echo on the durable timeout transition.
+fn steering_timeout() -> Duration {
+    #[cfg(test)]
+    if std::env::var("DECK2_SDK_CASE").as_deref() == Ok("late-steering") {
+        return Duration::from_millis(200);
+    }
+    Duration::from_secs(60)
+}
+
 async fn poll_stream_steering(
     app: &App,
     id: &str,
@@ -1148,6 +1159,7 @@ async fn poll_stream_steering(
         && Instant::now() >= *deadline
     {
         steering::settle(app, id, id_, SteeringState::Uncertain)?;
+        eprintln!("Claude steering timeout deadline_ms={}", steering_timeout().as_millis());
         *live = None;
     }
     if live.is_none()
@@ -1170,7 +1182,7 @@ async fn poll_stream_steering(
                     }
                     if send(stdin, request).await.is_ok() {
                         *live =
-                            Some((command.id.clone(), Instant::now() + Duration::from_secs(60)));
+                            Some((command.id.clone(), Instant::now() + steering_timeout()));
                     } else {
                         // A close can race the write. Read the bridge's
                         // terminal evidence before classifying delivery.
@@ -1516,6 +1528,7 @@ async fn stream(
     cancel: &mut watch::Receiver<bool>,
     project: Option<&ProjectBinding>,
     bridge: &crate::session_mcp::Bridge,
+    retire_after_turn: &mut bool,
 ) -> Result<Option<(Phase, Option<String>, &'static str)>, String> {
     let mut initialized = false;
     let mut confirmed_attempt = String::new();
@@ -1531,14 +1544,30 @@ async fn stream(
     let mut yolo_requests = HashSet::new();
     let mut native_requests = HashSet::new();
     let mut tool_uses = HashSet::new();
-    // At most one live message is in flight; the bridge acknowledges it only
-    // from the CLI's own echo. An unconfirmed one stays upgradeable while the
-    // attempt runs, and is never written again.
+    // Only one input can await its deadline. Earlier timeouts still accept
+    // UUID evidence on this stream. The terminal inventory bounds the drain.
     let mut live: Option<(String, Instant)> = None;
+    let mut outstanding = HashSet::new();
     let mut approvals = tokio::time::interval(Duration::from_millis(100));
     approvals.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut drain = None;
     loop {
-        let event = if let Some(next) = deferred.take() {
+        let event = if let Some((deadline, _)) = &drain {
+            if outstanding.is_empty() {
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.wait_for(|requested| *requested) => break,
+                _ = tokio::time::sleep_until(*deadline) => break,
+                next = frame(stdout, partial) => match next {
+                    Ok(event) if event["session_id"].as_str() == Some(thread)
+                        && matches!(event["type"].as_str(), Some("steer_ack" | "steer_rejected"))
+                        && event["id"].as_str().is_some_and(|key| outstanding.contains(key)) => event,
+                    _ => break,
+                },
+            }
+        } else if let Some(next) = deferred.take() {
             next?
         } else {
             tokio::select! {
@@ -1617,22 +1646,49 @@ async fn stream(
                         .ok_or_else(|| "Invalid Claude live message ID".to_string()))
                     .collect::<Result<HashSet<_>, _>>()?;
                 app.change(id, |r| {
+                    if r.attempt != confirmed_attempt || r.turn != confirmed_turn || r.thread.as_deref() != Some(thread) {
+                        return;
+                    }
                     r.can_steer = false;
                     for input in &mut r.steering {
-                        if matches!(input.state, SteeringState::Pending | SteeringState::Dispatching | SteeringState::Uncertain)
-                            && Uuid::parse_str(&input.command.id).is_ok_and(|id| !yielded.contains(&id))
+                        if input.resend_requested || Some(&input.command.expected_turn_id) != confirmed_turn.as_ref()
+                            || input.command.thread_id != thread || input.command.session != r.session
                         {
-                            input.state = SteeringState::Rejected;
+                            continue;
+                        }
+                        if matches!(input.state, SteeringState::Pending | SteeringState::Dispatching | SteeringState::Uncertain) {
+                            if Uuid::parse_str(&input.command.id).is_ok_and(|id| yielded.contains(&id)) {
+                                outstanding.insert(input.command.id.clone());
+                            } else {
+                                input.state = SteeringState::Rejected;
+                            }
                         }
                     }
                 })?;
+                // A replay can precede the first result while the native turn
+                // consuming it is still pending. Never lend that CLI to another send.
+                *retire_after_turn = !yielded.is_empty();
                 live = None;
             }
             Some(kind @ ("steer_ack" | "steer_rejected")) if initialized => {
                 let steer = event["id"].as_str().filter(|id| Uuid::parse_str(id).is_ok())
                     .ok_or("Invalid Claude live message ID")?;
                 let state = if kind == "steer_ack" { SteeringState::Accepted } else { SteeringState::Rejected };
-                steering::settle(app, id, steer, state)?;
+                app.change(id, |r| {
+                    if r.attempt != confirmed_attempt || r.turn != confirmed_turn || r.thread.as_deref() != Some(thread) {
+                        return;
+                    }
+                    let Some(input) = r.steering.iter_mut().find(|input| input.command.id == steer
+                        && input.command.session == r.session && input.command.thread_id == thread
+                        && Some(&input.command.expected_turn_id) == confirmed_turn.as_ref()) else { return };
+                    let elapsed = now().saturating_sub(input.admitted_ms);
+                    if let Some(previous) = steering::settle_input(input, state) {
+                        let late = if previous == SteeringState::Uncertain { "late_" } else { "" };
+                        let outcome = if state == SteeringState::Accepted { "accepted" } else { "rejected" };
+                        eprintln!("Claude steering {late}{outcome} elapsed_ms={elapsed}");
+                    }
+                })?;
+                outstanding.remove(steer);
                 if live.as_ref().is_some_and(|(open, _)| open == steer) {
                     live = None;
                 }
@@ -1692,7 +1748,7 @@ async fn stream(
                 }
             }
             Some("result") => {
-                return Ok(Some(match event["outcome"].as_str() {
+                let result = match event["outcome"].as_str() {
                     Some("completed") if initialized && stop.is_none() && !*cancel.borrow() => (
                         Phase::Completed,
                         Some(
@@ -1719,11 +1775,17 @@ async fn stream(
                         "Claude Code reported a failed turn. No input was retried.",
                     ),
                     _ => return Err("Unknown Claude bridge result".into()),
-                }));
+                };
+                if outstanding.is_empty() || result.0 != Phase::Completed {
+                    return Ok(Some(result));
+                }
+                eprintln!("Claude steering turn_boundary pending={}", outstanding.len());
+                drain = Some((Instant::now() + Duration::from_secs(1), result));
             }
             _ => return Err("Unexpected Claude bridge event".into()),
         }
     }
+    Ok(drain.map(|(_, result)| result))
 }
 
 fn activity_event(event: &Value, thread: &str, turn: &str) -> Option<Value> {

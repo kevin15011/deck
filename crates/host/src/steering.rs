@@ -646,15 +646,21 @@ pub(crate) fn settle(
     state: SteeringState,
 ) -> Result<(), String> {
     app.change(root, |receipt| {
-        if let Some(input) = receipt.steering.iter_mut().find(|input| {
-            input.command.id == id
-                && (input.state == SteeringState::Dispatching
-                    || (matches!(state, SteeringState::Accepted | SteeringState::Rejected)
-                        && input.state == SteeringState::Uncertain && !input.resend_requested))
-        }) {
-            input.state = state;
+        if let Some(input) = receipt.steering.iter_mut().find(|input| input.command.id == id) {
+            settle_input(input, state);
         }
     })
+}
+
+pub(crate) fn settle_input(input: &mut SteeringReceipt, state: SteeringState) -> Option<SteeringState> {
+    if input.state == SteeringState::Dispatching
+        || (matches!(state, SteeringState::Accepted | SteeringState::Rejected)
+            && input.state == SteeringState::Uncertain && !input.resend_requested)
+    {
+        Some(std::mem::replace(&mut input.state, state))
+    } else {
+        None
+    }
 }
 
 pub(crate) fn wire(id: &str, command: &SteeringCommand) -> Value {
@@ -708,6 +714,27 @@ pub(crate) fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_evidence_is_final_and_respects_explicit_resend() {
+        for outcome in [SteeringState::Accepted, SteeringState::Rejected] {
+            let mut input = SteeringReceipt {
+                command: SteeringCommand {
+                    id: uuid::Uuid::new_v4().to_string(), session: "session".into(),
+                    thread_id: "thread".into(), expected_turn_id: "turn".into(), text: "private".into(),
+                },
+                state: SteeringState::Uncertain, admitted_ms: 0, queued_source: None, resend_requested: true,
+            };
+            assert_eq!(settle_input(&mut input, outcome), None);
+            assert_eq!(input.state, SteeringState::Uncertain);
+            input.resend_requested = false;
+            assert_eq!(settle_input(&mut input, outcome), Some(SteeringState::Uncertain));
+            for duplicate in [SteeringState::Rejected, SteeringState::Accepted] {
+                assert_eq!(settle_input(&mut input, duplicate), None);
+                assert_eq!(input.state, outcome);
+            }
+        }
+    }
 
     #[test]
     fn approval_mode_toggles_keep_input_for_the_next_turn() {
