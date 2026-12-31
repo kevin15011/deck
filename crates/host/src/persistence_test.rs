@@ -3,6 +3,44 @@ use crate::{Store, configuration::Assignment};
 use deck2_shared::{API, Mode, Phase, ScopedSubmit};
 use rusqlite::Connection;
 
+#[test]
+fn primary_store_waits_for_a_competing_writer_and_preserves_both_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let mut store = Store::open(&path, "/fixture").unwrap();
+    let settings = store.conn.query_row(
+        "SELECT busy_timeout.timeout, journal_mode, synchronous
+         FROM pragma_busy_timeout AS busy_timeout, pragma_journal_mode, pragma_synchronous",
+        [],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?)),
+    ).unwrap();
+    assert_eq!(settings, (5000, "wal".to_owned(), 2));
+
+    let mut session = store.session_by_id(&store.session).unwrap();
+    session.title = "Store commit".into();
+    let other = Connection::open(&path).unwrap();
+    other.execute_batch(
+        "BEGIN IMMEDIATE; INSERT INTO meta VALUES ('competing-writer', 'committed')",
+    ).unwrap();
+    let (start, ready) = std::sync::mpsc::sync_channel(0);
+    let writer = std::thread::spawn(move || {
+        ready.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        other.execute_batch("COMMIT").unwrap();
+        other
+    });
+    start.send(()).unwrap();
+    store.save_session(&session).unwrap();
+    let reader = writer.join().unwrap();
+    let title: String = reader.query_row(
+        "SELECT json_extract(body, '$.title') FROM sessions WHERE id=?1
+         AND EXISTS (SELECT 1 FROM meta WHERE key='competing-writer' AND value='committed')",
+        [&session.id],
+        |row| row.get(0),
+    ).unwrap();
+    assert_eq!(title, session.title);
+}
+
 fn schema(s: &Store) -> String {
     s.conn
         .query_row("SELECT value FROM meta WHERE key='schema'", [], |r| {

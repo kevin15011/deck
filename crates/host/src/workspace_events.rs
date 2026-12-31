@@ -61,6 +61,8 @@ struct Runtime {
     snapshot: Mutex<Option<Arc<Value>>>,
     pending: Mutex<Scope>,
     state: Mutex<Projection>,
+    #[cfg(test)]
+    timings: Mutex<Vec<(u64, Duration, std::time::Instant)>>,
     started: AtomicBool,
     closed: AtomicBool,
     transaction: Mutex<Scope>,
@@ -93,6 +95,8 @@ impl Default for Updates {
             snapshot: Mutex::default(),
             pending: Mutex::default(),
             state: Mutex::default(),
+            #[cfg(test)]
+            timings: Mutex::default(),
             started: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             transaction: Mutex::default(),
@@ -205,6 +209,8 @@ impl Updates {
             }
         }
 
+        #[cfg(test)]
+        let started = std::time::Instant::now();
         let next = match project_workspace(app) {
             Ok(next) => Arc::new(next),
             Err(error) => {
@@ -217,11 +223,15 @@ impl Updates {
                 return Err(error);
             }
         };
+        #[cfg(test)]
+        let projection = started.elapsed();
         let payload = snapshot.as_ref().and_then(|previous| diff(previous, &next));
         let published = payload.is_some();
         *snapshot = Some(next.clone());
         let revision = runtime.publish(payload);
         if published {
+            #[cfg(test)]
+            runtime.timings.lock().unwrap().push((revision, projection, std::time::Instant::now()));
             runtime.trace_claude_publication(&next, revision);
         }
         Ok(bootstrap.then(|| (next, runtime.cursor(revision))))
@@ -625,6 +635,10 @@ pub(crate) async fn events(
 fn resync() -> (Option<Option<u64>>, Bytes) {
     (None, Bytes::from_static(b"event: resync\ndata: {}\n\n"))
 }
+
+#[cfg(test)]
+#[path = "workspace_bench.rs"]
+mod bench;
 
 #[cfg(test)]
 mod tests {
