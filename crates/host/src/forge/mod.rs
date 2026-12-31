@@ -63,7 +63,7 @@ fn overlaps(a: &Path, b: &Path) -> bool {
 }
 
 impl App {
-    /// Called only by an explicit foreground development launch. Ordinary
+    /// Called only by an explicit development launch. Ordinary
     /// launches never resolve the override, search PATH or create Forge state.
     pub fn enable_forge_development(&self, deck: &Path, default: &Path, state: &Path) {
         let launch = std::env::var_os("DECK_FORGE_BIN")
@@ -71,8 +71,8 @@ impl App {
         let Some(launch) = launch else {
             eprintln!(
                 "Forge development launch refused. DECK_FORGE_BIN and the Forge state directory must \
-                 be existing absolute paths, and Deck needs a state directory other than its default. \
-                 The directories cannot overlap or contain each other."
+                 be existing absolute paths. Neither can be inside Deck's state directory, and the \
+                 state directories cannot contain each other."
             );
             return;
         };
@@ -100,7 +100,6 @@ impl Launch {
             .canonicalize()
             .unwrap_or_else(|_| default.to_owned());
         if overlaps(&deck, &state)
-            || overlaps(&deck, &default)
             || overlaps(&state, &default)
             || binary.starts_with(&deck)
             || binary.starts_with(&default)

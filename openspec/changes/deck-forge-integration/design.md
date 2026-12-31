@@ -64,7 +64,7 @@ Start `deck-forge rpc --state-dir <absolute> --project-id <opaque> --project <ab
 - Pass an allowlisted environment. GitHub credentials reach Forge through the user's `gh` configuration. Forge never puts them in a prompt or a model call.
 - Serve Forge's requests while waiting for its answer. A nested call does not extend the original deadline.
 - Cancel by terminating and reaping the whole process group. The outcome of an unanswered change stays unknown until reconciled.
-- Production starts only a verified, admitted release. `DECK_FORGE_BIN` works only in an explicit development launch with separate Deck and Forge state.
+- Production starts only a verified, admitted release. Until then, `DECK_FORGE_BIN` works only in a launch that names `--forge-dev-state-dir`. That launch may use the installed Deck and its usual state, in the background or the foreground. Forge state always stays in its own private directory outside Deck state.
 
 ## Sessions
 

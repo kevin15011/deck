@@ -48,7 +48,8 @@ fn fixture_with_store(persistent: bool) -> (tempfile::TempDir, App, PathBuf) {
         "recover".into(),
     );
     let default = base.join("default");
-    assert!(Launch::development(&deck, &deck, &state, &binary).is_none());
+    assert!(Launch::development(&deck, &deck, &state, &binary).is_some());
+    assert!(Launch::development(&deck, &state, &state, &binary).is_none());
     assert!(Launch::development(&deck, &default, &deck, &binary).is_none());
     let launch = Launch::development(&deck, &default, &state, &binary).unwrap();
     app.install_development(launch);

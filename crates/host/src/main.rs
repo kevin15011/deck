@@ -84,7 +84,7 @@ enum Cmd {
         #[arg(long)]
         state_dir: Option<PathBuf>,
         /// Enable DECK_FORGE_BIN for local development with a separate private Forge directory.
-        #[arg(long, requires_all = ["foreground", "state_dir"], conflicts_with = "background_child")]
+        #[arg(long)]
         forge_dev_state_dir: Option<PathBuf>,
         #[arg(long, default_value = "codex")]
         codex: PathBuf,
@@ -925,6 +925,10 @@ mod shutdown_tests {
         ];
         for handoff in [vec!["--restart-child"], vec!["--activation-stdio", "--update-activation"]] {
             Cli::try_parse_from(args.into_iter().chain(handoff)).unwrap();
+        }
+        // An installed Deck keeps its usual state and background launch.
+        for handoff in [vec![], vec!["--background-child"], vec!["--restart-child"]] {
+            Cli::try_parse_from(["deck", "serve", "--forge-dev-state-dir", "/forge"].into_iter().chain(handoff)).unwrap();
         }
     }
 
