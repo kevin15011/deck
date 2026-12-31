@@ -556,21 +556,21 @@ impl App {
         if self.shutdown_requested.load(Ordering::SeqCst) { return; }
         let mut s = self.store.lock().unwrap();
         let cap = match s.lead_limit() { Ok(cap) => cap, Err(_) => return };
-        let live = match self.live_roots(&active, &s, "") { Ok(live) => live, Err(_) => return };
+        let live = match self.live_roots(&active, &s) { Ok(live) => live, Err(_) => return };
         #[cfg(test)]
         if let Some(transport) = self.claude_transport.lock().unwrap().as_ref()
-            && transport.settle_waiting_roots(&mut s, &live).is_err()
+            && transport.settle_waiting_roots(&mut s, &live.workers).is_err()
         {
             self.mark_broken();
             return;
         }
         let live_members = active.keys().filter_map(|key| key.strip_prefix("child:").map(str::to_owned)).collect();
-        let recovered = crate::agy::settle_recovered(&mut s, &live)
+        let recovered = crate::agy::settle_recovered(&mut s, &live.workers)
             .and_then(|agy| crate::agy::member::settle_recovered(&mut s, &live_members).map(|member| agy || member))
-            .and_then(|agy| crate::claude::settle_recovered(&mut s, &live).map(|claude| agy || claude))
+            .and_then(|agy| crate::claude::settle_recovered(&mut s, &live.workers).map(|claude| agy || claude))
             .and_then(|claude| crate::claude::member::settle_recovered(&mut s, &live_members).map(|member| claude || member))
             .and_then(|claude| crate::codex_member::settle_recovered(&mut s, &live_members).map(|member| claude || member))
-            .and_then(|claude| self.native_reuse.settle_waiting_roots(&mut s, &live).map(|codex| claude || codex));
+            .and_then(|claude| self.native_reuse.settle_waiting_roots(&mut s, &live.workers).map(|codex| claude || codex));
         let recovering = match recovered {
             Ok(recovering) => recovering,
             Err(_) => { self.mark_broken(); return; }

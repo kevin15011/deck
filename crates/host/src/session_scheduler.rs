@@ -84,19 +84,27 @@ impl Store {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct LiveRoots {
+    pub(crate) workers: HashSet<String>,
+    pub(crate) fenced_sessions: HashSet<String>,
+}
+
 impl App {
     // The caller holds admission then Store. Live worker keys extend durable
     // ownership through process drain; unknown/legacy workers remain exclusive.
     // The Antigravity account probe occupies no Lead slot.
-    pub(crate) fn live_roots(&self, active: &std::collections::HashMap<String, tokio::sync::watch::Sender<bool>>, store: &Store, session: &str) -> Result<HashSet<String>, String> {
-        let mut roots = HashSet::new();
+    pub(crate) fn live_roots(&self, active: &std::collections::HashMap<String, tokio::sync::watch::Sender<bool>>, store: &Store) -> Result<LiveRoots, String> {
+        let mut roots = LiveRoots::default();
         for key in active.keys() {
             if let Some(attempt) = key.strip_prefix("child:") {
-                if !store.independent_member_worker(attempt)? { return Err("Exclusive member ownership is still active".into()); }
+                if !store.independent_member_worker(attempt, &mut roots.fenced_sessions)? { return Err("Exclusive member ownership is still active".into()); }
             } else if let Some(target) = key.strip_prefix("session-restart:") {
-                if target == session || session.is_empty() { return Err("Session restart is still settling".into()); }
+                // A reservation must identify a real session before it can be scoped.
+                store.session_by_id(target)?;
+                roots.fenced_sessions.insert(target.to_owned());
             } else if key != crate::quota::AGY_REFRESH_KEY {
-                roots.insert(key.clone());
+                roots.workers.insert(key.clone());
             }
         }
         Ok(roots)
@@ -114,6 +122,10 @@ fn serial(t:&Task,a:&TaskAttempt)->bool {
 }
 
 fn occupied(a: &TaskAttempt) -> bool {
+    // Older rows can carry a settlement timestamp despite failed teardown.
+    if a.phase == Phase::Uncertain && a.detail.starts_with("member_cleanup_uncertain:") {
+        return true;
+    }
     a.settled_ms.is_none()
         && matches!(
             a.phase,
@@ -135,9 +147,13 @@ fn sequence(a: &TaskAttempt) -> (u64, u64, &str) {
     (seq.unwrap_or(0), a.accepted_ms, &a.id)
 }
 impl Store {
-    pub(crate) fn independent_member_worker(&self, attempt: &str) -> Result<bool, String> {
+    pub(crate) fn independent_member_worker(&self, attempt: &str, fenced_sessions: &mut HashSet<String>) -> Result<bool, String> {
         for t in self.tasks()? {
             if let Some(a) = t.attempts.iter().find(|a| a.id == attempt) {
+                // Even a settled outcome can have a worker still draining.
+                if a.phase == Phase::Uncertain {
+                    fenced_sessions.insert(t.session.clone());
+                }
                 return Ok(connected(&t)
                     && !serial(&t,a)
                     && (occupied(a) || a.settled_ms.is_some())
@@ -154,7 +170,7 @@ impl Store {
         }
         for t in self.tasks()? {
             for a in &t.attempts {
-                if !(a.phase.active() || a.phase == Phase::Uncertain) {
+                if !((a.phase == Phase::Accepted && a.settled_ms.is_none()) || occupied(a)) {
                     continue;
                 }
                 if *mode != Mode::SessionV1
@@ -186,7 +202,7 @@ impl Store {
             let blocker = tasks.iter().filter(|t| t.session == r.session).find_map(|t| {
                 t.attempts
                     .iter()
-                    .position(|a| a.phase == Phase::Uncertain)
+                    .position(|a| a.phase == Phase::Uncertain && occupied(a))
                     .map(|i| (t, i))
             });
             let detail = match blocker {
@@ -262,7 +278,7 @@ impl Store {
             if tasks
                 .iter()
                 .filter(|other| other.session == t.session)
-                .any(|other| other.attempts.iter().any(|a| a.phase == Phase::Uncertain))
+                .any(|other| other.attempts.iter().any(|a| a.phase == Phase::Uncertain && (occupied(a) || live.contains(&a.id))))
             {
                 continue;
             }
@@ -861,9 +877,7 @@ mod tests {
         pending.attempts[0].phase = Phase::Uncertain;
         s.save_task(&pending).unwrap();
         assert!(s.claim_member("", &empty).unwrap().is_none());
-        pending.attempts[0].settled_ms = Some(crate::now());
-        s.save_task(&pending).unwrap();
-        // A is logically fenced; B remains eligible after its own slot drains.
+        // A is still awaiting process settlement; B remains eligible after its own slot drains.
         assert!(s.member_blocks_root(&Mode::SessionV1, "session-a").unwrap());
         assert!(!s.member_blocks_root(&Mode::SessionV1, "session-b").unwrap());
         let mut b = s.task(&b.id).unwrap();
@@ -951,6 +965,53 @@ mod tests {
             1
         );
     }
+    #[tokio::test]
+    async fn restart_fences_only_its_own_queued_session() {
+        let mut s = store();
+        for (id, root, next) in [("session-a", "root-alpha", "next-alpha"), ("session-b", "root-beta", "next-beta")] {
+            session(&mut s, id, root);
+            complete_root(&mut s, root);
+            s.admit(&serde_json::from_value(json!({"api":deck2_shared::API,"id":next,
+                "session":id,"prompt":"Continue","mode":"session_v1","queue":true})).unwrap()).unwrap();
+        }
+        let app = App::new(s, "localhost".into(), "/fixture".into(), None, "admin".into(), "recover".into());
+        let scope = tempfile::tempdir().unwrap();
+        *app.scope_root.lock().unwrap() = Some(scope.path().into());
+        app.active.lock().unwrap().insert("session-restart:session-a".into(), tokio::sync::watch::channel(false).0);
+        app.pump_queue();
+        // Claims are synchronous. Inspect before yielding to the spawned worker.
+        let s = app.store.lock().unwrap();
+        assert_eq!(s.get("next-alpha").unwrap().unwrap().phase, Phase::Queued);
+        assert_eq!(s.get("next-beta").unwrap().unwrap().phase, Phase::Accepted);
+    }
+
+    #[test]
+    fn settled_member_releases_queued_work_unless_cleanup_is_uncertain() {
+        let mut s = store();
+        session(&mut s, "session-a", "root-alpha");
+        let mut task = delegate(&mut s, "root-alpha", "first");
+        let next = delegate(&mut s, "root-alpha", "second");
+        complete_root(&mut s, "root-alpha");
+        s.admit(&serde_json::from_value(json!({"api":deck2_shared::API,"id":"next-alpha",
+            "session":"session-a","prompt":"Continue","mode":"session_v1","queue":true})).unwrap()).unwrap();
+        task.attempts[0].phase = Phase::Uncertain;
+        task.attempts[0].settled_ms = Some(crate::now());
+        task.attempts[0].detail = "member_cleanup_uncertain:stop failed".into();
+        s.save_task(&task).unwrap();
+        s.explain_member_wait().unwrap();
+        assert!(s.claim_next().unwrap().is_none());
+        assert!(s.claim_member("", &HashSet::new()).unwrap().is_none());
+        task.attempts[0].detail = "Unknown result".into();
+        s.save_task(&task).unwrap();
+        s.explain_member_wait().unwrap();
+        assert!(!s.get("next-alpha").unwrap().unwrap().detail.starts_with("Waiting for subagent "));
+        let mut live = LiveRoots::default();
+        assert!(s.independent_member_worker(&task.attempts[0].id, &mut live.fenced_sessions).unwrap());
+        assert!(s.claim_next_with_limit(&live, 2, &mut None).unwrap().is_none());
+        assert_eq!(s.claim_next().unwrap().unwrap().id, "next-alpha");
+        assert_eq!(s.claim_member("", &HashSet::new()).unwrap().unwrap().id, next.id);
+    }
+
     #[test]
     fn settled_member_failure_releases_existing_lead_input_after_restart() {
         let dir = tempfile::tempdir().unwrap();
@@ -1302,11 +1363,11 @@ mod tests {
             Ok(crate::member_integration::Integration::OpenCode)
         );
         assert!(
-            s.claim_next_with_limit(&HashSet::new(), 1, &mut None).unwrap().is_none(),
+            s.claim_next_with_limit(&LiveRoots::default(), 1, &mut None).unwrap().is_none(),
             "Lead cap=1 must hold unrelated runner while OpenCode Lead runs"
         );
         let claimed = s
-            .claim_next_with_limit(&HashSet::new(), 2, &mut None)
+            .claim_next_with_limit(&LiveRoots::default(), 2, &mut None)
             .unwrap()
             .expect("Codex Lead must proceed while OpenCode 2.x Lead runs");
         assert_eq!(claimed.id, "codex-root-beta");
@@ -1323,17 +1384,17 @@ mod tests {
         })).unwrap()).unwrap();
         s.admit(&submit("codex-root-gamma", "codex-session-c", true)).unwrap();
         assert!(
-            s.claim_next_with_limit(&HashSet::new(), 2, &mut None).unwrap().is_none(),
+            s.claim_next_with_limit(&LiveRoots::default(), 2, &mut None).unwrap().is_none(),
             "Lead cap=2 must hold third session"
         );
         complete_root(&mut s, "codex-root-beta");
         assert_eq!(
-            s.claim_next_with_limit(&HashSet::new(), 2, &mut None).unwrap().unwrap().id,
+            s.claim_next_with_limit(&LiveRoots::default(), 2, &mut None).unwrap().unwrap().id,
             "codex-root-gamma"
         );
         complete_root(&mut s, "codex-root-gamma");
         assert!(
-            s.claim_next_with_limit(&HashSet::new(), 2, &mut None).unwrap().is_none(),
+            s.claim_next_with_limit(&LiveRoots::default(), 2, &mut None).unwrap().is_none(),
             "same-session OpenCode queue must wait for active turn"
         );
 
@@ -1341,12 +1402,12 @@ mod tests {
         uncertain.phase = Phase::Uncertain;
         s.save(&mut uncertain).unwrap();
         assert!(
-            s.claim_next_with_limit(&HashSet::new(), 2, &mut None).unwrap().is_none(),
+            s.claim_next_with_limit(&LiveRoots::default(), 2, &mut None).unwrap().is_none(),
             "uncertain OpenCode Lead must fence its own session"
         );
         s.admit(&submit("codex-root-delta", "codex-session-b", true)).unwrap();
         assert_eq!(
-            s.claim_next_with_limit(&HashSet::new(), 2, &mut None).unwrap().unwrap().id,
+            s.claim_next_with_limit(&LiveRoots::default(), 2, &mut None).unwrap().unwrap().id,
             "codex-root-delta",
             "uncertain OpenCode Lead must not block unrelated Codex Lead within budget"
         );
@@ -1354,11 +1415,11 @@ mod tests {
         complete_root(&mut s, "oc-root-alpha");
         let draining = HashSet::from(["oc-root-alpha".to_string()]);
         assert!(
-            s.claim_next_with_limit(&draining, 2, &mut None).unwrap().is_none(),
+            s.claim_next_with_limit(&LiveRoots { workers: draining, ..Default::default() }, 2, &mut None).unwrap().is_none(),
             "draining OpenCode Lead keeps its own session fenced"
         );
         assert_eq!(
-            s.claim_next_with_limit(&HashSet::new(), 2, &mut None).unwrap().unwrap().id,
+            s.claim_next_with_limit(&LiveRoots::default(), 2, &mut None).unwrap().unwrap().id,
             "oc-same-session",
             "OpenCode Lead proceeds while Codex Lead occupies the other slot"
         );
@@ -1390,9 +1451,14 @@ mod tests {
         assert!(crate::member_integration::Integration::for_receipt(&legacy_oc).is_err());
         s.admit(&submit("codex-after-legacy", "codex-session-b", true)).unwrap();
         assert!(
-            s.claim_next_with_limit(&HashSet::new(), 2, &mut None).unwrap().is_none(),
+            s.claim_next_with_limit(&LiveRoots::default(), 2, &mut None).unwrap().is_none(),
             "unadmitted legacy OpenCode 1.x Lead must remain exclusive"
         );
+        legacy_oc.phase = Phase::Uncertain;
+        s.save(&mut legacy_oc).unwrap();
+        assert!(s.claim_next().unwrap().is_none());
+        complete_root(&mut s, &legacy_oc.id);
+        assert_eq!(s.claim_next().unwrap().unwrap().id, "codex-after-legacy");
     }
 
     // Protects independent scheduling for admitted OpenCode 2.x ACP members:
@@ -1410,7 +1476,7 @@ mod tests {
             .unwrap()
             .expect("OpenCode 2.x member should claim a delegated slot");
         assert_eq!(claimed.id, oc_task.id);
-        assert!(s.independent_member_worker(&claimed.attempts[0].id).unwrap());
+        assert!(s.independent_member_worker(&claimed.attempts[0].id, &mut HashSet::new()).unwrap());
         assert!(!s.member_blocks_root(&Mode::SessionV1, "oc-mem-session-a").unwrap());
         assert!(!s.member_blocks_root(&Mode::SessionV1, "oc-mem-session-b").unwrap());
         assert!(s.member_blocks_root(&Mode::Team, "oc-mem-session-b").unwrap());
@@ -1467,7 +1533,7 @@ mod tests {
         let mut legacy_task = legacy.task(&legacy_task.id).unwrap();
         legacy_task.attempts[0].phase = Phase::Preparing;
         legacy.save_task(&legacy_task).unwrap();
-        assert!(!legacy.independent_member_worker(&legacy_task.attempts[0].id).unwrap());
+        assert!(!legacy.independent_member_worker(&legacy_task.attempts[0].id, &mut HashSet::new()).unwrap());
         assert!(legacy.member_blocks_root(&Mode::SessionV1, "other-session").unwrap());
         assert!(
             legacy

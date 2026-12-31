@@ -1,6 +1,6 @@
 //! Project-local conversations and definitely-undispatched input. The Store lock
 //! serializes queue cancellation, claim, and the single project execution slot.
-use crate::{AdmissionError, Store};
+use crate::{AdmissionError, Store, session_scheduler::LiveRoots};
 use deck2_shared::{
     API, DecisionState, Mode, NativeContext, Phase, Receipt, ScopedSubmit, Session, SessionCommand, Submit,
 };
@@ -194,20 +194,21 @@ impl Store {
         self.accept_in(&submit, &c.session, c.queue, c.fresh)
     }
     pub fn claim_next(&mut self) -> Result<Option<Receipt>, String> {
-        self.claim_next_with_limit(&std::collections::HashSet::new(), self.lead_limit()?, &mut None)
+        self.claim_next_with_limit(&LiveRoots::default(), self.lead_limit()?, &mut None)
     }
-    pub(crate) fn claim_next_with_limit(&mut self, live: &std::collections::HashSet<String>, cap: usize, retry_at: &mut Option<u64>) -> Result<Option<Receipt>, String> {
+    pub(crate) fn claim_next_with_limit(&mut self, live: &LiveRoots, cap: usize, retry_at: &mut Option<u64>) -> Result<Option<Receipt>, String> {
         let now = crate::now();
         let paused = self.queue_paused()?;
         let cursor: String = self.conn.query_row("SELECT value FROM meta WHERE key='lead_cursor'", [], |row| row.get(0)).optional().map_err(|_| "Cannot read Lead cursor")?.unwrap_or_default();
         let pending = self.pending_receipts()?;
-        let Some(occupied) = self.occupied_roots(&pending, live)? else { return Ok(None) };
+        let Some(occupied) = self.occupied_roots(&pending, &live.workers)? else { return Ok(None) };
         let mut eligible = Vec::new();
         let mut maintenance_wait = std::collections::HashSet::new();
         for mut r in pending
             .into_iter()
             .filter(|r| r.phase == Phase::Queued && (!paused || r.mode == Mode::SessionV1))
         {
+            if live.fenced_sessions.contains(&r.session) { continue; }
             if let Some(snapshot) = &r.configuration
                 && self.authorized_binding(&snapshot.project).is_err()
             {
