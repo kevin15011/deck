@@ -170,7 +170,7 @@ impl Store {
         }
         for t in self.tasks()? {
             for a in &t.attempts {
-                if !occupied(a) {
+                if !((a.phase == Phase::Accepted && a.settled_ms.is_none()) || occupied(a)) {
                     continue;
                 }
                 if *mode != Mode::SessionV1
