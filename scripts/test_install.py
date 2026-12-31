@@ -89,3 +89,94 @@ exec "{shutil.which('chmod')}" "$@"''')
 
     def test_intel_macos_is_rejected(self):
         self.install("Darwin", "x86_64", None, "shasum")
+
+    def mac(self, *args, checks=None, pages=(), python=True, digest=None):
+        import json
+        self.mock("sha256sum", f"""exec "{sys.executable}" -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest(), " -")'""")
+        if python and not (self.tools / "python3").exists():
+            (self.tools / "python3").symlink_to(sys.executable)
+        self.mock("curl", r'''url="${!#}"
+echo "$url" >> "$HOME/log"
+while [[ "$1" != --output ]]; do shift; done
+case "$url" in
+    */latest) echo "${url%latest}tag/v2.12.0" ;;
+    */v2.12.0/checksums.txt|*/v2.7.3/checksums.txt) printf '%s' "$ROWS" > "$2" ;;
+    */v2.10.0/checksums.txt) echo "$HASH  deck_v2.10.0_darwin-arm64" > "$2" ;;
+    https://api.github.com/*per_page=100*page=*)
+        page="$HOME/${url##*=}"
+        [[ -f "$page" ]] || exit 22
+        printf '%s' "$(< "$page")" > "$2" ;;
+    */deck_*_darwin-arm64) printf mac > "$2" ;;
+    *) exit 22 ;;
+esac''')
+        for number, page in enumerate(pages, 1):
+            (self.root / str(number)).write_text(page if isinstance(page, str) else json.dumps(page))
+        (self.root / "log").write_text("")
+        return subprocess.run(["/bin/bash", INSTALLER.resolve(), *args], cwd=self.root, capture_output=True, text=True,
+            env=dict(HOME=str(self.root), PATH=str(self.tools), MOCK_OS="Darwin",
+                     MOCK_ARCH="arm64", HASH=digest or hashlib.sha256(b"mac").hexdigest(),
+                     ROWS=checks if checks is not None else "a"*64+"  deck_v2.12.0_linux-x64"))
+
+    @staticmethod
+    def release(tag, **flags):
+        names = [f"deck_{tag}_darwin-arm64", "checksums.txt",
+                 "deck-update-aarch64-apple-darwin.json", "deck-update-aarch64-apple-darwin.json.sig"]
+        return dict(dict(tag_name=tag, draft=False, prerelease=False,
+                         assets=[dict(name=n) for n in names]), **flags)
+
+    def test_highest_complete_mac_across_pages(self):
+        result = self.mac(pages=[[self.release("v2.9.0")]*100,
+            [self.release("v2.10.0"), self.release("v2.11.0", draft=True),
+             self.release("v2.13.0", prerelease=True), self.release("v2.014.0"),
+             self.release("v2.15.0", assets=[])]])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.destination.read_bytes(), b"mac")
+        self.assertIn("/v2.10.0/deck_v2.10.0_darwin-arm64", (self.root/"log").read_text())
+
+    def test_mac_discovery_ignores_working_directory_modules(self):
+        (self.root / "json.py").write_text('open("imported", "w").close()\n')
+        result = self.mac(pages=[[self.release("v2.10.0")]])
+        self.assertFalse((self.root / "imported").exists())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.destination.read_bytes(), b"mac")
+
+    def test_mac_python_stub_reports_install_or_pin(self):
+        self.mock("python3", "exit 1")
+        result = self.mac(pages=[[self.release("v2.10.0")]])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Python 3", result.stderr)
+        self.assertIn("--version", result.stderr)
+        self.assertNotIn("api.github", (self.root / "log").read_text())
+
+    def test_mac_latest_needs_no_python(self):
+        result = self.mac(checks=hashlib.sha256(b"mac").hexdigest()+"  deck_v2.12.0_darwin-arm64", python=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("api.github", (self.root/"log").read_text())
+
+    def test_absent_mac_pin_and_python_diagnostic(self):
+        for args in [(TAG,), ("--version", TAG), ()]:
+            result = self.mac(*args, checks="a"*64+f"  deck_{TAG if args else 'v2.12.0'}_linux-x64", python=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("darwin-arm64" if args else "Python 3", result.stderr)
+            self.assertNotIn("api.github", (self.root/"log").read_text())
+
+    def test_mac_failures_preserve_install(self):
+        row = "a"*64+"  deck_v2.12.0_linux-x64\n"
+        for checks in ("", row*2, row+"bad", row.replace("linux", "unknown")):
+            self.assertNotEqual(self.mac(checks=checks).returncode, 0)
+            self.assertNotIn("api.github", (self.root/"log").read_text())
+        # curl --fail returns 22 for rate limits. Never retry or use a partial listing.
+        full = [self.release("v2.10.0")] * 100
+        for pages, diagnostic in (([full], "lookup failed"), (["{"], "Invalid GitHub"),
+                                  ([{}], "Invalid GitHub"), ([[]], "No complete"),
+                                  ([[self.release("v2.10.0")]], "checksum mismatch"),
+                                  ([[self.release("v2.0.0", draft=True)]*100]*3, "No complete")):
+            result = self.mac(pages=pages, digest="0"*64)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(diagnostic, result.stderr)
+            self.assertEqual((self.root/"log").read_text().count("api.github"),
+                             2 if pages == [full] else len(pages))
+            self.assertEqual(self.destination.read_bytes(), b"old Deck binary")
+        self.destination.unlink()
+        self.destination.mkdir()
+        self.assertNotEqual(self.mac().returncode, 0)

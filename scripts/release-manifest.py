@@ -52,12 +52,15 @@ def binary_sha256(binary):
         return hashlib.file_digest(candidate, "sha256").hexdigest()
 
 
-def package(tag, commit, build_info, assets, target):
+def package(tag, commit, build_info, assets, target, *, key=None, expected_key=None):
     validate_tag(tag)
-    key = os.environ.pop("DECK_RELEASE_SIGNING_KEY", "").encode()
+    if key is None:
+        key = os.environ.pop("DECK_RELEASE_SIGNING_KEY", "").encode()
+    if expected_key is None:
+        expected_key = os.environ.get("DECK_UPDATE_PUBLIC_KEY", "")
     if not key:
         raise ValueError("Set the DECK_RELEASE_SIGNING_KEY secret to the Ed25519 private PEM.")
-    if public_key(key) != os.environ.get("DECK_UPDATE_PUBLIC_KEY", "").lower():
+    if public_key(key) != expected_key.lower():
         raise ValueError("DECK_UPDATE_PUBLIC_KEY does not match the release signing key.")
 
     version = tag[1:]
@@ -98,6 +101,30 @@ def checksums(tag, assets, targets):
     (assets / "checksums.txt").write_text("".join(lines), encoding="utf-8")
 
 
+def read_checksums(tag, assets):
+    validate_tag(tag)
+    rows = {}
+    allowed = {binary_name(tag, target) for target in TARGETS}
+    data = (assets / "checksums.txt").read_bytes().decode("ascii")
+    for line in data.removesuffix("\n").split("\n"):
+        digest, _, name = line.partition("  ")
+        if (not re.fullmatch("[0-9a-fA-F]{64}", digest)
+                or name not in allowed or name in rows):
+            raise ValueError("Malformed, unexpected or duplicate checksum entry.")
+        rows[name] = digest
+    return rows
+
+
+def merge_checksums(tag, assets, target):
+    rows = read_checksums(tag, assets)
+    name = binary_name(tag, target)
+    rows[name] = binary_sha256(assets / name)
+    names = [binary_name(tag, t) for t in TARGETS]
+    (assets / "checksums.txt").write_text(
+        "".join(f"{rows[n]}  {n}\n" for n in names if n in rows), encoding="ascii"
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -113,12 +140,18 @@ def main():
     checksum.add_argument("--target", choices=TARGETS, help="Hash only this target.")
     checksum.add_argument("tag")
     checksum.add_argument("assets", type=Path)
+    merge = commands.add_parser("merge-checksums", help="Update one target in checksums.txt.")
+    merge.add_argument("--target", required=True, choices=TARGETS)
+    merge.add_argument("tag")
+    merge.add_argument("assets", type=Path)
     args = parser.parse_args()
     try:
         if args.command == "public-key":
             print(public_key(args.private_pem.read_bytes()))
         elif args.command == "package":
             package(args.tag, args.commit, args.build_info, args.assets, args.target)
+        elif args.command == "merge-checksums":
+            merge_checksums(args.tag, args.assets, args.target)
         else:
             checksums(args.tag, args.assets, [args.target] if args.target else TARGETS)
     except (ValueError, OSError, KeyError, subprocess.CalledProcessError) as error:

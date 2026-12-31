@@ -6,6 +6,14 @@
 - Al terminar una tarea, si `target/debug/` supera 8 GB, elimina primero los artefactos que la última compilación no tocó: las entradas de `deps/`, `build/`, `.fingerprint/` e `incremental/` más antiguas que el inicio de esa compilación. Si sigue por encima de 8 GB, o si cambió la toolchain de Rust, elimina `target/debug/` completo.
 - Conserva también las dependencias de `target/release/` entre publicaciones: compilarlas desde cero cuesta ~15–20 min, y conservadas el build de release solo recompila `deck2` (~3–5 min). Después de publicar o descartar el binario, elimina únicamente los ejecutables de `deck2` en release (`target/release/deck2` y `target/release/deps/deck2-*`). Si `target/release/` supera 4 GB, aplica la misma limpieza de artefactos antiguos que en `target/debug/`; si sigue por encima, o si cambió la toolchain de Rust, elimínalo completo.
 
+# CI y publicación de versiones
+
+- GitHub Actions ejecuta CI y publica automáticamente solo para Linux x86-64. Publica Linux aunque no haya un Mac disponible. Quita `verify-macos` de las comprobaciones obligatorias y mantén editables las versiones de GitHub.
+- En un Mac con Apple Silicon, ejecuta `python3 scripts/release-macos.py --verify-only` para verificar, `--dry-run` para ensayar y `--publish` para adjuntar los archivos a una versión existente. Puedes saltar versiones intermedias y elegir directamente la más reciente o indicar `--tag v2.x.y`.
+- Al publicar macOS, conserva los archivos de Linux y su fila en `checksums.txt`. Nunca cambies `--latest`. Mantén la clave privada Ed25519 fuera del repositorio y los registros, con permisos 0600. Usa `--key` para indicar su ruta.
+- Si la última versión solo incluye Linux, los clientes antiguos de macOS pueden mostrar un error de metadatos. Usa el instalador actualizado con Python 3 o indica una versión compatible con `--version`.
+- Si trabajas en Linux, informa de que la verificación nativa en Apple Silicon queda pendiente. Consulta `docs/releasing.md` para recuperar una publicación parcial.
+
 # Pruebas
 
 - La suite completa (`cargo test --locked -p deck2`) debe tardar como máximo 5 minutos incluida la compilación incremental. Ningún test debería superar ~60 s: el más lento fija el mínimo de toda la suite.

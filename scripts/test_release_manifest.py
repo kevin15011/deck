@@ -95,3 +95,20 @@ class ReleaseManifestTests(unittest.TestCase):
         result = self.package("x86_64-apple-darwin", "x86_64-apple-darwin")
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(list(self.assets.glob("deck-update-*.json*")))
+
+    def test_merge_replaces_only_requested_digest_in_catalog_order(self):
+        path = self.assets / "checksums.txt"
+        linux = f"{'a'*64}  deck_{TAG}_linux-x64\n"
+        mac = f"  deck_{TAG}_darwin-arm64\n"
+        (self.assets / f"deck_{TAG}_darwin-arm64").write_bytes(b"mac")
+        cmd = [sys.executable, SCRIPT, "merge-checksums", "--target",
+               "aarch64-apple-darwin", TAG, self.assets]
+        for original in (linux, "b"*64 + mac + linux):
+            path.write_text(original)
+            subprocess.run(cmd, check=True)
+            self.assertEqual(path.read_text(), linux + hashlib.sha256(b"mac").hexdigest() + mac)
+        for bad in ("", linux*2, linux[1:], linux.replace(TAG, "v2.0.0"),
+                    linux.replace("linux", "other"), linux.replace("  ", " "), linux+"\n"):
+            path.write_text(bad)
+            self.assertNotEqual(subprocess.run(cmd, capture_output=True).returncode, 0)
+            self.assertEqual(path.read_text(), bad)
