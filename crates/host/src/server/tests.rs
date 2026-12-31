@@ -205,7 +205,7 @@ async fn workspace_stream_authorizes_and_replays_commit_between_bootstrap_and_su
         assert_eq!(payload["collections"], json!({}));
     }
     // Publish enough committed revisions to evict the original cursor.
-    for revision in 0..33 {
+    for revision in 0..=crate::workspace_events::REPLAY_FRAMES {
         let response = sidebar_call(
             &app,
             "/api/queue",

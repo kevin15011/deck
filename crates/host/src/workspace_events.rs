@@ -25,7 +25,7 @@ use tokio::sync::watch;
 
 const COLLECTIONS: [&str; 3] = ["sessions", "receipts", "tasks"];
 // Allow several seconds of small streaming deltas even at 10 ms per refresh.
-const REPLAY_FRAMES: usize = 512;
+pub(crate) const REPLAY_FRAMES: usize = 512;
 const REPLAY_BYTES: usize = 4 * 1024 * 1024;
 const BATCH_LIMIT: usize = 64;
 
@@ -573,12 +573,13 @@ unsafe extern "C" fn updated(
         b"tasks" => "tasks",
         b"receipts" => "receipts",
         b"sessions" => "sessions",
-        b"lead_image_shares" | b"images" | b"execution_issues" | b"meta" | b"projects"
-        | b"decision_commands" | b"session_decisions" | b"decision_replies" | b"configurations" => {
+        b"activity_steps" | b"diagnostics" | b"read_snapshots" | b"snapshot_views"
+        | b"snapshot_accesses" | b"storage_pending" | b"storage_categories"
+        | b"storage_sessions" | b"storage_projects" => return,
+        _ => {
             *transaction = Scope::Full;
             return;
         }
-        _ => return,
     };
     if action != ffi::SQLITE_UPDATE {
         *transaction = Scope::Full;
