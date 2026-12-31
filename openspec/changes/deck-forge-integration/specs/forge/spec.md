@@ -104,6 +104,16 @@ A user message or decision SHALL take precedence over automatic work.
 - **WHEN** a turn is interrupted and its process is proven stopped
 - **THEN** capacity is released, queued user input runs once and the interrupted turn is not resent
 
+#### Scenario: The user's slot stays free
+- **GIVEN** Deck allows one concurrent Lead turn
+- **WHEN** Forge has work to run
+- **THEN** no Forge turn starts and the project settings explain the limit
+
+#### Scenario: Settings are opened during automatic work
+- **GIVEN** Forge has prepared a turn from the current session revision
+- **WHEN** the user opens the project settings without changing them
+- **THEN** the prepared turn remains valid
+
 ### Requirement: Ordinary execution (FI-06)
 Forge work SHALL run in ordinary Deck sessions, with the runner, account and approval mode the user chose, and without restrictions that ordinary sessions do not have.
 

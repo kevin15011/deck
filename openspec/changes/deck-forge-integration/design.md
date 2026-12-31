@@ -149,6 +149,20 @@ repository templates, checks existing issues, inspects relevant code and
 writes verifiable acceptance criteria. Forge creates the issue without
 approval. The user applies the configured management label on GitHub.
 
+## Host scheduling and lifecycle
+
+Forge turns count as automatic in Deck's Lead budget. They never take the
+slot reserved for the user. With a budget of one, no Forge turn runs, and
+the project settings explain why.
+
+Forge starts after managed startup is admitted and stops with every host
+shutdown path. Restart and activation keep the development options.
+
+Reading project settings has no effect on prepared turns. Only a changed
+authorization advances the revision of bound sessions.
+
 ## Order
 
-Tasks 9A to 13 in `tasks.md` are separate pull requests.
+Tasks 9A to 13 in `tasks.md` were reviewed as separate pull requests. The
+finished ones reach `main` together, combined with the work merged there
+in the meantime. The remaining ones stay separate.

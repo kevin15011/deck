@@ -1430,6 +1430,27 @@ async fn settings_reauthorization_fences_old_grants_preserves_session() {
 }
 
 #[tokio::test]
+async fn settings_read_keeps_session_revisions_but_changes_advance_them() {
+    let (_temp, app, state, args) = authorized();
+    fs::write(state.join("mode"), "settings").unwrap();
+    let send = create_bound(&app, &args, false).await;
+    let id = send["sessionId"].as_str().unwrap();
+    let revision = || {
+        let store = app.store.lock().unwrap();
+        store.forge_contract_revision(id).unwrap()
+    };
+    // The first read withdraws a grant this Forge never confirmed.
+    let before = revision();
+    configure(&app, Value::Null).await.unwrap();
+    let settled = revision();
+    assert!(settled > before);
+    for _ in 0..2 {
+        configure(&app, Value::Null).await.unwrap();
+    }
+    assert_eq!(revision(), settled);
+}
+
+#[tokio::test]
 async fn settings_origin_and_forge_compare_failure() {
     let (_temp, app, state, body) = settings_fixture();
     assert!(

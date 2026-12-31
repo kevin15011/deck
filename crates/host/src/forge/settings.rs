@@ -300,14 +300,14 @@ impl Project<'_> {
             let matches = snapshot["enabled"] == true && meta["revision"] == snapshot["revision"];
             // A replacement or disable invalidates the pending grant. A
             // matching reply lost after enablement can safely finish it.
-            enabled = store
+            let row: Option<(bool, bool, bool, bool)> = store
                 .conn
                 .query_row(
-                    "UPDATE forge_authorizations
-                 SET enabled=(?2 AND host=?3 AND identity=?4 AND common_path=?5
-                     AND common_inode=?6 AND config_digest=?7 AND allow_create),
-                     allow_create=allow_create AND ?2
-                 WHERE project=?1 RETURNING enabled",
+                    "SELECT enabled,allow_create,
+                     ?2 AND host=?3 AND identity=?4 AND common_path=?5
+                         AND common_inode=?6 AND config_digest=?7 AND allow_create,
+                     allow_create AND ?2
+                 FROM forge_authorizations WHERE project=?1",
                     params![
                         self.binding.id,
                         matches,
@@ -317,10 +317,21 @@ impl Project<'_> {
                         self.inode,
                         digest(c.to_string().as_bytes())
                     ],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
-                .optional()?
-                .unwrap_or(false);
+                .optional()?;
+            if let Some((old, old_create, new, create)) = row {
+                // Any UPDATE advances every bound session's revision. Reading
+                // unchanged settings must not make a prepared turn stale.
+                if (old, old_create) != (new, create) {
+                    store.conn.execute(
+                        "UPDATE forge_authorizations SET enabled=?2,allow_create=?3
+                         WHERE project=?1",
+                        params![self.binding.id, new, create],
+                    )?;
+                }
+                enabled = new;
+            }
         }
         if enabled {
             self.app.forge.timer.changed.notify_one();
