@@ -78,12 +78,9 @@ impl App {
             return;
         }
         let state = default.with_file_name("deck-forge");
-        if !state.exists() {
-            let _ = std::fs::DirBuilder::new().mode(0o700).create(&state);
-        }
-        match Launch::development(deck, default, &state, &binary) {
-            Some(launch) => self.install_development(launch),
-            None => eprintln!("Installed Forge ignored. Its state directory is unavailable."),
+        match Launch::resolve(deck, default, &state, &binary, true) {
+            Ok(launch) => self.install_development(launch),
+            Err(reason) => eprintln!("Installed Forge ignored. {reason}"),
         }
     }
 
@@ -114,28 +111,43 @@ impl App {
 
 impl Launch {
     fn development(deck: &Path, default: &Path, state: &Path, binary: &Path) -> Option<Self> {
+        Self::resolve(deck, default, state, binary, false).ok()
+    }
+
+    fn resolve(deck: &Path, default: &Path, state: &Path, binary: &Path, create: bool)
+        -> std::result::Result<Self, &'static str>
+    {
         if !binary.is_absolute() || !state.is_absolute() {
-            return None;
+            return Err("Forge binary and state paths must be absolute.");
         }
-        let deck = deck.canonicalize().ok()?;
-        let state = state.canonicalize().ok()?;
-        let binary = binary.canonicalize().ok()?;
-        let default = default
-            .canonicalize()
-            .unwrap_or_else(|_| default.to_owned());
-        if overlaps(&deck, &state)
-            || overlaps(&state, &default)
-            || binary.starts_with(&deck)
-            || binary.starts_with(&default)
-            || !binary.is_file()
-        {
-            return None;
+        let deck = deck.canonicalize().map_err(|_| "Cannot resolve Deck state.")?;
+        let default = default.canonicalize().unwrap_or_else(|_| default.to_owned());
+        let binary = binary.canonicalize().map_err(|_| "Cannot resolve the Forge binary.")?;
+        if binary.starts_with(&deck) || binary.starts_with(&default) {
+            return Err("The Forge binary is inside Deck state.");
         }
-        Some(Self {
-            deck,
-            state,
-            binary,
-        })
+        if !binary.is_file() {
+            return Err("The Forge binary must be a file.");
+        }
+        let conflict = "Forge and Deck state directories cannot contain each other.";
+        if create && !state.exists() {
+            let parent = state.parent().and_then(|p| p.canonicalize().ok())
+                .ok_or("Cannot resolve the Forge state parent.")?;
+            let candidate = parent.join(state.file_name().ok_or("Invalid Forge state path.")?);
+            if overlaps(&deck, &candidate) || overlaps(&default, &candidate) {
+                return Err(conflict);
+            }
+            std::fs::DirBuilder::new().mode(0o700).create(&candidate)
+                .map_err(|_| "Cannot create the Forge state directory.")?;
+        }
+        let state = state.canonicalize().map_err(|_| "Cannot resolve Forge state.")?;
+        if overlaps(&deck, &state) || overlaps(&state, &default) {
+            return Err(conflict);
+        }
+        if !state.is_dir() {
+            return Err("Forge state must be a directory.");
+        }
+        Ok(Self { deck, state, binary })
     }
 
     fn command(&self, root: &Path, project: &str) -> Result<Command> {

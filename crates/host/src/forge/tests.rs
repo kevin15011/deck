@@ -1520,3 +1520,18 @@ fn origin_suggests_the_repository_for_every_remote_forge_accepts() {
         assert_eq!(super::github::origin(url), None, "{url}");
     }
 }
+
+#[test]
+fn installed_forge_rejects_conflicts_before_creating_state() {
+    let temp = tempfile::tempdir().unwrap();
+    let deck = temp.path().join("deck");
+    fs::create_dir(&deck).unwrap();
+    let state = temp.path().join("forge");
+    let binary = deck.join("binary");
+    fs::write(&binary, "").unwrap();
+    assert!(Launch::resolve(&deck, &deck, &state, &binary, true).is_err());
+    assert!(!state.exists());
+    let nested = deck.join("forge");
+    assert!(Launch::resolve(&deck, &deck, &nested, Path::new("/usr/bin/true"), true).is_err());
+    assert!(!nested.exists());
+}
