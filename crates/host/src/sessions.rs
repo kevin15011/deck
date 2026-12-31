@@ -209,7 +209,6 @@ impl Store {
             .into_iter()
             .filter(|r| r.phase == Phase::Queued && (!paused || r.mode == Mode::SessionV1))
         {
-            if live.fenced_sessions.contains(&r.session) { continue; }
             if let Some(snapshot) = &r.configuration
                 && self.authorized_binding(&snapshot.project).is_err()
             {
@@ -232,10 +231,20 @@ impl Store {
                 }
                 continue;
             }
-            if maintenance_wait.contains(&r.session) { continue; }
-            if self.root_available_with_occupied(&r.mode, &r.session, &slots)?
-                && !self.member_blocks_root(&r.mode, &r.session)?
-            {
+            if maintenance_wait.contains(&r.session) {
+                self.update_scheduler_wait(&mut r, None)?;
+                continue;
+            }
+            let wait = if let Some(detail) = live.exclusive.as_ref().or_else(|| live.fenced_sessions.get(&r.session)) {
+                Some(detail.clone())
+            } else if let Some(detail) = self.lead_wait(&r.mode, &r.session, &slots, r.continuation.is_some())? {
+                Some(detail)
+            } else {
+                self.explain_member_wait(&r.mode, &r.session)?
+            };
+            if wait.is_some() {
+                self.update_scheduler_wait(&mut r, wait)?;
+            } else {
                 eligible.push(r);
             }
         }
@@ -247,11 +256,12 @@ impl Store {
                 .then_with(|| a.session.cmp(&b.session))
         });
         let mut selected = None;
-        for candidates in eligible.chunk_by(|a, b| a.session == b.session) {
+        for candidates in eligible.chunk_by_mut(|a, b| a.session == b.session) {
             let mut first_outcome = None;
-            for candidate in candidates {
+            let mut head = None;
+            for (i, candidate) in candidates.iter_mut().enumerate() {
                 if candidate.continuation.is_none() || candidate.dispatch_ms.is_some() {
-                    selected = Some(candidate);
+                    head = Some(i);
                     break;
                 }
                 if first_outcome.is_some() {
@@ -260,30 +270,37 @@ impl Store {
                 // Settle redundant outcomes under the same Store lock as admission.
                 // Keep the earliest needed outcome queued when user input takes priority.
                 if self.outcome_already_integrated(candidate)? {
-                    let mut skipped = candidate.clone();
-                    skipped.phase = Phase::Completed;
-                    skipped.detail = "Task result already integrated by the Lead. No additional turn needed.".into();
-                    self.save(&mut skipped)?;
+                    candidate.phase = Phase::Completed;
+                    candidate.detail = "Task result already integrated by the Lead. No additional turn needed.".into();
+                    self.save(candidate)?;
                 } else {
-                    first_outcome = Some(candidate);
+                    first_outcome = Some(i);
                 }
             }
             // Apply the reservation after choosing this session's head. A
             // dispatched outcome retry keeps its position even when blocked.
-            selected = selected.or(first_outcome)
-                .filter(|r| r.continuation.is_none() || slots.automatic);
+            let Some(head) = head.or(first_outcome) else { continue };
+            for (i, candidate) in candidates.iter_mut().enumerate() {
+                if i != head && candidate.phase == Phase::Queued {
+                    self.update_scheduler_wait(candidate, None)?;
+                }
+            }
+            let candidate = &mut candidates[head];
+            if candidate.continuation.is_some() && !slots.automatic {
+                self.update_scheduler_wait(candidate, Some(self.reservation_wait(&slots)))?;
+                continue;
+            }
             // A retry keeps its original row and position within this session.
-            if let Some(retry) = selected.and_then(|r| r.claude_startup_retry.as_ref())
+            if let Some(retry) = candidate.claude_startup_retry.as_ref()
                 && retry.after_ms > now
             {
                 *retry_at = Some(retry_at.map_or(retry.after_ms, |at| at.min(retry.after_ms)));
-                selected = None;
+                continue;
             }
-            if selected.is_some() {
-                break;
-            }
+            selected = Some(candidate.clone());
+            break;
         }
-        let Some(mut r) = selected.cloned() else {
+        let Some(mut r) = selected else {
             return Ok(None);
         };
         let session = self.session_by_id(&r.session)?;

@@ -575,8 +575,6 @@ impl App {
             Ok(recovering) => recovering,
             Err(_) => { self.mark_broken(); return; }
         };
-        // Explanation only; a failure here must not hold the queue.
-        let _ = s.explain_member_wait();
         let affected = s.affected_work().unwrap_or(true);
         if affected && self.retain_auth_scope().is_err() { return; }
         let mut retry_at = None;

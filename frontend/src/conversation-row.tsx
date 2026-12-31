@@ -11,7 +11,7 @@ import {resendQueuedSteer,waiting,unknownOutcome} from './live-steering';
 import {Markdown} from './markdown';
 import {MessageCopy,MessageTime} from './message-copy';
 import {isPendingPermission} from './permission-dock';
-import {runnerMaintenanceWait} from './processing-progress';
+import {queuedWaitDetail} from './processing-progress';
 import {Review} from './review';
 import {RunnerMark} from './runner-mark';
 import {SkillsLoaded} from './skills-loaded';
@@ -94,7 +94,7 @@ export function renderConversationRow(row:TimelineRow,{
       times={times} text={r.text} running={active(r)} live={liveChatVisible&&active(r)}
       attempt={r.attempt} revealOnMount={newLiveSnapshot&&active(r)} onGrowth={followTranscript}
       fallback={r.phase==='queued'
-       ?(r.detail.startsWith('Waiting for subagent ')||runnerMaintenanceWait(r.detail)?r.detail:'Waiting in the queue; definitely undispatched.')
+       ?(queuedWaitDetail(r.detail)?r.detail:'Waiting in the queue; definitely undispatched.')
        :active(r)?'Awaiting native output…':'No native answer was recorded.'}
       reply={visibleReplies.find(p=>p.commandId===r.id)} visible={replyVisible} root={transcript} onDisplayed={onDisplayed}/>
    </div>

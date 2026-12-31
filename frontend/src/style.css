@@ -895,6 +895,7 @@ details > pre { border: 1px solid var(--border); padding: .75rem; background: va
 .conversation-float-stack > .lead-progress .lead-progress-status { max-width: 100%; }
 .conversation-float-stack > .lead-progress:not([data-phase=idle]) .lead-progress-status { min-height: 32px; padding: .25rem .5rem; }
 .conversation-float-stack > .lead-progress .lead-progress-label { overflow: hidden; text-overflow: ellipsis; }
+.lead-progress-label[data-scheduler-wait] { white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
 @media (max-width:1000px) { .conversation-float-stack > .lead-progress .context-window { min-height: 44px; } }
 .task-heading > .context-window { grid-column: 2 / -1; justify-self: start; }
 .secondary-info-trigger { display:inline-flex; align-items:center; justify-content:center; gap:.375rem; flex:0 0 auto; max-width:100%; min-height:32px; padding:.25rem .5rem; color:var(--muted); font-size:.75rem; line-height:1.5; white-space:nowrap; border:1px solid var(--border); }
