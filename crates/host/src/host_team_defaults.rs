@@ -47,6 +47,18 @@ impl Store {
         Ok(defaults)
     }
 
+    pub(crate) fn set_lead_limit(&self, lead: usize) -> Result<bool, String> {
+        let previous = self.lead_limit()?;
+        ExecutionBudget { lead, ..Default::default() }.validate(1)?;
+        self.conn.execute(
+            "INSERT INTO meta(key,value) VALUES ('host_team_defaults_v1',
+                 json_object('executionBudget',json_object('lead',?1)))
+             ON CONFLICT(key) DO UPDATE SET value=json_patch(meta.value,excluded.value)",
+            [lead],
+        ).map_err(|_| "Cannot save main session limit")?;
+        Ok(lead > previous)
+    }
+
     pub fn set_host_team_defaults(&self, defaults: &HostTeamDefaults) -> Result<(), String> {
         defaults.validate()?;
         let value =
@@ -68,6 +80,29 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lead_limit_preserves_imported_team() {
+        let store = Store::open_memory("/fixture").unwrap();
+        let mut expected = serde_json::json!({
+            "executionBudget":{"lead":2,"delegated":3},
+            "members":{"quality":{"runnerId":"codex","modelId":"fixture"}},
+            "maxConcurrentTasks":2,"unknown":[1,2]
+        });
+        store.conn.execute("INSERT INTO meta VALUES('host_team_defaults_v1', ?1)",
+            [expected.to_string()]).unwrap();
+        assert_eq!(store.lead_limit().unwrap(), 2);
+        assert!(store.set_lead_limit(5).unwrap());
+        assert_eq!(store.lead_limit().unwrap(), 5);
+        assert!(!store.set_lead_limit(1).unwrap());
+        for invalid in [0, 7] {
+            assert!(store.set_lead_limit(invalid).is_err());
+        }
+        expected["executionBudget"]["lead"] = 1.into();
+        let raw: String = store.conn.query_row(
+            "SELECT value FROM meta WHERE key='host_team_defaults_v1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&raw).unwrap(), expected);
+    }
 
     #[test]
     fn rewriting_known_preferences_preserves_unknown_keys() {

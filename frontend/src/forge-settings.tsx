@@ -134,7 +134,7 @@ function ForgeForm({saved,query,busy,save}:{saved:Settings;query:string;busy:boo
    </div>
    <button type="button" className="quiet settings-switch" role="switch" aria-label="Work on approved issues" aria-describedby={hint} aria-checked={!!on} disabled={busy||(!on&&!ready)} onClick={()=>on?void save({action:'disable',expectedRevision:saved.revision}):enable()}>{on?'On':'Off'}</button>
   </div>
-  {saved.leadLimit===1?<p role="status">The only Lead slot is reserved for interactive input. Increase the Lead budget to at least 2 to let Forge start work.</p>
+  {saved.leadLimit===1?<p role="status">One place is kept for you. In Settings → Agents &amp; tools, set “Main sessions at once” to at least 2 so Forge can start work.</p>
    :saved.enabled&&saved.attention&&<p role="status">{saved.attention}</p>}
   {!on&&!ready&&<p role="status">Choose a repository, label, target branch, required approvers and work profile to turn Forge on.</p>}
   {saved.unmatched&&<p role="alert">Forge reports this project is on, but Deck has paused new work. Turn it off and review the settings before enabling again.</p>}
