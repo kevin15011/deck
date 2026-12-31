@@ -78,6 +78,8 @@ mod terminal;
 mod previews;
 pub mod web_push;
 pub mod host_team_defaults;
+mod forge;
+mod forge_profiles;
 pub mod notification_store;
 pub mod skill_registry;
 mod session_codebase;
@@ -745,6 +747,9 @@ impl Store {
             ).map_err(|_| "Cannot publish state compatibility version")?;
         }
         store.init_lead_image_shares()?;
+        // Initialize the revision 3 incarnation before profiles publish revision 4.
+        store.init_forge_operations()?;
+        store.init_forge_profiles()?;
         Self::inspect(&store.conn, project)?;
         store.conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS receipts_pending ON receipts(id)
@@ -972,7 +977,12 @@ impl Store {
                     params![r.session,r.id], |row| row.get::<_, i64>(0),
                 ).map_err(|_| "Cannot assign receipt ordinal")?,
             };
-            let event = serde_json::json!({"type":"receipt.updated","receiptId":r.id,"taskId":contract.lead_task,"attempt":r.attempt,"attemptNumber":ordinal,"revision":r.revision,"phase":r.phase,"at_ms":now(),"prompt":if prior.is_none(){Some(&r.prompt)}else{None},"delta":r.text.strip_prefix(prior.as_ref().map(|p|p.text.as_str()).unwrap_or("")).unwrap_or(&r.text),"detail":r.detail});
+            let mut event = serde_json::json!({"type":"receipt.updated","receiptId":r.id,"taskId":contract.lead_task,"attempt":r.attempt,"attemptNumber":ordinal,"revision":r.revision,"phase":r.phase,"at_ms":now(),"prompt":if prior.is_none(){Some(&r.prompt)}else{None},"delta":r.text.strip_prefix(prior.as_ref().map(|p|p.text.as_str()).unwrap_or("")).unwrap_or(&r.text),"detail":r.detail});
+            // Keep stop provenance in the same commit as the receipt. Native
+            // settlement can later set cancel_requested for either reason.
+            if let Some(source) = source {
+                event["stopSource"] = source.into();
+            }
             self.conn
                 .execute_batch("SAVEPOINT normal_receipt_event")
                 .map_err(|_| "Cannot begin receipt event")?;
@@ -1225,6 +1235,8 @@ impl Store {
                     )?;
                 }
                 #[cfg(test)]
+                "forge-fake" => {},
+                #[cfg(test)]
                 crate::claude_fixture::RUNNER
                     if std::env::var_os("DECK2_CLAUDE_FIXTURE_CHILD").is_some() =>
                 {
@@ -1321,6 +1333,7 @@ impl Store {
             can_steer: false,
             steering: Vec::new(),
             continuation: None,
+            forge: false,
             attachments,
             lead_images: Vec::new(),
             configuration: Some(snapshot),

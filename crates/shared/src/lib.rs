@@ -107,6 +107,9 @@ pub struct Receipt {
     pub steering: Vec<SteeringReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continuation: Option<OutcomeContinuation>,
+    /// Set by the host on Forge submissions, including retained queued turns.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub forge: bool,
     #[serde(default)]
     pub attachments: Vec<ImageAttachment>,
     #[serde(default, rename = "leadImages", skip_serializing_if = "Vec::is_empty")]

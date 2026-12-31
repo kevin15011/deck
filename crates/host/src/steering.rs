@@ -117,7 +117,7 @@ fn eligible_queue(root: &Receipt, source: &Receipt) -> bool {
         && !source.fresh
         && !source.attempt.is_empty()
         && (source.attachments.is_empty() || lead_accepts_images(root))
-        && source.continuation.is_none()
+        && !crate::session_scheduler::automatic(source)
         && (!source.prompt.trim().is_empty() || !source.attachments.is_empty())
         && compatible_queue_admission(root, source)
 }

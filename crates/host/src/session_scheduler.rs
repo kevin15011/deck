@@ -54,6 +54,10 @@ fn limits<'a>(
     Ok((budget, defaults.max_concurrent_tasks))
 }
 
+pub(crate) fn automatic(r: &Receipt) -> bool {
+    r.forge || r.continuation.is_some()
+}
+
 pub(crate) struct LeadSlots<'a> {
     occupied: &'a [deck2_shared::Receipt],
     cap: usize,
@@ -65,7 +69,7 @@ impl<'a> LeadSlots<'a> {
         ExecutionBudget::validate_lead(cap)?;
         let interactive = occupied.len() < cap;
         let automatic =
-            interactive && occupied.iter().filter(|r| r.continuation.is_some()).count() < cap - 1;
+            interactive && occupied.iter().filter(|r| automatic(r)).count() < cap - 1;
         Ok(Self {
             occupied,
             cap,
@@ -128,7 +132,7 @@ impl Store {
         if slots.cap == 1 {
             return "Waiting for a Lead slot (lead = 1 is interactive-only). Increase the Lead budget to allow automatic continuations.".into();
         }
-        let mut names = slots.occupied.iter().filter(|r| r.continuation.is_some())
+        let mut names = slots.occupied.iter().filter(|r| automatic(r))
             .map(|r| self.holder_label(r)).collect::<Vec<_>>();
         names.sort();
         let names = names.join(", ");
@@ -198,6 +202,13 @@ pub(crate) struct LiveRoots {
 }
 
 impl App {
+    pub(crate) fn session_must_queue(&self, store: &Store, session: &str, capacity: bool) -> Result<bool, String> {
+        let waiting = store.pending_receipts()?.iter().any(|r| r.session == session && r.phase == Phase::Queued);
+        let blocked = store.member_blocks_root(&Mode::SessionV1, session);
+        let maintenance = crate::runner_updates::session_blocker(self, store, session);
+        Ok(!capacity || waiting || !matches!(blocked, Ok(false)) || !matches!(maintenance, Ok(None)))
+    }
+
     // The caller holds admission then Store. Live worker keys extend durable
     // ownership through process drain; unknown/legacy workers remain exclusive.
     // The Antigravity account probe occupies no Lead slot.

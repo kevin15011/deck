@@ -127,6 +127,9 @@ pub(super) fn scoped_tools(scope: &Scope) -> Value {
     if scope.member_project.is_none() {
         inventory.as_array_mut().unwrap().retain(|t| t["name"] != "deck_git_inspect");
     }
+    if super::forge::offered(scope) {
+        inventory.as_array_mut().unwrap().extend(super::forge::inventory());
+    }
     if scope.agy {
         crate::agy::adapt_mcp_schemas(&mut inventory);
     }

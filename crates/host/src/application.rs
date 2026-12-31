@@ -68,7 +68,28 @@ impl Restart {
 }
 
 impl crate::Store {
-    fn interrupt_for_restart(&mut self) -> Result<Vec<String>, String> {
+    pub(crate) fn settle_interruption(&mut self, mut receipt: deck2_shared::Receipt) -> Result<bool, String> {
+        use deck2_shared::{DecisionState, Phase};
+        let stopped = receipt.native_pid
+            .and_then(|pid| i32::try_from(pid).ok()).filter(|pid| *pid > 1)
+            .is_some_and(crate::claude::process_group_stopped);
+        if !stopped {
+            return Ok(false);
+        }
+        receipt.phase = Phase::Failed;
+        crate::decisions::invalidate(&mut receipt, "Deck restart interrupted the owning attempt");
+        for decision in &mut receipt.decisions {
+            if matches!(decision.state, DecisionState::Dispatching | DecisionState::Delivered) {
+                decision.state = DecisionState::Uncertain;
+                decision.detail = "Deck stopped the process before confirming the outcome.".into();
+            }
+        }
+        receipt.detail = "Deck stopped the native process. Its outcome is uncertain. Partial output was retained and the input will not replay.".into();
+        self.save(&mut receipt)?;
+        Ok(true)
+    }
+
+    pub(crate) fn interrupt_for_restart(&mut self) -> Result<Vec<String>, String> {
         let receipts = self.pending_receipts()?;
         self.conn.execute_batch("SAVEPOINT forced_restart")
             .map_err(|_| "Cannot record the interrupted attempts")?;
@@ -77,9 +98,10 @@ impl crate::Store {
             for mut receipt in receipts.into_iter().filter(|r| r.phase.active()) {
                 // Keep queued continuations. Claude startup uses the durable
                 // cancellation flag to stop before dispatch without retrying.
+                let source = (!receipt.cancel_requested).then_some("shutdown");
                 receipt.cancel_requested = true;
                 crate::decisions::invalidate(&mut receipt, "Deck restart interrupted the owning attempt");
-                self.save(&mut receipt)?;
+                self.save_with_stop_source(&mut receipt, source)?;
                 interrupted.push(receipt.id);
             }
             self.conn.execute_batch("RELEASE forced_restart")
@@ -95,32 +117,15 @@ impl crate::Store {
 
 impl App {
     pub fn reconcile_forced_restart(&self, interrupted: &[String]) -> Result<(), String> {
-        use deck2_shared::{DecisionState, Phase};
+        use deck2_shared::Phase;
         let active = self.active.lock().unwrap();
         let mut store = self.store.lock().unwrap();
         for id in interrupted {
-            let Some(mut receipt) = store.get(id)? else { continue };
+            let Some(receipt) = store.get(id)? else { continue };
             if active.contains_key(id) || !(receipt.phase.active() || receipt.phase == Phase::Uncertain) {
                 continue;
             }
-            let stopped = receipt.native_pid
-                .and_then(|pid| i32::try_from(pid).ok()).filter(|pid| *pid > 1)
-                .is_some_and(crate::claude::process_group_stopped);
-            if !stopped {
-                // The next host will retain unresolved ownership and reconcile
-                // it using the recorded process evidence.
-                continue;
-            }
-            receipt.phase = Phase::Failed;
-            crate::decisions::invalidate(&mut receipt, "Deck restart interrupted the owning attempt");
-            for decision in &mut receipt.decisions {
-                if matches!(decision.state, DecisionState::Dispatching | DecisionState::Delivered) {
-                    decision.state = DecisionState::Uncertain;
-                    decision.detail = "Deck stopped the process before confirming the outcome.".into();
-                }
-            }
-            receipt.detail = "Deck stopped the native process. Its outcome is uncertain. Partial output was retained and the input will not replay.".into();
-            store.save(&mut receipt)?;
+            store.settle_interruption(receipt)?;
         }
         Ok(())
     }

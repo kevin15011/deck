@@ -83,6 +83,9 @@ enum Cmd {
         project: Option<PathBuf>,
         #[arg(long)]
         state_dir: Option<PathBuf>,
+        /// Enable DECK_FORGE_BIN for local development with a separate private Forge directory.
+        #[arg(long, requires_all = ["foreground", "state_dir"], conflicts_with = "background_child")]
+        forge_dev_state_dir: Option<PathBuf>,
         #[arg(long, default_value = "codex")]
         codex: PathBuf,
         #[arg(long)]
@@ -538,6 +541,7 @@ async fn run(cli: Cli, deferred: &mut Option<DeferredRestart>) -> Result<(), Str
             update_activation,
             project,
             state_dir,
+            forge_dev_state_dir,
             codex,
             no_open,
             opencode,
@@ -763,6 +767,9 @@ async fn run(cli: Cli, deferred: &mut Option<DeferredRestart>) -> Result<(), Str
             let managed::Admission::Serve(control) = managed::admit(boot_id, transaction).await
                 .map_err(|e| format!("Cannot confirm managed startup before queue admission: {e}"))?
             else { return Ok(()); };
+            if let Some(state) = forge_dev_state_dir {
+                app.enable_forge_development(&p, &default_state(), &state);
+            }
             if let Some(launcher) = launcher {
                 let mut previous = None;
                 if let Err(e) = deck2::runner_management::follow_codex_launcher(&app, &launcher, &mut previous).await {
@@ -788,6 +795,7 @@ async fn run(cli: Cli, deferred: &mut Option<DeferredRestart>) -> Result<(), Str
             let mut terminate =
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
                     .map_err(|e| format!("Cannot register host shutdown signal: {e}"))?;
+            let (stop_forge, stopped) = tokio::sync::oneshot::channel();
             let server = axum::serve(
                 listener,
                 server::router(app.clone())
@@ -800,6 +808,7 @@ async fn run(cli: Cli, deferred: &mut Option<DeferredRestart>) -> Result<(), Str
                     _ = managed::stop(control, &cloned) => {},
                     _ = cloned.stop_request.notified() => {},
                 }
+                let _ = stop_forge.send(());
                 remote_shutdown.begin_shutdown();
                 cloned.close_workspace_updates();
                 cloned.shutdown();
@@ -824,6 +833,7 @@ async fn run(cli: Cli, deferred: &mut Option<DeferredRestart>) -> Result<(), Str
             deck2::runner_updates::recover_updates(&app)?;
             app.pump_queue();
             app.start_context_mode_lifecycle();
+            let forge = tokio::spawn(app.clone().forge_loop(stopped));
             use std::future::{Future, IntoFuture};
             let mut server = Box::pin(server.into_future());
             let mut serving = false;
@@ -835,6 +845,8 @@ async fn run(cli: Cli, deferred: &mut Option<DeferredRestart>) -> Result<(), Str
                 }
                 poll
             }).await.map_err(|_| "Local host transport failed".to_string());
+            drop(server);
+            let _ = forge.await;
             app.close_terminals().await;
             let remote_cleanup = remote_engine.shutdown().await;
             let plan = app.restart.take();
@@ -904,6 +916,17 @@ async fn finish_shutdown(
 #[cfg(test)]
 mod shutdown_tests {
     use super::*;
+
+    #[test]
+    fn explicit_forge_launch_survives_host_handoff() {
+        let args = [
+            "deck", "serve", "--foreground", "--state-dir", "/deck",
+            "--forge-dev-state-dir", "/forge",
+        ];
+        for handoff in [vec!["--restart-child"], vec!["--activation-stdio", "--update-activation"]] {
+            Cli::try_parse_from(args.into_iter().chain(handoff)).unwrap();
+        }
+    }
 
     #[tokio::test]
     async fn review_regression_restart_continues_after_remote_cleanup_timeout() {

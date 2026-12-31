@@ -165,6 +165,40 @@ async fn browser_submit(
   crate::web_push::BrowserCommand::Notification(body)=>crate::web_push::notification_command(&app,&headers,peer.map(|p|p.0.0),body),
  }
 }
+impl App {
+    pub(crate) fn runner_unavailable(&self, store: &crate::Store, session: &str) -> Option<String> {
+        let selected = store.session_by_id(session).ok().and_then(|s|s.contract)
+            .and_then(|c|c.members.get("lead").cloned());
+        match selected.as_ref().map(|a| a.runner_id.as_str()) {
+            Some("opencode") => crate::connected_opencode::source::executable().err(),
+            Some(crate::agy::RUNNER) => crate::agy::executable().err(),
+            Some(crate::claude::RUNNER) => crate::claude::executable().and_then(|_| crate::claude::node_runtime()).err(),
+            _ => self.runner_available_for(store, &self.project),
+        }
+    }
+
+    pub(crate) fn check_session_context(
+        store: &crate::Store,
+        history: &crate::history::Reader,
+        session: &str,
+    ) -> Result<(), String> {
+        let session = store.session_by_id(session)?;
+        store.execution_project(&session.id)?;
+        history.check_context(&session)
+    }
+
+    // Register under the admission lock. Poll the worker only after releasing it.
+    pub(crate) fn register_worker(
+        &self,
+        active: &mut std::collections::HashMap<String, watch::Sender<bool>>,
+        id: String,
+    ) -> impl Future<Output = ()> + use<> {
+        let (sender, receiver) = watch::channel(false);
+        active.insert(id.clone(), sender);
+        crate::native::run(self.clone(), id, self.binary.clone(), receiver)
+    }
+}
+
 pub(super) async fn submit(
  State(app):State<App>,
  axum::extract::Query(target):axum::extract::Query<crate::session_decisions::ReplyTarget>,
@@ -203,13 +237,10 @@ pub(super) async fn submit(
     // Decide under the same admission lock as worker reservations and retries.
     // Do not let an idle-looking session jump ahead of its older queued input.
     if !existing && command.mode == deck2_shared::Mode::SessionV1 && !command.queue {
-        let waiting = match store.pending_receipts() {
-            Ok(rows) => rows.iter().any(|r| r.session == command.session && r.phase == deck2_shared::Phase::Queued),
+        command.queue = match app.session_must_queue(&store, &command.session, matches!(capacity, Ok(true))) {
+            Ok(queue) => queue,
             Err(e) => return problem(StatusCode::SERVICE_UNAVAILABLE, "storage", e),
         };
-        let blocked = store.member_blocks_root(&command.mode, &command.session);
-        let maintenance = crate::runner_updates::session_blocker(&app, &store, &command.session);
-        command.queue = !matches!(capacity, Ok(true)) || waiting || !matches!(blocked, Ok(false)) || !matches!(maintenance, Ok(None));
     }
     if !existing && !command.queue && !matches!(capacity, Ok(true)) {
         return (StatusCode::CONFLICT, Json(json!({"api":API,"code":"command_not_accepted","id":command.id,"session":command.session,"message":"Project process ownership is still active; queue the next input"}))).into_response();
@@ -218,15 +249,7 @@ pub(super) async fn submit(
         return (StatusCode::CONFLICT,Json(json!({"api":API,"code":"command_not_accepted","id":command.id,"session":command.session,"message":app.team_unavailable.lock().unwrap().clone()}))).into_response();
     }
     if !existing && !command.queue {
-        let selected = store.session_by_id(&command.session).ok().and_then(|s|s.contract)
-            .and_then(|c|c.members.get("lead").cloned());
-        let unavailable = match selected.as_ref().map(|a| a.runner_id.as_str()) {
-            Some("opencode") => crate::connected_opencode::source::executable().err(),
-            Some(crate::agy::RUNNER) => crate::agy::executable().err(),
-            Some(crate::claude::RUNNER) => crate::claude::executable().and_then(|_| crate::claude::node_runtime()).err(),
-            _ => app.runner_available_for(&store, &app.project),
-        };
-        if let Some(reason) = unavailable {
+        if let Some(reason) = app.runner_unavailable(&store, &command.session) {
             return problem(StatusCode::SERVICE_UNAVAILABLE, "native_unavailable", reason);
         }
     }
@@ -245,15 +268,9 @@ pub(super) async fn submit(
     if !existing && let Err(e) = app.retain_auth_scope() {
         return (StatusCode::CONFLICT,Json(json!({"api":API,"code":"command_not_accepted","id":command.id,"session":command.session,"message":e}))).into_response();
     }
-    if !existing {
-        let checked = store.session_by_id(&command.session).and_then(|s| {
-            store.execution_project(&s.id)?;
-            history.check_context(&s)
-        });
-        if let Err(e) = checked {
-            app.release_auth_if_settled(&active, &store);
-            return (StatusCode::CONFLICT,Json(json!({"api":API,"code":"command_not_accepted","id":command.id,"session":command.session,"message":e}))).into_response();
-        }
+    if !existing && let Err(e) = App::check_session_context(&store, &history, &command.session) {
+        app.release_auth_if_settled(&active, &store);
+        return (StatusCode::CONFLICT,Json(json!({"api":API,"code":"command_not_accepted","id":command.id,"session":command.session,"message":e}))).into_response();
     }
     let mut receipt = match crate::session_decisions::admit(&mut store, &command, &target) {
         Ok(r) => r,
@@ -279,20 +296,13 @@ pub(super) async fn submit(
     if !existing {
         crate::latency::remember_submit(&command.id, trace.waits().clone());
     }
-    if !existing && !command.queue {
-        let (sender, receiver) = watch::channel(false);
-        active.insert(command.id.clone(), sender);
-        tokio::spawn(crate::native::run(
-            app.clone(),
-            command.id,
-            app.binary.clone(),
-            receiver,
-        ));
-    }
+    let worker = (!existing && !command.queue)
+        .then(|| app.register_worker(&mut active, command.id));
     let waits = trace.release();
     drop(store);
     drop(history);
     drop(active);
+    if let Some(worker) = worker { tokio::spawn(worker); }
     // Let the browser receive the committed receipt independently of the
     // scheduler and optional automatic index maintenance.
     let needs_pump = !existing || receipt.phase == deck2_shared::Phase::Queued;

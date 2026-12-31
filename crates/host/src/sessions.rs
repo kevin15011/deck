@@ -68,6 +68,9 @@ impl Store {
             .map_err(|_| "Corrupt conversation".into())
     }
     pub fn create_session(&mut self, c: &SessionCommand) -> Result<Session, String> {
+        self.create_session_in_store(c)
+    }
+    pub(crate) fn create_session_in_store(&self, c: &SessionCommand) -> Result<Session, String> {
         if c.api != API
             || !(8..=80).contains(&c.id.len())
             || !c.id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
@@ -123,10 +126,13 @@ impl Store {
             title: c.title.clone(),
             native: None,
         };
-        self.save_session(&s)?;
+        self.persist_session(&s)?;
         Ok(s)
     }
     pub(crate) fn save_session(&mut self, s: &Session) -> Result<(), String> {
+        self.persist_session(s)
+    }
+    fn persist_session(&self, s: &Session) -> Result<(), String> {
         let current = self.project_by_id(&s.project.id)?;
         if let Ok(old) = self.session_by_id(&s.id) {
             if old.project != s.project {
@@ -233,7 +239,7 @@ impl Store {
                     r.detail = reason;
                     self.save(&mut r)?;
                 }
-                if r.continuation.is_none() || r.dispatch_ms.is_some() {
+                if !crate::session_scheduler::automatic(&r) || r.dispatch_ms.is_some() {
                     maintenance_wait.insert(r.session);
                 }
                 continue;
@@ -244,7 +250,7 @@ impl Store {
             }
             let wait = if let Some(detail) = live.exclusive.as_ref().or_else(|| live.fenced_sessions.get(&r.session)) {
                 Some(detail.clone())
-            } else if let Some(detail) = self.lead_wait(&r.mode, &r.session, &slots, r.continuation.is_some())? {
+            } else if let Some(detail) = self.lead_wait(&r.mode, &r.session, &slots, crate::session_scheduler::automatic(&r))? {
                 Some(detail)
             } else {
                 self.explain_member_wait(&r.mode, &r.session)?
@@ -267,7 +273,7 @@ impl Store {
             let mut first_outcome = None;
             let mut head = None;
             for (i, candidate) in candidates.iter_mut().enumerate() {
-                if candidate.continuation.is_none() || candidate.dispatch_ms.is_some() {
+                if !crate::session_scheduler::automatic(candidate) || candidate.dispatch_ms.is_some() {
                     head = Some(i);
                     break;
                 }
@@ -276,7 +282,7 @@ impl Store {
                 }
                 // Settle redundant outcomes under the same Store lock as admission.
                 // Keep the earliest needed outcome queued when user input takes priority.
-                if self.outcome_already_integrated(candidate)? {
+                if candidate.continuation.is_some() && self.outcome_already_integrated(candidate)? {
                     candidate.phase = Phase::Completed;
                     candidate.detail = "Task result already integrated by the Lead. No additional turn needed.".into();
                     self.save(candidate)?;
@@ -293,7 +299,7 @@ impl Store {
                 }
             }
             let candidate = &mut candidates[head];
-            if candidate.continuation.is_some() && !slots.automatic {
+            if crate::session_scheduler::automatic(candidate) && !slots.automatic {
                 self.update_scheduler_wait(candidate, Some(self.reservation_wait(&slots)))?;
                 continue;
             }

@@ -910,3 +910,7 @@ mod tests {
         );
     }
 }
+
+pub(super) fn private_stdio(bound: RawFd) -> io::Result<()> {
+    super::child::mark_private(bound)
+}
