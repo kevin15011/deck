@@ -38,15 +38,16 @@ function rememberAssignments(contract: SessionContract) {
     try { persist(lastAssignmentsKey, JSON.stringify(contract.members)); } catch { /* best effort */ }
 }
 
-function AssignmentRows({ session, runners, onAssigned, onPending, onClose, pending, loading }: {
-    session: Session; runners: RunnerOption[]; onAssigned: () => void; onPending: (pending: boolean) => void;
+function AssignmentRows({ open, session, runners, onAssigned, onPending, onClose, pending, loading }: {
+    open: boolean; session: Session; runners: RunnerOption[]; onAssigned: () => void; onPending: (pending: boolean) => void;
     onClose: () => void; pending: boolean; loading: boolean;
 }) {
     const [saved, setSaved] = useState(session.contract);
     const [edits, setEdits] = useState<Record<string, AssignmentEdit>>({});
     const [failure, setFailure] = useState<{member: string; message: string}>();
     const saving = useRef(false);
-    const [profiles, setProfiles] = useState(() => readProfiles(load(profilesKey)));
+    const [profiles, setProfiles] = useState<ReturnType<typeof readProfiles>>([]);
+    useEffect(() => { if (open) setProfiles(readProfiles(load(profilesKey))); }, [open]);
     const [profileName, setProfileName] = useState('');
     const [profileError, setProfileError] = useState('');
 
@@ -288,7 +289,7 @@ export function WorkspaceDialog({open,session,transitionSource,projectId,project
   <label><input type="radio" name="folder-trust" checked={grant} onChange={()=>setChoice({key:bindingKey,grant:true})}/>Trust this folder</label>
   <label><input type="radio" name="folder-trust" checked={!grant} onChange={()=>setChoice({key:bindingKey,grant:false})}/>Continue without trust</label>
  </fieldset>}
- {session ? <AssignmentRows key={session.id} session={session} runners={runners} pending={pending}
+ {session ? <AssignmentRows open={open} key={session.id} session={session} runners={runners} pending={pending}
     loading={loading} onPending={setPending} onAssigned={()=>onSaved(session.id)} onClose={onClose}/>
  : loading?<p role="status">Loading available models…</p>:<section><h3>Lead</h3><AssignmentFields runners={runners} value={drafts.lead??{runnerId:'',modelId:''}} onChange={lead=>setDrafts(previous=>({...previous,lead}))} disabled={pending||retained}/></section>}
 

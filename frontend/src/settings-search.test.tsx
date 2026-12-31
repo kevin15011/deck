@@ -12,6 +12,7 @@ beforeAll(async () => {
    import React, {useState} from 'react';
    import {createRoot} from 'react-dom/client';
    import {Appearance, AgentSettings} from './frontend/src/appearance';
+   import {ForgeSettings} from './frontend/src/forge-settings';
    import {WorkspaceDialog} from './frontend/src/workspace-dialogs';
    import {RtkSettings} from './frontend/src/configuration';
    import {AutoCompactToggle,useAutoCompact} from './frontend/src/auto-compact';
@@ -41,8 +42,17 @@ beforeAll(async () => {
      quotaRunners={quotaRunners} onQuotaRunners={value=>{savePreference('quota-runners', JSON.stringify(value));setQuotaRunners(value);}}
      onTheme={()=>{}} onFont={()=>{}} onBack={()=>setOpen(false)}/>;
    }
+   function Profiles(){
+    const [session,setSession]=useState(false);
+    return <>
+     <button onClick={()=>setSession(true)}>Assignments</button>
+     {!session&&<ForgeSettings projectId="demo" trusted connected/>}
+     <WorkspaceDialog open={session} session={{id:'example',contract:{revision:1,members:{lead:{runnerId:'codex',modelId:'two'}}}}}
+      onClose={()=>setSession(false)} onSaved={()=>{}}/>
+    </>;
+   }
    const folder={id:'new',root:'/work/new',identity:'1:2'};
-   createRoot(document.getElementById('root')).render(location.search==='?compact' ? <Compaction/> : location.search==='?new'
+   createRoot(document.getElementById('root')).render(location.search==='?profiles'?<Profiles/>:location.search==='?compact' ? <Compaction/> : location.search==='?new'
     ? <WorkspaceDialog open projectId="new" project={folder} trusted={location.hash==='#trusted'} onClose={()=>{}} onSaved={()=>{}}/>
     : location.search==='?agents' ? <AgentSettings autoCompact={{}} w={{host_id:'test'}} connected/>
     : location.search
@@ -735,4 +745,59 @@ test('changing the Agy limit saves only that runner and disabling preserves the 
    ['/api/runners/auto-compact/agy',{api:API,enabled:false}],
   ]);
  } finally {await page.close();}
+});
+
+async function profilePage(saved:object={}){
+ const page=await browser.newPage();
+ page.setDefaultTimeout(2000);
+ const models=['one','two'].map(modelId=>({modelId,label:modelId,thinkingLevels:['high']}));
+ await page.route('**/api/models*',route=>route.fulfill({json:{runners:[{runnerId:'codex',label:'Codex',available:true,models}]}}));
+ await page.route('**/api/forge/settings*',route=>route.fulfill({json:{status:'ok',data:route.request().method()==='GET'
+  ?{enabled:false,revision:0,repository:'team/demo',label:'approved',target:'main',leadLimit:3,...saved}
+  :{target:'main',labels:[{id:'1',name:'approved'}]}}}));
+ return page;
+}
+
+test('Forge requires a saved profile and shares profiles both ways without a reload', async()=>{
+ const page=await profilePage();
+ try{
+  await page.goto(server.url+'?profiles');
+  const forge=page.locator('.forge-settings');
+  const toggle=forge.getByRole('switch');
+  await forge.getByLabel('Approval label').locator('option:not([disabled])').filter({hasText:'approved'}).waitFor({state:'attached'});
+  expect(await toggle.isDisabled()).toBe(true);
+  await forge.getByRole('button',{name:'New profile'}).click();
+  await forge.getByLabel('Profile name').fill('First');
+  await forge.getByLabel('Model for quality',{exact:true}).selectOption('two');
+  await forge.getByRole('button',{name:'Save profile'}).click();
+  expect(await toggle.isEnabled()).toBe(true);
+  await page.getByRole('button',{name:'Assignments',exact:true}).click();
+  const dialog=page.getByRole('dialog');
+  await dialog.getByLabel('Saved profile').selectOption('First');
+  expect(await dialog.getByLabel('Model for quality',{exact:true}).inputValue()).toBe('two');
+  await dialog.getByLabel('Model for Lead',{exact:true}).selectOption('two');
+  await dialog.getByLabel('Profile name').fill('Second');
+  await dialog.getByRole('button',{name:'Save profile'}).click();
+  await page.keyboard.press('Escape');
+  const picker=forge.getByLabel('Work profile');
+  expect(await picker.inputValue()).toBe('');
+  await picker.selectOption('Second');
+  expect(await picker.inputValue()).toBe('Second');
+ }finally{await page.close();}
+});
+
+test('Forge preselects the only profile and preserves an unmatched host team', async()=>{
+ for(const existing of [false,true]){
+  const lead={runnerId:'codex',modelId:'one'};
+  const page=await profilePage(existing?{enabled:true,members:{lead:{...lead,modelId:'two'}}}:{});
+  try{
+   await page.addInitScript(assignment=>localStorage.setItem('deck2.session.assignment-profiles',
+    JSON.stringify([{name:'Only',members:{lead:assignment}}])),lead);
+   await page.goto(server.url+'?profiles');
+   const forge=page.locator('.forge-settings');
+   expect(await forge.getByLabel('Work profile').inputValue()).toBe(existing?'':'Only');
+   expect(await forge.getByRole('switch').getAttribute('aria-checked')).toBe(String(existing));
+   if(existing)expect(await forge.getByText(/lead .*codex .*two/i).count()).toBe(1);
+  }finally{await page.close();}
+ }
 });
