@@ -73,6 +73,7 @@ for line in sys.stdin:
  elif m=='model/list':result(v,{'data':json.loads((root/'model-inventory.json').read_text()) if (root/'model-inventory.json').exists() else [{'model':'gpt-6.1-sol','supportedReasoningEfforts':[{'reasoningEffort':'high'}]},{'model':'recorded-worker','supportedReasoningEfforts':[{'reasoningEffort':'high'}]}],'nextCursor':None})
  elif m in ['thread/start','thread/resume']:
   if m=='thread/resume':thread=p['threadId']
+  elif (root/'hold-outcomes').exists():thread=f'fixture-{os.getpid()}-{thread_serial}'
   elif thread_serial:
    thread='normal-thread-'+str(thread_serial+1)
   thread_serial+=1
@@ -194,6 +195,19 @@ for line in sys.stdin:
   if not member and 'Continue original-task' in text:
    delegated=tool('deck_delegate',{'agent':'quality','continueTaskId':'same-task','task':'Waiting-policy hold original-continued'})
    (root/'continued-task').write_text(json.dumps(delegated))
+  if not member and 'Host task outcome' in text and (root/'hold-outcomes').exists():
+   # Keep servicing protocol requests while these turns wait for release.
+   import threading
+   def finish_outcome(thread,turn):
+    end=time.monotonic()+30
+    while not (root/'release-outcomes').exists():
+     assert time.monotonic()<end,'release-outcomes'
+     time.sleep(.01)
+    # Avoid colliding with web_push.rs literal str::replace on the main reply line.
+    out({'method':'item/agentMessage/delta','params':{'threadId':thread,'turnId':turn,'delta':'Connected ' 'reply'}})
+    out({'method':'turn/completed','params':{'threadId':thread,'turn':{'id':turn,'status':'completed'}}})
+   threading.Thread(target=finish_outcome,args=(thread,turn),daemon=True).start()
+   continue
   if 'Waiting-policy' in text:
    with (root/'waiting-observed').open('a') as f:f.write(json.dumps({'text':text,'member':member,'permissions':permissions,'approvalPolicy':policy})+'\n')
    if not member and 'Waiting-policy delegate ' in text:

@@ -10,13 +10,13 @@ use std::sync::atomic::Ordering;
 fn four() -> usize {
     4
 }
-fn two() -> usize {
-    2
+fn default_lead() -> usize {
+    3
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionBudget {
-    #[serde(default = "two")]
+    #[serde(default = "default_lead")]
     pub lead: usize,
     #[serde(default = "four")]
     pub delegated: usize,
@@ -24,19 +24,22 @@ pub struct ExecutionBudget {
 impl Default for ExecutionBudget {
     fn default() -> Self {
         Self {
-            lead: 2,
-            delegated: 4,
+            lead: default_lead(),
+            delegated: four(),
         }
     }
 }
 impl ExecutionBudget {
+    fn validate_lead(lead: usize) -> Result<(), String> {
+        if !(1..=6).contains(&lead) {
+            return Err("Lead budget must be between 1 and 6".into());
+        }
+        Ok(())
+    }
+
     pub fn validate(&self, local: usize) -> Result<(), String> {
-        // Slice A's dedicated-process envelope is four. Higher values require
-        // a reviewed envelope, rather than silently exceeding process bounds.
-        if !(1..=2).contains(&self.lead)
-            || !(1..=4).contains(&self.delegated)
-            || !(1..=4).contains(&local)
-        {
+        Self::validate_lead(self.lead)?;
+        if !(1..=4).contains(&self.delegated) || !(1..=4).contains(&local) {
             return Err("Delegated budgets must be between 1 and 4 in this runtime".into());
         }
         Ok(())
@@ -51,14 +54,45 @@ fn limits<'a>(
     Ok((budget, defaults.max_concurrent_tasks))
 }
 
+pub(crate) struct LeadSlots<'a> {
+    occupied: &'a [deck2_shared::Receipt],
+    interactive: bool,
+    pub(crate) automatic: bool,
+}
+
+impl<'a> LeadSlots<'a> {
+    pub(crate) fn new(cap: usize, occupied: &'a [deck2_shared::Receipt]) -> Result<Self, String> {
+        ExecutionBudget::validate_lead(cap)?;
+        let interactive = occupied.len() < cap;
+        let automatic =
+            interactive && occupied.iter().filter(|r| r.continuation.is_some()).count() < cap - 1;
+        Ok(Self {
+            occupied,
+            interactive,
+            automatic,
+        })
+    }
+}
+
 impl Store {
     pub(crate) fn lead_limit(&self) -> Result<usize, String> {
         Ok(limits(&self.configuration()?, &self.host_team_defaults()?)?.0.lead)
     }
-    pub(crate) fn root_available(&self, mode: &Mode, session: &str, live: &HashSet<String>, cap: usize) -> Result<bool, String> {
+    pub(crate) fn root_available(
+        &self,
+        mode: &Mode,
+        session: &str,
+        live: &HashSet<String>,
+        cap: usize,
+    ) -> Result<bool, String> {
         let pending = self.pending_receipts()?;
-        let Some(occupied) = self.occupied_roots(&pending, live)? else { return Ok(false) };
-        self.root_available_with_occupied(mode, session, &occupied, cap)
+        let Some(occupied) = self.occupied_roots(&pending, live)? else {
+            return Ok(false);
+        };
+        // Direct submissions are user input. Host outcomes are always queued
+        // before their durable continuation is attached.
+        let slots = LeadSlots::new(cap, &occupied)?;
+        self.root_available_with_occupied(mode, session, &slots)
     }
     pub(crate) fn occupied_roots(&self, pending: &[deck2_shared::Receipt], live: &HashSet<String>) -> Result<Option<Vec<deck2_shared::Receipt>>, String> {
         let mut occupied: Vec<_> = pending.iter().filter(|r|
@@ -73,11 +107,34 @@ impl Store {
         }
         Ok(Some(occupied))
     }
-    pub(crate) fn root_available_with_occupied(&self, mode: &Mode, session: &str, occupied: &[deck2_shared::Receipt], cap: usize) -> Result<bool, String> {
-        if !(1..=2).contains(&cap) { return Err("Lead budget exceeds the qualified process envelope".into()); }
-        let parallel = *mode == Mode::SessionV1 && self.session_by_id(session)?.contract.as_ref().and_then(|c| c.members.get("lead")).and_then(|a| crate::member_integration::Integration::select(&a.runner_id).ok()).is_some_and(|i| i.shares_lead_slots());
-        if occupied.is_empty() { return Ok(true); }
-        if !parallel || occupied.len() >= cap || occupied.iter().any(|r| r.session == session || r.mode != Mode::SessionV1 || !crate::member_integration::Integration::for_receipt(r).is_ok_and(|i| i.shares_lead_slots())) {
+    pub(crate) fn root_available_with_occupied(
+        &self,
+        mode: &Mode,
+        session: &str,
+        slots: &LeadSlots<'_>,
+    ) -> Result<bool, String> {
+        if !slots.interactive {
+            return Ok(false);
+        }
+        let parallel = *mode == Mode::SessionV1
+            && self
+                .session_by_id(session)?
+                .contract
+                .as_ref()
+                .and_then(|c| c.members.get("lead"))
+                .and_then(|a| crate::member_integration::Integration::select(&a.runner_id).ok())
+                .is_some_and(|i| i.shares_lead_slots());
+        if slots.occupied.is_empty() {
+            return Ok(true);
+        }
+        if !parallel
+            || slots.occupied.iter().any(|r| {
+                r.session == session
+                    || r.mode != Mode::SessionV1
+                    || !crate::member_integration::Integration::for_receipt(r)
+                        .is_ok_and(|i| i.shares_lead_slots())
+            })
+        {
             return Ok(false);
         }
         Ok(true)
@@ -809,11 +866,83 @@ mod tests {
         s.save_normal_task(&claimed).unwrap();
         assert!(s.claim_member("", &empty).unwrap().is_none());
     }
-    // Oracle: canonical default two Lead slots, one turn per session, with
+    fn set_lead_limit(s: &Store, lead: usize) {
+        s.set_host_team_defaults(&crate::host_team_defaults::HostTeamDefaults {
+            execution_budget: Some(ExecutionBudget {
+                lead,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn interactive_reservation_skips_automatic_sessions_and_respects_lower_limits() {
+        let mut s = store();
+        for key in ["alpha", "bravo", "charlie"] {
+            let root = format!("root-{key}");
+            session(&mut s, &format!("session-{key}"), &root);
+            let mut task = delegate(&mut s, &root, key);
+            complete_root(&mut s, &root);
+            task.attempts[0].phase = Phase::Completed;
+            task.attempts[0].settled_ms = Some(crate::now());
+            s.save_normal_task(&task).unwrap();
+            s.enqueue_task_outcome(&task.id, &task.attempts[0].id)
+                .unwrap();
+        }
+        set_lead_limit(&s, 1);
+        assert!(s.claim_next().unwrap().is_none());
+        session(&mut s, "session-user", "root-user");
+        complete_root(&mut s, "root-user");
+        set_lead_limit(&s, 3);
+        let first = s.claim_next().unwrap().unwrap();
+        let second = s.claim_next().unwrap().unwrap();
+        assert!(first.continuation.is_some() && second.continuation.is_some());
+        assert!(s.claim_next().unwrap().is_none());
+        // A dispatched outcome remains automatic when its original row retries.
+        let mut retry = s
+            .pending_receipts()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.session == "session-charlie")
+            .unwrap();
+        retry.dispatch_ms = Some(crate::now());
+        s.save(&mut retry).unwrap();
+        let input = |id: &str, queue| {
+            serde_json::from_value(json!({
+                "api":deck2_shared::API, "id":id, "session":"session-user",
+                "prompt":"Host task outcome", "mode":"session_v1", "queue":queue
+            }))
+            .unwrap()
+        };
+        let direct = s.admit(&input("direct-user", false)).unwrap();
+        assert_eq!(direct.phase, Phase::Accepted);
+        complete_root(&mut s, &direct.id);
+        let queued = s.admit(&input("queued-user", true)).unwrap();
+        assert_eq!(s.claim_next().unwrap().unwrap().id, queued.id);
+        set_lead_limit(&s, 2);
+        for id in [&first.id, &second.id, &queued.id] {
+            assert_eq!(s.get(id).unwrap().unwrap().phase, Phase::Accepted);
+        }
+        complete_root(&mut s, &queued.id);
+        assert!(s.admit(&input("over-limit", false)).is_err());
+        assert!(s.claim_next().unwrap().is_none());
+        complete_root(&mut s, &first.id);
+        assert!(s.claim_next().unwrap().is_none());
+        complete_root(&mut s, &second.id);
+        // An interactive owner can occupy the reserved slot while the other
+        // slot goes to the retry. Only automatic owners count against its cap.
+        s.admit(&input("next-user", false)).unwrap();
+        assert_eq!(s.claim_next().unwrap().unwrap().id, retry.id);
+    }
+
+    // Oracle: explicitly configured two Lead slots, one turn per session, with
     // independent delegated capacity and no implicit replay.
     #[test]
     fn two_connected_leads_share_only_the_configured_root_budget() {
         let mut s = store();
+        set_lead_limit(&s, 2);
         session(&mut s, "lead-session-a", "lead-root-alpha");
         session(&mut s, "lead-session-b", "lead-root-beta");
         let overlaps:i64=s.conn.query_row("SELECT COUNT(*) FROM session_events WHERE kind LIKE 'receipt:overlap:%'",[],|row|row.get(0)).unwrap();
@@ -1432,7 +1561,7 @@ mod tests {
         legacy_root.mode = Mode::Team;
         legacy_root.phase = Phase::Running;
         assert!(
-            !s.root_available_with_occupied(&Mode::SessionV1, "oc-session-a", &[legacy_root], 2)
+            !s.root_available_with_occupied(&Mode::SessionV1, "oc-session-a", &LeadSlots::new(2, &[legacy_root]).unwrap())
                 .unwrap(),
             "legacy non-SessionV1 root must still block connected OpenCode Lead"
         );

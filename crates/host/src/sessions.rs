@@ -202,6 +202,7 @@ impl Store {
         let cursor: String = self.conn.query_row("SELECT value FROM meta WHERE key='lead_cursor'", [], |row| row.get(0)).optional().map_err(|_| "Cannot read Lead cursor")?.unwrap_or_default();
         let pending = self.pending_receipts()?;
         let Some(occupied) = self.occupied_roots(&pending, &live.workers)? else { return Ok(None) };
+        let slots = crate::session_scheduler::LeadSlots::new(cap, &occupied)?;
         let mut eligible = Vec::new();
         let mut maintenance_wait = std::collections::HashSet::new();
         for mut r in pending
@@ -232,7 +233,7 @@ impl Store {
                 continue;
             }
             if maintenance_wait.contains(&r.session) { continue; }
-            if self.root_available_with_occupied(&r.mode, &r.session, &occupied, cap)?
+            if self.root_available_with_occupied(&r.mode, &r.session, &slots)?
                 && !self.member_blocks_root(&r.mode, &r.session)?
             {
                 eligible.push(r);
@@ -267,7 +268,10 @@ impl Store {
                     first_outcome = Some(candidate);
                 }
             }
-            selected = selected.or(first_outcome);
+            // Apply the reservation after choosing this session's head. A
+            // dispatched outcome retry keeps its position even when blocked.
+            selected = selected.or(first_outcome)
+                .filter(|r| r.continuation.is_none() || slots.automatic);
             // A retry keeps its original row and position within this session.
             if let Some(retry) = selected.and_then(|r| r.claude_startup_retry.as_ref())
                 && retry.after_ms > now

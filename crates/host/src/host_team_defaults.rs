@@ -97,6 +97,37 @@ mod tests {
     }
 
     #[test]
+    fn lead_budget_configuration_and_override_survive_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let store = Store::open(&path, "/fixture").unwrap();
+        assert_eq!(store.lead_limit().unwrap(), 3);
+        let mut config = store.configuration().unwrap();
+        for lead in [0, 1, 2, 3, 6, 7] {
+            config.revision = store.next_configuration_revision().unwrap();
+            config.execution_budget.lead = lead;
+            let valid = matches!(lead, 1 | 2 | 3 | 6);
+            assert_eq!(store.save_configuration(&config).is_ok(), valid);
+            let defaults = HostTeamDefaults {
+                execution_budget: Some(config.execution_budget.clone()),
+                ..Default::default()
+            };
+            assert_eq!(store.set_host_team_defaults(&defaults).is_ok(), valid);
+        }
+        assert_eq!(store.lead_limit().unwrap(), 6);
+        config.revision = store.next_configuration_revision().unwrap();
+        config.execution_budget.lead = 2;
+        store.save_configuration(&config).unwrap();
+        drop(store);
+        let store = Store::open(&path, "/fixture").unwrap();
+        assert_eq!(store.lead_limit().unwrap(), 6);
+        store
+            .set_host_team_defaults(&HostTeamDefaults::default())
+            .unwrap();
+        assert_eq!(store.lead_limit().unwrap(), 2);
+    }
+
+    #[test]
     fn defaults_persist_without_modifying_recorded_sessions() {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().to_str().unwrap();
