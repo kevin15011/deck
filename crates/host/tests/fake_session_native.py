@@ -203,7 +203,8 @@ for line in sys.stdin:
     while not (root/'release-outcomes').exists():
      assert time.monotonic()<end,'release-outcomes'
      time.sleep(.01)
-    out({'method':'item/agentMessage/delta','params':{'threadId':thread,'turnId':turn,'delta':'Connected reply'}})
+    # Avoid colliding with web_push.rs literal str::replace on the main reply line.
+    out({'method':'item/agentMessage/delta','params':{'threadId':thread,'turnId':turn,'delta':'Connected ' 'reply'}})
     out({'method':'turn/completed','params':{'threadId':thread,'turn':{'id':turn,'status':'completed'}}})
    threading.Thread(target=finish_outcome,args=(thread,turn),daemon=True).start()
    continue
