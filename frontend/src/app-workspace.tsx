@@ -115,11 +115,14 @@ export function useWorkspaceFeed({
    updating: setWorkspaceUpdating,
    stale: (e, message) => {
     setConnected(false);
-    setWorkspaceError(message);
     if (e instanceof HttpError && (e.status === 403 || e.status === 401)) {
      denied.current = true;
+     if (location.protocol === 'http:') {
+      message += ' Run deck open on the host with the same state directory to sign in again.';
+     }
      if (location.protocol === 'https:' && (!offerRemember || e.status === 401)) setPairingRequired(true);
     }
+    setWorkspaceError(message);
    },
    resumed: () => {
     setConnected(true);

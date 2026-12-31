@@ -261,13 +261,15 @@ fn activation_holds_queued_dispatch_until_the_current_boot_commits() {
         .unwrap()
     };
 
+    let target = root.join("candidate");
+    fs::copy(env!("CARGO_BIN_EXE_deck"), &target).unwrap();
     let challenge = uuid::Uuid::new_v4().to_string();
     let start = |supervised: bool| {
         let (mut parent, child) = UnixStream::pair().unwrap();
         parent
             .set_read_timeout(Some(Duration::from_secs(15)))
             .unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_deck"));
+        let mut command = Command::new(&target);
         command.env("DECK_UPDATE_DISABLED", "1");
         if supervised {
             command.args(["serve", "--activation-stdio", "--update-activation"]);
@@ -337,7 +339,12 @@ fn activation_holds_queued_dispatch_until_the_current_boot_commits() {
     assert!(!stale.0.wait().unwrap().success());
 
     let (mut active, mut channel, ready) = start(true);
-    commit(&mut channel, &ready);
+    let commit = json!({
+        "activation_protocol":1,
+        "challenge": ready["challenge"], "boot_id": ready["boot_id"],
+        "build_id": ready["build_id"], "state_dir": ready["state_dir"],
+    });
+    writeln!(channel, "{commit}").unwrap();
     let mut ack = String::new();
     BufReader::new(&channel).read_line(&mut ack).unwrap();
     assert_eq!(ack, "ready\n");
@@ -347,7 +354,30 @@ fn activation_holds_queued_dispatch_until_the_current_boot_commits() {
         let event: Value = serde_json::from_str(line).unwrap();
         event["method"] == "spawn" && event["version"] == true
     }));
+    use std::os::unix::fs::MetadataExt;
+    let target = fs::canonicalize(target).unwrap();
+    let previous = root.join(format!(".deck-previous-{challenge}"));
+    fs::write(&previous, b"previous").unwrap();
+    let previous = fs::metadata(previous).unwrap();
+    let binary = fs::metadata(&target).unwrap();
+    let journal = state.join("activation.json");
+    fs::write(
+        &journal,
+        json!({
+            "version":1,"id":challenge,"phase":"Intent","target":target,
+            "previous":[previous.dev(),previous.ino()],"candidate":[binary.dev(),binary.ino()]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(root.join(".deck-activation.json"),json!({"id":challenge,"state":fs::canonicalize(&state).unwrap()}).to_string()).unwrap();
     writeln!(channel, "go").unwrap();
+    let mut receipt = String::new();
+    BufReader::new(&channel).read_line(&mut receipt).unwrap();
+    assert_eq!(receipt, "ack\n");
+    let tx: Value = serde_json::from_slice(&fs::read(journal).unwrap()).unwrap();
+    assert_eq!(tx["id"], challenge);
+    assert_eq!(tx["phase"], "Ack");
     let deadline = Instant::now() + Duration::from_secs(15);
     while read_phase() != "completed" {
         assert!(

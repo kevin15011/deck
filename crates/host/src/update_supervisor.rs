@@ -1,4 +1,5 @@
 //! The old host supervises the candidate after releasing its listener and state lock.
+use super::transaction::{self, Phase, Transaction};
 use deck2::updater::{ReleaseManifest, UpdatePlan};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -25,6 +26,7 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(25);
 
 #[derive(Deserialize, Serialize)]
 struct Commit {
+    activation_protocol: u8,
     challenge: String,
     build_id: String,
     boot_id: String,
@@ -67,6 +69,7 @@ impl Expected<'_> {
             || ready.target != self.release.target
             || ready.schema != deck2::STATE_SCHEMA
             || ready.schema_revision < self.schema_revision
+            || proof.activation_protocol != 1
             || !ready.queue_ready
             || !ready.embedded_ui
             || !ready.embedded_bridge
@@ -103,12 +106,15 @@ pub fn restart(
     let (reader, mut writer) = UnixStream::pair().map_err(io_error)?;
     writer.write_all(cookie).map_err(io_error)?;
     drop(writer);
-    let error = Command::new(deck2::platform::fs::exec_path(binary, launcher).map_err(io_error)?)
+    let mut command =
+        Command::new(deck2::platform::fs::exec_path(binary, launcher).map_err(io_error)?);
+    command
         .arg0(launcher)
         .args(args)
         .arg("--restart-child")
-        .stdin(Stdio::from(OwnedFd::from(reader)))
-        .exec();
+        .stdin(Stdio::from(OwnedFd::from(reader)));
+    super::managed::inherit(&mut command);
+    let error = command.exec();
     Err(format!("Cannot restart Deck: {error}"))
 }
 
@@ -145,15 +151,20 @@ pub async fn activate(
             Ok(())
         }
         Err((error, backup)) => {
-            let recovery = match &backup {
-                Some(path) => format!("Deck is restarting the previous build. Restore the installed binary from {} before the next ordinary restart.", path.display()),
-                None => "Deck restored the previous build. Check the release or retry when you are ready.".into(),
-            };
+            if let Some(path) = backup {
+                return Err(format!(
+                    "{error} Keep {} and the installation backups for activation recovery. Verify ownership and commit outcome before restarting.",
+                    path.display()
+                ));
+            }
+            let recovery =
+                "Deck restored the previous build. Check the release or retry when you are ready."
+                    .into();
             if let Err(error) = plan.failed(error.clone(), recovery) {
                 eprintln!("deck: {error}");
             }
             eprintln!("deck update: {error}");
-            restart(backup.as_deref().unwrap_or(launcher), &previous, args, cookie)
+            restart(launcher, &previous, args, cookie)
         }
     }
 }
@@ -176,17 +187,12 @@ async fn install_and_start(
         .map_err(io_error)
         .map_err(before_swap)?;
     let directory = target.parent().expect("canonical executable parent");
-    let install_lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(directory.join(".deck-update.lock"))
+    let _install_lock = transaction::installation_lock(directory)
         .map_err(io_error)
         .map_err(before_swap)?;
-    FileExt::try_lock_exclusive(&install_lock)
-        .map_err(|_| before_swap("Another Deck host is updating this installation.".into()))?;
+    transaction::require_clear(directory)
+        .map_err(io_error)
+        .map_err(before_swap)?;
     let installed = fs::metadata(&target)
         .map_err(io_error)
         .map_err(before_swap)?;
@@ -215,64 +221,54 @@ async fn install_and_start(
     let parent = File::open(directory)
         .map_err(io_error)
         .map_err(before_swap)?;
-    let backup = directory.join(format!(".deck-previous-{}", Uuid::new_v4()));
-    fs::hard_link(&target, &backup)
+    let next = next.into_temp_path();
+    super::managed::compatible(&next)
+        .await
+        .map_err(before_swap)?;
+    let mut candidate = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&next)
         .map_err(io_error)
         .map_err(before_swap)?;
-    let verify_backup = || -> io::Result<()> {
-        let backup_identity = fs::symlink_metadata(&backup)?;
-        if !backup_identity.is_file()
-            || (backup_identity.dev(), backup_identity.ino()) != (running.dev(), running.ino())
-        {
-            return Err(io::Error::from_raw_os_error(libc::ESTALE));
-        }
-        Ok(())
-    };
-    if let Err(error) = parent
-        .sync_all()
-        .and_then(|()| verify_backup())
-        .and_then(|()| next.persist(&target).map(|_| ()).map_err(|e| e.error))
-    {
-        let _ = fs::remove_file(&backup);
-        return Err(before_swap(io_error(error)));
+    plan.release
+        .verify_binary(&mut candidate)
+        .map_err(before_swap)?;
+    let preserve = |error| (error, Some(state.join("activation.json")));
+    let mut tx = Transaction::prepare(state, &target, previous, &candidate)
+        .map_err(io_error)
+        .map_err(preserve)?;
+    let result = async {
+        next.persist(&target).map_err(|e| io_error(e.error))?;
+        parent.sync_all().map_err(io_error)?;
+        tx.advance(state, Phase::Replaced).map_err(io_error)?;
+        try_candidate(
+            plan,
+            launcher,
+            args,
+            cookie,
+            Expected {
+                release: plan.release.manifest(),
+                state,
+                previous_boot,
+                schema_revision,
+            },
+            &mut tx,
+        )
+        .await
     }
-    let result = match parent.sync_all() {
-        Ok(()) => {
-            try_candidate(
-                plan,
-                launcher,
-                args,
-                cookie,
-                Expected {
-                    release: plan.release.manifest(),
-                    state,
-                    previous_boot,
-                    schema_revision,
-                },
-            )
-            .await
-        }
-        Err(error) => Err(io_error(error)),
-    };
+    .await;
     if let Err(error) = result {
-        if let Err(restore) = verify_backup().and_then(|()| fs::rename(&backup, &target)) {
-            return Err((
-                format!("{error} Automatic binary restore failed: {restore}."),
-                Some(backup),
-            ));
+        if tx.commit_possible() {
+            return Err(preserve(error));
         }
-        if let Err(sync) = parent.sync_all() {
-            return Err((
-                format!("{error} Could not sync the restored installation: {sync}."),
-                None,
-            ));
-        }
-        return Err((error, None));
+        // Do not restore until the failed child has released ownership.
+        let _owner = super::lock(state).map_err(preserve)?;
+        tx.finish(state)
+            .map_err(|e| preserve(format!("{error} Automatic restore failed: {e}")))?;
+        return Err(before_swap(error));
     }
-    if let Err(error) = fs::remove_file(backup).and_then(|()| parent.sync_all()) {
-        eprintln!("deck update: Could not remove previous binary backup: {error}");
-    }
-    Ok(())
+    tx.finish(state).map_err(io_error).map_err(preserve)
 }
 
 async fn try_candidate(
@@ -281,6 +277,7 @@ async fn try_candidate(
     args: &[OsString],
     cookie: &[u8],
     expected: Expected<'_>,
+    tx: &mut Transaction,
 ) -> Result<(), String> {
     let (parent, child) = UnixStream::pair().map_err(io_error)?;
     parent.set_nonblocking(true).map_err(io_error)?;
@@ -295,10 +292,11 @@ async fn try_candidate(
         }
     }
     command.stdin(Stdio::from(OwnedFd::from(child)));
+    super::managed::inherit(command.as_std_mut());
     let mut candidate = command.spawn().map_err(io_error)?;
     drop(command);
     let result = tokio::time::timeout(STARTUP_TIMEOUT, async {
-        let challenge = Uuid::new_v4();
+        let challenge = tx.id;
         channel
             .write_all(format!("{challenge}\n").as_bytes())
             .await
@@ -317,12 +315,19 @@ async fn try_candidate(
         if candidate.try_wait().map_err(io_error)?.is_some() {
             return Err("Candidate exited during startup.".into());
         }
+        tx.advance(expected.state, Phase::Ready).map_err(io_error)?;
+        tx.advance(expected.state, Phase::Intent)
+            .map_err(io_error)?;
         plan.committed()?;
-        channel.write_all(b"go\n").await.map_err(io_error)
+        channel.write_all(b"go\n").await.map_err(io_error)?;
+        if super::activation::frame(&mut channel, 4).await? != b"ack" {
+            return Err("Activation acknowledgment missing".into());
+        }
+        tx.confirmed(expected.state).map_err(io_error)
     })
     .await
     .unwrap_or_else(|_| Err("Candidate startup timed out.".into()));
-    if result.is_err() {
+    if result.is_err() && !tx.commit_possible() {
         let _ = candidate.start_kill();
         candidate.wait().await.map_err(io_error)?;
     }

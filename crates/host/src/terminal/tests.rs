@@ -45,6 +45,22 @@ async fn wait_until(condition: &str, mut check: impl FnMut() -> bool) {
     .unwrap_or_else(|_| panic!("timed out after {LIMIT:?} waiting for {condition}"));
 }
 
+async fn wait_for_foreground_job(manager: &Manager, lease: &mut Attachment) -> usize {
+    // Interactive shells can fill the writer queue with prompt and line editor output.
+    let mut consumed = 0;
+    wait_until("the foreground job to become busy", || {
+        if manager.busy_count() == 1 {
+            return true;
+        }
+        if let Ok(bytes) = lease.output.try_recv() {
+            consumed += bytes.len();
+        }
+        false
+    })
+    .await;
+    consumed
+}
+
 #[test]
 fn shell_environment_is_an_allow_list() {
     let permitted = [
@@ -213,7 +229,7 @@ async fn foreground_work_and_revocation_end_only_the_affected_work() {
         .await
         .expect("timed out writing jobs to the shell")
         .unwrap();
-    wait_until("the foreground job to become busy", || manager.busy_count() == 1).await;
+    wait_for_foreground_job(&manager, &mut lease).await;
     let foreground = pty::foreground(terminal.master.as_raw_fd());
     assert_ne!(foreground, terminal.pid);
     manager.revoke_device("other");
@@ -263,18 +279,19 @@ async fn a_slow_writer_backpressures_the_pty_until_it_detaches() {
         .create(dir.path().into(), None, Size::DEFAULT, None, || true)
         .unwrap_or_else(|_| panic!("shell opens"))
         .id;
-    let (terminal, lease) = manager
+    let (terminal, mut lease) = manager
         .attach(id, None, false, || true)
         .unwrap_or_else(|_| panic!("shell attaches"));
     terminal
         .input(lease.id, b"head -c 1048576 /dev/zero\n")
         .await
         .unwrap();
+    let consumed = wait_for_foreground_job(&manager, &mut lease).await;
     wait_until("the attached writer to backpressure the foreground job", || {
         lease.output.capacity() == 0 && manager.busy_count() == 1
     })
     .await;
-    assert!(terminal.state.lock().unwrap().scrollback.len() <= 8 * CHUNK);
+    assert!(terminal.state.lock().unwrap().scrollback.len() <= consumed + 8 * CHUNK);
     terminal.detach_lease(lease.id);
     wait_until("the detached terminal to drain its output", || manager.busy_count() == 0).await;
     assert_eq!(terminal.state.lock().unwrap().scrollback.len(), SCROLLBACK);
@@ -296,13 +313,14 @@ async fn revocation_reaps_a_shell_with_pending_output() {
         )
         .unwrap_or_else(|_| panic!("shell opens"))
         .id;
-    let (terminal, lease) = manager
+    let (terminal, mut lease) = manager
         .attach(id, Some("creator".into()), false, || true)
         .unwrap_or_else(|_| panic!("shell attaches"));
     timeout(LIMIT, terminal.input(lease.id, b"head -c 1048576 /dev/zero\n"))
         .await
         .expect("timed out starting the output producer")
         .unwrap();
+    wait_for_foreground_job(&manager, &mut lease).await;
     wait_until("the writer queue to fill", || {
         lease.output.capacity() == 0 && manager.busy_count() == 1
     })
@@ -765,14 +783,14 @@ async fn restart_warns_for_foreground_work_and_an_accepted_restart_reaps_it() {
         .create(dir.path().into(), None, Size::DEFAULT, None, || true)
         .unwrap_or_else(|_| panic!("shell opens"))
         .id;
-    let (terminal, lease) = app
+    let (terminal, mut lease) = app
         .terminals
         .attach(id, None, false, || true)
         .unwrap_or_else(|_| panic!("shell attaches"));
     let idle = json_body(request(Method::GET, Body::empty()).await.unwrap()).await;
     assert_eq!(idle["busyTerminals"], 0);
     terminal.input(lease.id, b"sleep 60\n").await.unwrap();
-    wait_until("the foreground job to become busy", || app.terminals.busy_count() == 1).await;
+    wait_for_foreground_job(&app.terminals, &mut lease).await;
     let active = json_body(request(Method::GET, Body::empty()).await.unwrap()).await;
     assert_eq!(active["busyTerminals"], 1);
     assert_eq!(active["busy"], false);

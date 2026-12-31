@@ -76,3 +76,14 @@ DECK_INSTALL_DIR="$HOME/bin" bash scripts/install.sh v2.0.0
 ```
 
 The installer obtains the binary and its checksum from the same release over HTTPS, then atomically replaces the executable in `DECK_INSTALL_DIR` or `~/.local/bin`.
+
+### Login registration release gate
+
+Before publishing a release that enables login startup, validate the verified installer in isolated Apple Silicon macOS GUI and GNU/Linux x86-64 systemd user sessions. Fixture tests cover file generation and lifecycle behavior. They cannot establish how the operating system tracks the service during logout or handoff.
+
+1. Install under a path with spaces. Check `deck autostart status`. On macOS inspect `~/Library/LaunchAgents/com.kevin15011.deck.plist`. On Linux inspect `deck.service` and its `default.target.wants` link under the user's systemd configuration.
+2. Log out and back in. Confirm one foreground parent, one host and no browser launch. Repeat with a competing manual launch. Exercise an ordinary restart and two distinct signed releases. Confirm the parent survives, each host has a fresh boot ID and deferred updates remain staged.
+3. Exercise failed activation, recovery, graceful stop during handoff and intentional `deck stop`. Verify one queued message runs exactly once after an interrupted attempt settles. Confirm no automatic relaunch before the next login.
+4. Check installation with `--no-autostart`, explicit migration, unavailable manager, repair and reinstall. Disable while work is active and confirm the current host stays up. Stop it before uninstalling. Check that foreign service files and user data survive.
+
+For rollback, disable future starts, settle work and resolve pending activation before replacing a lifecycle-aware build. The legacy installer fallback refuses to overwrite a directory with Deck's update lock file.

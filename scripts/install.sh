@@ -10,16 +10,23 @@ fail() {
 }
 
 usage() {
-    printf 'Usage: %s [--version v2.MINOR.PATCH | v2.MINOR.PATCH]\n' "${0##*/}"
+    printf 'Usage: %s [--no-autostart] [--version v2.MINOR.PATCH | v2.MINOR.PATCH]\n' "${0##*/}"
     printf 'Installs the latest compatible stable Deck 2 release by default. Set DECK_INSTALL_DIR to change the destination.\n'
+    printf 'Use --no-autostart to disable login startup. Existing manual installs require deck autostart enable.\n'
 }
 
 requested_version=''
+autostart=''
 while (( $# > 0 )); do
     case "$1" in
         --help|-h)
             usage
             exit 0
+            ;;
+        --no-autostart)
+            autostart=--no-autostart
+            shift
+            continue
             ;;
         --version)
             (( $# >= 2 )) || fail 'Expected a version after --version.'
@@ -160,7 +167,17 @@ fetch --output "$staging/deck" "$url/$asset"
 actual=$("${hash_command[@]}" < "$staging/deck")
 [[ "${actual%% *}" == "$expected" ]] || fail 'SHA-256 checksum mismatch.'
 chmod -- 0755 "$staging/deck"
-# The staged file shares the destination directory's filesystem. Passing the
-# parent to mv preserves the basename and replaces deck with the staged inode.
-mv -f -- "$staging/deck" "$install_dir/"
+# Only execute the verified payload. Compatible releases share the updater's
+# installation lock and reconcile login settings after the atomic rename.
+if protocol=$("$staging/deck" managed-protocol </dev/null 2>/dev/null); then
+    [[ "$protocol" == deck-managed-v2 ]] || fail 'Unsupported lifecycle protocol. Update the installer.'
+    "$staging/deck" install-verified ${autostart:+"$autostart"} </dev/null
+else
+    # Older pinned versions have no lifecycle protocol. Never bypass an
+    # existing managed installation or downgrade across an activation.
+    [[ ! -e "$install_dir/.deck-update.lock" && ! -L "$install_dir/.deck-update.lock" &&
+       ! -e "$install_dir/.deck-activation.json" && ! -L "$install_dir/.deck-activation.json" ]] ||
+        fail 'Cannot install a legacy build over a lifecycle-aware installation.'
+    mv -f -- "$staging/deck" "$install_dir/"
+fi
 printf 'Installed Deck %s at %s\n' "${tag#v}" "$destination"

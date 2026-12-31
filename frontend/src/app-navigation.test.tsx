@@ -912,3 +912,68 @@ test('sidebar search distinguishes resumed imports and adoptions from retained h
   expect(await button('Resumed adoption').getAttribute('aria-current')).toBe('page');
  } finally {await page.close();}
 },15000);
+
+test('cold restart requires fresh admission and restores the selected project draft without replay', async () => {
+ const page = await browser.newPage();
+ page.setDefaultTimeout(4000);
+ try {
+  const second = {...otherSession, project: {...project, id:'second', root:'/fixture/second'}};
+  const image = crypto.randomUUID();
+  const queued = {
+   id:'queued',session:second.id,attempt:'waiting',prompt:'Already queued',phase:'queued',attachments:[],
+   fresh:false,text:'',detail:'',native_pid:null,model:null,local_tool_calls:0,thread:null,turn:null,
+   accepted_ms:1,handshake_ms:null,dispatch_ms:null,first_output_ms:null,revision:1,policy:'fixture',runner:'codex',delivery:'observed',
+  };
+  let authorized = true;
+  const writes:string[] = [];
+  page.on('request', request => {
+   const path = new URL(request.url()).pathname;
+   if(request.method()==='POST' && (path.startsWith('/api/sessions/') || path.startsWith('/api/commands') || path==='/auth' || path==='/api/local-access')) writes.push(path);
+  });
+  await page.route('**/auth', route => {
+   authorized = route.request().postData()==='fresh';
+   return route.fulfill({status:authorized?200:403,json:{}});
+  });
+  await page.route('**/api/workspace?*', route => authorized
+   ? route.fulfill({json:{...workspace,projects:[project,second.project],sessions:[session,second],receipts:[queued]},
+      headers:{'x-deck-workspace-cursor':'0'.repeat(32)+':1'}})
+   : route.fulfill({status:403,json:{message:'Login expired'}}));
+  await page.route('**/api/workspace/events?*', route => authorized ? route.continue() : route.fulfill({status:403}));
+  await page.route('**/images/'+image, route => route.fulfill({path:'scripts/fixtures/s8c-synthetic.png'}));
+  await page.goto(server.url.href);
+  await page.locator('#prompt').waitFor();
+  await page.evaluate(({second,image})=>{
+   localStorage.setItem('deck2.host.host.selected',second.id);
+   localStorage.setItem('deck2.font','inter');
+   const key='deck2.host.host.project.'+encodeURIComponent(second.project.root)+'.session.'+second.id;
+   localStorage.setItem(key+'.images',JSON.stringify([{id:'local',name:'draft.png',size:500,
+    attachment:{id:image,digest:'a'.repeat(64),mime:'image/png',width:10,height:10,size:500}}]));
+  },{second,image});
+  await page.reload();
+  const preview = page.getByRole('button',{name:'Preview attached image 1'});
+  await preview.waitFor();
+  const prompt = page.locator('#prompt');
+  await prompt.fill('Inspect [Image 1]');
+  const queue = page.getByRole('button',{name:'Cancel queued message 1'});
+  await queue.waitFor();
+  authorized=false;
+  await page.evaluate(()=>{
+   window.dispatchEvent(new Event('pagehide'));
+   window.dispatchEvent(new Event('pageshow'));
+  });
+  const alert = page.locator('.workspace-notice').getByRole('alert');
+  await alert.filter({hasText:/reconnecting/i}).waitFor();
+  await alert.filter({hasText:/Login expired.*deck open/}).waitFor();
+  expect(writes).toEqual([]);
+  await prompt.fill('Still editing [Image 1]');
+  const login = page.waitForRequest('**/auth');
+  await page.evaluate(()=>{location.hash='fresh';});
+  await login;
+  await preview.waitFor();
+  expect(await prompt.inputValue()).toBe('Still editing [Image 1]');
+  expect(await page.locator('html').getAttribute('data-font')).toBe('inter');
+  expect(new URL(page.url()).hash).toBe('');
+  expect(await queue.count()).toBe(1);
+  expect(writes).toEqual(['/auth']);
+ } finally { await page.close(); }
+},12000);

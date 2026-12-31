@@ -717,6 +717,18 @@ impl Update {
             .staged
             .as_ref()
             .ok_or("Download an update before restarting.")?;
+        if self
+            .directory
+            .parent()
+            .unwrap()
+            .join("activation.json")
+            .try_exists()
+            .map_err(storage)?
+        {
+            return Err(
+                "An earlier activation still needs recovery. Restart Deck before updating.".into(),
+            );
+        }
         let verified = self
             .feed()?
             .verify(&release.manifest, &release.signature)?
@@ -821,13 +833,17 @@ pub(crate) async fn status(State(app): State<App>) -> Response {
     };
     let runtime = update.runtime.lock().unwrap();
     let saved = &runtime.saved;
+    let parent_lost = app
+        .restart
+        .parent_lost
+        .load(std::sync::atomic::Ordering::Acquire);
     let status = if saved.activating {
         "activating"
     } else if runtime.operation == Some(Operation::Checking) {
         "checking"
     } else if runtime.operation == Some(Operation::Downloading) {
         "downloading"
-    } else if saved.error.is_some() || update.feed.is_err() {
+    } else if parent_lost || saved.error.is_some() || update.feed.is_err() {
         "failed"
     } else if saved.staged.is_some() {
         "staged"
@@ -846,8 +862,8 @@ pub(crate) async fn status(State(app): State<App>) -> Response {
         "status": status, "configured": matches!(update.feed, Ok(Some(_))),
         "available": saved.available.as_ref().map(metadata), "staged": saved.staged.as_ref().map(metadata),
         "deferred": saved.deferred, "busy": busy.busy, "busy_sessions": busy.sessions, "busyTerminals": busy.busy_terminals,
-        "last_error": saved.error.as_ref().or_else(|| update.feed.as_ref().err()),
-        "recovery": saved.recovery.as_deref().or_else(|| update.feed.is_err().then_some("Review the signed update feed configuration and restart Deck.")),
+        "last_error": parent_lost.then_some("Service parent lost.").or(saved.error.as_deref()).or_else(|| update.feed.as_ref().err().map(String::as_str)),
+        "recovery": parent_lost.then_some("Restart Deck manually before updating.").or(saved.recovery.as_deref()).or_else(|| update.feed.is_err().then_some("Review the signed update feed configuration and restart Deck.")),
     })).into_response()
 }
 
@@ -918,6 +934,17 @@ pub(crate) async fn activate(State(app): State<App>, axum::extract::Query(activa
         Ok(busy) => busy,
         Err(error) => return problem(StatusCode::SERVICE_UNAVAILABLE, "update_status", error),
     };
+    if app
+        .restart
+        .parent_lost
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return problem(
+            StatusCode::CONFLICT,
+            "parent_lost",
+            "Service parent lost. Restart Deck manually before updating.",
+        );
+    }
     if busy.busy {
         return blocked(busy.sessions);
     }

@@ -16,6 +16,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 #[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Commit {
+    #[serde(default)]
+    activation_protocol: u8,
     challenge: String,
     build_id: String,
     boot_id: String,
@@ -31,6 +33,7 @@ struct Readiness {
     state_dir: PathBuf,
     schema: u32,
     schema_revision: u32,
+    activation_protocol: u8,
     queue_ready: bool,
     embedded_ui: bool,
     embedded_bridge: bool,
@@ -38,7 +41,8 @@ struct Readiness {
 
 pub struct Activation {
     channel: BufReader<tokio::net::UnixStream>,
-    challenge: String,
+    pub challenge: String,
+    journal_required: bool,
     browser_cookie: Option<String>,
 }
 
@@ -93,6 +97,7 @@ impl Activation {
         };
         Ok(Self {
             channel,
+            journal_required: false,
             challenge: challenge.to_owned(),
             browser_cookie,
         })
@@ -120,13 +125,15 @@ impl Activation {
             state_dir: state.to_path_buf(),
             schema,
             schema_revision,
+            activation_protocol: 1,
             queue_ready: true,
             embedded_ui: true,
             embedded_bridge: true,
         };
         let mut payload = serde_json::to_vec(&proof).map_err(|_| "Cannot encode readiness")?;
         payload.push(b'\n');
-        let expected = Commit {
+        let mut expected = Commit {
+            activation_protocol: 1,
             challenge: proof.challenge,
             boot_id: proof.boot_id,
             state_dir: proof.state_dir,
@@ -140,6 +147,11 @@ impl Activation {
             let reply = frame(&mut self.channel, 32 * 1024).await?;
             let commit: Commit =
                 serde_json::from_slice(&reply).map_err(|_| "Invalid activation commit")?;
+            // A legacy manual supervisor does not negotiate durable receipts.
+            if commit.activation_protocol == 0 && !super::managed::enabled() {
+                expected.activation_protocol = 0;
+            }
+            self.journal_required = expected.activation_protocol == 1;
             if commit != expected {
                 return Err("Activation commit does not match readiness".into());
             }
@@ -150,7 +162,7 @@ impl Activation {
         Ok(self)
     }
 
-    pub async fn finish(mut self) -> Result<(), String> {
+    pub async fn finish(mut self, state: &Path) -> Result<(), String> {
         if self.browser_cookie.is_none() {
             return Ok(());
         }
@@ -162,6 +174,9 @@ impl Activation {
             if frame(&mut self.channel, 4).await? != b"go" {
                 return Err("Activation was not finalized".into());
             }
+            super::transaction::acknowledge(state, &self.challenge, self.journal_required)
+                .map_err(|e| format!("Cannot persist activation receipt: {e}"))?;
+            let _ = self.channel.write_all(b"ack\n").await;
             Ok(())
         })
         .await

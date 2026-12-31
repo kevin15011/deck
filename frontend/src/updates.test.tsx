@@ -71,3 +71,12 @@ test('update actions use host-wide endpoints and malformed status cannot enable 
   ]);
  }finally{globalThis.fetch=original;}
 });
+
+test('restart progress and rollback remain discoverable without a staged build',()=>{
+ for(const status of ['activating','failed'] as const){
+  let opened=false;
+  const [control]=buttons(UpdateIndicator({status:{...running,status},onOpen:()=>{opened=true;}}));
+  control?.props.onClick?.();
+  expect(opened).toBe(true);
+ }
+});

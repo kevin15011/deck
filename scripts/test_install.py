@@ -11,6 +11,12 @@ import unittest
 INSTALLER = Path(__file__).with_name("install.sh")
 TAG = "v2.7.3"
 PAYLOAD = b"new Deck binary"
+OPT_OUT_PAYLOAD = b"""#!/bin/bash
+if [[ $1 == managed-protocol ]]; then echo deck-managed-v2; exit; fi
+[[ $1 == install-verified && $2 == --no-autostart ]] || exit 91
+echo invoked > "$HOME/registration"
+mv -f -- "$0" "$HOME/.local/bin/deck"
+"""
 
 
 class InstallerTests(unittest.TestCase):
@@ -42,7 +48,7 @@ esac""")
         path.write_text(f"#!/bin/bash\n{script}\n")
         path.chmod(0o755)
 
-    def install(self, os_name, arch, catalog_key, hash_tool):
+    def install(self, os_name, arch, catalog_key, hash_tool, *options, payload=PAYLOAD, failure=None, digest=None):
         if hash_tool == "shasum":
             self.mock(hash_tool, f"""[[ $# == 2 && "$1" == -a && "$2" == 256 ]] || exit 1
 exec "{sys.executable}" -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest(), " -")'""")
@@ -53,19 +59,23 @@ exec "{sys.executable}" -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.
         asset = f"deck_{TAG}_{catalog_key}"
         with self.destination.open("rb") as old:
             result = subprocess.run(
-                ["/bin/bash", INSTALLER, TAG],
+                ["/bin/bash", INSTALLER, TAG, *options],
                 env={
                     "HOME": str(self.root), "PATH": str(self.tools), "MOCK_OS": os_name,
                     "MOCK_ARCH": arch, "MOCK_ASSET": asset, "MOCK_DOWNLOADS": str(downloads),
-                    "MOCK_DIGEST": hashlib.sha256(PAYLOAD).hexdigest(),
-                    "MOCK_PAYLOAD": PAYLOAD.decode(),
+                    "MOCK_DIGEST": digest or hashlib.sha256(payload).hexdigest(),
+                    "MOCK_PAYLOAD": payload.decode(),
                 },
                 capture_output=True, text=True,
             )
             self.assertEqual(old.read(), b"old Deck binary")
-            if catalog_key:
+            if failure:
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(failure, result.stderr)
+                self.assertEqual(self.destination.read_bytes(), b"old Deck binary")
+            elif catalog_key:
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(self.destination.read_bytes(), PAYLOAD)
+                self.assertEqual(self.destination.read_bytes(), payload)
                 self.assertNotEqual(os.fstat(old.fileno()).st_ino, self.destination.stat().st_ino)
                 self.assertTrue(os.access(self.destination, os.X_OK))
                 self.assertEqual(downloads.read_text().splitlines()[-1].split("/")[-1], asset)
@@ -90,7 +100,47 @@ exec "{shutil.which('chmod')}" "$@"''')
     def test_intel_macos_is_rejected(self):
         self.install("Darwin", "x86_64", None, "shasum")
 
-    def mac(self, *args, checks=None, pages=(), python=True, digest=None):
+    def test_verified_installer_delegates_atomic_replacement_and_opt_out(self):
+        self.install("Linux", "x86_64", "linux-x64", "sha256sum",
+                     "--no-autostart", payload=OPT_OUT_PAYLOAD)
+        self.assertTrue((self.root / "registration").exists())
+
+    def test_verified_install_defaults_to_reconciliation(self):
+        payload = b"""#!/bin/bash
+if [[ $1 == managed-protocol ]]; then echo deck-managed-v2; exit; fi
+[[ $1 == install-verified && $# == 1 ]] || exit 92
+echo invoked > "$HOME/registration"
+mv -f -- "$0" "$HOME/.local/bin/deck"
+"""
+        self.install("Darwin", "arm64", "darwin-arm64", "shasum", payload=payload)
+        self.assertTrue((self.root / "registration").exists())
+
+    def test_bad_checksum_never_executes_registration(self):
+        payload = b'#!/bin/bash\necho attempted > "$HOME/attempted"\n'
+        self.install("Linux", "x86_64", "linux-x64", "sha256sum",
+                     payload=payload, digest="0" * 64, failure="checksum mismatch")
+        self.assertFalse((self.root / "attempted").exists())
+
+    def test_legacy_payload_cannot_bypass_update_lock(self):
+        (self.install_dir / ".deck-update.lock").touch()
+        self.install("Linux", "x86_64", "linux-x64", "sha256sum",
+                     failure="legacy build")
+
+    def test_legacy_payload_refuses_interrupted_activation_without_lock(self):
+        (self.install_dir / ".deck-activation.json").touch()
+        self.install("Linux", "x86_64", "linux-x64", "sha256sum",
+                     failure="legacy build")
+
+    def test_compatible_installer_failure_does_not_fall_back_to_mv(self):
+        payload = b"""#!/bin/bash
+if [[ $1 == managed-protocol ]]; then echo deck-managed-v2; exit; fi
+echo "update in progress" >&2
+exit 1
+"""
+        self.install("Linux", "x86_64", "linux-x64", "sha256sum",
+                     payload=payload, failure="update in progress")
+
+    def mac(self, *args, checks=None, pages=(), python=True, digest=None, payload=b"mac"):
         import json
         self.mock("sha256sum", f"""exec "{sys.executable}" -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest(), " -")'""")
         if python and not (self.tools / "python3").exists():
@@ -106,7 +156,7 @@ case "$url" in
         page="$HOME/${url##*=}"
         [[ -f "$page" ]] || exit 22
         printf '%s' "$(< "$page")" > "$2" ;;
-    */deck_*_darwin-arm64) printf mac > "$2" ;;
+    */deck_*_darwin-arm64) printf '%s' "$MOCK_PAYLOAD" > "$2" ;;
     *) exit 22 ;;
 esac''')
         for number, page in enumerate(pages, 1):
@@ -114,7 +164,8 @@ esac''')
         (self.root / "log").write_text("")
         return subprocess.run(["/bin/bash", INSTALLER.resolve(), *args], cwd=self.root, capture_output=True, text=True,
             env=dict(HOME=str(self.root), PATH=str(self.tools), MOCK_OS="Darwin",
-                     MOCK_ARCH="arm64", HASH=digest or hashlib.sha256(b"mac").hexdigest(),
+                     MOCK_ARCH="arm64", MOCK_PAYLOAD=payload.decode(),
+                      HASH=digest or hashlib.sha256(payload).hexdigest(),
                      ROWS=checks if checks is not None else "a"*64+"  deck_v2.12.0_linux-x64"))
 
     @staticmethod
@@ -132,6 +183,12 @@ esac''')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.destination.read_bytes(), b"mac")
         self.assertIn("/v2.10.0/deck_v2.10.0_darwin-arm64", (self.root/"log").read_text())
+
+    def test_mac_discovery_preserves_opt_out(self):
+        result = self.mac("--no-autostart", pages=[[self.release("v2.10.0")]], payload=OPT_OUT_PAYLOAD)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.root / "registration").exists())
+        self.assertEqual(self.destination.read_bytes(), OPT_OUT_PAYLOAD)
 
     def test_mac_discovery_ignores_working_directory_modules(self):
         (self.root / "json.py").write_text('open("imported", "w").close()\n')

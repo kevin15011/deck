@@ -24,6 +24,8 @@ pub enum RestartPlan {
 #[derive(Default)]
 pub struct Restart {
     launcher: OnceLock<PathBuf>,
+    managed: OnceLock<()>,
+    pub parent_lost: std::sync::atomic::AtomicBool,
     generation: uuid::Uuid,
     candidate: Mutex<Option<RestartPlan>>,
     pub(crate) admission: tokio::sync::RwLock<()>,
@@ -39,6 +41,10 @@ impl Restart {
     pub fn enable(&self, launcher: PathBuf) {
         let _ = self.launcher.set(launcher);
     }
+    pub fn enable_managed(&self) {
+        let _ = self.managed.set(());
+    }
+
     pub fn pending(&self) -> bool {
         self.candidate.lock().unwrap().is_some()
     }
@@ -150,7 +156,8 @@ pub(crate) fn inspect_work(
          )
          SELECT DISTINCT session FROM work
           WHERE phase IN ('accepted','preparing','dispatching','running','cancelling')
-             OR (?1 AND phase='queued')",
+             OR (?1 AND phase='queued')
+             OR (NOT ?1 AND phase='uncertain')",
         )
         .map_err(storage_error)?;
     let rows = statement
@@ -173,10 +180,10 @@ pub(crate) fn inspect_work(
         || !rows.is_empty()
         || auxiliary
         || store.ordinary_preparing()?
-        || store
-            .runner_operations()?
-            .iter()
-            .any(|o| o.phase != "uncertain" && !crate::runner_management::terminal(&o.phase));
+        || store.runner_operations()?.iter().any(|o| {
+            (!include_queued || o.phase != "uncertain")
+                && !crate::runner_management::terminal(&o.phase)
+        });
     Ok(WorkStatus {
         busy,
         sessions: sessions.into_iter().collect(),
@@ -206,6 +213,23 @@ pub(crate) struct Request {
     generation: String,
     #[serde(default)]
     force: bool,
+}
+
+/// v2 requires installation-scoped recovery and a parent decision before dispatch.
+pub const MANAGED_PROTOCOL: &str = "deck-managed-v2";
+
+pub async fn supports_managed(path: &std::path::Path) -> bool {
+    let probe = tokio::process::Command::new(path)
+        .arg("managed-protocol")
+        .kill_on_drop(true)
+        .output();
+    tokio::time::timeout(std::time::Duration::from_secs(5), probe)
+        .await
+        .is_ok_and(|r| {
+            r.is_ok_and(|o| {
+                o.status.success() && o.stdout == format!("{MANAGED_PROTOCOL}\n").as_bytes()
+            })
+        })
 }
 
 fn restartable_version(output: &[u8]) -> bool {
@@ -272,6 +296,13 @@ pub(crate) async fn restart(State(app): State<App>, Json(body): Json<Request>) -
             );
         }
     };
+    if app.restart.managed.get().is_some() && !supports_managed(&executable).await {
+        return problem(
+            StatusCode::CONFLICT,
+            "restart_binary",
+            "Installed Deck does not support managed restart.",
+        );
+    }
     let probe = tokio::process::Command::new(executable)
         .arg("--version")
         .kill_on_drop(true)

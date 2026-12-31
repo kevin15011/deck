@@ -47,6 +47,23 @@ The build script compiles the web workspace, embeds it in the release binary, an
 
 Standalone source builds check GitHub for signed stable releases at startup and every six hours. Download and activation are manual. Activating an update replaces your local executable. Start the host with `DECK_UPDATE_DISABLED=1` to disable automatic and manual checks. See [update configuration](docs/releasing.md#update-discovery).
 
+## Start Deck at login
+
+On a fresh install of a release with login support, the verified installer registers Deck for the next macOS GUI login or Linux systemd user session. Deck starts without opening a browser. Run `deck open` to reconnect. To opt out during installation, pass `--no-autostart` to the installer.
+
+Existing manual installations stay manual. After upgrading to a supported release, run `deck autostart enable` to enroll. If you already use a custom state directory, use `deck autostart enable --state-dir "/absolute/path"` on first enrollment. The registration keeps that path across upgrades. Use the same `--state-dir` with `deck open`, `deck serve` and `deck stop`.
+
+| Command | Effect |
+| --- | --- |
+| `deck autostart status` | Check the saved preference, registration files and user manager availability. |
+| `deck autostart disable` | Remove future login startup while leaving current work running. The preference survives updates and reinstalls. |
+| `deck autostart enable` | Enable future login startup. |
+| `deck autostart repair` | Recreate missing files according to the saved preference. Run this after signing in if the manager was unavailable during installation. |
+
+Registration changes take effect at the next user session. If the user manager is unavailable, start Deck manually with `deck serve`. A deliberate `deck stop` leaves Deck stopped until you start it manually or the next enabled login. Login startup never approves an update.
+
+To uninstall a registered release, let work finish, run `deck stop` if the host is running, then run `deck uninstall`. Deck refuses removal during activation or while the registered state is in use. It preserves session data and leaves login startup disabled. For an existing manual release without a registration record, run `deck autostart disable` first.
+
 ## Quick start
 
 ```sh
