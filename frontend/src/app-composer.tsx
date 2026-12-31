@@ -3,7 +3,7 @@ import { messageByteLimit, messageBytes } from './message-size';
 import { useActivity, LiveActivity } from './activity';
 import { useOriginalHistory } from './history';
 import { ComposerAction } from './composer-action';
-import { useLiveSteering } from './live-steering';
+import { useLiveSteering, waiting } from './live-steering';
 import { InputQueue } from './input-queue-view';
 import { DictationControl, type DraftStore } from './dictation/composer';
 import { ComposerQuota, useQuota } from './quota';
@@ -285,7 +285,7 @@ export function SessionComposer({
     </div>
     {(live.pending || live.notice) && (
      <p className="activity-meta steering-status" role="status">
-      {live.notice ?? 'Checking live delivery…'}
+      {live.notice ?? waiting}
       {live.retry && (
        <button type="button" className="quiet" disabled={!connected} onClick={live.retry}>
         Retry send now
