@@ -769,6 +769,8 @@ async fn run(cli: Cli, deferred: &mut Option<DeferredRestart>) -> Result<(), Str
             else { return Ok(()); };
             if let Some(state) = forge_dev_state_dir {
                 app.enable_forge_development(&p, &default_state(), &state);
+            } else {
+                app.enable_installed_forge(&p, &default_state());
             }
             if let Some(launcher) = launcher {
                 let mut previous = None;

@@ -26,7 +26,7 @@ use axum::{
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, OnceLock},
@@ -63,8 +63,32 @@ fn overlaps(a: &Path, b: &Path) -> bool {
 }
 
 impl App {
-    /// Called only by an explicit development launch. Ordinary
-    /// launches never resolve the override, search PATH or create Forge state.
+    /// Uses the Forge installed in the user's data directory. Only Deck's usual
+    /// state gets it, because two hosts cannot share one Forge store. Launches
+    /// never search PATH, and create no Forge state when none is installed.
+    pub fn enable_installed_forge(&self, deck: &Path, default: &Path) {
+        let data = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share")
+            });
+        let binary = data.join("deck-forge/deck-forge");
+        let usual = matches!((deck.canonicalize(), default.canonicalize()), (Ok(a), Ok(b)) if a == b);
+        if !usual || !binary.is_file() {
+            return;
+        }
+        let state = default.with_file_name("deck-forge");
+        if !state.exists() {
+            let _ = std::fs::DirBuilder::new().mode(0o700).create(&state);
+        }
+        match Launch::development(deck, default, &state, &binary) {
+            Some(launch) => self.install_development(launch),
+            None => eprintln!("Installed Forge ignored. Its state directory is unavailable."),
+        }
+    }
+
+    /// Called only by an explicit development launch, the only one that reads
+    /// the override.
     pub fn enable_forge_development(&self, deck: &Path, default: &Path, state: &Path) {
         let launch = std::env::var_os("DECK_FORGE_BIN")
             .and_then(|binary| Launch::development(deck, default, state, Path::new(&binary)));

@@ -24,8 +24,9 @@ fn mode(path: &Path, permissions: u32) {
 // and config cannot be read. Its own state is the only persistence destination.
 #[tokio::test]
 async fn serve_is_standalone_for_all_deck1_root_states() {
-    for legacy in ["absent", "unreadable", "malformed", "development"] {
+    for legacy in ["absent", "unreadable", "malformed", "development", "installed"] {
         let development = legacy == "development";
+        let installed = legacy == "installed";
         let fixture = tempfile::tempdir().unwrap();
         let home = fixture.path();
         let config = home.join("config");
@@ -62,17 +63,26 @@ async fn serve_is_standalone_for_all_deck1_root_states() {
 
         let mut command = Command::new(env!("CARGO_BIN_EXE_deck"));
         command.env("DECK_UPDATE_DISABLED", "1");
-        // Identical executable override in production and explicit development.
+        // Identical executable override everywhere. Only the explicit launch reads it.
         let tools = tempfile::tempdir_in("/tmp").unwrap();
         let fake = tools.path().join("forge");
         fs::write(&fake, include_bytes!("fake_forge.py")).unwrap();
         mode(&fake, 0o700);
         command.env("DECK_FORGE_BIN", fake);
-        let forge = state.join("forge");
-        if development {
+        let forge = state.join(if development { "forge" } else { "deck-forge" });
+        let data = home.join("data");
+        if development || installed {
             fs::create_dir(&forge).unwrap();
             mode(&forge, 0o700);
             fs::write(forge.join("mode"), "status").unwrap();
+        }
+        if installed {
+            let binary = data.join("deck-forge/deck-forge");
+            fs::create_dir_all(binary.parent().unwrap()).unwrap();
+            fs::write(&binary, include_bytes!("fake_forge.py")).unwrap();
+            mode(&binary, 0o700);
+        }
+        if development {
             command.arg("serve").arg("--state-dir").arg(&deck2)
                 .arg("--forge-dev-state-dir").arg(&forge);
         } else {
@@ -86,6 +96,7 @@ async fn serve_is_standalone_for_all_deck1_root_states() {
             .env("HOME", home)
             .env("XDG_CONFIG_HOME", &config)
             .env("XDG_STATE_HOME", &state)
+            .env("XDG_DATA_HOME", &data)
             .env("CODEX_HOME", home.join("codex"))
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -171,7 +182,7 @@ async fn serve_is_standalone_for_all_deck1_root_states() {
             );
             if endpoint == "/api/forge/status" {
                 let summary: serde_json::Value = response.json().await.unwrap();
-                if development {
+                if development || installed {
                     assert_eq!(summary["status"], "ok");
                     assert_eq!(summary["page"]["items"][0]["id"], "w");
                 } else {
@@ -198,7 +209,7 @@ async fn serve_is_standalone_for_all_deck1_root_states() {
             thread::sleep(Duration::from_millis(20));
         }
         assert!(host.0.try_wait().unwrap().is_some_and(|s| s.success()));
-        if legacy == "malformed" || development {
+        if legacy == "malformed" || development || installed {
             let mut log = String::new();
             host.0
                 .stderr
