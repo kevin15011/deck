@@ -5,9 +5,9 @@ use axum::{
     http::HeaderMap,
     response::{IntoResponse, Response},
 };
-use deck2_shared::{Phase, Task};
+use deck2_shared::{Phase, Receipt, Session, Task};
 use futures_util::{StreamExt, stream};
-use rusqlite::{Connection, OptionalExtension, ffi};
+use rusqlite::{Connection, ffi};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::{
@@ -24,15 +24,16 @@ use std::{
 use tokio::sync::watch;
 
 const COLLECTIONS: [&str; 3] = ["sessions", "receipts", "tasks"];
-const REPLAY_FRAMES: usize = 32;
+// Allow several seconds of small streaming deltas even at 10 ms per refresh.
+pub(crate) const REPLAY_FRAMES: usize = 512;
 const REPLAY_BYTES: usize = 4 * 1024 * 1024;
-const TASK_BATCH_LIMIT: usize = 64;
+const BATCH_LIMIT: usize = 64;
 
 #[derive(Default)]
 enum Scope {
     #[default]
     Clean,
-    Tasks(HashSet<i64>),
+    Rows(HashSet<(&'static str, i64)>),
     Full,
 }
 
@@ -40,9 +41,9 @@ impl Scope {
     fn merge(&mut self, other: Self) {
         match (&mut *self, other) {
             (_, Self::Clean) | (Self::Full, _) => {}
-            (Self::Tasks(rows), Self::Tasks(more)) => {
+            (Self::Rows(rows), Self::Rows(more)) => {
                 rows.extend(more);
-                if rows.len() > TASK_BATCH_LIMIT {
+                if rows.len() > BATCH_LIMIT {
                     *self = Self::Full;
                 }
             }
@@ -58,7 +59,7 @@ struct Runtime {
     epoch: String,
     dirty: watch::Sender<u64>,
     changed: watch::Sender<Option<u64>>,
-    snapshot: Mutex<Option<Arc<Value>>>,
+    snapshot: Mutex<Option<Snapshot>>,
     pending: Mutex<Scope>,
     state: Mutex<Projection>,
     #[cfg(test)]
@@ -167,7 +168,7 @@ impl Updates {
         tokio::spawn(async move {
             while dirty.changed().await.is_ok() {
                 // Bound work while output and multiple members are committing.
-                tokio::time::sleep(Duration::from_millis(180)).await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
                 let Some(inner) = Weak::upgrade(&inner) else {
                     break;
                 };
@@ -193,134 +194,251 @@ impl Updates {
     ) -> Result<Option<(Arc<Value>, String)>, Response> {
         let runtime = &self.0;
         let mut snapshot = runtime.snapshot.lock().unwrap();
-        if bootstrap {
-            // Any later commit remains pending even if the full read also sees it.
-            std::mem::take(&mut *runtime.pending.lock().unwrap());
-        } else {
-            match self.read_task_update(app, snapshot.as_deref()) {
-                TaskUpdate::Clean => return Ok(None),
-                TaskUpdate::Scoped(tasks, process_active) => {
-                    let snapshot = Arc::make_mut(snapshot.as_mut().unwrap());
-                    let payload = patch_tasks(snapshot, tasks, process_active);
-                    runtime.publish(payload);
-                    return Ok(None);
-                }
-                TaskUpdate::Full => {}
-            }
-        }
-
         #[cfg(test)]
         let started = std::time::Instant::now();
-        let next = match project_workspace(app) {
-            Ok(next) => Arc::new(next),
-            Err(error) => {
-                *snapshot = None;
-                let mut state = runtime.state.lock().unwrap();
-                state.frames.clear();
-                state.bytes = 0;
-                state.revision += 1;
-                runtime.changed.send_replace(None);
-                return Err(error);
-            }
+        let update = if bootstrap {
+            // Any later commit remains pending even if the full read also sees it.
+            std::mem::take(&mut *runtime.pending.lock().unwrap());
+            Update::Full
+        } else {
+            self.read_update(app, snapshot.as_ref())
         };
+        let payload;
         #[cfg(test)]
-        let projection = started.elapsed();
-        let payload = snapshot.as_ref().and_then(|previous| diff(previous, &next));
+        let projection;
+        match update {
+            Update::Clean => return Ok(None),
+            Update::Scoped(patches, process_active) => {
+                let value = Arc::make_mut(&mut snapshot.as_mut().unwrap().value);
+                #[cfg(test)]
+                {
+                    projection = started.elapsed();
+                }
+                payload = patch_rows(value, patches, process_active);
+            }
+            Update::Full => {
+                let next = match project_workspace(app) {
+                    Ok(next) => Snapshot::new(Arc::new(next)),
+                    Err(error) => {
+                        *snapshot = None;
+                        // Keep the invalidation for retry on the next bootstrap or commit.
+                        *runtime.pending.lock().unwrap() = Scope::Full;
+                        let mut state = runtime.state.lock().unwrap();
+                        state.frames.clear();
+                        state.bytes = 0;
+                        state.revision += 1;
+                        runtime.changed.send_replace(None);
+                        return Err(error);
+                    }
+                };
+                #[cfg(test)]
+                {
+                    projection = started.elapsed();
+                }
+                payload = snapshot
+                    .as_ref()
+                    .and_then(|previous| diff(&previous.value, &next.value));
+                *snapshot = Some(next);
+            }
+        }
+        let next = &snapshot.as_ref().unwrap().value;
         let published = payload.is_some();
-        *snapshot = Some(next.clone());
         let revision = runtime.publish(payload);
         if published {
             #[cfg(test)]
-            runtime.timings.lock().unwrap().push((revision, projection, std::time::Instant::now()));
-            runtime.trace_claude_publication(&next, revision);
+            runtime
+                .timings
+                .lock()
+                .unwrap()
+                .push((revision, projection, std::time::Instant::now()));
+            runtime.trace_claude_publication(next, revision);
         }
-        Ok(bootstrap.then(|| (next, runtime.cursor(revision))))
+        Ok(bootstrap.then(|| (next.clone(), runtime.cursor(revision))))
     }
 
-    fn read_task_update(&self, app: &App, snapshot: Option<&Value>) -> TaskUpdate {
-        use TaskUpdate::*;
-        // Drain invalidations under the same store lock as the row reads.
-        // A receipt/session write cannot slip into a task-only projection.
-        let mut trace = crate::latency::Trace::new("workspace_tasks");
+    fn read_update(&self, app: &App, snapshot: Option<&Snapshot>) -> Update {
+        let mut trace = crate::latency::Trace::new("workspace_rows");
         let active = trace.lock(&app.active, crate::latency::Lock::Active);
         let store = trace.lock(&app.store, crate::latency::Lock::Store);
-        let scope = std::mem::take(&mut *self.0.pending.lock().unwrap());
-        let rows = match scope {
-            Scope::Clean => return Clean,
-            Scope::Tasks(rows) if snapshot.is_some() => rows,
-            _ => return Full,
+        let rows = match std::mem::take(&mut *self.0.pending.lock().unwrap()) {
+            Scope::Clean => return Update::Clean,
+            Scope::Rows(rows) => rows,
+            Scope::Full => return Update::Full,
         };
-        let previous = snapshot.unwrap()["tasks"].as_array().unwrap();
-        let read = || -> Option<_> {
-            let mut stmt = store
-                .conn
-                .prepare_cached("SELECT body FROM tasks WHERE rowid=?1")
-                .ok()?;
-            rows.into_iter()
-                .map(|row| {
-                    let body: String = stmt.query_row([row], |r| r.get(0)).optional().ok()??;
-                    let task: Task = serde_json::from_str(&body).ok()?;
-                    let index = previous.iter().position(|value| value["id"] == task.id)?;
-                    // Failure blockers depend on receipt decisions and worker ownership.
-                    if task
-                        .attempts
-                        .last()
-                        .is_some_and(|a| a.phase == Phase::Failed)
-                    {
-                        return None;
-                    }
-                    Some((index, task))
-                })
-                .collect::<Option<Vec<_>>>()
+        let Some(snapshot) = snapshot else {
+            return Update::Full;
         };
-        let Some(tasks) = read() else { return Full };
-        let Ok(sessions) = store.sessions() else {
-            return Full;
-        };
-        let process_active = active.keys().any(|key| key != crate::quota::AGY_REFRESH_KEY);
+        let process_active = active
+            .keys()
+            .any(|key| key != crate::quota::AGY_REFRESH_KEY);
+        let raw = rows
+            .into_iter()
+            .map(|(table, row)| {
+                // Only static table names from the hook enter this statement. Check
+                // the predecessor as well so a rowid move cannot silently reorder a list.
+                let sql = format!(
+                    "SELECT id,body,(SELECT id FROM {table} WHERE rowid<?1 ORDER BY rowid DESC LIMIT 1)
+                     FROM {table} WHERE rowid=?1"
+                );
+                let mut stmt = store.conn.prepare_cached(&sql).ok()?;
+                let (id, body, prior): (String, String, Option<String>) = stmt
+                    .query_row([row], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .ok()?;
+                Some((table, id, body, prior))
+            })
+            .collect::<Option<Vec<_>>>();
         trace.release();
         drop(store);
         drop(active);
-        Scoped(
-            tasks
-                .into_iter()
-                .map(|(index, mut task)| {
-                    crate::observations::project(
-                        &mut [],
-                        std::slice::from_mut(&mut task),
-                        &sessions,
-                    );
-                    let mut next = serde_json::to_value(task).unwrap();
-                    // Skill deliveries invalidate the full projection under the
-                    // store lock. Task-only updates can reuse the unchanged ledger
-                    // projection for each matching attempt.
-                    let recorded = previous[index]["attempts"].as_array().unwrap();
-                    for attempt in next["attempts"].as_array_mut().unwrap() {
-                        if let Some(skills) = recorded
-                            .iter()
-                            .find(|item| item["id"] == attempt["id"])
-                            .and_then(|item| item.get("skillsLoaded"))
-                        {
-                            attempt["skillsLoaded"] = skills.clone();
-                        }
+
+        let patches = raw.and_then(|rows| {
+            rows.into_iter()
+                .map(|(table, id, body, prior)| {
+                    let index = *snapshot.positions.get(table)?.get(&id)?;
+                    let items = snapshot.value[table].as_array()?;
+                    if prior.as_deref()
+                        != index
+                            .checked_sub(1)
+                            .map(|i| items[i]["id"].as_str().unwrap())
+                    {
+                        return None;
                     }
-                    (index, next)
+                    let next = snapshot.project(table, &items[index], &body)?;
+                    (next["id"] == id).then_some((table, index, next))
                 })
-                .collect(),
-            process_active,
-        )
+                .collect()
+        });
+        match patches {
+            Some(patches) => Update::Scoped(patches, process_active),
+            None => Update::Full,
+        }
     }
 }
 
-enum TaskUpdate {
+type Patch = (&'static str, usize, Value);
+
+enum Update {
     Clean,
-    Scoped(Vec<(usize, Value)>, bool),
+    Scoped(Vec<Patch>, bool),
     Full,
 }
 
-fn patch_tasks(
+// Scoped changes never insert, remove or reorder items. Build the lookup once
+// per canonical snapshot, including the sessions needed for observation scope.
+struct Snapshot {
+    value: Arc<Value>,
+    positions: HashMap<&'static str, HashMap<String, usize>>,
+}
+
+impl Snapshot {
+    fn new(value: Arc<Value>) -> Self {
+        let positions = COLLECTIONS
+            .into_iter()
+            .map(|key| {
+                let positions = value[key]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, item)| (item["id"].as_str().unwrap().to_owned(), i))
+                    .collect();
+                (key, positions)
+            })
+            .collect();
+        Self { value, positions }
+    }
+
+    fn project(&self, table: &str, old: &Value, body: &str) -> Option<Value> {
+        if table == "sessions" {
+            let session: Session = serde_json::from_str(body).ok()?;
+            let next = serde_json::to_value(session).ok()?;
+            // Title is the only change independent of other projections.
+            let mut allowed = old.clone();
+            allowed["title"] = next["title"].clone();
+            return (allowed == next).then_some(next);
+        }
+        // The whole batch is discarded on a non-title session change, so the
+        // previous session is authoritative even in a mixed transaction.
+        let index = *self
+            .positions
+            .get("sessions")?
+            .get(old["session"].as_str()?)?;
+        let session: Session =
+            serde_json::from_value(self.value["sessions"][index].clone()).ok()?;
+        if table == "receipts" {
+            let mut receipt: Receipt = serde_json::from_str(body).ok()?;
+            if receipt.phase != Phase::Running || receipt.session != session.id {
+                return None;
+            }
+            crate::observations::project(std::slice::from_mut(&mut receipt), &mut [], &[session]);
+            let mut next = serde_json::to_value(&receipt).ok()?;
+            crate::execution_view::project_receipt(&receipt, &mut next);
+            // Notification occurrences are immutable for a decision revision.
+            for (i, decision) in next["decisions"].as_array_mut()?.iter_mut().enumerate() {
+                if let Some(seq) = old["decisions"][i].get("notificationSeq") {
+                    decision["notificationSeq"] = seq.clone();
+                }
+            }
+            // Steering eligibility, approvals and task blockers depend on
+            // these inputs. Running turns cannot carry execution issues.
+            for key in [
+                "phase",
+                "attempt",
+                "generation",
+                "mode",
+                "configuration",
+                "can_steer",
+                "steering",
+                "cancel_requested",
+                "decisions",
+            ] {
+                if next[key] != old[key] {
+                    return None;
+                }
+            }
+            // Image shares and skill deliveries independently invalidate Full.
+            next["leadImages"] = old["leadImages"].clone();
+            if let Some(skills) = old.get("skillsLoaded") {
+                next["skillsLoaded"] = skills.clone();
+            }
+            return Some(next);
+        }
+        let mut task: Task = serde_json::from_str(body).ok()?;
+        if task.session != session.id
+            || task
+                .attempts
+                .last()
+                .is_some_and(|a| a.phase == Phase::Failed)
+        {
+            return None;
+        }
+        crate::observations::project(&mut [], std::slice::from_mut(&mut task), &[session]);
+        let mut next = serde_json::to_value(task).ok()?;
+        let attempts = next["attempts"].as_array_mut()?;
+        let recorded = old["attempts"].as_array()?;
+        if attempts.len() != recorded.len() {
+            return None;
+        }
+        for (attempt, previous) in attempts.iter_mut().zip(recorded) {
+            if attempt["id"] != previous["id"]
+                || attempt["phase"] != previous["phase"]
+                || attempt["settled_ms"] != previous["settled_ms"]
+            {
+                return None;
+            }
+            for key in ["skillsLoaded", "executionIssue"] {
+                if let Some(value) = previous.get(key) {
+                    attempt[key] = value.clone();
+                }
+            }
+        }
+        Some(next)
+    }
+}
+
+fn patch_rows(
     snapshot: &mut Value,
-    mut tasks: Vec<(usize, Value)>,
+    mut patches: Vec<Patch>,
     process_active: bool,
 ) -> Option<String> {
     let mut fields = Map::new();
@@ -329,21 +447,19 @@ fn patch_tasks(
         fields.insert("process_active".into(), json!(process_active));
     }
     let mut collections = Map::new();
-    let previous = snapshot["tasks"].as_array_mut().unwrap();
-    tasks.sort_unstable_by_key(|(index, _)| *index);
-    let changed: Vec<_> = tasks
-        .into_iter()
-        .filter_map(|(index, task)| {
-            if previous[index] == task {
-                return None;
-            }
-            previous[index] = task;
-            Some(index)
-        })
-        .collect();
-    let changed: Vec<_> = changed.into_iter().map(|index| &previous[index]).collect();
-    if !changed.is_empty() {
-        collections.insert("tasks".into(), json!({ "changed": changed, "removed": [] }));
+    patches.sort_unstable_by_key(|&(table, index, _)| (table, index));
+    for (table, index, next) in patches {
+        let previous = &mut snapshot[table][index];
+        if *previous != next {
+            *previous = next;
+            let patch = collections
+                .entry(table)
+                .or_insert_with(|| json!({"changed": [], "removed": []}));
+            patch["changed"]
+                .as_array_mut()
+                .unwrap()
+                .push(previous.clone());
+        }
     }
     if fields.is_empty() && collections.is_empty() {
         return None;
@@ -400,13 +516,17 @@ impl Runtime {
         let mut ready = Vec::new();
         samples.retain(|sample| {
             let Some(receipt) = by_id.get(sample.receipt.as_str()).filter(|receipt| {
-                receipt["revision"].as_u64().is_some_and(|revision| revision >= sample.revision)
+                receipt["revision"]
+                    .as_u64()
+                    .is_some_and(|revision| revision >= sample.revision)
             }) else {
                 return true;
             };
             // A terminal result can supersede text before the coalescer publishes
             // it. Only measure deltas that are part of the published snapshot.
-            if receipt["text"].as_str().and_then(|text| text.get(sample.start..sample.end))
+            if receipt["text"]
+                .as_str()
+                .and_then(|text| text.get(sample.start..sample.end))
                 .is_some_and(|text| crate::tasks::digest(text.as_bytes()) == sample.text_digest)
             {
                 ready.push(json!({
@@ -449,22 +569,31 @@ unsafe extern "C" fn updated(
         .transaction
         .lock()
         .unwrap();
-    match table {
-        b"tasks" if action == ffi::SQLITE_UPDATE => match &mut *transaction {
-            Scope::Clean => *transaction = Scope::Tasks(HashSet::from([row])),
-            Scope::Tasks(rows) => {
-                rows.insert(row);
-                if rows.len() > TASK_BATCH_LIMIT {
-                    *transaction = Scope::Full;
-                }
-            }
-            Scope::Full => {}
-        },
-        b"receipts" | b"lead_image_shares" | b"sessions" | b"tasks" | b"meta" | b"projects" | b"decision_commands"
-        | b"session_decisions" | b"decision_replies" | b"configurations" => {
+    let table = match table {
+        b"tasks" => "tasks",
+        b"receipts" => "receipts",
+        b"sessions" => "sessions",
+        b"activity_steps" | b"diagnostics" | b"read_snapshots" | b"snapshot_views"
+        | b"snapshot_accesses" | b"storage_pending" | b"storage_categories"
+        | b"storage_sessions" | b"storage_projects" => return,
+        _ => {
             *transaction = Scope::Full;
+            return;
         }
-        _ => {}
+    };
+    if action != ffi::SQLITE_UPDATE {
+        *transaction = Scope::Full;
+        return;
+    }
+    match &mut *transaction {
+        Scope::Clean => *transaction = Scope::Rows(HashSet::from([(table, row)])),
+        Scope::Rows(rows) => {
+            rows.insert((table, row));
+            if rows.len() > BATCH_LIMIT {
+                *transaction = Scope::Full;
+            }
+        }
+        Scope::Full => {}
     }
 }
 
@@ -637,12 +766,236 @@ fn resync() -> (Option<Option<u64>>, Bytes) {
 }
 
 #[cfg(test)]
+thread_local! {
+    pub(crate) static RECEIPT_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
 #[path = "workspace_bench.rs"]
 mod bench;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn scoped_replay_survives_64_updates_then_resyncs_after_eviction() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store =
+            crate::Store::open(&dir.path().join("state.db"), dir.path().to_str().unwrap()).unwrap();
+        let mut session = bench::seed(&mut store, 1).remove(0).session;
+        let app = App::new(
+            store,
+            "127.0.0.1:1234".into(),
+            "/missing".into(),
+            None,
+            "admin".into(),
+            "recover".into(),
+        );
+        let updates = &app.workspace_updates;
+        let (_, cursor) = updates.refresh(&app, true).unwrap().unwrap();
+        let start = updates.0.parse_cursor(&cursor).unwrap();
+        let rename = |session: &mut Session, revision| {
+            session.title = format!("Title {revision}");
+            app.store.lock().unwrap().save_session(session).unwrap();
+            updates.refresh(&app, false).unwrap();
+        };
+        for revision in 1..=64 {
+            rename(&mut session, revision);
+        }
+        let mut replay = bench::subscribe(&app, &cursor).await;
+        for revision in 1..=64 {
+            let frame = replay.next().await.unwrap().unwrap();
+            let id = updates.0.cursor(start + revision);
+            assert!(frame.starts_with(format!("id: {id}\nevent: delta\n").as_bytes()));
+        }
+        for revision in 65..=REPLAY_FRAMES as u64 + 1 {
+            rename(&mut session, revision);
+        }
+        let mut expired = bench::subscribe(&app, &cursor).await;
+        assert!(
+            expired
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .starts_with(b"event: resync")
+        );
+    }
+
+    #[test]
+    fn scoped_updates_match_canonical_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store =
+            crate::Store::open(&dir.path().join("state.db"), dir.path().to_str().unwrap()).unwrap();
+        let mut writer = bench::seed(&mut store, 2).remove(0);
+        let app = App::new(
+            store,
+            "127.0.0.1:1234".into(),
+            "/missing".into(),
+            None,
+            "admin".into(),
+            "recover".into(),
+        );
+        let updates = &app.workspace_updates;
+        updates.refresh(&app, true).unwrap();
+        let check = |full: bool| {
+            let before = updates
+                .0
+                .snapshot
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .value
+                .clone();
+            let revision = updates.0.state.lock().unwrap().revision;
+            crate::sessions::SESSION_SCANS.set(0);
+            RECEIPT_SCANS.set(0);
+            updates.refresh(&app, false).unwrap();
+            let scans = (crate::sessions::SESSION_SCANS.get(), RECEIPT_SCANS.get());
+            let canonical = project_workspace(&app).unwrap();
+            assert_eq!(
+                updates
+                    .0
+                    .snapshot
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|s| s.value.as_ref()),
+                Some(&canonical)
+            );
+            assert_eq!((scans.0 > 0, scans.1 > 0), (full, full));
+            let state = updates.0.state.lock().unwrap();
+            if let Some(delta) = diff(&before, &canonical) {
+                assert_eq!(state.revision, revision + 1);
+                let frame = std::str::from_utf8(&state.frames.back().unwrap().1).unwrap();
+                assert_eq!(frame.split_once("data: ").unwrap().1.trim(), delta);
+            } else {
+                assert_eq!(state.revision, revision);
+            }
+        };
+        writer.receipt.text.push_str("more");
+        app.store.lock().unwrap().save(&mut writer.receipt).unwrap();
+        check(false);
+        writer.task.revision += 1;
+        app.store.lock().unwrap().save_task(&writer.task).unwrap();
+        check(false);
+        writer.session.title.push_str(" renamed");
+        app.store
+            .lock()
+            .unwrap()
+            .save_session(&writer.session)
+            .unwrap();
+        check(false);
+        {
+            let mut store = app.store.lock().unwrap();
+            writer.session.title.push('!');
+            writer.receipt.text.push('!');
+            writer.task.revision += 1;
+            store.save_session(&writer.session).unwrap();
+            store.save(&mut writer.receipt).unwrap();
+            store.save_task(&writer.task).unwrap();
+        }
+        check(false);
+        {
+            let store = app.store.lock().unwrap();
+            store
+                .conn
+                .execute_batch("BEGIN; UPDATE receipts SET body='{}'; ROLLBACK;")
+                .unwrap();
+        }
+        assert!(matches!(*updates.0.pending.lock().unwrap(), Scope::Clean));
+        check(false);
+        writer.receipt.can_steer = true;
+        app.store.lock().unwrap().save(&mut writer.receipt).unwrap();
+        check(true);
+        writer.session.native = Some(deck2_shared::NativeContext {
+            thread: writer.receipt.thread.clone().unwrap(),
+            mode: writer.receipt.mode.clone(),
+            runner: None,
+            provenance: None,
+        });
+        app.store
+            .lock()
+            .unwrap()
+            .save_session(&writer.session)
+            .unwrap();
+        check(true);
+        writer.session.original_generation = Some(42);
+        app.store
+            .lock()
+            .unwrap()
+            .save_session(&writer.session)
+            .unwrap();
+        check(true);
+        writer.receipt.phase = Phase::Completed;
+        app.store.lock().unwrap().save(&mut writer.receipt).unwrap();
+        check(true);
+        writer.receipt.id.push_str("-new");
+        app.store.lock().unwrap().save(&mut writer.receipt).unwrap();
+        check(true);
+
+        // A missing row cannot acknowledge the batch. A corrupt row also
+        // fails the full read and must leave a retry and a replay gap.
+        updates
+            .0
+            .invalidate(Scope::Rows(HashSet::from([("tasks", -1)])));
+        check(true);
+        app.store
+            .lock()
+            .unwrap()
+            .conn
+            .execute(
+                "UPDATE receipts SET body='{}' WHERE id=?1",
+                [&writer.receipt.id],
+            )
+            .unwrap();
+        assert!(updates.refresh(&app, false).is_err());
+        assert!(matches!(*updates.0.pending.lock().unwrap(), Scope::Full));
+        assert!(updates.0.state.lock().unwrap().frames.is_empty());
+        assert!(updates.0.changed.borrow().is_none());
+        app.store.lock().unwrap().save(&mut writer.receipt).unwrap();
+        let (recovered, _) = updates.refresh(&app, true).unwrap().unwrap();
+        assert_eq!(*recovered, project_workspace(&app).unwrap());
+    }
+
+    #[test]
+    fn scope_limit_counts_distinct_rows_across_tables_and_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let updates = Updates::default();
+        let conn = Connection::open(dir.path().join("state.db")).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE receipts(id INTEGER PRIMARY KEY, body TEXT);
+             CREATE TABLE sessions(body TEXT);
+             CREATE TABLE tasks(body TEXT);
+             INSERT INTO sessions VALUES ('a');
+             INSERT INTO tasks VALUES ('a');
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<65)
+             INSERT INTO receipts SELECT i,'a' FROM n;",
+        )
+        .unwrap();
+        updates.observe(&conn);
+        conn.execute_batch(
+            "BEGIN;
+             UPDATE receipts SET body='b' WHERE id<=62;
+             UPDATE receipts SET body='c' WHERE id<=62;
+             UPDATE sessions SET body='b';
+             COMMIT;
+             UPDATE tasks SET body='b';",
+        )
+        .unwrap();
+        assert!(matches!(&*updates.0.pending.lock().unwrap(), Scope::Rows(rows) if rows.len()==64));
+        conn.execute_batch("UPDATE receipts SET body='d' WHERE id=63")
+            .unwrap();
+        assert!(matches!(
+            std::mem::take(&mut *updates.0.pending.lock().unwrap()),
+            Scope::Full
+        ));
+        conn.execute_batch("UPDATE receipts SET body='e'").unwrap();
+        assert!(matches!(*updates.0.pending.lock().unwrap(), Scope::Full));
+    }
 
     #[test]
     fn workspace_commit_signal_follows_the_wal_commit() {
@@ -692,7 +1045,9 @@ mod tests {
         .unwrap();
         assert_eq!(*dirty.borrow_and_update(), 2);
         let scope = std::mem::take(&mut *updates.0.pending.lock().unwrap());
-        assert!(matches!(scope, Scope::Tasks(rows) if rows == HashSet::from([1, 2])));
+        assert!(
+            matches!(scope, Scope::Rows(rows) if rows == HashSet::from([("tasks",1), ("tasks",2)]))
+        );
 
         conn.execute_batch(
             "BEGIN;
@@ -722,11 +1077,15 @@ mod tests {
         expected["tasks"] = json!([a, b]);
         expected["process_active"] = json!(false);
         assert_eq!(
-            patch_tasks(&mut patched, vec![(1, b.clone()), (0, a)], false),
+            patch_rows(
+                &mut patched,
+                vec![("tasks", 1, b.clone()), ("tasks", 0, a)],
+                false
+            ),
             diff(&old, &expected)
         );
         assert_eq!(patched, expected);
-        assert_eq!(patch_tasks(&mut patched, vec![(1, b)], false), None);
+        assert_eq!(patch_rows(&mut patched, vec![("tasks", 1, b)], false), None);
     }
 
     #[test]

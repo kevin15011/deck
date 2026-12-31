@@ -3,13 +3,13 @@ use crate::{Store, configuration::Assignment, tasks::Authority};
 use deck2_shared::{API, Mode, NativeProvenance, Receipt, Session, Submit};
 use std::{sync::Barrier, time::Instant};
 
-struct Writer {
-    session: Session,
-    receipt: Receipt,
-    task: Task,
+pub(super) struct Writer {
+    pub(super) session: Session,
+    pub(super) receipt: Receipt,
+    pub(super) task: Task,
 }
 
-fn seed(store: &mut Store) -> Vec<Writer> {
+pub(super) fn seed(store: &mut Store, count: usize) -> Vec<Writer> {
     let native = NativeProvenance {
         runner: "opencode 1.19.1".into(),
         integration: "fixture".into(),
@@ -38,7 +38,7 @@ fn seed(store: &mut Store) -> Vec<Writer> {
     let mut session = store.session_by_id(&store.session).unwrap();
     let mut writers: Vec<Writer> = Vec::new();
     store.conn.execute_batch("BEGIN IMMEDIATE").unwrap();
-    for i in 0..100 {
+    for i in 0..count {
         if i > 0 {
             session.id = format!("session-{i}");
             store.save_session(&session).unwrap();
@@ -53,7 +53,7 @@ fn seed(store: &mut Store) -> Vec<Writer> {
         }
     }
     store.conn.execute_batch("COMMIT").unwrap();
-    assert_eq!(store.sessions().unwrap().len(), 100);
+    assert_eq!(store.sessions().unwrap().len(), count);
     assert_eq!(
         store
             .all()
@@ -61,7 +61,7 @@ fn seed(store: &mut Store) -> Vec<Writer> {
             .iter()
             .filter(|r| r.phase == Phase::Completed)
             .count(),
-        1000
+        count * 10
     );
     for (i, session) in store.sessions().unwrap().into_iter().take(4).enumerate() {
         let mut receipt = receipt.clone();
@@ -152,7 +152,7 @@ impl Writer {
     }
 }
 
-async fn subscribe(
+pub(super) async fn subscribe(
     app: &App,
     cursor: &str,
 ) -> impl futures_util::Stream<Item = Result<Bytes, axum::Error>> + Unpin + use<> {
@@ -194,7 +194,7 @@ async fn workspace_four_writers() {
     let dir = tempfile::tempdir_in(base).unwrap();
     let mut store =
         Store::open(&dir.path().join("state.db"), dir.path().to_str().unwrap()).unwrap();
-    let mut writers = seed(&mut store);
+    let mut writers = seed(&mut store, 100);
     let app = App::new(
         store,
         "127.0.0.1:1234".into(),
@@ -264,6 +264,16 @@ async fn workspace_four_writers() {
         .await
         .expect("missing SSE publication");
     }
+    // The measured bursts can now fit in replay. Exercise byte eviction after
+    // the last sample, independently of how many commits were coalesced.
+    runtime.publish(Some(
+        json!({
+            "fields": {"availability": "x".repeat(REPLAY_BYTES)},
+            "removed": [],
+            "collections": {}
+        })
+        .to_string(),
+    ));
     assert!(
         lagging
             .next()
@@ -273,7 +283,11 @@ async fn workspace_four_writers() {
             .starts_with(b"event: resync")
     );
     // refresh holds snapshot through publication and timing collection.
-    let _snapshot = runtime.snapshot.lock().unwrap();
+    let snapshot = runtime.snapshot.lock().unwrap();
+    assert_eq!(
+        *snapshot.as_ref().unwrap().value,
+        project_workspace(&app).unwrap()
+    );
     let timings = runtime.timings.lock().unwrap();
     let published: HashMap<_, _> = timings.iter().map(|&(rev, _, at)| (rev, at)).collect();
     assert_eq!(samples.len(), 400);

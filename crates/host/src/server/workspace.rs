@@ -42,6 +42,8 @@ pub(crate) fn project_workspace(app: &App) -> Result<serde_json::Value, Response
     let storage = |error: String| problem(StatusCode::SERVICE_UNAVAILABLE, "storage", error);
     // Capture the durable rows under the admission locks. Only turns with
     // approvals or a possible steering role need decoding before release.
+    #[cfg(test)]
+    crate::workspace_events::RECEIPT_SCANS.with(|count| count.set(count.get() + 1));
     let receipt_rows = (|| -> rusqlite::Result<Vec<(String, bool)>> {
         let mut stmt = store.conn.prepare_cached(
             "SELECT body, COALESCE(json_array_length(body, '$.decisions') > 0

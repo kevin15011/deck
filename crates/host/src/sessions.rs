@@ -32,6 +32,11 @@ impl RemovalPreview {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SESSION_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Store {
     pub fn host_id(&self) -> Result<String, String> {
         self.conn
@@ -39,6 +44,8 @@ impl Store {
             .map_err(|_| "Cannot read host identity".into())
     }
     pub fn sessions(&self) -> Result<Vec<Session>, String> {
+        #[cfg(test)]
+        SESSION_SCANS.set(SESSION_SCANS.get() + 1);
         let mut stmt = self
             .conn
             .prepare("SELECT body FROM sessions ORDER BY rowid")
