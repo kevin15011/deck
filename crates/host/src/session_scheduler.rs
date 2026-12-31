@@ -302,10 +302,11 @@ impl Store {
         }
         for t in self.tasks()? {
             for (i, a) in t.attempts.iter().enumerate() {
-                if occupied(a) && (*mode != Mode::SessionV1
-                    || !connected(&t)
-                    || serial(&t,a)
-                    || (t.session == session && a.phase == Phase::Uncertain))
+                if ((a.phase == Phase::Accepted && a.settled_ms.is_none()) || occupied(a))
+                    && (*mode != Mode::SessionV1
+                        || !connected(&t)
+                        || serial(&t, a)
+                        || (t.session == session && a.phase == Phase::Uncertain))
                 {
                     return Ok(Some(self.member_wait(&t, i)));
                 }
