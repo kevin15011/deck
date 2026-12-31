@@ -7,12 +7,13 @@ export function SessionBranch({session,working}:{session:string;working:boolean}
   setBranch(undefined);
   if(!session)return;
   let generation=0,controller:AbortController|undefined;
-  let pendingActivity=false;
-  const update=()=>{
-   if(controller)return;
+  const update=(force=false)=>{
+   if(!force&&controller)return;
+   controller?.abort();
    const current=++generation;
    controller=new AbortController();
-   void request('GET',`/api/sessions/${encodeURIComponent(session)}/git-identity`,undefined,controller.signal).then(value=>{
+   const signal=AbortSignal.any([controller.signal,AbortSignal.timeout(5000)]);
+   void request('GET',`/api/sessions/${encodeURIComponent(session)}/git-identity`,undefined,signal).then(value=>{
     if(current!==generation||!value||typeof value!=='object'||Array.isArray(value))return;
     const name='currentBranch' in value?value.currentBranch:null;
     if(name===null||name==='')setBranch(undefined);
@@ -22,24 +23,22 @@ export function SessionBranch({session,working}:{session:string;working:boolean}
    }).finally(()=>{
     if(current!==generation)return;
     controller=undefined;
-    if(pendingActivity){pendingActivity=false;update();}
    });
   };
-  refresh.current=()=>{
-   if(controller)pendingActivity=true;
-   else update();
-  };
-  const poll=()=>{if(document.visibilityState==='visible')update();};
+  refresh.current=()=>update(true);
+  const poll=()=>{if(document.visibilityState==='visible')update(false);};
+  const visible=()=>{if(document.visibilityState==='visible')update(true);};
+  const focus=()=>update(true);
   const timer=window.setInterval(poll,5000);
-  window.addEventListener('focus',update);
-  document.addEventListener('visibilitychange',poll);
+  window.addEventListener('focus',focus);
+  document.addEventListener('visibilitychange',visible);
   return()=>{
    ++generation;
    controller?.abort();
    refresh.current=undefined;
    window.clearInterval(timer);
-   window.removeEventListener('focus',update);
-   document.removeEventListener('visibilitychange',poll);
+   window.removeEventListener('focus',focus);
+   document.removeEventListener('visibilitychange',visible);
   };
  },[session]);
  useEffect(()=>{refresh.current?.();},[session,working]);

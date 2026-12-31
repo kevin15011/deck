@@ -78,10 +78,13 @@ test('a session switch aborts the old request and ignores its late response', as
  expect(await reply(0,{currentBranch:'stale'})).toBe('new');
 });
 
-test('ticks and focus do not stack requests, activity changes refresh immediately', async () => {
- expect(await page.evaluate<number>("tick(); tick(); window.dispatchEvent(new Event('focus')); calls.length")).toBe(1);
- await reply(0,{});
- expect(await page.evaluate<number>("selectSession('a',true); calls.length")).toBe(2);
+test('ticks do not stack requests while focus and activity changes supersede stale reads', async () => {
+ expect(await page.evaluate<number>('tick(); tick(); calls.length')).toBe(1);
+ expect(await page.evaluate<number>("window.dispatchEvent(new Event('focus')); calls.length")).toBe(2);
+ expect(await page.evaluate<boolean>('calls[0].signal.aborted')).toBe(true);
+ expect(await reply(1,{currentBranch:'focused-branch'})).toBe('focused-branch');
+ expect(await reply(0,{currentBranch:'stale-branch'})).toBe('focused-branch');
+ expect(await page.evaluate<number>("selectSession('a',true); calls.length")).toBe(3);
 });
 
 test('busy preserves the branch while detached and unavailable identities clear it', async () => {
