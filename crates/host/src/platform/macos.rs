@@ -836,10 +836,22 @@ mod tests {
 
     #[test]
     fn trust_candidates_reject_extended_permissions_on_the_open_inode() {
+        struct ClearAcl<'a>(&'a Path);
+
+        impl Drop for ClearAcl<'_> {
+            fn drop(&mut self) {
+                let status = Command::new("/bin/chmod").arg("-N").arg(self.0).status();
+                if !std::thread::panicking() {
+                    assert!(status.unwrap().success(), "failed to clear fixture ACL");
+                }
+            }
+        }
+
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("directory");
         fs::create_dir(&path).unwrap();
         let pinned = open_trust_candidate(&path).unwrap();
+        let clear_acl = ClearAcl(&path);
         assert!(
             Command::new("/bin/chmod")
                 .args(["+a", "everyone deny delete"])
@@ -862,6 +874,8 @@ mod tests {
             open_trust_candidate(&path).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
         );
+        drop(clear_acl);
+        temp.close().unwrap();
     }
 
     #[test]
