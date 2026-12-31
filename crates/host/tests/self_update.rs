@@ -119,7 +119,15 @@ fn release_packaging_matches_the_updater_contract() {
         .unwrap();
 }
 
+// Concurrent copies of the macOS host can stall even a tiny protocol probe
+// in dyld before it runs. Bound the number of independent host trees while
+// keeping real parent, candidate and rollback processes concurrent within each.
+#[cfg(target_os = "macos")]
+static HOSTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
 struct Fixture {
+    #[cfg(target_os = "macos")]
+    _host_slot: tokio::sync::SemaphorePermit<'static>,
     host: Child,
     _root: tempfile::TempDir,
     state: PathBuf,
@@ -170,6 +178,8 @@ impl Fixture {
 
     async fn launch(mode: Option<&str>, configure: impl FnOnce(&mut Command)) -> Self {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        #[cfg(target_os = "macos")]
+        let slot = HOSTS.acquire().await.unwrap();
         let root = tempfile::tempdir().unwrap();
         let executable = root.path().join("deck");
         // The host canonicalizes state paths. On macOS /tmp is a symlink.
@@ -262,6 +272,8 @@ impl Fixture {
             .unwrap()
             .into();
         Self {
+            #[cfg(target_os = "macos")]
+            _host_slot: slot,
             host,
             _root: root,
             state,
@@ -520,6 +532,7 @@ wire.write("ready\n")
 wire.flush()
 assert wire.readline() == "go\n"
 if {behavior:?} == "after go":
+    pathlib.Path(state, "received-go").touch()
     sys.exit(72)
 journal = pathlib.Path(state, "activation.json")
 tx = json.loads(journal.read_text())
@@ -1074,6 +1087,82 @@ async fn managed_parent_survives_exec_and_drains_on_stop() {
     assert!(deck.request(None, true).await.is_err());
 }
 
+fn queue_waiting_turn(state: &Path) {
+    let mut store = deck2::Store::open(&state.join("state.db"), "").unwrap();
+    let session=serde_json::from_value(json!({"api":deck2_shared::API,"id":"pending-stop","title":"Waiting","members":{"lead":{"runnerId":"codex","modelId":"gpt-6.1-sol"}}})).unwrap();
+    store.create_session(&session).unwrap();
+    let input=serde_json::from_value(json!({"api":deck2_shared::API,"id":"waiting-for-next-login","session":"pending-stop","prompt":"Wait","mode":"session_v1","queue":true})).unwrap();
+    assert_eq!(
+        store.admit(&input).unwrap().phase,
+        deck2_shared::Phase::Queued
+    );
+}
+
+fn assert_turn_waiting(state: &Path) {
+    let db = rusqlite::Connection::open(state.join("state.db")).unwrap();
+    let phase: String = db
+        .query_row(
+            "SELECT json_extract(body,'$.phase') FROM receipts WHERE id='waiting-for-next-login'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(phase, "queued", "pending stop dispatched the waiting turn");
+}
+
+#[tokio::test]
+async fn parent_loss_before_admission_leaves_waiting_turn_queued() {
+    use std::os::{fd::AsRawFd, unix::fs::PermissionsExt};
+    use tokio::io::AsyncBufReadExt;
+    #[cfg(target_os = "macos")]
+    let _slot = HOSTS.acquire().await.unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().canonicalize().unwrap();
+    let state = root.join("s");
+    fs::create_dir(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    deck2::Store::open(&state.join("state.db"), root.to_str().unwrap()).unwrap();
+    queue_waiting_turn(&state);
+    let (parent, child) = tokio::net::UnixStream::pair().unwrap();
+    let fd = child.as_raw_fd();
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_deck"));
+    command
+        .args(["serve", "--foreground", "--no-open", "--state-dir"])
+        .arg(&state)
+        .arg(format!("--managed-fd={fd}"))
+        .env("HOME", &root)
+        .env("XDG_DATA_HOME", &root)
+        .env("PATH", "/usr/bin:/bin")
+        .env("DECK_UPDATE_DISABLED", "1")
+        .kill_on_drop(true);
+    // Transfer only the fake parent's control socket to the foreground host.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut host = command.spawn().unwrap();
+    drop(child);
+    let mut wire = tokio::io::BufReader::new(parent).lines();
+    let deadline = Duration::from_secs(15);
+    let message = tokio::time::timeout(deadline, wire.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(message.starts_with("deck-managed-v2 serving "));
+    drop(wire);
+    let status = tokio::time::timeout(deadline, host.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!status.success());
+    assert_turn_waiting(&state);
+}
+
 #[tokio::test]
 async fn managed_parent_tracks_two_signed_handoffs_and_pending_stop() {
     let (origin, artifacts) = release_server().await;
@@ -1139,16 +1228,7 @@ async fn managed_parent_tracks_two_signed_handoffs_and_pending_stop() {
                 unsafe { libc::kill(deck.host.id() as i32, libc::SIGTERM) },
                 0
             );
-            {
-                let mut store = deck2::Store::open(&deck.state.join("state.db"), "").unwrap();
-                let session=serde_json::from_value(json!({"api":deck2_shared::API,"id":"pending-stop","title":"Waiting","members":{"lead":{"runnerId":"codex","modelId":"gpt-6.1-sol"}}})).unwrap();
-                store.create_session(&session).unwrap();
-                let input=serde_json::from_value(json!({"api":deck2_shared::API,"id":"waiting-for-next-login","session":"pending-stop","prompt":"Wait","mode":"session_v1","queue":true})).unwrap();
-                assert_eq!(
-                    store.admit(&input).unwrap().phase,
-                    deck2_shared::Phase::Queued
-                );
-            }
+            queue_waiting_turn(&deck.state);
             fs::write(deck.state.join("release"), "").unwrap();
             loop {
                 if let Some(status) = deck.host.try_wait().unwrap() {
@@ -1164,9 +1244,7 @@ async fn managed_parent_tracks_two_signed_handoffs_and_pending_stop() {
             );
             assert!(no_backup(&deck.executable));
             assert!(!deck.state.join("activation.json").exists());
-            let db = rusqlite::Connection::open(deck.state.join("state.db")).unwrap();
-            let phase:String=db.query_row("SELECT json_extract(body,'$.phase') FROM receipts WHERE id='waiting-for-next-login'",[],|row|row.get(0)).unwrap();
-            assert_eq!(phase, "queued", "pending stop dispatched the waiting turn");
+            assert_turn_waiting(&deck.state);
             assert!(deck.request(None, true).await.is_err());
         }
     }
@@ -1265,6 +1343,10 @@ async fn crash_after_go_preserves_both_inodes_and_intent() {
         assert!(Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+    assert!(
+        deck.state.join("received-go").exists(),
+        "candidate never received go"
+    );
     let record: Value =
         serde_json::from_slice(&fs::read(deck.state.join("activation.json")).unwrap()).unwrap();
     assert_eq!(record["phase"], "Intent");

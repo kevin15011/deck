@@ -127,6 +127,23 @@ fn mismatch() -> io::Error {
 
 impl Transaction {
     pub fn prepare(state: &Path, target: &Path, previous: &File, next: &File) -> io::Result<Self> {
+        let tx = Self::record_prepared(state, target, previous, next)?;
+        publish(&target.parent().unwrap().join(PENDING), &tx.owner(state))?;
+        let backup = tx.backup();
+        fs::hard_link(target, &backup)?;
+        File::open(target.parent().unwrap())?.sync_all()?;
+        if identity(fs::symlink_metadata(&backup)?)? != tx.previous {
+            return Err(mismatch());
+        }
+        Ok(tx)
+    }
+
+    fn record_prepared(
+        state: &Path,
+        target: &Path,
+        previous: &File,
+        next: &File,
+    ) -> io::Result<Self> {
         let dir = target.parent().unwrap();
         require_clear(dir)?;
         let tx = Self {
@@ -140,14 +157,11 @@ impl Transaction {
         if state.join(RECORD).try_exists()? {
             return Err(mismatch());
         }
-        let backup = tx.backup();
-        fs::hard_link(target, &backup)?;
-        File::open(target.parent().unwrap())?.sync_all()?;
-        if identity(fs::symlink_metadata(&backup)?)? != tx.previous {
-            return Err(mismatch());
-        }
+        // Fence other states before publishing Prepared. Until the owner marker
+        // replaces this proof, the original inode is installed and no backup
+        // exists, so owner recovery is safe with or without the journal.
+        publish(&dir.join(PENDING), &tx.settled_marker(state)?)?;
         publish(&state.join(RECORD), &tx)?;
-        publish(&dir.join(PENDING), &tx.owner(state))?;
         Ok(tx)
     }
 
@@ -474,6 +488,34 @@ mod tests {
         fs::remove_file(dir.join(RECORD)).unwrap();
         assert!(reconcile(&dir, &target).is_err());
         assert!(tx.backup().exists() && dir.join(PENDING).exists());
+    }
+
+    #[test]
+    fn prepared_journal_already_fences_foreign_state() {
+        pin_exe();
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().canonicalize().unwrap();
+        let target = dir.join("deck");
+        let other = dir.join("other");
+        fs::create_dir(&other).unwrap();
+        fs::write(&target, "old").unwrap();
+        let old = File::open(&target).unwrap();
+        let next = tempfile::NamedTempFile::new_in(&dir).unwrap();
+        let tx = Transaction::record_prepared(&dir, &target, &old, next.as_file()).unwrap();
+        assert!(reconcile(&other, &target).is_err());
+        assert!(Transaction::prepare(&other, &target, &old, next.as_file()).is_err());
+        assert!(!other.join(RECORD).exists());
+        reconcile(&dir, &target).unwrap();
+        assert!(!reconcile(&dir, &target).unwrap());
+        assert!(!tx.backup().exists());
+        require_clear(&dir).unwrap();
+
+        // Also model interruption between the fence and the journal.
+        Transaction::record_prepared(&dir, &target, &old, next.as_file()).unwrap();
+        remove_synced(&dir, RECORD).unwrap();
+        assert!(reconcile(&other, &target).is_err());
+        reconcile(&dir, &target).unwrap();
+        require_clear(&dir).unwrap();
     }
 
     #[test]

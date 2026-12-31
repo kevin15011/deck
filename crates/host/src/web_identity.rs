@@ -944,6 +944,20 @@ pub async fn control(
         );
     }
     if body["command"] == "stop" {
+        // Native control bypasses the API admission middleware. Exclude both
+        // restart writers and latch shutdown under the queue admission lock.
+        let conflict = || problem(
+            StatusCode::CONFLICT,
+            "shutting_down",
+            "Deck is restarting or shutting down. Retry stop after the transition.",
+        );
+        let Ok(_admission) = app.restart.admission.try_read() else {
+            return conflict();
+        };
+        let _active = app.active.lock().unwrap();
+        if app.shutdown_requested.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return conflict();
+        }
         app.stop_request.notify_one();
         return Json(json!({"stopping":true})).into_response();
     }
@@ -1415,6 +1429,51 @@ mod tests {
         assert!(!i.boundary(&h, &Method::POST, "127.0.0.1:3333", peer));
         assert!(i.boundary(&h, &Method::GET, "127.0.0.1:3333", peer));
     }
+    #[tokio::test]
+    async fn authenticated_stop_serializes_with_restart_admission() {
+        use std::sync::atomic::Ordering;
+        let f = Fixture::new();
+        let router = crate::server::router(f.app.clone());
+        let stop = |admin: &str| {
+            let mut req = f.req("/web-control");
+            *req.method_mut() = Method::POST;
+            req.headers_mut()
+                .insert("content-type", "application/json".parse().unwrap());
+            *req.body_mut() = Body::from(json!({"admin":admin,"command":"stop"}).to_string());
+            router.clone().oneshot(req)
+        };
+        assert_eq!(stop("wrong").await.unwrap().status(), StatusCode::FORBIDDEN);
+        let admission = f.app.restart.admission.write().await;
+        assert_eq!(
+            stop("native-admin").await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        drop(admission);
+        assert!(!f.app.shutdown_requested.load(Ordering::SeqCst));
+        assert_eq!(stop("native-admin").await.unwrap().status(), StatusCode::OK);
+        assert!(f.app.shutdown_requested.load(Ordering::SeqCst));
+        assert!(!f.app.restart.pending());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            f.app.stop_request.notified(),
+        )
+        .await
+        .unwrap();
+
+        let f = Fixture::new();
+        let binary = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        f.app
+            .restart
+            .request(&f.app, crate::application::RestartPlan::Installed(binary));
+        let response = super::control(
+            axum::extract::State(f.app.clone()),
+            Json(json!({"admin":"native-admin","command":"stop"})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert!(f.app.restart.pending());
+    }
+
     #[tokio::test]
     async fn native_pairing_lists_and_revokes_without_history() {
         let f = Fixture::new();

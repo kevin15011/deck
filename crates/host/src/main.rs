@@ -415,6 +415,9 @@ async fn run(cli: Cli, deferred: &mut Option<DeferredRestart>) -> Result<(), Str
                 .post(format!("http://{addr}/web-control"))
                 .json(&serde_json::json!({"admin":launch.admin,"command":"stop"}))
                 .send().await.map_err(|_| "Host is not reachable")?;
+            if response.status() == reqwest::StatusCode::CONFLICT {
+                return Err("Deck is restarting or shutting down. Retry stop after the transition.".into());
+            }
             if !response.status().is_success() { return Err("Host rejected shutdown".into()); }
             println!("Deck shutdown requested.");
             Ok(())
