@@ -161,7 +161,12 @@ async fn wait_for(app: &App, id: &str, until: impl Fn(&Receipt) -> bool) -> Rece
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("Claude SDK receipt {id} did not reach the requested state"))
+    .unwrap_or_else(|_| {
+        panic!(
+            "Claude SDK receipt {id} did not reach the requested state: {:?}",
+            app.receipt(id).map(|r| (r.phase, r.detail))
+        )
+    })
 }
 
 fn send_command(id: &str, prompt: &str) -> Value {
@@ -506,6 +511,49 @@ async fn verify_auth_timeout(host: &App, dir: &Path) {
     let done = wait_for(host, "auth-retry", |r| r.phase == Phase::Completed).await;
     assert_eq!(done.attempt, queued.attempt);
     assert_eq!(wire_rows(dir).len(), 1);
+}
+
+async fn verify_late_steering(host: App, dir: &Path) {
+    let browser = Browser::open(&host).await;
+    browser.request("POST", "/api/sessions", json!({
+        "api": API, "id": SESSION, "title": "Delayed Claude steering",
+        "members": {"lead": {"runnerId": "claude", "modelId": "default"}}
+    })).await;
+    for (root, prompt) in [("late-steer", "finish delayed-private"), ("stop-steer", "echo-withheld private-stop")] {
+        browser.request("POST", "/api/commands", send_command(root, "Hold for live steering delayed")).await;
+        let running = wait_for(&host, root, |r| r.can_steer).await;
+        let id = Uuid::new_v4().to_string();
+        browser.request("POST", &format!("/api/commands/{root}/steering"), json!({
+            "id": id, "session": SESSION, "threadId": running.thread,
+            "expectedTurnId": running.turn, "text": prompt
+        })).await;
+        wait_for(&host, root, |r| r.steering.first().is_some_and(|i| i.state == SteeringState::Uncertain)).await;
+        if root == "late-steer" {
+            std::fs::write(dir.join("release-delayed-echo"), "").unwrap();
+            let done = wait_for(&host, root, |r| r.phase == Phase::Completed).await;
+            assert_eq!(done.steering[0].state, SteeringState::Accepted);
+        } else {
+            browser.request("POST", "/api/commands/stop-steer/cancel", Value::Null).await;
+            let done = wait_for(&host, root, |r| r.phase == Phase::Cancelled).await;
+            assert_eq!(done.steering[0].state, SteeringState::Uncertain);
+        }
+    }
+    host.shutdown();
+    host.drain_shutdown().await;
+    drop(browser);
+    drop(host);
+    let reopened = app(dir);
+    let browser = Browser::open(&reopened).await;
+    browser.request("POST", "/api/commands", send_command("after-stop", "Readiness after restart")).await;
+    let next = wait_for(&reopened, "after-stop", |r| r.phase == Phase::Completed).await;
+    assert_eq!(answer_text(&next), "Fixture completed");
+    assert!(next.steering.is_empty());
+    for (root, state) in [("late-steer", SteeringState::Accepted), ("stop-steer", SteeringState::Uncertain)] {
+        let saved = reopened.receipt(root).unwrap();
+        assert_eq!(saved.steering[0].state, state);
+        assert_eq!(wire_rows(dir).iter().filter(|row| row["message"]["uuid"] == saved.steering[0].command.id).count(), 1);
+    }
+    assert_eq!(wire_rows(dir).len(), 5);
 }
 
 async fn verify_direct_resend(host: &App, dir: &Path) {
@@ -915,7 +963,9 @@ async fn verify_steering(host: &App, dir: &Path) {
     browser.request("POST", "/api/commands/steer-root-next-turn/steering/queued",
         queued_body(&root, &Uuid::new_v4().to_string(), &source)).await;
     let done = wait_for(host, "steer-root-next-turn", |r| r.phase == Phase::Completed).await;
-    assert_eq!(done.steering[0].state, SteeringState::Uncertain);
+    assert_eq!(answer_text(&done), format!("Steered: {prompt}"));
+    assert_eq!(done.steering[0].state, SteeringState::Accepted);
+    assert_eq!(wire_rows(dir).iter().filter(|row| row["message"]["uuid"] == done.steering[0].command.id).count(), 1);
     wait_for(host, "queued-next-turn", |r| matches!(r.phase, Phase::Completed | Phase::Cancelled)).await;
     assert_eq!(host.receipt("queued-next-turn").unwrap().phase, Phase::Cancelled);
     assert_eq!(wire_rows(dir).iter().filter(|row| {
@@ -1036,6 +1086,18 @@ async fn run_sdk_case(dir: &Path, action: &str) {
         result.status.success() && stdout.contains("1 passed"),
         "Claude SDK fixture {action} failed:\n{stdout}\n{stderr}"
     );
+    if action == "late-steering" {
+        let diagnostics: Vec<_> = stderr.lines().filter_map(|line| line.strip_prefix("Claude steering ")).collect();
+        assert!(diagnostics.iter().any(|line| line.contains("timeout")));
+        assert!(diagnostics.iter().any(|line| line.contains("late_accepted")));
+        for line in diagnostics {
+            assert!(!line.contains("private") && line.len() < 100);
+            let count = line.strip_prefix("timeout deadline_ms=")
+                .or_else(|| line.strip_prefix("late_accepted elapsed_ms="))
+                .or_else(|| line.strip_prefix("turn_boundary pending="));
+            assert!(count.is_some_and(|n| n.parse::<u64>().is_ok()));
+        }
+    }
     if action == "lead-activity" {
         let sample = stderr
             .lines()
@@ -1183,6 +1245,14 @@ async fn claude_sdk_lead_activity_streams() {
 }
 
 #[tokio::test]
+async fn claude_sdk_live_steering_late_ack_and_restart() {
+    if !BRIDGE.is_empty() {
+        let dir = sdk_fixture();
+        run_sdk_case(dir.path(), "late-steering").await;
+    }
+}
+
+#[tokio::test]
 async fn claude_sdk_live_steering_and_explicit_resend() {
     if BRIDGE.is_empty() {
         return;
@@ -1200,6 +1270,112 @@ async fn claude_sdk_batches_rapid_deltas_and_reuses_lead_process() {
     }
     let dir = sdk_fixture();
     run_sdk_case(dir.path(), "batch-reuse").await;
+}
+
+#[tokio::test]
+async fn claude_interactive_reservation() {
+    if BRIDGE.is_empty() {
+        return;
+    }
+    let dir = sdk_fixture();
+    crate::test_python::write_script(
+        &dir.path().join("codex"),
+        include_str!("../tests/fake_session_native.py"),
+    );
+    run_sdk_case(dir.path(), "interactive-reservation").await;
+}
+
+async fn verify_interactive_reservation(host: &App, dir: &Path) {
+    host.store
+        .lock()
+        .unwrap()
+        .select_project_folder_with_trust(host.project.as_str(), true)
+        .unwrap();
+    let browser = Browser::open(host).await;
+    let marker = |name: &str| std::fs::write(dir.join(name), "").unwrap();
+    marker("hold-outcomes");
+    let mut outcomes = Vec::new();
+    for key in ["alpha", "bravo", "charlie"] {
+        let session = format!("automatic-{key}");
+        browser
+            .request(
+                "POST",
+                "/api/sessions",
+                json!({
+                    "api": API, "id": session, "title": key,
+                    "members": {
+                        "lead": {"runnerId":"codex","modelId":"gpt-6.1-sol"},
+                        "apply-deep": {"runnerId":"codex","modelId":"gpt-6.1-sol"}
+                    }
+                }),
+            )
+            .await;
+        let id = format!("seed-{key}");
+        let mut seed = send_command(&id, &format!("Waiting-policy seed {key}"));
+        seed["session"] = json!(session);
+        browser.request("POST", "/api/commands", seed).await;
+        wait_for(host, &id, |r| r.phase == Phase::Completed).await;
+        let outcome = timeout(Duration::from_secs(8), async {
+            loop {
+                if let Some(r) = host
+                    .store
+                    .lock()
+                    .unwrap()
+                    .all()
+                    .unwrap()
+                    .into_iter()
+                    .find(|r| r.session == session && r.continuation.is_some())
+                {
+                    break r.id;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("missing automatic continuation");
+        if key != "charlie" {
+            wait_for(host, &outcome, |r| r.phase == Phase::Running).await;
+        }
+        outcomes.push(outcome);
+    }
+    host.pump_queue();
+    assert_eq!(host.receipt(&outcomes[2]).unwrap().phase, Phase::Queued);
+    browser
+        .request(
+            "POST",
+            "/api/sessions",
+            json!({
+                "api": API, "id": SESSION, "title": "Interactive Claude",
+                "members": {"lead": {"runnerId":"claude","modelId":"default"}}
+            }),
+        )
+        .await;
+    let id = "interactive-claude";
+    let admitted = browser
+        .request(
+            "POST",
+            "/api/commands",
+            send_command(id, "Provider retry fixture"),
+        )
+        .await;
+    assert_eq!(admitted["phase"], "accepted");
+    wait_for(host, id, |r| r.phase == Phase::Running).await;
+    for outcome in &outcomes[..2] {
+        assert_eq!(host.receipt(outcome).unwrap().phase, Phase::Running);
+    }
+    assert_eq!(host.receipt(&outcomes[2]).unwrap().phase, Phase::Queued);
+    for release in [
+        "provider-retry-resume",
+        "provider-retry-answer",
+        "provider-retry-finish",
+        "release-outcomes",
+    ] {
+        marker(release);
+    }
+    wait_for(host, id, |r| r.phase == Phase::Completed).await;
+    for outcome in outcomes {
+        wait_for(host, &outcome, |r| r.phase == Phase::Completed).await;
+    }
 }
 
 #[tokio::test]
@@ -1314,6 +1490,10 @@ async fn claude_sdk_normal_entrypoint_streams_stops_and_resumes_once() {
         verify_auth_timeout(&host, &dir).await;
         return;
     }
+    if action == "late-steering" {
+        verify_late_steering(host, &dir).await;
+        return;
+    }
     if action == "direct-resend" {
         verify_direct_resend(&host, &dir).await;
         return;
@@ -1348,6 +1528,10 @@ async fn claude_sdk_normal_entrypoint_streams_stops_and_resumes_once() {
     }
     if action == "lead-activity" {
         verify_lead_activity(&host, &dir).await;
+        return;
+    }
+    if action == "interactive-reservation" {
+        verify_interactive_reservation(&host, &dir).await;
         return;
     }
     if action == "coordination" {

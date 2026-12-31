@@ -80,6 +80,7 @@ export function startWorkspaceFeed(callbacks: {
  let retry: ReturnType<typeof setTimeout> | undefined;
  let watchdog: ReturnType<typeof setTimeout> | undefined;
  let delay = 500;
+ let awaitingReplay = false;
  let needsBootstrap = true;
  let recovering = false;
 
@@ -109,6 +110,9 @@ export function startWorkspaceFeed(callbacks: {
    if (!current()) return;
    disconnect();
    needsBootstrap = true;
+   // A fresh snapshot can already be outside the replay window on arrival.
+   if (awaitingReplay) return schedule();
+   awaitingReplay = true;
    void refresh().catch(() => {});
   }
   function lost(message: string) {
@@ -126,12 +130,16 @@ export function startWorkspaceFeed(callbacks: {
    clearTimeout(watchdog);
    watchdog = setTimeout(() => lost('Workspace updates timed out. Deck is reconnecting.'), 25000);
   }
+  function replayed() {
+   awaitingReplay = false;
+   delay = 500;
+   heard();
+  }
   stream.onopen = heard;
   stream.onerror = () => lost('Workspace connection lost. Deck is reconnecting.');
   stream.addEventListener('heartbeat', () => {
    if (!current()) return;
-   delay = 500;
-   heard();
+   replayed();
    if (recovering && !staged) {
     recovering = false;
     callbacks.resumed();
@@ -142,8 +150,7 @@ export function startWorkspaceFeed(callbacks: {
    if (!current() || !snapshot) return;
    try {
     staged = applyDelta(staged ?? snapshot, event);
-    delay = 500;
-    heard();
+    replayed();
     if (paint !== undefined) return;
     // Apply every revision in order, then reconcile the latest state once per paint.
     paint = requestAnimationFrame(() => {
@@ -203,7 +210,6 @@ export function startWorkspaceFeed(callbacks: {
     snapshot = {raw: record(payload), cursor};
     needsBootstrap = false;
     recovering = false;
-    delay = 500;
     connect();
     return value;
    } catch (e) {

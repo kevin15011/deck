@@ -1,7 +1,7 @@
 //! One admission pump; durable rows are the queue and the ownership ledger.
 //! Active workers supplement (never replace) persisted execution reservations.
 use crate::{Store, server::App};
-use deck2_shared::{Mode, Phase, Task, TaskAttempt};
+use deck2_shared::{Mode, Phase, Receipt, Task, TaskAttempt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
@@ -10,13 +10,13 @@ use std::sync::atomic::Ordering;
 fn four() -> usize {
     4
 }
-fn two() -> usize {
-    2
+fn default_lead() -> usize {
+    3
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionBudget {
-    #[serde(default = "two")]
+    #[serde(default = "default_lead")]
     pub lead: usize,
     #[serde(default = "four")]
     pub delegated: usize,
@@ -24,19 +24,22 @@ pub struct ExecutionBudget {
 impl Default for ExecutionBudget {
     fn default() -> Self {
         Self {
-            lead: 2,
-            delegated: 4,
+            lead: default_lead(),
+            delegated: four(),
         }
     }
 }
 impl ExecutionBudget {
+    fn validate_lead(lead: usize) -> Result<(), String> {
+        if !(1..=6).contains(&lead) {
+            return Err("Lead budget must be between 1 and 6".into());
+        }
+        Ok(())
+    }
+
     pub fn validate(&self, local: usize) -> Result<(), String> {
-        // Slice A's dedicated-process envelope is four. Higher values require
-        // a reviewed envelope, rather than silently exceeding process bounds.
-        if !(1..=2).contains(&self.lead)
-            || !(1..=4).contains(&self.delegated)
-            || !(1..=4).contains(&local)
-        {
+        Self::validate_lead(self.lead)?;
+        if !(1..=4).contains(&self.delegated) || !(1..=4).contains(&local) {
             return Err("Delegated budgets must be between 1 and 4 in this runtime".into());
         }
         Ok(())
@@ -51,14 +54,45 @@ fn limits<'a>(
     Ok((budget, defaults.max_concurrent_tasks))
 }
 
+pub(crate) struct LeadSlots<'a> {
+    occupied: &'a [deck2_shared::Receipt],
+    cap: usize,
+    pub(crate) automatic: bool,
+}
+
+impl<'a> LeadSlots<'a> {
+    pub(crate) fn new(cap: usize, occupied: &'a [deck2_shared::Receipt]) -> Result<Self, String> {
+        ExecutionBudget::validate_lead(cap)?;
+        let interactive = occupied.len() < cap;
+        let automatic =
+            interactive && occupied.iter().filter(|r| r.continuation.is_some()).count() < cap - 1;
+        Ok(Self {
+            occupied,
+            cap,
+            automatic,
+        })
+    }
+}
+
 impl Store {
     pub(crate) fn lead_limit(&self) -> Result<usize, String> {
         Ok(limits(&self.configuration()?, &self.host_team_defaults()?)?.0.lead)
     }
-    pub(crate) fn root_available(&self, mode: &Mode, session: &str, live: &HashSet<String>, cap: usize) -> Result<bool, String> {
+    pub(crate) fn root_available(
+        &self,
+        mode: &Mode,
+        session: &str,
+        live: &HashSet<String>,
+        cap: usize,
+    ) -> Result<bool, String> {
         let pending = self.pending_receipts()?;
-        let Some(occupied) = self.occupied_roots(&pending, live)? else { return Ok(false) };
-        self.root_available_with_occupied(mode, session, &occupied, cap)
+        let Some(occupied) = self.occupied_roots(&pending, live)? else {
+            return Ok(false);
+        };
+        // Direct submissions are user input. Host outcomes are always queued
+        // before their durable continuation is attached.
+        let slots = LeadSlots::new(cap, &occupied)?;
+        Ok(self.lead_wait(mode, session, &slots, false)?.is_none())
     }
     pub(crate) fn occupied_roots(&self, pending: &[deck2_shared::Receipt], live: &HashSet<String>) -> Result<Option<Vec<deck2_shared::Receipt>>, String> {
         let mut occupied: Vec<_> = pending.iter().filter(|r|
@@ -73,30 +107,113 @@ impl Store {
         }
         Ok(Some(occupied))
     }
-    pub(crate) fn root_available_with_occupied(&self, mode: &Mode, session: &str, occupied: &[deck2_shared::Receipt], cap: usize) -> Result<bool, String> {
-        if !(1..=2).contains(&cap) { return Err("Lead budget exceeds the qualified process envelope".into()); }
-        let parallel = *mode == Mode::SessionV1 && self.session_by_id(session)?.contract.as_ref().and_then(|c| c.members.get("lead")).and_then(|a| crate::member_integration::Integration::select(&a.runner_id).ok()).is_some_and(|i| i.shares_lead_slots());
-        if occupied.is_empty() { return Ok(true); }
-        if !parallel || occupied.len() >= cap || occupied.iter().any(|r| r.session == session || r.mode != Mode::SessionV1 || !crate::member_integration::Integration::for_receipt(r).is_ok_and(|i| i.shares_lead_slots())) {
-            return Ok(false);
-        }
-        Ok(true)
+    fn session_label(&self, id: &str) -> String {
+        self.session_by_id(id).ok()
+            .filter(|s| !s.title.trim().is_empty() && self.authorized_binding(&s.project).is_ok())
+            .map_or_else(|| id.to_owned(), |s| s.title)
     }
+
+    fn holder_label(&self, r: &Receipt) -> String {
+        let name = self.session_label(&r.session);
+        let runner = crate::runner_updates::lead_runner(r.configuration.as_ref());
+        match r.phase {
+            Phase::Uncertain => format!("{name} ({runner}, uncertain ownership)"),
+            Phase::Cancelling => format!("{name} ({runner}, stopping)"),
+            _ if !r.phase.active() => format!("{name} ({runner}, stopping)"),
+            _ => name,
+        }
+    }
+
+    pub(crate) fn reservation_wait(&self, slots: &LeadSlots<'_>) -> String {
+        if slots.cap == 1 {
+            return "Waiting for a Lead slot (lead = 1 is interactive-only). Increase the Lead budget to allow automatic continuations.".into();
+        }
+        let mut names = slots.occupied.iter().filter(|r| r.continuation.is_some())
+            .map(|r| self.holder_label(r)).collect::<Vec<_>>();
+        names.sort();
+        let names = names.join(", ");
+        format!("Waiting for a Lead slot (one slot is reserved for interactive input). Automatic slots occupied by {names}. Will start automatically when an automatic slot is released.")
+    }
+
+    pub(crate) fn lead_wait(
+        &self,
+        mode: &Mode,
+        session: &str,
+        slots: &LeadSlots<'_>,
+        automatic: bool,
+    ) -> Result<Option<String>, String> {
+        if slots.occupied.len() >= slots.cap {
+            let mut names = slots.occupied.iter().map(|r| self.holder_label(r)).collect::<Vec<_>>();
+            names.sort();
+            let action = if automatic && slots.cap == 1 {
+                "The Lead budget is interactive-only. Increase it to allow automatic continuations."
+            } else if slots.occupied.iter().any(|r| r.phase == Phase::Uncertain) {
+                "Check uncertain owners before recovery. Will start automatically when capacity is available."
+            } else {
+                "Will start automatically when a slot is released."
+            };
+            return Ok(Some(format!("Waiting for a Lead slot ({}/{} occupied by {}). {action}",
+                slots.occupied.len(), slots.cap, names.join(", "))));
+        }
+        let parallel = *mode == Mode::SessionV1
+            && self
+                .session_by_id(session)?
+                .contract
+                .as_ref()
+                .and_then(|c| c.members.get("lead"))
+                .and_then(|a| crate::member_integration::Integration::select(&a.runner_id).ok())
+                .is_some_and(|i| i.shares_lead_slots());
+        let blocker = slots.occupied.iter().find(|r| {
+            !parallel || r.session == session || r.mode != Mode::SessionV1
+                || !crate::member_integration::Integration::for_receipt(r)
+                    .is_ok_and(|i| i.shares_lead_slots())
+        });
+        Ok(blocker.map(|r| {
+            let reason = if r.session == session { "previous turn" } else { "exclusive execution" };
+            format!("Waiting for a Lead slot ({reason} in {}). Will start automatically when ownership is released.", self.holder_label(r))
+        }))
+    }
+
+    pub(crate) fn update_scheduler_wait(&mut self, r: &mut Receipt, wait: Option<String>) -> Result<(), String> {
+        const QUEUED: &str = "Waiting in the durable queue; definitely undispatched";
+        if r.claude_startup_retry.is_some() || !(r.detail == QUEUED
+            || r.detail.starts_with("Waiting for subagent ")
+            || r.detail.starts_with("Waiting for a Lead slot ")) {
+            return Ok(());
+        }
+        let detail = wait.as_deref().unwrap_or(QUEUED);
+        if r.detail != detail {
+            r.detail = detail.to_owned();
+            self.save(r)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct LiveRoots {
+    pub(crate) workers: HashSet<String>,
+    pub(crate) fenced_sessions: BTreeMap<String, String>,
+    pub(crate) exclusive: Option<String>,
 }
 
 impl App {
     // The caller holds admission then Store. Live worker keys extend durable
     // ownership through process drain; unknown/legacy workers remain exclusive.
     // The Antigravity account probe occupies no Lead slot.
-    pub(crate) fn live_roots(&self, active: &std::collections::HashMap<String, tokio::sync::watch::Sender<bool>>, store: &Store, session: &str) -> Result<HashSet<String>, String> {
-        let mut roots = HashSet::new();
+    pub(crate) fn live_roots(&self, active: &std::collections::HashMap<String, tokio::sync::watch::Sender<bool>>, store: &Store) -> Result<LiveRoots, String> {
+        let mut roots = LiveRoots::default();
         for key in active.keys() {
             if let Some(attempt) = key.strip_prefix("child:") {
-                if !store.independent_member_worker(attempt)? { return Err("Exclusive member ownership is still active".into()); }
+                store.independent_member_worker(attempt, &mut roots)?;
             } else if let Some(target) = key.strip_prefix("session-restart:") {
-                if target == session || session.is_empty() { return Err("Session restart is still settling".into()); }
+                // A reservation must identify a real session before it can be scoped.
+                store.session_by_id(target)?;
+                roots.fenced_sessions.insert(target.to_owned(), format!(
+                    "Waiting for a Lead slot ({} is restarting). Will start automatically after restart.",
+                    store.session_label(target)));
             } else if key != crate::quota::AGY_REFRESH_KEY {
-                roots.insert(key.clone());
+                roots.workers.insert(key.clone());
             }
         }
         Ok(roots)
@@ -114,6 +231,10 @@ fn serial(t:&Task,a:&TaskAttempt)->bool {
 }
 
 fn occupied(a: &TaskAttempt) -> bool {
+    // Older rows can carry a settlement timestamp despite failed teardown.
+    if a.phase == Phase::Uncertain && a.detail.starts_with("member_cleanup_uncertain:") {
+        return true;
+    }
     a.settled_ms.is_none()
         && matches!(
             a.phase,
@@ -135,77 +256,63 @@ fn sequence(a: &TaskAttempt) -> (u64, u64, &str) {
     (seq.unwrap_or(0), a.accepted_ms, &a.id)
 }
 impl Store {
-    pub(crate) fn independent_member_worker(&self, attempt: &str) -> Result<bool, String> {
+    fn member_wait(&self, t: &Task, i: usize) -> String {
+        let a = &t.attempts[i];
+        let name = self.session_label(&t.session);
+        let runner = crate::runner_updates::member_runner(t, a);
+        let runner = if runner.is_empty() { String::new() } else { format!(", {runner}") };
+        let prefix = format!("Waiting for subagent {} in {name} (attempt {}{runner})", t.owner, t.number(i));
+        if a.phase == Phase::Uncertain && occupied(a) {
+            let recover = "stop Deck, run `deck2 recover --confirm-native-stopped` (nothing is replayed) and start Deck again.";
+            return match a.native_pid {
+                Some(pid) => format!("{prefix}: process {pid} has not been confirmed stopped. This message is sent automatically once that process exits. If it already exited, {recover}"),
+                None => format!("{prefix}: ownership is uncertain. Check that no process from that subagent is still running, then {recover}"),
+            };
+        }
+        let status = if a.phase == Phase::Cancelling || a.settled_ms.is_some() { "stopping" } else { "running exclusively" };
+        format!("{prefix}: {status}. Will start automatically when the worker stops.")
+    }
+
+    pub(crate) fn independent_member_worker(&self, attempt: &str, live: &mut LiveRoots) -> Result<bool, String> {
         for t in self.tasks()? {
-            if let Some(a) = t.attempts.iter().find(|a| a.id == attempt) {
-                return Ok(connected(&t)
+            if let Some((i, a)) = t.attempts.iter().enumerate().find(|(_, a)| a.id == attempt) {
+                // Even a settled outcome can have a worker still draining.
+                let independent = connected(&t)
                     && !serial(&t,a)
                     && (occupied(a) || a.settled_ms.is_some())
-                    && self
-                        .get(t.authority_root(a))?
-                        .is_some_and(|r| r.mode == Mode::SessionV1));
+                    && self.get(t.authority_root(a))?.is_some_and(|r| r.mode == Mode::SessionV1);
+                if !independent {
+                    live.exclusive = Some(self.member_wait(&t, i));
+                } else if a.phase == Phase::Uncertain {
+                    live.fenced_sessions.insert(t.session.clone(), self.member_wait(&t, i));
+                }
+                return Ok(independent);
             }
         }
-        Ok(false)
+        Err("Unknown member ownership is still active".into())
     }
+
     pub(crate) fn member_blocks_root(&self, mode: &Mode, session: &str) -> Result<bool, String> {
-        if self.lifecycle_unsettled()? {
-            return Ok(true);
+        Ok(self.explain_member_wait(mode, session)?.is_some())
+    }
+
+    pub(crate) fn explain_member_wait(&self, mode: &Mode, session: &str) -> Result<Option<String>, String> {
+        if let Some(owner) = self.lifecycle_owner()? {
+            return Ok(Some(format!("Waiting for a Lead slot (exclusive review in {}). Check review status there. Will start automatically when the review releases ownership.", self.session_label(&owner))));
         }
         for t in self.tasks()? {
-            for a in &t.attempts {
-                if !(a.phase.active() || a.phase == Phase::Uncertain) {
-                    continue;
-                }
-                if *mode != Mode::SessionV1
-                    || !connected(&t)
-                    || serial(&t,a)
-                    || (t.session == session && a.phase == Phase::Uncertain)
+            for (i, a) in t.attempts.iter().enumerate() {
+                if ((a.phase == Phase::Accepted && a.settled_ms.is_none()) || occupied(a))
+                    && (*mode != Mode::SessionV1
+                        || !connected(&t)
+                        || serial(&t, a)
+                        || (t.session == session && a.phase == Phase::Uncertain))
                 {
-                    return Ok(true);
+                    return Ok(Some(self.member_wait(&t, i)));
                 }
             }
         }
-        Ok(false)
-    }
-    // Queued Lead input held by an unsettled member says what it waits for and
-    // how to continue. The default detail returns once nothing holds it.
-    pub(crate) fn explain_member_wait(&mut self) -> Result<(), String> {
-        const QUEUED: &str = "Waiting in the durable queue; definitely undispatched";
-        const PREFIX: &str = "Waiting for subagent ";
-        let queued: Vec<_> = self
-            .pending_receipts()?
-            .into_iter()
-            .filter(|r| r.phase == Phase::Queued && r.mode == Mode::SessionV1)
-            .collect();
-        if queued.is_empty() {
-            return Ok(());
-        }
-        let tasks = self.tasks()?;
-        for mut r in queued {
-            let blocker = tasks.iter().filter(|t| t.session == r.session).find_map(|t| {
-                t.attempts
-                    .iter()
-                    .position(|a| a.phase == Phase::Uncertain)
-                    .map(|i| (t, i))
-            });
-            let detail = match blocker {
-                Some((t, i)) => {
-                    let recover = "stop Deck, run `deck2 recover --confirm-native-stopped` (nothing is replayed) and start Deck again.";
-                    match t.attempts[i].native_pid {
-                        Some(pid) => format!("{PREFIX}{} (attempt {}): Deck restarted while it ran and its process {pid} has not been confirmed stopped. This message is sent automatically once that process exits. If it already exited, {recover}", t.logical_id(), t.number(i)),
-                        None => format!("{PREFIX}{} (attempt {}): Deck restarted before it recorded its process, so Deck cannot prove it stopped. Check that no process from that subagent is still running, then {recover}", t.logical_id(), t.number(i)),
-                    }
-                }
-                None if r.detail.starts_with(PREFIX) => QUEUED.into(),
-                None => continue,
-            };
-            if r.detail != detail {
-                r.detail = detail;
-                self.save(&mut r)?;
-            }
-        }
-        Ok(())
+        Ok(None)
     }
     #[cfg(test)]
     fn claim_member(
@@ -262,7 +369,7 @@ impl Store {
             if tasks
                 .iter()
                 .filter(|other| other.session == t.session)
-                .any(|other| other.attempts.iter().any(|a| a.phase == Phase::Uncertain))
+                .any(|other| other.attempts.iter().any(|a| a.phase == Phase::Uncertain && (occupied(a) || live.contains(&a.id))))
             {
                 continue;
             }
@@ -793,11 +900,92 @@ mod tests {
         s.save_normal_task(&claimed).unwrap();
         assert!(s.claim_member("", &empty).unwrap().is_none());
     }
-    // Oracle: canonical default two Lead slots, one turn per session, with
+    fn set_lead_limit(s: &Store, lead: usize) {
+        s.set_host_team_defaults(&crate::host_team_defaults::HostTeamDefaults {
+            execution_budget: Some(ExecutionBudget {
+                lead,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn interactive_reservation_skips_automatic_sessions_and_respects_lower_limits() {
+        let mut s = store();
+        for key in ["alpha", "bravo", "charlie"] {
+            let root = format!("root-{key}");
+            session(&mut s, &format!("session-{key}"), &root);
+            let mut task = delegate(&mut s, &root, key);
+            complete_root(&mut s, &root);
+            task.attempts[0].phase = Phase::Completed;
+            task.attempts[0].settled_ms = Some(crate::now());
+            s.save_normal_task(&task).unwrap();
+            s.enqueue_task_outcome(&task.id, &task.attempts[0].id)
+                .unwrap();
+        }
+        set_lead_limit(&s, 1);
+        assert!(s.claim_next().unwrap().is_none());
+        for r in s.pending_receipts().unwrap() {
+            assert!(r.detail.contains("interactive-only") && r.detail.contains("Lead budget"), "{}", r.detail);
+        }
+        session(&mut s, "session-user", "root-user");
+        assert!(s.claim_next().unwrap().is_none());
+        for r in s.pending_receipts().unwrap().iter().filter(|r| r.continuation.is_some()) {
+            assert!(r.detail.contains("session-user") && r.detail.contains("interactive-only"), "{}", r.detail);
+        }
+        complete_root(&mut s, "root-user");
+        set_lead_limit(&s, 3);
+        let first = s.claim_next().unwrap().unwrap();
+        let second = s.claim_next().unwrap().unwrap();
+        assert!(first.continuation.is_some() && second.continuation.is_some());
+        assert!(s.claim_next().unwrap().is_none());
+        // A dispatched outcome remains automatic when its original row retries.
+        let mut retry = s
+            .pending_receipts()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.session == "session-charlie")
+            .unwrap();
+        assert!(retry.detail.contains("interactive") && retry.detail.contains(&first.session)
+            && retry.detail.contains(&second.session), "{}", retry.detail);
+        retry.dispatch_ms = Some(crate::now());
+        s.save(&mut retry).unwrap();
+        let input = |id: &str, queue| {
+            serde_json::from_value(json!({
+                "api":deck2_shared::API, "id":id, "session":"session-user",
+                "prompt":"Host task outcome", "mode":"session_v1", "queue":queue
+            }))
+            .unwrap()
+        };
+        let direct = s.admit(&input("direct-user", false)).unwrap();
+        assert_eq!(direct.phase, Phase::Accepted);
+        complete_root(&mut s, &direct.id);
+        let queued = s.admit(&input("queued-user", true)).unwrap();
+        assert_eq!(s.claim_next().unwrap().unwrap().id, queued.id);
+        set_lead_limit(&s, 2);
+        for id in [&first.id, &second.id, &queued.id] {
+            assert_eq!(s.get(id).unwrap().unwrap().phase, Phase::Accepted);
+        }
+        complete_root(&mut s, &queued.id);
+        assert!(s.admit(&input("over-limit", false)).is_err());
+        assert!(s.claim_next().unwrap().is_none());
+        complete_root(&mut s, &first.id);
+        assert!(s.claim_next().unwrap().is_none());
+        complete_root(&mut s, &second.id);
+        // An interactive owner can occupy the reserved slot while the other
+        // slot goes to the retry. Only automatic owners count against its cap.
+        s.admit(&input("next-user", false)).unwrap();
+        assert_eq!(s.claim_next().unwrap().unwrap().id, retry.id);
+    }
+
+    // Oracle: explicitly configured two Lead slots, one turn per session, with
     // independent delegated capacity and no implicit replay.
     #[test]
     fn two_connected_leads_share_only_the_configured_root_budget() {
         let mut s = store();
+        set_lead_limit(&s, 2);
         session(&mut s, "lead-session-a", "lead-root-alpha");
         session(&mut s, "lead-session-b", "lead-root-beta");
         let overlaps:i64=s.conn.query_row("SELECT COUNT(*) FROM session_events WHERE kind LIKE 'receipt:overlap:%'",[],|row|row.get(0)).unwrap();
@@ -809,8 +997,21 @@ mod tests {
         let waiting=s.admit(&submit("lead-queued", "lead-session-c", true)).unwrap();
         assert_eq!(waiting.phase, Phase::Queued);
         assert!(s.claim_next().unwrap().is_none());
+        let mut holder = s.session_by_id("lead-session-a").unwrap();
+        holder.title = "Payments".into();
+        s.save_session(&holder).unwrap();
+        assert!(s.claim_next().unwrap().is_none());
+        let detail = s.get(&waiting.id).unwrap().unwrap().detail;
+        assert!(detail.contains("2/2") && detail.contains("Payments")
+            && detail.contains("lead-session-b") && detail.contains("automatically"), "{detail}");
+        assert!(!detail.contains("Coordinate"));
+        let changes = s.conn.total_changes();
+        assert!(s.claim_next().unwrap().is_none());
+        assert_eq!(s.conn.total_changes(), changes);
         complete_root(&mut s, "lead-root-alpha");
-        assert_eq!(s.claim_next().unwrap().unwrap().id, waiting.id);
+        let claimed = s.claim_next().unwrap().unwrap();
+        assert_eq!(claimed.id, waiting.id);
+        assert!(!claimed.detail.contains("Payments"));
         assert!(s.claim_next().unwrap().is_none());
         let mut uncertain=s.get("lead-root-beta").unwrap().unwrap();
         uncertain.phase=Phase::Uncertain;s.save(&mut uncertain).unwrap();
@@ -861,9 +1062,7 @@ mod tests {
         pending.attempts[0].phase = Phase::Uncertain;
         s.save_task(&pending).unwrap();
         assert!(s.claim_member("", &empty).unwrap().is_none());
-        pending.attempts[0].settled_ms = Some(crate::now());
-        s.save_task(&pending).unwrap();
-        // A is logically fenced; B remains eligible after its own slot drains.
+        // A is still awaiting process settlement; B remains eligible after its own slot drains.
         assert!(s.member_blocks_root(&Mode::SessionV1, "session-a").unwrap());
         assert!(!s.member_blocks_root(&Mode::SessionV1, "session-b").unwrap());
         let mut b = s.task(&b.id).unwrap();
@@ -951,6 +1150,55 @@ mod tests {
             1
         );
     }
+    #[tokio::test]
+    async fn restart_fences_only_its_own_queued_session() {
+        let mut s = store();
+        for (id, root, next) in [("session-a", "root-alpha", "next-alpha"), ("session-b", "root-beta", "next-beta")] {
+            session(&mut s, id, root);
+            complete_root(&mut s, root);
+            s.admit(&serde_json::from_value(json!({"api":deck2_shared::API,"id":next,
+                "session":id,"prompt":"Continue","mode":"session_v1","queue":true})).unwrap()).unwrap();
+        }
+        let app = App::new(s, "localhost".into(), "/fixture".into(), None, "admin".into(), "recover".into());
+        let scope = tempfile::tempdir().unwrap();
+        *app.scope_root.lock().unwrap() = Some(scope.path().into());
+        app.active.lock().unwrap().insert("session-restart:session-a".into(), tokio::sync::watch::channel(false).0);
+        app.pump_queue();
+        // Claims are synchronous. Inspect before yielding to the spawned worker.
+        let s = app.store.lock().unwrap();
+        assert_eq!(s.get("next-alpha").unwrap().unwrap().phase, Phase::Queued);
+        assert!(s.get("next-alpha").unwrap().unwrap().detail.contains("session-a"));
+        assert_eq!(s.get("next-beta").unwrap().unwrap().phase, Phase::Accepted);
+    }
+
+    #[test]
+    fn settled_member_releases_queued_work_unless_cleanup_is_uncertain() {
+        let mut s = store();
+        session(&mut s, "session-a", "root-alpha");
+        let mut task = delegate(&mut s, "root-alpha", "first");
+        let next = delegate(&mut s, "root-alpha", "second");
+        complete_root(&mut s, "root-alpha");
+        s.admit(&serde_json::from_value(json!({"api":deck2_shared::API,"id":"next-alpha",
+            "session":"session-a","prompt":"Continue","mode":"session_v1","queue":true})).unwrap()).unwrap();
+        task.attempts[0].phase = Phase::Uncertain;
+        task.attempts[0].settled_ms = Some(crate::now());
+        task.attempts[0].detail = "member_cleanup_uncertain:stop failed".into();
+        s.save_task(&task).unwrap();
+        assert!(s.claim_next().unwrap().is_none());
+        assert!(s.claim_member("", &HashSet::new()).unwrap().is_none());
+        task.attempts[0].detail = "Unknown result".into();
+        s.save_task(&task).unwrap();
+        let mut queued = s.get("next-alpha").unwrap().unwrap();
+        let wait = s.explain_member_wait(&queued.mode, &queued.session).unwrap();
+        s.update_scheduler_wait(&mut queued, wait).unwrap();
+        assert!(!s.get("next-alpha").unwrap().unwrap().detail.starts_with("Waiting for subagent "));
+        let mut live = LiveRoots::default();
+        assert!(s.independent_member_worker(&task.attempts[0].id, &mut live).unwrap());
+        assert!(s.claim_next_with_limit(&live, 2, &mut None).unwrap().is_none());
+        assert_eq!(s.claim_next().unwrap().unwrap().id, "next-alpha");
+        assert_eq!(s.claim_member("", &HashSet::new()).unwrap().unwrap().id, next.id);
+    }
+
     #[test]
     fn settled_member_failure_releases_existing_lead_input_after_restart() {
         let dir = tempfile::tempdir().unwrap();
@@ -1007,7 +1255,7 @@ mod tests {
         assert_eq!(s.task(&t.id).unwrap().attempts[0].phase, Phase::Uncertain);
         let none = HashSet::new();
         assert!(crate::codex_member::settle_recovered(&mut s, &none).unwrap(), "live group must retry");
-        s.explain_member_wait().unwrap();
+        assert!(s.claim_next().unwrap().is_none());
         let waiting = s.get("queued-after-reboot").unwrap().unwrap();
         assert!(waiting.detail.contains(&format!("process {}", process.id())), "{}", waiting.detail);
         assert!(s.claim_next().unwrap().is_none());
@@ -1027,7 +1275,9 @@ mod tests {
         assert_eq!(pending.attempts[0].id, unrecorded.attempts[0].id);
         assert_eq!(pending.attempts[0].phase, Phase::Accepted);
         assert!(pending.attempts[0].dispatch_ms.is_none());
-        s.explain_member_wait().unwrap();
+        let mut queued = s.get("queued-after-reboot").unwrap().unwrap();
+        let wait = s.explain_member_wait(&queued.mode, &queued.session).unwrap();
+        s.update_scheduler_wait(&mut queued, wait).unwrap();
         assert_eq!(s.get("queued-after-reboot").unwrap().unwrap().detail, "Waiting in the durable queue; definitely undispatched");
         assert_eq!(s.claim_next().unwrap().unwrap().id, "queued-after-reboot");
         assert!(s.claim_next().unwrap().is_none(), "one Lead turn at a time");
@@ -1068,10 +1318,20 @@ mod tests {
         let mut s = Store::open(&db, "/fixture").unwrap();
         assert!(!crate::codex_member::settle_recovered(&mut s, &HashSet::new()).unwrap());
         assert_eq!(s.task(&t.id).unwrap().attempts[0].phase, Phase::Uncertain);
-        s.explain_member_wait().unwrap();
-        let detail = s.get("queued-unprovable").unwrap().unwrap().detail;
-        assert!(detail.contains("deck2 recover --confirm-native-stopped"), "{detail}");
         assert!(s.claim_next().unwrap().is_none());
+        let detail = s.get("queued-unprovable").unwrap().unwrap().detail;
+        assert!(detail.contains("session-a"), "{detail}");
+        assert!(detail.contains("deck2 recover --confirm-native-stopped"), "{detail}");
+        let mut queued = s.get("queued-unprovable").unwrap().unwrap();
+        for notice in ["Waiting for approval", "Waiting for codex update", crate::projects::RECONNECT,
+                       "Queued message reserved for live delivery"] {
+            queued.detail = notice.into();
+            s.save(&mut queued).unwrap();
+            assert!(s.claim_next().unwrap().is_none());
+            assert_eq!(s.get(&queued.id).unwrap().unwrap().detail, notice);
+            s.update_scheduler_wait(&mut queued, None).unwrap();
+            assert_eq!(queued.detail, notice);
+        }
     }
 
     // Protects spawn-before-dispatch recovery: Preparing is an ownership claim,
@@ -1302,11 +1562,11 @@ mod tests {
             Ok(crate::member_integration::Integration::OpenCode)
         );
         assert!(
-            s.claim_next_with_limit(&HashSet::new(), 1, &mut None).unwrap().is_none(),
+            s.claim_next_with_limit(&LiveRoots::default(), 1, &mut None).unwrap().is_none(),
             "Lead cap=1 must hold unrelated runner while OpenCode Lead runs"
         );
         let claimed = s
-            .claim_next_with_limit(&HashSet::new(), 2, &mut None)
+            .claim_next_with_limit(&LiveRoots::default(), 2, &mut None)
             .unwrap()
             .expect("Codex Lead must proceed while OpenCode 2.x Lead runs");
         assert_eq!(claimed.id, "codex-root-beta");
@@ -1323,17 +1583,17 @@ mod tests {
         })).unwrap()).unwrap();
         s.admit(&submit("codex-root-gamma", "codex-session-c", true)).unwrap();
         assert!(
-            s.claim_next_with_limit(&HashSet::new(), 2, &mut None).unwrap().is_none(),
+            s.claim_next_with_limit(&LiveRoots::default(), 2, &mut None).unwrap().is_none(),
             "Lead cap=2 must hold third session"
         );
         complete_root(&mut s, "codex-root-beta");
         assert_eq!(
-            s.claim_next_with_limit(&HashSet::new(), 2, &mut None).unwrap().unwrap().id,
+            s.claim_next_with_limit(&LiveRoots::default(), 2, &mut None).unwrap().unwrap().id,
             "codex-root-gamma"
         );
         complete_root(&mut s, "codex-root-gamma");
         assert!(
-            s.claim_next_with_limit(&HashSet::new(), 2, &mut None).unwrap().is_none(),
+            s.claim_next_with_limit(&LiveRoots::default(), 2, &mut None).unwrap().is_none(),
             "same-session OpenCode queue must wait for active turn"
         );
 
@@ -1341,12 +1601,12 @@ mod tests {
         uncertain.phase = Phase::Uncertain;
         s.save(&mut uncertain).unwrap();
         assert!(
-            s.claim_next_with_limit(&HashSet::new(), 2, &mut None).unwrap().is_none(),
+            s.claim_next_with_limit(&LiveRoots::default(), 2, &mut None).unwrap().is_none(),
             "uncertain OpenCode Lead must fence its own session"
         );
         s.admit(&submit("codex-root-delta", "codex-session-b", true)).unwrap();
         assert_eq!(
-            s.claim_next_with_limit(&HashSet::new(), 2, &mut None).unwrap().unwrap().id,
+            s.claim_next_with_limit(&LiveRoots::default(), 2, &mut None).unwrap().unwrap().id,
             "codex-root-delta",
             "uncertain OpenCode Lead must not block unrelated Codex Lead within budget"
         );
@@ -1354,11 +1614,11 @@ mod tests {
         complete_root(&mut s, "oc-root-alpha");
         let draining = HashSet::from(["oc-root-alpha".to_string()]);
         assert!(
-            s.claim_next_with_limit(&draining, 2, &mut None).unwrap().is_none(),
+            s.claim_next_with_limit(&LiveRoots { workers: draining, ..Default::default() }, 2, &mut None).unwrap().is_none(),
             "draining OpenCode Lead keeps its own session fenced"
         );
         assert_eq!(
-            s.claim_next_with_limit(&HashSet::new(), 2, &mut None).unwrap().unwrap().id,
+            s.claim_next_with_limit(&LiveRoots::default(), 2, &mut None).unwrap().unwrap().id,
             "oc-same-session",
             "OpenCode Lead proceeds while Codex Lead occupies the other slot"
         );
@@ -1371,8 +1631,8 @@ mod tests {
         legacy_root.mode = Mode::Team;
         legacy_root.phase = Phase::Running;
         assert!(
-            !s.root_available_with_occupied(&Mode::SessionV1, "oc-session-a", &[legacy_root], 2)
-                .unwrap(),
+            s.lead_wait(&Mode::SessionV1, "oc-session-a", &LeadSlots::new(2, &[legacy_root]).unwrap(), false)
+                .unwrap().is_some(),
             "legacy non-SessionV1 root must still block connected OpenCode Lead"
         );
 
@@ -1390,9 +1650,14 @@ mod tests {
         assert!(crate::member_integration::Integration::for_receipt(&legacy_oc).is_err());
         s.admit(&submit("codex-after-legacy", "codex-session-b", true)).unwrap();
         assert!(
-            s.claim_next_with_limit(&HashSet::new(), 2, &mut None).unwrap().is_none(),
+            s.claim_next_with_limit(&LiveRoots::default(), 2, &mut None).unwrap().is_none(),
             "unadmitted legacy OpenCode 1.x Lead must remain exclusive"
         );
+        legacy_oc.phase = Phase::Uncertain;
+        s.save(&mut legacy_oc).unwrap();
+        assert!(s.claim_next().unwrap().is_none());
+        complete_root(&mut s, &legacy_oc.id);
+        assert_eq!(s.claim_next().unwrap().unwrap().id, "codex-after-legacy");
     }
 
     // Protects independent scheduling for admitted OpenCode 2.x ACP members:
@@ -1410,7 +1675,7 @@ mod tests {
             .unwrap()
             .expect("OpenCode 2.x member should claim a delegated slot");
         assert_eq!(claimed.id, oc_task.id);
-        assert!(s.independent_member_worker(&claimed.attempts[0].id).unwrap());
+        assert!(s.independent_member_worker(&claimed.attempts[0].id, &mut LiveRoots::default()).unwrap());
         assert!(!s.member_blocks_root(&Mode::SessionV1, "oc-mem-session-a").unwrap());
         assert!(!s.member_blocks_root(&Mode::SessionV1, "oc-mem-session-b").unwrap());
         assert!(s.member_blocks_root(&Mode::Team, "oc-mem-session-b").unwrap());
@@ -1467,7 +1732,7 @@ mod tests {
         let mut legacy_task = legacy.task(&legacy_task.id).unwrap();
         legacy_task.attempts[0].phase = Phase::Preparing;
         legacy.save_task(&legacy_task).unwrap();
-        assert!(!legacy.independent_member_worker(&legacy_task.attempts[0].id).unwrap());
+        assert!(!legacy.independent_member_worker(&legacy_task.attempts[0].id, &mut LiveRoots::default()).unwrap());
         assert!(legacy.member_blocks_root(&Mode::SessionV1, "other-session").unwrap());
         assert!(
             legacy

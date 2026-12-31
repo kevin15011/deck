@@ -7,11 +7,11 @@ import {imageURL,type Preview} from './images';
 import {InlineSubagent} from './inline-subagents';
 import {LeadReplyText,leadMessageText,type useDisplayedReplies} from './lead-replies';
 import {leadMessageTimes,partitionLeadSegments} from './lead-segments';
-import {resendQueuedSteer} from './live-steering';
+import {resendQueuedSteer,waiting,unknownOutcome} from './live-steering';
 import {Markdown} from './markdown';
 import {MessageCopy,MessageTime} from './message-copy';
 import {isPendingPermission} from './permission-dock';
-import {runnerMaintenanceWait} from './processing-progress';
+import {queuedWaitDetail} from './processing-progress';
 import {Review} from './review';
 import {RunnerMark} from './runner-mark';
 import {SkillsLoaded} from './skills-loaded';
@@ -62,13 +62,14 @@ export function renderConversationRow(row:TimelineRow,{
       ?'OpenCode received this message. The model may read it on the next turn.'
       :undefined}>{s.state==='accepted'
       ?(r.presentation?.recorded_runner==='opencode'?'Received by OpenCode':'Sent live')
-      :s.resendRequested?'Resend requested':'Live delivery unconfirmed'}</span>
+      :s.resendRequested?'Resend requested':active(r)?waiting:'Live delivery unconfirmed'}</span>
      {s.state==='uncertain'&&!s.resendRequested&&<button className="quiet" type="button" disabled={!connected||active(r)||r.phase==='uncertain'}
-       title="The original message may already have reached the Lead"
+       title={active(r)?waiting:unknownOutcome}
        onClick={()=>void resendQueuedSteer(r.id,s.id).catch(e=>setError((e as Error).message))}>Resend message</button>}
      <MessageTime timestamp={s.admittedMs}/>
      <MessageCopy text={s.text}/>
     </div>
+    {s.state==='uncertain'&&!s.resendRequested&&!active(r)&&<p className="activity-meta">{unknownOutcome}</p>}
     {s.text&&<div className="slice-prompt"><Markdown text={s.text}/></div>}
     {liveImages.length>0&&<div className="image-references">
      {liveImages.map((a,i)=><button key={a.id} type="button" className="quiet image-reference" aria-label={`View image ${i+1}`}
@@ -93,7 +94,7 @@ export function renderConversationRow(row:TimelineRow,{
       times={times} text={r.text} running={active(r)} live={liveChatVisible&&active(r)}
       attempt={r.attempt} revealOnMount={newLiveSnapshot&&active(r)} onGrowth={followTranscript}
       fallback={r.phase==='queued'
-       ?(r.detail.startsWith('Waiting for subagent ')||runnerMaintenanceWait(r.detail)?r.detail:'Waiting in the queue; definitely undispatched.')
+       ?(queuedWaitDetail(r.detail)?r.detail:'Waiting in the queue; definitely undispatched.')
        :active(r)?'Awaiting native output…':'No native answer was recorded.'}
       reply={visibleReplies.find(p=>p.commandId===r.id)} visible={replyVisible} root={transcript} onDisplayed={onDisplayed}/>
    </div>

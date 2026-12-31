@@ -378,7 +378,8 @@
                 script.replace(
                     "  turn='normal-turn' if turn_serial==1 else 'normal-turn-'+str(turn_serial)",
                     "  turn='wire-turn-'+str(os.getpid())+'-'+str(turn_serial)",
-                ).replace("  def tool(name,args):", r#"  if text=='Interrupted fixture input':
+                ).replace("  def tool(name,args):", r#"  with (root/'wire-inputs').open('a') as f: f.write(text+'\n')
+  if text=='Interrupted fixture input':
    out({'method':'item/agentMessage/delta','params':{'threadId':thread,'turnId':turn,'delta':'Partial reply'}})
    (root/'awaiting-conflict').touch()
    deadline=time.monotonic()+10
@@ -459,11 +460,17 @@
             assert_eq!(previous.text, "Partial reply");
             assert!(previous.decisions.is_empty());
             assert_eq!(previous.thread, next.thread);
+            let session = app.store.lock().unwrap().session_by_id("reuse-session").unwrap();
+            assert_eq!(Some(session.native.unwrap().thread), previous.thread);
             assert_ne!(previous.turn, next.turn);
             assert_ne!(previous.native_pid, next.native_pid);
             assert_eq!(next.text, "Connected reply");
             app.pump_queue();
             assert_eq!(std::fs::read_to_string(dir.path().join("dispatch-count")).unwrap().lines().count(), 2);
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("wire-inputs")).unwrap().lines().collect::<Vec<_>>(),
+                ["Interrupted fixture input", "New queued input"]
+            );
             app.retire_native().await.unwrap();
         }
     }

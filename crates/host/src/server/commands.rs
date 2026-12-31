@@ -194,9 +194,10 @@ pub(super) async fn submit(
         Err(e) => return problem(StatusCode::SERVICE_UNAVAILABLE, "storage", e),
     };
     if !existing && app.shutdown_requested.load(Ordering::SeqCst) {return problem(StatusCode::CONFLICT,"shutting_down","Host is shutting down; new input was not accepted");}
-    let capacity = app.live_roots(&active, &store, &command.session).and_then(|live| {
+    let capacity = app.live_roots(&active, &store).and_then(|live| {
+        if live.exclusive.is_some() || live.fenced_sessions.contains_key(&command.session) { return Ok(false); }
         let cap = store.lead_limit()?;
-        store.root_available(&command.mode, &command.session, &live, cap)
+        store.root_available(&command.mode, &command.session, &live.workers, cap)
     });
     // A normal canonical send is a durable next turn, never live steering.
     // Decide under the same admission lock as worker reservations and retries.

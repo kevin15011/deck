@@ -1445,11 +1445,14 @@ pub(crate) fn retain_findings(c: &mut Change) {
 
 impl Store {
     pub(crate) fn lifecycle_unsettled(&self) -> Result<bool, String> {
-        Ok(self.changes()?.iter().any(|c| {
+        Ok(self.lifecycle_owner()?.is_some())
+    }
+    pub(crate) fn lifecycle_owner(&self) -> Result<Option<String>, String> {
+        Ok(self.changes()?.into_iter().find(|c| {
             c.reviews
                 .iter()
                 .any(|a| matches!(a.phase.as_str(), "checking" | "uncertain"))
-        }))
+        }).map(|c| c.request.session))
     }
     pub(crate) fn operator_recover_lifecycle(&self) -> Result<usize, String> {
         let mut count = 0;

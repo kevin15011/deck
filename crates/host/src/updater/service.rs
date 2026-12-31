@@ -50,7 +50,68 @@ enum Operation {
     Downloading,
 }
 
+const DARWIN: &str = "aarch64-apple-darwin";
+const DARWIN_MANIFEST: &str = "deck-update-aarch64-apple-darwin.json";
+
+struct FetchError {
+    status: Option<StatusCode>,
+    message: String,
+}
+
+impl From<&str> for FetchError {
+    fn from(message: &str) -> Self {
+        Self {
+            status: None,
+            message: message.into(),
+        }
+    }
+}
+
+impl From<FetchError> for String {
+    fn from(error: FetchError) -> Self {
+        error.message
+    }
+}
+
+#[derive(Deserialize)]
+struct GithubRelease {
+    tag_name: String,
+    draft: bool,
+    prerelease: bool,
+    assets: Vec<GithubAsset>,
+}
+
+#[derive(Deserialize)]
+struct GithubAsset {
+    name: String,
+}
+
+impl GithubRelease {
+    fn darwin_version(&self) -> Option<semver::Version> {
+        let version = semver::Version::parse(self.tag_name.strip_prefix('v')?).ok()?;
+        if self.draft
+            || self.prerelease
+            || version.major != 2
+            || !version.pre.is_empty()
+            || !version.build.is_empty()
+        {
+            return None;
+        }
+        let binary = format!("deck_{}_darwin-arm64", self.tag_name);
+        [
+            binary.as_str(),
+            DARWIN_MANIFEST,
+            &format!("{DARWIN_MANIFEST}.sig"),
+            "checksums.txt",
+        ]
+        .iter()
+        .all(|name| self.assets.iter().any(|a| a.name == *name))
+        .then_some(version)
+    }
+}
+
 struct Feed {
+    discovery: Option<Url>,
     manifest: Url,
     signature: Url,
     key: [u8; 32],
@@ -105,7 +166,7 @@ impl Feed {
             "https://github.com/kevin15011/deck/releases/latest/download/deck-update-{}.json",
             crate::platform::release_target()
         );
-        let url = url.unwrap_or(&official_feed);
+
         let bytes = key.as_bytes();
         if bytes.len() != 64 || !bytes.iter().all(u8::is_ascii_hexdigit) {
             return Err(
@@ -116,7 +177,12 @@ impl Feed {
         for (byte, pair) in decoded.iter_mut().zip(bytes.chunks_exact(2)) {
             *byte = u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap();
         }
-        Self::new(url, decoded).map(Some)
+        let mut feed = Self::new(url.unwrap_or(&official_feed), decoded)?;
+        if standalone && url.is_none() && BUILD.target == DARWIN {
+            feed.discovery =
+                Some(Url::parse("https://api.github.com/repos/kevin15011/deck/releases").unwrap());
+        }
+        Ok(Some(feed))
     }
 
     fn new(url: &str, key: [u8; 32]) -> Result<Self, String> {
@@ -150,6 +216,7 @@ impl Feed {
             .build()
             .map_err(|_| "Cannot initialize the update client.")?;
         Ok(Self {
+            discovery: None,
             manifest,
             signature,
             key,
@@ -195,9 +262,11 @@ impl Feed {
         Ok(release)
     }
 
-    async fn response(&self, url: Url) -> Result<reqwest::Response, String> {
-        self.client
-            .get(url)
+    async fn response(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, FetchError> {
+        request
             .header(reqwest::header::USER_AGENT, "Deck-Updater")
             .send()
             .await
@@ -213,15 +282,25 @@ impl Feed {
                     }
                     cause = source.source();
                 }
-                message
+                FetchError {
+                    status: None,
+                    message,
+                }
             })?
             .error_for_status()
-            .map_err(|e| format!("Update server returned {}.", e.status().unwrap()))
+            .map_err(|e| FetchError {
+                status: e.status(),
+                message: format!("Update server returned {}.", e.status().unwrap()),
+            })
     }
 
-    async fn metadata(&self, url: Url, limit: usize) -> Result<Vec<u8>, String> {
+    async fn metadata(&self, url: Url, limit: usize) -> Result<Vec<u8>, FetchError> {
+        let response = self.response(self.client.get(url)).await?;
+        Self::bounded(response, limit).await
+    }
+
+    async fn bounded(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>, FetchError> {
         let mut result = Vec::new();
-        let mut response = self.response(url).await?;
         while let Some(chunk) = response
             .chunk()
             .await
@@ -236,10 +315,90 @@ impl Feed {
     }
 
     async fn check(&self) -> Result<Option<Release>, String> {
-        let (manifest, signature) = tokio::try_join!(
-            self.metadata(self.manifest.clone(), MANIFEST_LIMIT),
-            self.metadata(self.signature.clone(), 64),
+        let manifest = self.metadata(self.manifest.clone(), MANIFEST_LIMIT);
+        let signature = self.metadata(self.signature.clone(), 64);
+        if let Some(api) = &self.discovery {
+            let (manifest, signature) = tokio::join!(manifest, signature);
+            if let (Err(m), Err(s)) = (&manifest, &signature)
+                && m.status == Some(StatusCode::NOT_FOUND)
+                && s.status == Some(StatusCode::NOT_FOUND)
+            {
+                return tokio::time::timeout(Duration::from_secs(30), self.discover(api))
+                    .await
+                    .map_err(|_| "Release discovery timed out.")?;
+            }
+            return self.authenticated(manifest?, signature?);
+        }
+        let (manifest, signature) = tokio::try_join!(manifest, signature)?;
+        self.authenticated(manifest, signature)
+    }
+
+    async fn discover(&self, api: &Url) -> Result<Option<Release>, String> {
+        let running =
+            semver::Version::parse(BUILD.version).map_err(|_| "Invalid running version.")?;
+        let mut best = None;
+        for page in 1..=3 {
+            let mut url = api.clone();
+            url.set_query(Some(&format!("per_page=100&page={page}")));
+            let response = self
+                .response(
+                    self.client
+                        .get(url)
+                        .header(reqwest::header::ACCEPT, "application/vnd.github+json"),
+                )
+                .await?;
+            let has_next = response
+                .headers()
+                .get(reqwest::header::LINK)
+                .and_then(|h| h.to_str().ok())
+                .map(|link| link.contains("rel=\"next\""));
+            let bytes = Self::bounded(response, 8 * 1024 * 1024).await?;
+            let releases: Vec<GithubRelease> =
+                serde_json::from_slice(&bytes).map_err(|_| "Invalid GitHub releases response.")?;
+            if releases.len() > 100 {
+                return Err("Oversized GitHub releases page.".into());
+            }
+            best = releases
+                .iter()
+                .filter_map(GithubRelease::darwin_version)
+                .filter(|v| v.cmp_precedence(&running).is_gt())
+                .chain(best)
+                .max();
+            if !has_next.unwrap_or(releases.len() == 100) {
+                break;
+            }
+            if page == 3 && best.is_none() {
+                return Err(
+                    "Release discovery incomplete after 300 releases. Try again later.".into(),
+                );
+            }
+        }
+        let Some(version) = best else { return Ok(None) };
+        // Only the implicit official feed can reach here. Never follow URLs from the listing.
+        let base = self
+            .manifest
+            .join(&format!("../../download/v{version}/"))
+            .map_err(|_| "Invalid release base URL.")?;
+        let (bytes, signature) = tokio::try_join!(
+            self.metadata(base.join(DARWIN_MANIFEST).unwrap(), MANIFEST_LIMIT),
+            self.metadata(base.join(&format!("{DARWIN_MANIFEST}.sig")).unwrap(), 64),
         )?;
+        let release = self
+            .authenticated(bytes, signature)?
+            .ok_or("Unexpected discovered release version.")?;
+        if release.metadata.version != version.to_string()
+            || release.metadata.url != format!("{base}deck_v{version}_darwin-arm64")
+        {
+            return Err("Signed release does not match the selected tag and binary.".into());
+        }
+        Ok(Some(release))
+    }
+
+    fn authenticated(
+        &self,
+        manifest: Vec<u8>,
+        signature: Vec<u8>,
+    ) -> Result<Option<Release>, String> {
         let Some(release) = self.verify(&manifest, &signature)? else {
             return Ok(None);
         };
@@ -255,7 +414,7 @@ impl Feed {
             .verify(&release.manifest, &release.signature)?
             .ok_or("The staged release must be newer than the running build.")?;
         let url = Url::parse(&signed.manifest().url).map_err(|_| "Invalid signed artifact URL.")?;
-        let mut response = self.response(url).await?;
+        let mut response = self.response(self.client.get(url)).await?;
         if response
             .content_length()
             .is_some_and(|len| len > BINARY_LIMIT)
@@ -836,6 +995,143 @@ mod tests {
     use super::*;
     use std::os::unix::ffi::OsStringExt;
 
+    fn listed(tag: &str) -> serde_json::Value {
+        json!({"tag_name":tag, "draft":false, "prerelease":false,
+            "assets":[{"name":format!("deck_{tag}_darwin-arm64"), "browser_download_url":"https://invalid.example/evil"},
+                {"name":"checksums.txt"},{"name":DARWIN_MANIFEST},{"name":format!("{DARWIN_MANIFEST}.sig")}]})
+    }
+
+    #[tokio::test]
+    async fn discovery_requires_two_missing_files_and_authenticates_the_highest_tag() {
+        use axum::{
+            Router,
+            http::{HeaderMap, Uri},
+        };
+        use openssl::{pkey::PKey, sign::Signer};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let key = PKey::generate_ed25519().unwrap();
+        let mut feed = Feed::new(
+            &format!("{origin}/latest/download/{DARWIN_MANIFEST}"),
+            key.raw_public_key().unwrap().try_into().unwrap(),
+        )
+        .unwrap();
+        let api = Url::parse(&format!("{origin}/api")).unwrap();
+        let version = "2.1000000.0";
+        let url = format!("{origin}/download/v{version}/deck_v{version}_darwin-arm64");
+        let manifest = json!({"version":version,"target":BUILD.target,"channel":"stable",
+            "url":url,"sha256":"f".repeat(64),"published_at":1,"min_compatible_schema":1,
+            "build_id":uuid::Uuid::new_v4().to_string()});
+        let signed = |value: &serde_json::Value| {
+            let bytes = serde_json::to_vec(value).unwrap();
+            let signature = Signer::new_without_digest(&key)
+                .unwrap()
+                .sign_oneshot_to_vec(&bytes)
+                .unwrap();
+            (bytes, signature)
+        };
+        let (bytes, sig) = signed(&manifest);
+        let missing = (StatusCode::NOT_FOUND, Vec::new());
+        type Responses = std::collections::HashMap<String, (StatusCode, Vec<u8>)>;
+        let responses = Arc::new(Mutex::new(Responses::new()));
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let routes = responses.clone();
+        let calls = hits.clone();
+        let router = Router::new().fallback(move |uri: Uri, headers: HeaderMap| {
+            let calls = calls.clone();
+            let routes = routes.clone();
+            async move {
+                let path = uri.to_string();
+                if path.starts_with("/api") {
+                    assert_eq!(headers["user-agent"], "Deck-Updater");
+                    assert_eq!(headers["accept"], "application/vnd.github+json");
+                    calls.lock().unwrap().push(path.clone());
+                }
+                routes
+                    .lock()
+                    .unwrap()
+                    .get(&path)
+                    .cloned()
+                    .unwrap_or((StatusCode::NOT_FOUND, Vec::new()))
+            }
+        });
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let set = |path: &str, response| {
+            responses.lock().unwrap().insert(path.to_owned(), response);
+        };
+        let page = |n| format!("/api?per_page=100&page={n}");
+        let ok = |data| (StatusCode::OK, data);
+        let listing = |items| ok(serde_json::to_vec(&items).unwrap());
+        set(&page(1), listing(Vec::<serde_json::Value>::new()));
+        assert!(feed.check().await.is_err());
+        feed.discovery = Some(api);
+        let latest = feed.manifest.path();
+        let signature = feed.signature.path();
+        set(latest, ok(bytes.clone()));
+        set(signature, ok(sig.clone()));
+        assert_eq!(feed.check().await.unwrap().unwrap().metadata.url, url);
+        let invalid = signed(&json!({"version": version}));
+        for (m, s) in [
+            (ok(invalid.0), ok(invalid.1)),
+            (missing.clone(), ok(sig.clone())),
+            (ok(bytes.clone()), missing.clone()),
+            (ok(bytes.clone()), ok(vec![0; 64])),
+            ((StatusCode::BAD_GATEWAY, vec![]), missing.clone()),
+        ] {
+            set(latest, m);
+            set(signature, s);
+            assert!(feed.check().await.is_err());
+        }
+        assert!(hits.lock().unwrap().is_empty());
+        set(latest, missing.clone());
+        set(signature, missing);
+        assert!(feed.check().await.unwrap().is_none());
+        for code in [StatusCode::FORBIDDEN, StatusCode::TOO_MANY_REQUESTS] {
+            hits.lock().unwrap().clear();
+            set(&page(1), (code, vec![]));
+            assert!(feed.check().await.err().unwrap().contains(code.as_str()));
+            assert_eq!(hits.lock().unwrap().len(), 1);
+        }
+        set(&page(1), ok(b"bad json".to_vec()));
+        assert!(feed.check().await.is_err());
+        hits.lock().unwrap().clear();
+        for n in 1..=3 {
+            set(&page(n), listing(vec![listed("v2.0.0"); 100]));
+        }
+        assert!(feed.check().await.is_err());
+        assert_eq!(hits.lock().unwrap().len(), 3);
+        set(&page(1), listing(vec![listed("v2.999999.0"); 100]));
+        let mut candidates = vec![listed("v2.1000000.0"), listed("v2.01000001.0")];
+        for field in ["draft", "prerelease", "assets"] {
+            let mut excluded = listed("v2.1000002.0");
+            excluded[field] = if field == "assets" {
+                json!([])
+            } else {
+                json!(true)
+            };
+            candidates.push(excluded);
+        }
+        set(&page(2), listing(candidates));
+        let selected = format!("/download/v{version}/{DARWIN_MANIFEST}");
+        let detached = format!("{selected}.sig");
+        set(&selected, ok(bytes));
+        set(&detached, ok(sig));
+        assert_eq!(feed.check().await.unwrap().unwrap().metadata.url, url);
+        set(&detached, ok(vec![0; 64]));
+        assert!(feed.check().await.is_err());
+        for (field, value) in [
+            ("version", "2.999999.0"),
+            ("url", "https://invalid.example/evil"),
+        ] {
+            let mut wrong = manifest.clone();
+            wrong[field] = json!(value);
+            let (bytes, sig) = signed(&wrong);
+            set(&selected, ok(bytes));
+            set(&detached, ok(sig));
+            assert!(feed.check().await.is_err());
+        }
+    }
+
     #[test]
     fn only_standalone_without_overrides_gets_official_trust() {
         assert!(Feed::resolve(false, None, None).unwrap().is_none());
@@ -847,6 +1143,19 @@ mod tests {
                 crate::platform::release_target()
             )
         );
+        assert_eq!(feed.discovery.is_some(), BUILD.target == DARWIN);
+        let explicit = Feed::resolve(
+            true,
+            Some(OFFICIAL_PUBLIC_KEY),
+            Some(feed.manifest.as_str()),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(explicit.discovery.is_none());
+        let embedded = Feed::resolve(false, Some(OFFICIAL_PUBLIC_KEY), None)
+            .unwrap()
+            .unwrap();
+        assert!(embedded.discovery.is_none());
         let url = "https://example.org/manifest";
         assert!(Feed::resolve(true, None, Some(url)).unwrap().is_none());
         let key = "ab".repeat(32);

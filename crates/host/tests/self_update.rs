@@ -423,6 +423,15 @@ async fn disabled_host_never_contacts_feed_on_startup_or_manual_check() {
     );
 }
 
+#[tokio::test]
+async fn explicit_missing_metadata_stays_a_check_error() {
+    let (origin, _) = release_server().await;
+    let deck = Fixture::start(&[0xab; 32], &format!("{origin}/missing")).await;
+    let status = deck.wait(|value| value["status"] == "failed").await;
+    assert!(status["last_error"].as_str().unwrap().contains("404"));
+    assert!(status["available"].is_null());
+}
+
 async fn release_server() -> (String, Arc<Mutex<Artifacts>>) {
     type FixtureState = State<Arc<Mutex<Artifacts>>>;
     let router = Router::new()
@@ -643,6 +652,12 @@ async fn update_download_authenticity_checksum_and_durable_later() {
     );
     deck.act("defer").await;
     deck.wait(|status| status["deferred"] == true).await;
+    artifacts.lock().unwrap().signature[0] ^= 1;
+    deck.act("check").await;
+    let failed = deck.wait(|status| status["status"] == "failed").await;
+    assert_eq!(failed["available"]["build_id"], build);
+    assert_eq!(failed["deferred"], true);
+    assert_eq!(failed["staged"]["build_id"], build);
     deck.ordinary_restart(&staged["boot_id"]).await;
     let after = deck.wait(|status| status["deferred"] == true).await;
     assert_eq!(after["staged"]["build_id"], build);

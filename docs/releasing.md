@@ -1,10 +1,18 @@
 # Releasing Deck 2
 
-Deck 2 releases are published to `kevin15011/deck` from stable `v2.*` tags on `main`. Releases target both GNU/Linux x86-64 (`x86_64-unknown-linux-gnu` on Ubuntu 22.04) and macOS Apple Silicon (`aarch64-apple-darwin` on `macos-15`).
+GitHub Actions runs CI on Linux and publishes GNU/Linux x86-64 independently. A maintainer can attach Apple Silicon assets later, skipping any number of intermediate tags. If branch protection is enabled on `main`, remove `verify-macos` from the required checks and require the Linux `verify` check. Keep releases mutable so assets can be attached.
+
+## Linux publication
+
+Increase the stable 2.x.y package version in `crates/host/Cargo.toml` on `main`. Alternatively, push a matching `v2.x.y` tag for a commit on `main`. The workflow runs Linux CI, builds and probes on Ubuntu 22.04, then signs and publishes the Linux binary, manifest, detached signature and Linux-only `checksums.txt`. Review the schema floor in `scripts/release-manifest.py` before breaking state compatibility.
+
+Publication is serialized. An older delayed run leaves a higher stable release marked latest. A rerun authenticates the existing release and checks the native binary's commit before skipping it. If the tag, release or assets conflict, inspect them and the original workflow run before retrying. Never delete a release or overwrite Linux assets to force a rerun. Use a fresh version for a corrected binary.
+
+When releases queue in quick succession, GitHub Actions can cancel an intermediate pending job in the publication concurrency group. If you need that release, manually rerun the Release workflow for that tag after the queue clears.
 
 ## Configure the signing key once
 
-From the repository root, run this with OpenSSL 3, Python 3.11 or newer, and a GitHub CLI account that can manage Actions settings in `kevin15011/deck`.
+For a new trust root only, coordinate the reviewed source pin first. For the existing publisher, restore the original key from secure backup. Key generation requires OpenSSL 3, Python 3.11 or newer, and a GitHub CLI account that can manage Actions settings in `kevin15011/deck`.
 
 ```bash
 bash -ec 'umask 077; set -C; key="$HOME/.config/deck-release/ed25519.pem"; mkdir -p "${key%/*}"; openssl genpkey -algorithm ED25519 > "$key"; publisher=$(python3 scripts/release-manifest.py public-key "$key"); gh secret set DECK_RELEASE_SIGNING_KEY --repo kevin15011/deck < "$key"; gh variable set DECK_UPDATE_PUBLIC_KEY --repo kevin15011/deck --body "$publisher"'
@@ -31,33 +39,36 @@ A standalone source build with no settings uses the reviewed Ed25519 public key 
 
 For key rotation, coordinate the source pin, Actions public variable and private signer. Distribute the new public key through a trusted build or administrator override before switching signers. Older installations that cannot verify the new signature need a trusted manual upgrade. Never provision trust from release metadata or commit the private key.
 
-## Publish v2.0.0
+Linux and macOS first check the signed metadata on GitHub’s latest release. Only the implicit standalone Apple Silicon feed can search older releases, and only when both files return 404. It examines up to three pages of 100 releases and chooses the highest numeric stable v2 tag with all four required Mac assets. Partial metadata, invalid signatures, rate limits and incomplete searches without a proven update leave saved candidates intact. Retry later. Older Mac clients show a metadata error until the latest tag gains Mac assets or the user manually installs a build with this discovery support.
 
-After the release changes land on `main` and CI passes, tag the verified commit. The tag version must match `crates/host/Cargo.toml`.
+## Attach an Apple Silicon build
+
+Choose a tag that includes `scripts/release-macos.py`. Older tags such as `v2.6.0` predate the script and cannot use this workflow.
+
+Use a clean checkout on a native Apple Silicon Mac with Apple Command Line Tools, the pinned Rust toolchain, Python 3.11+, OpenSSL 3 on PATH, Bun 1.4.0, Node, and GitHub CLI authenticated for release writes to `kevin15011/deck`. Use a graphical session for the browser checks. The script runs the Python tests, frozen frontend install, type checks, Chromium installation, frontend tests and build, macOS smoke tests, Rust suite and dictation checks. It leaves the global Xcode selection alone.
+
+Store the existing private PEM outside the checkout with mode 0600. The script prefers `--key PATH`, then `DECK_RELEASE_SIGNING_KEY_FILE`, then `~/.config/deck-release/ed25519.pem`. Never paste PEM contents into commands, logs or the repository. The derived public key must match the reviewed pin and any configured `DECK_UPDATE_PUBLIC_KEY`.
 
 ```bash
-git fetch origin main
-git tag -a v2.0.0 origin/main -m "Deck 2.0.0"
-git push origin v2.0.0
+python3 scripts/release-macos.py --verify-only
+git fetch origin main --tags
+tag=$(gh release view --repo kevin15011/deck --json tagName --jq .tagName)
+git switch --detach "$tag"
+python3 scripts/release-macos.py --dry-run --tag "$tag"
+python3 scripts/release-macos.py --publish --tag "$tag"
 ```
 
-The tag workflow runs CI on Linux and macOS Apple Silicon, builds and probes both native binaries, signs both manifests, and uploads seven assets before publishing the release.
+Preserve local edits in a separate worktree before switching commits. Verification alone requires neither signing credentials nor a release. Omit the tag to target the latest stable release, or choose an existing stable tag on `origin/main`. HEAD must match the peeled tag and package version. A complete verified Mac publication exits before rebuilding. Dry-run is the default and signs in temporary storage. Only `--publish` uploads. A Linux run cannot establish native macOS verification.
 
-| Asset | Contents |
-| --- | --- |
-| `deck_v2.2.0_linux-x64` | Raw `deck` executable for Linux x86-64 |
-| `deck_v2.2.0_darwin-arm64` | Raw `deck` executable for macOS Apple Silicon |
-| `checksums.txt` | Combined SHA-256 checksums for all release binaries |
-| `deck-update-x86_64-unknown-linux-gnu.json` | Signed update metadata for Linux x86-64 |
-| `deck-update-x86_64-unknown-linux-gnu.json.sig` | Raw 64-byte Ed25519 signature over the Linux JSON bytes |
-| `deck-update-aarch64-apple-darwin.json` | Signed update metadata for macOS Apple Silicon |
-| `deck-update-aarch64-apple-darwin.json.sig` | Raw 64-byte Ed25519 signature over the macOS JSON bytes |
+### Recovery
 
-The updater resolves the manifest from GitHub’s latest release. The manifest declares the earliest compatible state schema. Review that floor in `scripts/release-manifest.py` when releasing a breaking state migration.
+Run one publisher per tag. The script checks the release and checksum identity again before the first upload. It saves the original checksum bytes under `~/.config/deck-release/recovery/` and prints the exact path. It uploads the Mac binary, detached signature, merged checksums and finally the JSON completion marker. It checks for concurrent changes again before replacing checksums and before publishing the JSON. These checks cannot lock GitHub against another writer. It then downloads and verifies all seven assets. It never changes latest.
+
+After an interruption, stop other writers and inspect the release ID, tag commit, asset list and saved checksum file. If all assets are present, rerun dry-run to verify. If the publication is partial, first confirm the Linux row against the signed Linux manifest and binary. With release-owner approval, remove only the incomplete Mac assets (JSON first if present) and restore the saved original checksums if missing or changed by that attempt. Preserve any concurrent publication and investigate unexpected changes before proceeding. Rerun dry-run and publish from the same tag. Never replace Linux binaries or signed metadata.
 
 ## Install
 
-Run from a checkout or download `scripts/install.sh` from the tagged source. A version argument pins the download. The default is the latest stable Deck 2 release.
+Run from a checkout or download `scripts/install.sh` from the tagged source. A positional version or `--version` pins that exact tag and fails if the platform is missing. Linux installs from latest. On Apple Silicon, a valid latest checksum file without a Mac entry triggers a Python 3 lookup of up to 300 releases for the highest complete stable Mac build. Without Python 3, pin a known Mac tag. Invalid checksums or API errors stop installation.
 
 ```bash
 bash scripts/install.sh

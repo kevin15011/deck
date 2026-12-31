@@ -11,7 +11,7 @@ fail() {
 
 usage() {
     printf 'Usage: %s [--no-autostart] [--version v2.MINOR.PATCH | v2.MINOR.PATCH]\n' "${0##*/}"
-    printf 'Installs the latest stable Deck 2 release by default. Set DECK_INSTALL_DIR to change the destination.\n'
+    printf 'Installs the latest compatible stable Deck 2 release by default. Set DECK_INSTALL_DIR to change the destination.\n'
     printf 'Use --no-autostart to disable login startup. Existing manual installs require deck autostart enable.\n'
 }
 
@@ -26,6 +26,7 @@ while (( $# > 0 )); do
         --no-autostart)
             autostart=--no-autostart
             shift
+            continue
             ;;
         --version)
             (( $# >= 2 )) || fail 'Expected a version after --version.'
@@ -47,6 +48,7 @@ while (( $# > 0 )); do
             shift
             ;;
     esac
+    [[ -n "$requested_version" ]] || fail "Expected a nonempty version."
 done
 os=$(uname -s)
 arch=$(uname -m)
@@ -77,8 +79,6 @@ else
 fi
 [[ "$tag" =~ $tag_pattern ]] || fail 'Expected a stable Deck 2 release tag such as v2.0.0.'
 
-asset="deck_${tag}_${catalog_key}"
-url="$release_root/download/$tag"
 install_dir=${DECK_INSTALL_DIR:-"$HOME/.local/bin"}
 mkdir -p -- "$install_dir"
 destination="$install_dir/deck"
@@ -89,11 +89,79 @@ staging=$(mktemp -d -- "$install_dir/.deck-install.XXXXXX")
 trap 'rm -rf -- "$staging"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-fetch --output "$staging/checksums.txt" "$url/checksums.txt"
-expected=$(awk -v name="$asset" '$2 == name { digest = $1; matches++ }
-    END { if (matches == 1) print digest; else exit 1 }' "$staging/checksums.txt") ||
-    fail "Expected exactly one SHA-256 checksum for $asset."
-[[ "$expected" =~ ^[a-f0-9]{64}$ ]] || fail "Invalid SHA-256 checksum for $asset."
+read_checksum() {
+    asset="deck_${tag}_${catalog_key}"
+    url="$release_root/download/$tag"
+    fetch --output "$staging/checksums.txt" "$url/checksums.txt"
+    expected=$(LC_ALL=C awk -v prefix="deck_${tag}_" -v name="$asset" '
+        {
+            digest = substr($0, 1, 64)
+            file = substr($0, 67)
+            if (length(digest) != 64 || digest ~ /[^0-9a-fA-F]/ ||
+                substr($0, 65, 2) != "  " || seen[file]++ ||
+                (file != prefix "linux-x64" && file != prefix "darwin-arm64")) exit 1
+            if (file == name) result = tolower(digest)
+        }
+        END { if (!NR) exit 1; print result }' "$staging/checksums.txt") ||
+        fail "Malformed or duplicate SHA-256 checksum in $tag."
+}
+
+discover_mac() {
+    python3 -I -c '' >/dev/null 2>&1 || fail 'Install Python 3 or pass --version v2.x.y for a known macOS release.'
+    local page best='' more result
+    for page in 1 2 3; do
+        fetch --max-time 15 --max-filesize 8388608 -H 'Accept: application/vnd.github+json' \
+            -A Deck-Updater --output "$staging/releases" \
+            "https://api.github.com/repos/kevin15011/deck/releases?per_page=100&page=$page" ||
+            fail 'GitHub release lookup failed. Retry later or pin a known macOS version.'
+        result=$(python3 -I - "$staging/releases" "$best" <<'PY'
+import json, re, sys
+
+def invalid(value):
+    raise ValueError("Invalid GitHub release response")
+
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        invalid(None)
+    return fields
+
+def version(tag):
+    return tuple(map(int, tag[1:].split(".")))
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    releases = json.load(stream, parse_constant=invalid, object_pairs_hook=unique_fields)
+if not isinstance(releases, list) or len(releases) > 100:
+    invalid(None)
+best = sys.argv[2]
+manifest = "deck-update-aarch64-apple-darwin.json"
+for release in releases:
+    tag = release["tag_name"]
+    if type(release["draft"]) is not bool or type(release["prerelease"]) is not bool:
+        invalid(None)
+    if release["draft"] or release["prerelease"] or not re.fullmatch(r"v2(\.(0|[1-9][0-9]*)){2}", tag):
+        continue
+    if not isinstance(release["assets"], list):
+        invalid(None)
+    required = {f"deck_{tag}_darwin-arm64", manifest, manifest+".sig", "checksums.txt"}
+    if required <= {a["name"] for a in release["assets"]} and (not best or version(tag) > version(best)):
+        best = tag
+print(len(releases), best)
+PY
+        ) || fail 'Invalid GitHub releases response.'
+        read -r more best <<< "$result"
+        [[ "$more" == 100 ]] || break
+    done
+    [[ "$best" =~ $tag_pattern ]] || fail 'No complete macOS release found in the first 300 releases.'
+    tag=$best
+}
+
+read_checksum
+if [[ -z "$expected" && -z "$requested_version" && "$catalog_key" == darwin-arm64 ]]; then
+    discover_mac
+    read_checksum
+fi
+[[ -n "$expected" ]] || fail "$tag does not include a $catalog_key build. Choose a published version with --version."
 
 fetch --output "$staging/deck" "$url/$asset"
 actual=$("${hash_command[@]}" < "$staging/deck")

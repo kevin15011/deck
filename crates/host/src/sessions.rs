@@ -1,6 +1,6 @@
 //! Project-local conversations and definitely-undispatched input. The Store lock
 //! serializes queue cancellation, claim, and the single project execution slot.
-use crate::{AdmissionError, Store};
+use crate::{AdmissionError, Store, session_scheduler::LiveRoots};
 use deck2_shared::{
     API, DecisionState, Mode, NativeContext, Phase, Receipt, ScopedSubmit, Session, SessionCommand, Submit,
 };
@@ -32,6 +32,11 @@ impl RemovalPreview {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SESSION_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Store {
     pub fn host_id(&self) -> Result<String, String> {
         self.conn
@@ -39,6 +44,8 @@ impl Store {
             .map_err(|_| "Cannot read host identity".into())
     }
     pub fn sessions(&self) -> Result<Vec<Session>, String> {
+        #[cfg(test)]
+        SESSION_SCANS.set(SESSION_SCANS.get() + 1);
         let mut stmt = self
             .conn
             .prepare("SELECT body FROM sessions ORDER BY rowid")
@@ -194,14 +201,15 @@ impl Store {
         self.accept_in(&submit, &c.session, c.queue, c.fresh)
     }
     pub fn claim_next(&mut self) -> Result<Option<Receipt>, String> {
-        self.claim_next_with_limit(&std::collections::HashSet::new(), self.lead_limit()?, &mut None)
+        self.claim_next_with_limit(&LiveRoots::default(), self.lead_limit()?, &mut None)
     }
-    pub(crate) fn claim_next_with_limit(&mut self, live: &std::collections::HashSet<String>, cap: usize, retry_at: &mut Option<u64>) -> Result<Option<Receipt>, String> {
+    pub(crate) fn claim_next_with_limit(&mut self, live: &LiveRoots, cap: usize, retry_at: &mut Option<u64>) -> Result<Option<Receipt>, String> {
         let now = crate::now();
         let paused = self.queue_paused()?;
         let cursor: String = self.conn.query_row("SELECT value FROM meta WHERE key='lead_cursor'", [], |row| row.get(0)).optional().map_err(|_| "Cannot read Lead cursor")?.unwrap_or_default();
         let pending = self.pending_receipts()?;
-        let Some(occupied) = self.occupied_roots(&pending, live)? else { return Ok(None) };
+        let Some(occupied) = self.occupied_roots(&pending, &live.workers)? else { return Ok(None) };
+        let slots = crate::session_scheduler::LeadSlots::new(cap, &occupied)?;
         let mut eligible = Vec::new();
         let mut maintenance_wait = std::collections::HashSet::new();
         for mut r in pending
@@ -230,10 +238,20 @@ impl Store {
                 }
                 continue;
             }
-            if maintenance_wait.contains(&r.session) { continue; }
-            if self.root_available_with_occupied(&r.mode, &r.session, &occupied, cap)?
-                && !self.member_blocks_root(&r.mode, &r.session)?
-            {
+            if maintenance_wait.contains(&r.session) {
+                self.update_scheduler_wait(&mut r, None)?;
+                continue;
+            }
+            let wait = if let Some(detail) = live.exclusive.as_ref().or_else(|| live.fenced_sessions.get(&r.session)) {
+                Some(detail.clone())
+            } else if let Some(detail) = self.lead_wait(&r.mode, &r.session, &slots, r.continuation.is_some())? {
+                Some(detail)
+            } else {
+                self.explain_member_wait(&r.mode, &r.session)?
+            };
+            if wait.is_some() {
+                self.update_scheduler_wait(&mut r, wait)?;
+            } else {
                 eligible.push(r);
             }
         }
@@ -245,11 +263,12 @@ impl Store {
                 .then_with(|| a.session.cmp(&b.session))
         });
         let mut selected = None;
-        for candidates in eligible.chunk_by(|a, b| a.session == b.session) {
+        for candidates in eligible.chunk_by_mut(|a, b| a.session == b.session) {
             let mut first_outcome = None;
-            for candidate in candidates {
+            let mut head = None;
+            for (i, candidate) in candidates.iter_mut().enumerate() {
                 if candidate.continuation.is_none() || candidate.dispatch_ms.is_some() {
-                    selected = Some(candidate);
+                    head = Some(i);
                     break;
                 }
                 if first_outcome.is_some() {
@@ -258,27 +277,37 @@ impl Store {
                 // Settle redundant outcomes under the same Store lock as admission.
                 // Keep the earliest needed outcome queued when user input takes priority.
                 if self.outcome_already_integrated(candidate)? {
-                    let mut skipped = candidate.clone();
-                    skipped.phase = Phase::Completed;
-                    skipped.detail = "Task result already integrated by the Lead. No additional turn needed.".into();
-                    self.save(&mut skipped)?;
+                    candidate.phase = Phase::Completed;
+                    candidate.detail = "Task result already integrated by the Lead. No additional turn needed.".into();
+                    self.save(candidate)?;
                 } else {
-                    first_outcome = Some(candidate);
+                    first_outcome = Some(i);
                 }
             }
-            selected = selected.or(first_outcome);
+            // Apply the reservation after choosing this session's head. A
+            // dispatched outcome retry keeps its position even when blocked.
+            let Some(head) = head.or(first_outcome) else { continue };
+            for (i, candidate) in candidates.iter_mut().enumerate() {
+                if i != head && candidate.phase == Phase::Queued {
+                    self.update_scheduler_wait(candidate, None)?;
+                }
+            }
+            let candidate = &mut candidates[head];
+            if candidate.continuation.is_some() && !slots.automatic {
+                self.update_scheduler_wait(candidate, Some(self.reservation_wait(&slots)))?;
+                continue;
+            }
             // A retry keeps its original row and position within this session.
-            if let Some(retry) = selected.and_then(|r| r.claude_startup_retry.as_ref())
+            if let Some(retry) = candidate.claude_startup_retry.as_ref()
                 && retry.after_ms > now
             {
                 *retry_at = Some(retry_at.map_or(retry.after_ms, |at| at.min(retry.after_ms)));
-                selected = None;
+                continue;
             }
-            if selected.is_some() {
-                break;
-            }
+            selected = Some(candidate.clone());
+            break;
         }
-        let Some(mut r) = selected.cloned() else {
+        let Some(mut r) = selected else {
             return Ok(None);
         };
         let session = self.session_by_id(&r.session)?;
