@@ -1490,3 +1490,27 @@ async fn settings_missing_binary_does_not_change_authorization() {
 }
 mod tools_test;
 mod autonomy;
+
+#[test]
+fn origin_suggests_the_repository_for_every_remote_forge_accepts() {
+    for url in [
+        "https://github.com/owner/repo.git",
+        "git@github.com:owner/repo.git",
+        "ssh://git@github.com/owner/repo",
+        // SSH aliases select one of several GitHub accounts in ~/.ssh/config.
+        "git@github-personal:owner/repo.git",
+        "ssh://git@github-personal/owner/repo.git",
+    ] {
+        assert_eq!(super::github::origin(url).as_deref(), Some("owner/repo"), "{url}");
+    }
+    for url in [
+        "git@gitlab.com:owner/repo.git",
+        "https://gitlab.com/owner/repo.git",
+        "https://github-personal/owner/repo.git",
+        "git@-oProxyCommand:owner/repo.git",
+        "git@github-personal:owner/group/repo.git",
+        "/srv/git/owner/repo.git",
+    ] {
+        assert_eq!(super::github::origin(url), None, "{url}");
+    }
+}

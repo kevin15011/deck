@@ -39,10 +39,17 @@ fn name(s: &str) -> bool {
 
 pub(super) fn origin(url: &str) -> Option<String> {
     let value = url.trim().trim_end_matches('/');
-    let path = value
-        .strip_prefix("git@github.com:")
-        .or_else(|| value.strip_prefix("https://github.com/"))
-        .or_else(|| value.strip_prefix("ssh://git@github.com/"))?;
+    let path = if let Some(path) = value.strip_prefix("https://github.com/") {
+        path
+    } else {
+        let (host, path) = value
+            .strip_prefix("ssh://git@")
+            .and_then(|v| v.split_once('/'))
+            .or_else(|| value.strip_prefix("git@")?.split_once(':'))?;
+        // Like Forge, accept a dotless SSH alias. The GitHub lookup confirms the suggestion.
+        let alias = name(host) && !host.starts_with('-') && !host.contains('.');
+        (host == "github.com" || alias).then_some(path)?
+    };
     let path = path.strip_suffix(".git").unwrap_or(path);
     let (owner, repo) = path.split_once('/')?;
     (name(owner) && name(repo)).then(|| path.into())
