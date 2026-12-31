@@ -114,8 +114,10 @@ export function startWorkspaceFeed(callbacks: {
   function lost(message: string) {
    if (!current()) return;
    disconnect();
+   // EventSource hides HTTP status. After one failed cursor retry, check
+   // admission through the workspace endpoint even on loopback.
+   if (recovering || callbacks.recheckAdmissionOnDisconnect) needsBootstrap = true;
    recovering = true;
-   if (callbacks.recheckAdmissionOnDisconnect) needsBootstrap = true;
    callbacks.stale(undefined, message);
    schedule();
   }
@@ -176,7 +178,7 @@ export function startWorkspaceFeed(callbacks: {
    if (health?.api !== API) throw Error('Unexpected health response');
    if (!stopped()) callbacks.stale(undefined, 'Deck is reachable. Session data is stale while Deck retries the workspace update.');
   } catch (e) {
-   if (!stopped()) callbacks.stale(e, e instanceof HttpError ? e.message : 'Connection check failed. Deck is retrying.');
+   if (!stopped()) callbacks.stale(e, e instanceof HttpError ? e.message : 'Deck is reconnecting. Run deck status on the host to check whether Deck is running.');
   }
  }
 

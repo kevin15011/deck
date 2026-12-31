@@ -1,3 +1,6 @@
+mod registration;
+mod managed;
+mod transaction;
 mod activation;
 mod update_supervisor;
 
@@ -26,6 +29,28 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Cmd {
+    /// Manage startup at the next user login without stopping the current host.
+    Autostart {
+        #[arg(value_enum, default_value="status")]
+        action: registration::Action,
+        /// Select the state directory on first enrollment.
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+    },
+    /// Remove the registered user installation after stopping Deck. Keeps data.
+    Uninstall,
+    #[command(hide = true)]
+    InstallVerified {
+        #[arg(long)]
+        no_autostart: bool,
+    },
+    #[command(hide = true)]
+    ManagedHost {
+        #[arg(long)]
+        state_dir: PathBuf,
+    },
+    #[command(hide = true)]
+    ManagedProtocol,
     /// Print immutable build identity as JSON.
     BuildInfo,
     #[command(hide = true)]
@@ -44,6 +69,8 @@ enum Cmd {
         /// Keep the host attached to this terminal.
         #[arg(long)]
         foreground: bool,
+        #[arg(long, hide = true, requires = "foreground")]
+        managed_fd: Option<i32>,
         #[arg(long, hide = true)]
         background_child: bool,
         #[arg(long, hide = true)]
@@ -150,6 +177,7 @@ fn directory(path: Option<PathBuf>) -> Result<PathBuf, String> {
     }
     fs::canonicalize(p).map_err(|_| "Cannot resolve state directory".into())
 }
+const HOST_BUSY: &str = "Deck already owns this state directory; use deck open/status";
 fn lock(p: &std::path::Path) -> Result<std::fs::File, String> {
     let f = OpenOptions::new()
         .read(true)
@@ -160,8 +188,7 @@ fn lock(p: &std::path::Path) -> Result<std::fs::File, String> {
         .custom_flags(libc::O_NOFOLLOW)
         .open(p.join("host.lock"))
         .map_err(|_| "Cannot open host lock")?;
-    f.try_lock_exclusive()
-        .map_err(|_| "Deck already owns this state directory; use deck open/status")?;
+    f.try_lock_exclusive().map_err(|_| HOST_BUSY)?;
     Ok(f)
 }
 fn read_launch(p: &std::path::Path) -> Result<Launch, String> {
@@ -308,6 +335,19 @@ fn main() {
         std::process::exit(1);
     }
     let cli = Cli::parse();
+    if let Cmd::Serve {
+        managed_fd: Some(fd),
+        ..
+    } = &cli.command
+    {
+        managed::receive(*fd).unwrap_or_else(|e| {
+            eprintln!("Invalid managed socket: {e}");
+            std::process::exit(1)
+        });
+    }
+    if matches!(cli.command, Cmd::ManagedProtocol) {
+        return managed::protocol();
+    }
     #[cfg(target_os = "macos")]
     if matches!(&cli.command, Cmd::Serve { restart_child: true, .. }) {
         reap_pre_restart_children();
@@ -348,7 +388,18 @@ fn main() {
 }
 async fn run(cli: Cli, deferred: &mut Option<DeferredRestart>) -> Result<(), String> {
     match cli.command {
-        Cmd::CbmSupervisor { .. } => unreachable!(),
+        Cmd::CbmSupervisor { .. } | Cmd::ManagedProtocol => unreachable!(),
+        Cmd::ManagedHost { state_dir } => managed::parent(&directory(Some(state_dir))?)
+            .await
+            .map_err(|e| e.to_string()),
+        Cmd::Autostart { action, state_dir } => {
+            if state_dir.is_some() && action != registration::Action::Enable {
+                return Err("--state-dir applies to first enrollment with enable".into());
+            }
+            registration::run(registration::Operation::Setting(action, state_dir)).await
+        }
+        Cmd::Uninstall => registration::run(registration::Operation::Uninstall).await,
+        Cmd::InstallVerified { no_autostart } => registration::run(registration::Operation::Install(no_autostart)).await,
         Cmd::BuildInfo => {
             println!("{}", serde_json::to_string(&deck2::updater::BUILD).map_err(|e| e.to_string())?);
             Ok(())
@@ -476,7 +527,12 @@ async fn run(cli: Cli, deferred: &mut Option<DeferredRestart>) -> Result<(), Str
             Ok(())
         }
         Cmd::Serve {
-            foreground: _, background_child, restart_child, activation_stdio, update_activation,
+            foreground: _,
+            managed_fd: _,
+            background_child,
+            restart_child,
+            activation_stdio,
+            update_activation,
             project,
             state_dir,
             codex,
@@ -518,8 +574,41 @@ async fn run(cli: Cli, deferred: &mut Option<DeferredRestart>) -> Result<(), Str
                 }
                 root.into_os_string().into_string().map_err(|_| "Project path must be UTF-8".into())
             }).transpose()?;
-            let startup = if update_activation { None } else { Some(update_supervisor::transition_lock(&p)?) };
-            let host_lock = lock(&p)?;
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+            let (startup, host_lock) = loop {
+                let attempt = if update_activation {
+                    Ok(None)
+                } else {
+                    update_supervisor::transition_lock(&p).map(Some)
+                };
+                match attempt.and_then(|guard| lock(&p).map(|owner| (guard, owner))) {
+                    Ok(locks) => break locks,
+                    Err(e)
+                        if managed::enabled()
+                            && !update_activation
+                            && tokio::time::Instant::now() < deadline =>
+                    {
+                        if e == HOST_BUSY && managed::serving(&p).await {
+                            return Ok(());
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
+            if startup.is_some() && transaction::reconcile(&p, &launcher_path).map_err(|e| {
+                format!("Keep {} and installation backups. Verify activation outcome before restarting: {e}", p.join("activation.json").display())
+            })? {
+                use std::os::unix::process::CommandExt;
+                let mut command = std::process::Command::new(&launcher_path);
+                command.args(std::env::args_os().skip(1)
+                    .filter(|v| !v.as_encoded_bytes().starts_with(b"--managed-fd=")));
+                managed::inherit(&mut command);
+                if let Some(signal) = startup_signal {
+                    command.stdin(signal);
+                }
+                return Err(command.exec().to_string());
+            }
             drop(startup);
             let mut store = Store::open(&p.join("state.db"), project.as_deref().unwrap_or(""))?;
             store.init_runner_compaction()?;
@@ -586,17 +675,8 @@ async fn run(cli: Cli, deferred: &mut Option<DeferredRestart>) -> Result<(), Str
                 admin: admin.clone(),
                 project: project.clone(),
             };
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(p.join("launcher.json"))
-                .map_err(|_| "Cannot write private launcher")?;
-            f.write_all(&serde_json::to_vec(&l).unwrap())
-                .and_then(|_| f.sync_all())
-                .map_err(|_| "Cannot persist launcher")?;
+            transaction::publish(&p.join("launcher.json"), &l)
+                .map_err(|e| format!("Cannot persist launcher: {e}"))?;
             let app = App::with_browser_cookie(
                 store,
                 host.clone(),
@@ -607,7 +687,12 @@ async fn run(cli: Cli, deferred: &mut Option<DeferredRestart>) -> Result<(), Str
                 browser_cookie,
             );
             app.restart.enable(launcher_path.clone());
-            let app=app.project_context(&deck2::projects::id(&project)).unwrap_or(app);
+            if managed::enabled() {
+                app.restart.enable_managed();
+            }
+            let app = app
+                .project_context(&deck2::projects::id(&project))
+                .unwrap_or(app);
             let remote_engine = deck2::remote_access::engine::Engine::production(
                 identity.remote.clone(), p.clone(), listener.local_addr().map_err(|_| "Cannot read local address")?,
             );
@@ -668,9 +753,13 @@ async fn run(cli: Cli, deferred: &mut Option<DeferredRestart>) -> Result<(), Str
                     }
                 }
             }
+            let transaction = activation.as_ref().map(|a| a.challenge.clone());
             if let Some(activation) = activation {
-                activation.finish().await?;
+                activation.finish(&p).await?;
             }
+            let managed::Admission::Serve(control) = managed::admit(boot_id, transaction).await
+                .map_err(|e| format!("Cannot confirm managed startup before queue admission: {e}"))?
+            else { return Ok(()); };
             if let Some(launcher) = launcher {
                 let mut previous = None;
                 if let Err(e) = deck2::runner_management::follow_codex_launcher(&app, &launcher, &mut previous).await {
@@ -693,21 +782,27 @@ async fn run(cli: Cli, deferred: &mut Option<DeferredRestart>) -> Result<(), Str
             }
             let cloned = app.clone();
             let remote_shutdown = remote_engine.clone();
-            let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .map_err(|e| format!("Cannot register host shutdown signal: {e}"))?;
-            let server =
-                axum::serve(listener, server::router(app.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>()).with_graceful_shutdown(async move {
-                    tokio::select! {
-                        _ = tokio::signal::ctrl_c() => {},
-                        _ = terminate.recv() => {},
-                        _ = cloned.stop_request.notified() => {},
-                    }
-                    remote_shutdown.begin_shutdown();
-                    cloned.close_workspace_updates();
-                    cloned.shutdown();
-                    cloned.close_terminals().await;
-                    deck2::dictation::close(&cloned).await;
-                });
+            let mut terminate =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    .map_err(|e| format!("Cannot register host shutdown signal: {e}"))?;
+            let server = axum::serve(
+                listener,
+                server::router(app.clone())
+                    .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {},
+                    _ = terminate.recv() => {},
+                    _ = managed::stop(control, &cloned) => {},
+                    _ = cloned.stop_request.notified() => {},
+                }
+                remote_shutdown.begin_shutdown();
+                cloned.close_workspace_updates();
+                cloned.shutdown();
+                cloned.close_terminals().await;
+                deck2::dictation::close(&cloned).await;
+            });
             if !no_open && !restart_child && !activation_stdio {
                 let path = p.clone();
                 tokio::spawn(async move {
@@ -750,10 +845,17 @@ async fn run(cli: Cli, deferred: &mut Option<DeferredRestart>) -> Result<(), Str
             finish_shutdown(remote_cleanup, plan, async |plan| {
                 use deck2::application::RestartPlan;
                 let mut cookie = Vec::new();
-                app.write_restart_cookie(&mut cookie).map_err(|e| e.to_string())?;
-                let args = std::env::args_os().skip(1)
-                    .filter(|v| v != "--background-child" && v != "--restart-child"
-                        && v != "--activation-stdio" && v != "--update-activation")
+                app.write_restart_cookie(&mut cookie)
+                    .map_err(|e| e.to_string())?;
+                let args = std::env::args_os()
+                    .skip(1)
+                    .filter(|v| {
+                        !v.as_encoded_bytes().starts_with(b"--managed-fd=")
+                            && v != "--background-child"
+                            && v != "--restart-child"
+                            && v != "--activation-stdio"
+                            && v != "--update-activation"
+                    })
                     .collect::<Vec<_>>();
                 match plan {
                     RestartPlan::Installed(candidate) => {

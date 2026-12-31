@@ -128,10 +128,24 @@ struct Fixture {
     origin: String,
     cookie: String,
     previous_inode: u64,
+    managed: bool,
 }
 
 impl Drop for Fixture {
     fn drop(&mut self) {
+        // On assertion failure let the parent drain its isolated host before
+        // deleting the fixture state. Killing the parent alone orphans the host.
+        if self.managed && self.host.try_wait().is_ok_and(|status| status.is_none()) {
+            unsafe {
+                libc::kill(self.host.id() as i32, libc::SIGTERM);
+            }
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline
+                && self.host.try_wait().is_ok_and(|status| status.is_none())
+            {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
         let _ = self.host.kill();
         let _ = self.host.wait();
     }
@@ -169,12 +183,22 @@ impl Fixture {
             fs::write(root.path().join("mode"), mode).unwrap();
         }
         let mut command = Command::new(&executable);
-        command
-            .args(["serve", "--foreground", "--no-open", "--state-dir"])
-            .arg(&state)
-            .arg("--codex")
-            .arg(codex);
-        if mode.is_some() {
+        if mode == Some("managed") {
+            fs::create_dir(&state).unwrap();
+            fs::set_permissions(&state,fs::Permissions::from_mode(0o700)).unwrap();
+            deck2::Store::open(&state.join("state.db"),root.path().canonicalize().unwrap().to_str().unwrap()).unwrap();
+            command
+                .args(["managed-host", "--state-dir"])
+                .arg(&state)
+                .env("PATH", "/usr/bin:/bin");
+        } else {
+            command
+                .args(["serve", "--foreground", "--no-open", "--state-dir"])
+                .arg(&state)
+                .arg("--codex")
+                .arg(codex);
+        }
+        if mode.is_some() && mode != Some("managed") {
             let project = root.path().join("project");
             fs::create_dir(&project).unwrap();
             command.arg("--project").arg(project);
@@ -246,6 +270,7 @@ impl Fixture {
             origin,
             cookie,
             previous_inode,
+            managed: mode == Some("managed"),
         }
     }
 
@@ -457,6 +482,9 @@ fn candidate(build: &str, version: &str, schema_revision: u32, behavior: &str) -
     format!(
         r#"#!/usr/bin/python3
 import json, pathlib, socket, sys, uuid
+if sys.argv[1:] == ["managed-protocol"]:
+    print("deck-managed-v2")
+    sys.exit()
 channel = socket.socket(fileno=0)
 wire = channel.makefile("rw")
 challenge, cookie = wire.readline().strip(), wire.readline().strip()
@@ -468,16 +496,43 @@ state = sys.argv[sys.argv.index("--state-dir") + 1]
 identity = {build:?} if {behavior:?} != "bad readiness" else str(uuid.uuid4())
 proof = dict(challenge=challenge, build_id=identity, boot_id=str(uuid.uuid4()),
     state_dir=state, version={version:?}, target={target:?}, schema={schema}, schema_revision={schema_revision},
-    queue_ready=True, embedded_ui=True, embedded_bridge=True)
+    activation_protocol=1, queue_ready=True, embedded_ui=True, embedded_bridge=True)
 wire.write(("{{" if {behavior:?} == "malformed readiness" else json.dumps(proof)) + "\n")
 wire.flush()
 commit = json.loads(wire.readline())
-assert commit == {{k: proof[k] for k in ("challenge", "build_id", "boot_id", "state_dir")}}
+assert commit == {{k: proof[k] for k in ("challenge", "build_id", "boot_id", "state_dir", "activation_protocol")}}
 assert len(cookie) == 64
+if {behavior:?} == "hold":
+    import time
+    pathlib.Path(state,"handoff").touch()
+    while not pathlib.Path(state,"release").exists():
+        time.sleep(.01)
 wire.write("ready\n")
 wire.flush()
 assert wire.readline() == "go\n"
+if {behavior:?} == "after go":
+    sys.exit(72)
+journal = pathlib.Path(state, "activation.json")
+tx = json.loads(journal.read_text())
+assert tx["id"] == challenge and tx["phase"] == "Intent"
+tx["phase"] = "Ack"
+journal.write_text(json.dumps(tx))
+wire.write("ack\n")
+wire.flush()
 pathlib.Path(state, "candidate-committed").write_text(identity)
+if {behavior:?} in ("resume", "hold"):
+    # Model the release entering the next host. Use the original test build
+    # again so it can verify and supervise a second distinct signed fixture.
+    import os, time
+    deadline=time.monotonic()+5
+    while journal.exists():
+        assert time.monotonic()<deadline
+        time.sleep(.01)
+    os.replace(pathlib.Path(state,"next-host"),sys.argv[0])
+    send,receive=socket.socketpair()
+    send.sendall(cookie.encode())
+    os.dup2(receive.fileno(),0)
+    os.execv(sys.argv[0],[x for x in sys.argv if x not in ("--activation-stdio","--update-activation")]+["--restart-child"])
 "#,
         target = platform::release_target(),
         schema = deck2::STATE_SCHEMA
@@ -608,7 +663,7 @@ async fn supervised_activation_refuses_busy_work_and_rolls_back_crashes_and_bad_
     let next_v1 = next_minor_version(1);
     *artifacts.lock().unwrap() = signed(
         &origin,
-        b"#!/usr/bin/python3\nraise SystemExit(42)\n".to_vec(),
+        b"#!/usr/bin/python3\nimport sys,pathlib\nif 'serve' in sys.argv: pathlib.Path(sys.argv[0]).with_name('incompatible-started').touch()\nsys.exit(42)\n".to_vec(),
         &build,
         &next_v1,
         &key,
@@ -640,6 +695,16 @@ async fn supervised_activation_refuses_busy_work_and_rolls_back_crashes_and_bad_
     assert_eq!(
         fs::metadata(&deck.executable).unwrap().ino(),
         deck.previous_inode
+    );
+    connection
+        .execute(
+            "UPDATE receipts SET body=json_set(body,'$.phase','uncertain') WHERE id='fixture'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        deck.request(Some("activate"), true).await.unwrap().status(),
+        409
     );
     connection
         .execute("DELETE FROM receipts WHERE id='fixture'", [])
@@ -709,6 +774,7 @@ async fn supervised_activation_refuses_busy_work_and_rolls_back_crashes_and_bad_
     let crash = deck
         .wait(|status| status["status"] == "failed" && status["boot_id"] != staged["boot_id"])
         .await;
+    assert!(!deck.executable.with_file_name("incompatible-started").exists(),"incompatible binary installed");
     assert_eq!(crash["build_id"], BUILD.build_id);
     assert_eq!(crash["busyTerminals"], 0);
     let listed: Value = deck
@@ -914,4 +980,352 @@ async fn forced_restart_reaps_busy_native_work_and_dispatches_only_the_waiting_i
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert_eq!(fs::read_to_string(deck._root.path().join("dispatches")).unwrap().lines().count(), 2);
+}
+
+#[test]
+fn startup_fences_uncertain_activation_and_occupied_origin() {
+    let home = tempfile::tempdir().unwrap();
+    let state = home.path().join("private state");
+    fs::create_dir(&state).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let launcher =
+        json!({"host":port.local_addr().unwrap().to_string(),"admin":"private","project":""})
+            .to_string();
+    fs::write(state.join("launcher.json"), &launcher).unwrap();
+    let journal = state.join("activation.json");
+    fs::write(&journal, "{").unwrap();
+    let launch = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_deck"))
+            .args(args)
+            .arg("--state-dir")
+            .arg(&state)
+            .env("HOME", home.path())
+            .env("XDG_DATA_HOME", home.path())
+            .env("DECK_UPDATE_DISABLED", "1")
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert_eq!(
+            fs::read_to_string(state.join("launcher.json")).unwrap(),
+            launcher
+        );
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let error = launch(&["serve", "--foreground", "--no-open"]);
+    assert!(error.contains("activation.json"), "{error}");
+    assert!(!state.join("state.db").exists());
+    fs::remove_file(journal).unwrap();
+    let error = launch(&["managed-host"]);
+    assert!(error.contains("Cannot bind"), "{error}");
+}
+
+#[tokio::test]
+async fn managed_parent_survives_exec_and_drains_on_stop() {
+    let mut deck = Fixture::launch(Some("managed"), |c| {
+        c.env("DECK_UPDATE_DISABLED", "1");
+    })
+    .await;
+    let parent = deck.host.id();
+    let boot = deck.wait(|_| true).await;
+    deck.ordinary_restart(&boot["boot_id"]).await;
+    assert!(deck.host.try_wait().unwrap().is_none());
+    let duplicate = Command::new(&deck.executable)
+        .args(["managed-host", "--state-dir"])
+        .arg(&deck.state)
+        .env("HOME", deck._root.path())
+        .env("DECK_UPDATE_DISABLED", "1")
+        .output()
+        .unwrap();
+    assert!(duplicate.status.success(), "{:?}", duplicate.stderr);
+    assert!(
+        deck.request(None, true)
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    assert_eq!(unsafe { libc::kill(parent as i32, libc::SIGTERM) }, 0);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(status) = deck.host.try_wait().unwrap() {
+            assert!(status.success());
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(deck.request(None, true).await.is_err());
+}
+
+#[tokio::test]
+async fn managed_parent_tracks_two_signed_handoffs_and_pending_stop() {
+    let (origin, artifacts) = release_server().await;
+    let key = PKey::generate_ed25519().unwrap();
+    let public = key
+        .raw_public_key()
+        .unwrap()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let mut deck = Fixture::launch(Some("managed"), |command| {
+        command
+            .env("DECK_UPDATE_FEED_URL", format!("{origin}/manifest"))
+            .env("DECK_UPDATE_PUBLIC_KEY", public);
+    })
+    .await;
+    let initial = deck.wait(|v| v["status"] != "checking").await;
+    let db = rusqlite::Connection::open(deck.state.join("state.db")).unwrap();
+    let revision: u32 = db
+        .query_row(
+            "SELECT value FROM meta WHERE key='schema_revision'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap()
+        .parse()
+        .unwrap();
+    drop(db);
+    for (i, behavior) in [(1, "resume"), (2, "hold")] {
+        fs::copy(env!("CARGO_BIN_EXE_deck"), deck.state.join("next-host")).unwrap();
+        let build = uuid::Uuid::new_v4().to_string();
+        let version = next_minor_version(i);
+        *artifacts.lock().unwrap() = signed(
+            &origin,
+            candidate(&build, &version, revision, behavior),
+            &build,
+            &version,
+            &key,
+        );
+        deck.act("check").await;
+        deck.wait(|v| v["available"]["build_id"] == build && v["status"] != "checking")
+            .await;
+        deck.act("stage").await;
+        deck.wait(|v| v["staged"]["build_id"] == build && v["status"] == "staged")
+            .await;
+        deck.act("activate").await;
+        if i == 1 {
+            deck.wait(|v| v["boot_id"] != initial["boot_id"] && v["status"] != "checking")
+                .await;
+            assert!(deck.host.try_wait().unwrap().is_none());
+            assert_eq!(
+                fs::read_to_string(deck.state.join("candidate-committed")).unwrap(),
+                build
+            );
+        } else {
+            let deadline = Instant::now() + Duration::from_secs(25);
+            while !deck.state.join("handoff").exists() {
+                assert!(Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(deck.host.try_wait().unwrap().is_none());
+            assert_eq!(
+                unsafe { libc::kill(deck.host.id() as i32, libc::SIGTERM) },
+                0
+            );
+            {
+                let mut store = deck2::Store::open(&deck.state.join("state.db"), "").unwrap();
+                let session=serde_json::from_value(json!({"api":deck2_shared::API,"id":"pending-stop","title":"Waiting","members":{"lead":{"runnerId":"codex","modelId":"gpt-6.1-sol"}}})).unwrap();
+                store.create_session(&session).unwrap();
+                let input=serde_json::from_value(json!({"api":deck2_shared::API,"id":"waiting-for-next-login","session":"pending-stop","prompt":"Wait","mode":"session_v1","queue":true})).unwrap();
+                assert_eq!(
+                    store.admit(&input).unwrap().phase,
+                    deck2_shared::Phase::Queued
+                );
+            }
+            fs::write(deck.state.join("release"), "").unwrap();
+            loop {
+                if let Some(status) = deck.host.try_wait().unwrap() {
+                    assert!(status.success());
+                    break;
+                }
+                assert!(Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(
+                fs::read_to_string(deck.state.join("candidate-committed")).unwrap(),
+                build
+            );
+            assert!(no_backup(&deck.executable));
+            assert!(!deck.state.join("activation.json").exists());
+            let db = rusqlite::Connection::open(deck.state.join("state.db")).unwrap();
+            let phase:String=db.query_row("SELECT json_extract(body,'$.phase') FROM receipts WHERE id='waiting-for-next-login'",[],|row|row.get(0)).unwrap();
+            assert_eq!(phase, "queued", "pending stop dispatched the waiting turn");
+            assert!(deck.request(None, true).await.is_err());
+        }
+    }
+}
+
+#[tokio::test]
+async fn parent_loss_keeps_host_available_but_fences_activation() {
+    let (origin, artifacts) = release_server().await;
+    let key = PKey::generate_ed25519().unwrap();
+    let build = uuid::Uuid::new_v4().to_string();
+    *artifacts.lock().unwrap() = signed(
+        &origin,
+        b"unusable".to_vec(),
+        &build,
+        &next_minor_version(1),
+        &key,
+    );
+    let public = key
+        .raw_public_key()
+        .unwrap()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let mut deck = Fixture::launch(Some("managed"), |command| {
+        command
+            .env("DECK_UPDATE_FEED_URL", format!("{origin}/manifest"))
+            .env("DECK_UPDATE_PUBLIC_KEY", public);
+    })
+    .await;
+    deck.wait(|v| v["status"] == "available").await;
+    deck.act("stage").await;
+    let staged = deck.wait(|v| v["status"] == "staged").await;
+    deck.host.kill().unwrap();
+    deck.host.wait().unwrap();
+    let status = deck.wait(|v| v["status"] == "failed").await;
+    let activation = deck.request(Some("activate"), true).await.unwrap();
+    let stop = Command::new(&deck.executable)
+        .args(["stop", "--state-dir"])
+        .arg(&deck.state)
+        .env("HOME", deck._root.path())
+        .output()
+        .unwrap();
+    assert!(stop.status.success());
+    assert_eq!(activation.status(), 409);
+    assert_eq!(status["boot_id"], staged["boot_id"]);
+    assert_eq!(status["staged"], staged["staged"]);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while deck.request(None, true).await.is_ok() {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
+async fn crash_after_go_preserves_both_inodes_and_intent() {
+    use std::os::unix::fs::MetadataExt;
+    let (origin, artifacts) = release_server().await;
+    let key = PKey::generate_ed25519().unwrap();
+    let mut deck = Fixture::start(
+        &key.raw_public_key().unwrap(),
+        &format!("{origin}/manifest"),
+    )
+    .await;
+    deck.wait(|v| v["status"] != "checking").await;
+    let db = rusqlite::Connection::open(deck.state.join("state.db")).unwrap();
+    let revision: u32 = db
+        .query_row(
+            "SELECT value FROM meta WHERE key='schema_revision'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap()
+        .parse()
+        .unwrap();
+    drop(db);
+    let build = uuid::Uuid::new_v4().to_string();
+    let version = next_minor_version(1);
+    *artifacts.lock().unwrap() = signed(
+        &origin,
+        candidate(&build, &version, revision, "after go"),
+        &build,
+        &version,
+        &key,
+    );
+    deck.act("check").await;
+    deck.wait(|v| v["status"] == "available").await;
+    deck.act("stage").await;
+    deck.wait(|v| v["status"] == "staged").await;
+    deck.act("activate").await;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(status) = deck.host.try_wait().unwrap() {
+            assert!(!status.success());
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let record: Value =
+        serde_json::from_slice(&fs::read(deck.state.join("activation.json")).unwrap()).unwrap();
+    assert_eq!(record["phase"], "Intent");
+    let backup = deck
+        .executable
+        .with_file_name(format!(".deck-previous-{}", record["id"].as_str().unwrap()));
+    assert_eq!(fs::metadata(backup).unwrap().ino(), deck.previous_inode);
+    assert_ne!(
+        fs::metadata(&deck.executable).unwrap().ino(),
+        deck.previous_inode
+    );
+    assert!(deck.request(None, true).await.is_err());
+}
+
+// Run explicitly with two locally built, successively newer fixture binaries.
+// Unlike the scripted fault injector this exercises both real receipt writers.
+#[tokio::test]
+#[ignore = "requires DECK_TEST_UPDATE_FIRST and DECK_TEST_UPDATE_SECOND binaries"]
+async fn genuine_consecutive_signed_activations() {
+    let (origin, artifacts) = release_server().await;
+    let key = PKey::generate_ed25519().unwrap();
+    let public = key
+        .raw_public_key()
+        .unwrap()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let mut deck = Fixture::launch(Some("managed"), |command| {
+        command
+            .env("DECK_UPDATE_FEED_URL", format!("{origin}/manifest"))
+            .env("DECK_UPDATE_PUBLIC_KEY", public);
+    })
+    .await;
+    let mut current = deck.wait(|v| v["status"] != "checking").await;
+    for variable in ["DECK_TEST_UPDATE_FIRST", "DECK_TEST_UPDATE_SECOND"] {
+        let path = std::env::var_os(variable).expect("missing isolated test build");
+        let info = Command::new(&path).arg("build-info").output().unwrap();
+        assert!(info.status.success());
+        let expected: Value = serde_json::from_slice(&info.stdout).unwrap();
+        let id = expected["build_id"].as_str().unwrap();
+        let version = expected["version"].as_str().unwrap();
+        assert_ne!(current["build_id"], id);
+        *artifacts.lock().unwrap() = signed(&origin, fs::read(path).unwrap(), id, version, &key);
+        deck.act("check").await;
+        deck.wait(|v| v["available"]["build_id"] == id && v["status"] != "checking")
+            .await;
+        deck.act("stage").await;
+        deck.wait(|v| v["staged"]["build_id"] == id && v["status"] == "staged")
+            .await;
+        deck.act("activate").await;
+        let next = deck
+            .wait(|v| {
+                v["build_id"] == id
+                    && v["status"] != "checking"
+                    && !deck.state.join("activation.json").exists()
+                    && !deck
+                        .executable
+                        .with_file_name(".deck-activation.json")
+                        .exists()
+            })
+            .await;
+        assert_eq!(next["version"], version);
+        assert_ne!(next["boot_id"], current["boot_id"]);
+        assert!(deck.host.try_wait().unwrap().is_none());
+        assert!(no_backup(&deck.executable));
+        current = next;
+    }
+    assert_eq!(
+        unsafe { libc::kill(deck.host.id() as i32, libc::SIGTERM) },
+        0
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while deck.host.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(deck.host.wait().unwrap().success());
+    assert!(deck.request(None, true).await.is_err());
 }

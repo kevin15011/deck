@@ -75,7 +75,9 @@ export function useUpdates(){
 }
 
 export function UpdateIndicator({status,onOpen}:{status?:UpdateStatus;onOpen:()=>void}){
- const label=status?.staged?'Update ready':status?.available?'Update available':undefined;
+ const label=status?.status==='activating'?'Restarting Deck…'
+  :status?.status==='failed'?'Update failed'
+  :status?.staged?'Update ready':status?.available?'Update available':undefined;
  return label?<button type="button" className="quiet update-indicator" onClick={onOpen}>{label}</button>:null;
 }
 
