@@ -44,8 +44,8 @@ type SessionHeaderProps = {
  mobile?: { switchSession: () => void; openActivity: () => void };
 };
 
-function SessionIdentity({ receipts, conversation, selected, compact, title, projectRoot }: Pick<SessionHeaderProps,
- 'receipts' | 'conversation' | 'selected'> & { compact: boolean; title: string; projectRoot: string | undefined }) {
+function SessionIdentity({ receipts, conversation, selected, selectedWorking, compact, title, projectRoot }: Pick<SessionHeaderProps,
+ 'receipts' | 'conversation' | 'selected' | 'selectedWorking'> & { compact: boolean; title: string; projectRoot: string | undefined }) {
  const headerReceipt = receipts.filter((receipt) => receipt.model && receipt.recalled_ms === undefined).at(-1);
  const lead = conversation?.contract?.members.lead;
  const headerRunner = headerReceipt
@@ -63,7 +63,7 @@ function SessionIdentity({ receipts, conversation, selected, compact, title, pro
     <div className="session-identity-text">
      <div className="session-title-line">
       {compact ? <strong>{title}</strong> : <h1>{title}</h1>}
-      <SessionBranch session={selected} />
+      <SessionBranch session={selected} working={selectedWorking} />
      </div>
      <div className="session-subtitle">
       <span className="session-project" title={projectRoot}>
@@ -206,7 +206,7 @@ export function SessionHeader({
 }: SessionHeaderProps) {
  const [details, setDetails] = useState(false);
  const title = conversation?.title || 'Workspace';
- const identity = <SessionIdentity {...{receipts,conversation,selected}} compact={!!mobile}
+ const identity = <SessionIdentity {...{receipts,conversation,selected,selectedWorking}} compact={!!mobile}
   title={title} projectRoot={selectedProject?.root || w?.project}/>;
  const sessionActions = <>
    {conversation && !conversation.contract && (
