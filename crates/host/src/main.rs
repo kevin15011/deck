@@ -293,9 +293,14 @@ fn start_background(state: Option<PathBuf>) -> Result<(), String> {
     let mut child = command.spawn().map_err(|e| format!("Cannot start host: {e}"))?;
     drop(command);
     let mut ready = [0];
-    if receiver.read_exact(&mut ready).is_err() || ready != [1] {
+    if receiver.read_exact(&mut ready).is_err() || !matches!(ready, [1] | [2]) {
         let _ = child.wait();
         return Err(format!("Host failed to start. See {}", log_path.display()));
+    }
+    if ready == [2] {
+        let mut warning = String::new();
+        receiver.read_to_string(&mut warning).map_err(|e| e.to_string())?;
+        eprintln!("{warning}");
     }
     println!("Deck is running in the background. Use deck open, deck status or deck stop.");
     Ok(())
@@ -767,10 +772,15 @@ async fn run(cli: Cli, deferred: &mut Option<DeferredRestart>) -> Result<(), Str
             let managed::Admission::Serve(control) = managed::admit(boot_id, transaction).await
                 .map_err(|e| format!("Cannot confirm managed startup before queue admission: {e}"))?
             else { return Ok(()); };
-            if let Some(state) = forge_dev_state_dir {
-                app.enable_forge_development(&p, &default_state(), &state);
+            let warning = if let Some(state) = forge_dev_state_dir {
+                app.enable_forge_development(&p, &default_state(), &state).err()
+                    .map(|reason| format!("Forge development launch refused. {reason}"))
             } else {
                 app.enable_installed_forge(&p, &default_state());
+                None
+            };
+            if let Some(message) = &warning {
+                eprintln!("{message}");
             }
             if let Some(launcher) = launcher {
                 let mut previous = None;
@@ -830,7 +840,12 @@ async fn run(cli: Cli, deferred: &mut Option<DeferredRestart>) -> Result<(), Str
                 });
             }
             if let Some(mut ready) = startup_signal {
-                ready.write_all(&[1]).map_err(|_| "Startup client disconnected")?;
+                // A ready host can also have a nonfatal Forge warning.
+                if let Some(message) = warning {
+                    ready.write_all(&[2]).and_then(|_| ready.write_all(message.as_bytes()))
+                } else {
+                    ready.write_all(&[1])
+                }.map_err(|_| "Startup client disconnected")?;
             }
             deck2::runner_updates::recover_updates(&app)?;
             app.pump_queue();

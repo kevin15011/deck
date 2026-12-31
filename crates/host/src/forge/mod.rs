@@ -86,18 +86,13 @@ impl App {
 
     /// Called only by an explicit development launch, the only one that reads
     /// the override.
-    pub fn enable_forge_development(&self, deck: &Path, default: &Path, state: &Path) {
-        let launch = std::env::var_os("DECK_FORGE_BIN")
-            .and_then(|binary| Launch::development(deck, default, state, Path::new(&binary)));
-        let Some(launch) = launch else {
-            eprintln!(
-                "Forge development launch refused. DECK_FORGE_BIN and the Forge state directory must \
-                 be existing absolute paths. Neither can be inside Deck's state directory, and the \
-                 state directories cannot contain each other."
-            );
-            return;
-        };
+    pub fn enable_forge_development(&self, deck: &Path, default: &Path, state: &Path)
+        -> std::result::Result<(), &'static str>
+    {
+        let binary = std::env::var_os("DECK_FORGE_BIN").ok_or("DECK_FORGE_BIN is not set.")?;
+        let launch = Launch::resolve(deck, default, state, Path::new(&binary), false)?;
         self.install_development(launch);
+        self.forge.development.get().map(|_| ()).ok_or("Forge operation storage is unavailable.")
     }
 
     fn install_development(&self, launch: Launch) {
@@ -110,6 +105,7 @@ impl App {
 }
 
 impl Launch {
+    #[cfg(test)]
     fn development(deck: &Path, default: &Path, state: &Path, binary: &Path) -> Option<Self> {
         Self::resolve(deck, default, state, binary, false).ok()
     }
