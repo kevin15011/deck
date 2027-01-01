@@ -288,6 +288,9 @@ async fn helper_cancel(ProjectState(app): ProjectState<App>, Path(id): Path<Stri
 pub(super) fn routes() -> Router<App> {
     Router::new()
         .merge(crate::runner_management::routes())
+        .merge(crate::forge_profiles::routes())
+        .route("/api/forge/settings", get(crate::forge::settings::read).post(crate::forge::settings::change))
+        .route("/api/forge/status", get(crate::forge::status))
         .merge(crate::standalone_skills::routes())
         .merge(crate::dictation::setup::routes())
         .route("/api/dictation", get(crate::dictation::summary))
@@ -316,6 +319,7 @@ pub(super) fn routes() -> Router<App> {
             "/api/runners/auto-compact/{runner}",
             post(crate::runner_compaction::change),
         )
+        .route("/api/lead/limit", get(lead_limit).post(change_lead_limit))
         .route("/api/lead/personality", get(crate::lead_personality::inspect).post(crate::lead_personality::change))
         .route("/api/tools", get(crate::external_tools::inspect))
         .route("/api/tools/{tool}", post(crate::external_tools::change))
@@ -361,4 +365,40 @@ pub(super) fn routes() -> Router<App> {
         )
         .route("/api/operations/{id}", get(operation))
         .route("/api/project/trust", post(trust))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LeadLimit {
+    api: u32,
+    lead: usize,
+}
+
+async fn lead_limit(State(app): State<App>) -> Response {
+    match app.store.lock().unwrap().lead_limit() {
+        Ok(lead) => Json(json!({"api":API,"lead":lead})).into_response(),
+        Err(e) => problem(StatusCode::CONFLICT, "lead_limit", e),
+    }
+}
+
+async fn change_lead_limit(State(app): State<App>, Json(r): Json<LeadLimit>) -> Response {
+    if let Some(response) = crate::web_identity::effect_denied() {
+        return response;
+    }
+    if r.api != API {
+        return problem(StatusCode::BAD_REQUEST, "api", "Unsupported API");
+    }
+    if !app.persistence_available() {
+        return problem(StatusCode::SERVICE_UNAVAILABLE, "storage", "Main session limit is unavailable");
+    }
+    let result = app.store.lock().unwrap().set_lead_limit(r.lead);
+    match result {
+        Ok(increased) => {
+            if increased {
+                app.pump_queue();
+            }
+            Json(json!({"api":API,"lead":r.lead})).into_response()
+        }
+        Err(e) => problem(StatusCode::CONFLICT, "lead_limit", e),
+    }
 }

@@ -88,6 +88,8 @@ pub struct Inner {
     pub(crate) git_review: crate::git_review::Runtime,
     pub(crate) review_panel: crate::review_panel::Runtime,
     pub store: Mutex<Store>,
+    pub(crate) forge: crate::forge::Runtime,
+    pub(crate) forge_inventory: Mutex<crate::forge_profiles::Inventory>,
     pub(crate) workspace_updates: crate::workspace_events::Updates,
     pub artifact_store: Arc<Mutex<Option<PathBuf>>>,
     pub host: String,
@@ -199,6 +201,8 @@ impl App {
             storage: crate::storage::Runtime::new(&store),
             artifact_store: store.artifact_store.clone(),
             store: Mutex::new(store),
+            forge: Default::default(),
+            forge_inventory: Default::default(),
             workspace_updates,
             web_push: Mutex::new(Default::default()),
             web_identity: Mutex::new(Default::default()),
@@ -475,7 +479,7 @@ impl App {
         let store = self.store.lock().unwrap();
         self.release_auth_if_settled(&active, &store);
     }
-    pub(super) fn release_auth_if_settled(
+    pub(crate) fn release_auth_if_settled(
         &self,
         active: &HashMap<String, watch::Sender<bool>>,
         store: &Store,

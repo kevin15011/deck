@@ -1,3 +1,4 @@
+import {ForgeSettings} from "./forge-settings";
 import {ContextModeSettings, contextModeRunners} from './context-mode-settings';
 import {ToolUpdateButton,validToolUpdate,type ToolUpdate} from './tool-update';
 import React,{useEffect,useRef,useState} from 'react';
@@ -36,7 +37,7 @@ export function ConfigurationView({w,connected,project,onChanged}:{w:Workspace;c
   {saving&&<p role="status">Saving project settings…</p>}
   {error&&<p role="alert" className="error">{error}</p>}
   <CodebaseMemory key={String(trusted)} w={w} connected={connected} projectId={project.id} trusted={trusted} trustSaving={saving}/>
- </div></div>;
+ </div><ForgeSettings key={w.host_id+project.id+String(trusted)+String(connected)} projectId={project.id} trusted={trusted} connected={connected}/></div>;
 }
 const toolIds=['codebase-memory','rtk','context7','playwright-cli','context-mode-cli'] as const;
 type ToolId=typeof toolIds[number];

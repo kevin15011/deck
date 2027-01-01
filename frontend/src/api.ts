@@ -431,3 +431,10 @@ export function terminalBusyCount(error:unknown){
 export function terminalRestartMessage(count:number){
  return count===1?'One terminal has work in progress. Restarting will end it.':count+' terminals have work in progress. Restarting will end them.';
 }
+
+export async function saveForgeProfile(profile:import('./assignment-profiles').AssignmentProfile):Promise<{id:string;revision:number}> {
+ const members=Object.fromEntries(Object.entries(profile.members).map(([role,{runnerId,modelId,thinking}])=>[role,{runnerId,modelId,thinking}]));
+ const saved=await hostRequest('POST','/api/forge/profiles',{name:profile.name,members});
+ if(!object(saved)||typeof saved.id!=='string'||typeof saved.revision!=='number'||!integer(saved.revision)||!saved.revision)throw Error('Invalid saved profile');
+ return {id:saved.id,revision:saved.revision};
+}

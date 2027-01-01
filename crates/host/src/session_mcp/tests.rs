@@ -329,7 +329,7 @@ async fn fixture_with_store(
     let b = Bridge::start(&app, "coordination-root").await.unwrap();
     (d, app, b)
 }
-async fn call(config: Value, name: &str, args: Value) -> Value {
+pub(crate) async fn call(config: Value, name: &str, args: Value) -> Value {
     reqwest::Client::new().post(config["url"].as_str().unwrap()).header("authorization",config["http_headers"]["Authorization"].as_str().unwrap()).json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}})).send().await.unwrap().json().await.unwrap()
 }
 const FIXTURE_COOKIE: &str = "share-image-fixture-browser";
@@ -516,7 +516,10 @@ async fn lead_image_shares_project_retry_and_retention() {
     );
     crate::images::inspect(&store.conn).unwrap();
     let reopened = Store::open(&db, dir.path().to_str().unwrap()).unwrap();
-    assert_eq!(reopened.schema_identity().unwrap(), (18, 1));
+    let (schema, revision) = reopened.schema_identity().unwrap();
+    assert_eq!(schema, 18);
+    assert!(revision >= 1);
+    assert_eq!(store.schema_identity().unwrap(), (schema, revision));
     assert_eq!(
         reopened.lead_image_projection(Some(root)).unwrap()[root][0].image_id,
         id

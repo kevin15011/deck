@@ -684,3 +684,35 @@ fn additive_schema_revision_retains_extensions_and_refuses_breaking_schema() {
     assert!(Store::open(&path, project).is_err());
     assert_eq!(std::fs::read(&path).unwrap(), before);
 }
+
+#[test]
+fn forge_profiles_upgrade_only_on_writable_open() {
+    let fixture = tempfile::tempdir().unwrap();
+    let path = fixture.path().join("state.db");
+    let project = fixture.path().to_str().unwrap();
+    let store = Store::open(&path, project).unwrap();
+    let session = store.session.clone();
+    store.conn.execute_batch(
+        "DROP TABLE IF EXISTS forge_profiles;
+         DELETE FROM meta WHERE key='forge_incarnation';
+         UPDATE meta SET value='1' WHERE key='schema_revision';",
+    ).unwrap();
+    drop(store);
+    std::fs::remove_file(fixture.path().join(".state.db.forge")).unwrap();
+    let read = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    Store::inspect(&read, project).unwrap();
+    assert!(read.prepare("SELECT id FROM forge_profiles").is_err());
+    drop(read);
+    for _ in 0..2 {
+        let store = Store::open(&path, project).unwrap();
+        assert_eq!(schema(&store), "18");
+        assert!(store.schema_identity().unwrap().1 >= 4);
+        let uncertain: bool = store.conn.query_row(
+            "SELECT json_extract(value,'$.uncertain') FROM meta WHERE key='forge_incarnation'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert!(!uncertain, "an upgrade from main is not a restored Forge database");
+        store.conn.prepare("SELECT id FROM forge_profiles").unwrap();
+        store.session_by_id(&session).unwrap();
+    }
+}

@@ -24,7 +24,9 @@ fn mode(path: &Path, permissions: u32) {
 // and config cannot be read. Its own state is the only persistence destination.
 #[tokio::test]
 async fn serve_is_standalone_for_all_deck1_root_states() {
-    for legacy in ["absent", "unreadable", "malformed"] {
+    for legacy in ["absent", "unreadable", "malformed", "development", "installed"] {
+        let development = legacy == "development";
+        let installed = legacy == "installed";
         let fixture = tempfile::tempdir().unwrap();
         let home = fixture.path();
         let config = home.join("config");
@@ -32,7 +34,7 @@ async fn serve_is_standalone_for_all_deck1_root_states() {
         let project = home.join("project");
         let deck1 = state.join("deck");
         let deck1_config = config.join("deck");
-        let deck2 = state.join("deck2");
+        let deck2 = state.join(if development { "dev" } else { "deck2" });
         fs::create_dir(&project).unwrap();
         fs::create_dir(&state).unwrap();
         fs::create_dir(&config).unwrap();
@@ -61,14 +63,40 @@ async fn serve_is_standalone_for_all_deck1_root_states() {
 
         let mut command = Command::new(env!("CARGO_BIN_EXE_deck"));
         command.env("DECK_UPDATE_DISABLED", "1");
+        // Identical executable override everywhere. Only the explicit launch reads it.
+        let tools = tempfile::tempdir_in("/tmp").unwrap();
+        let fake = tools.path().join("forge");
+        fs::write(&fake, include_bytes!("fake_forge.py")).unwrap();
+        mode(&fake, 0o700);
+        command.env("DECK_FORGE_BIN", fake);
+        let forge = state.join(if development { "forge" } else { "deck-forge" });
+        let data = home.join("data");
+        if development || installed {
+            fs::create_dir(&forge).unwrap();
+            mode(&forge, 0o700);
+            fs::write(forge.join("mode"), "status").unwrap();
+        }
+        if installed {
+            let binary = data.join("deck-forge/deck-forge");
+            fs::create_dir_all(binary.parent().unwrap()).unwrap();
+            fs::write(&binary, include_bytes!("fake_forge.py")).unwrap();
+            mode(&binary, 0o700);
+        }
+        if development {
+            command.arg("serve").arg("--state-dir").arg(&deck2)
+                .arg("--forge-dev-state-dir").arg(&forge);
+        } else {
+            command.arg("serve");
+        }
         command
-            .args(["serve", "--foreground", "--no-open", "--project"])
+            .args(["--foreground", "--no-open", "--project"])
             .arg(&project)
             .arg("--codex")
             .arg(home.join("missing-codex"))
             .env("HOME", home)
             .env("XDG_CONFIG_HOME", &config)
             .env("XDG_STATE_HOME", &state)
+            .env("XDG_DATA_HOME", &data)
             .env("CODEX_HOME", home.join("codex"))
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -134,7 +162,14 @@ async fn serve_is_standalone_for_all_deck1_root_states() {
             .next()
             .unwrap()
             .to_owned();
-        for endpoint in ["/api/push", "/api/dictation"] {
+        let trusted = client.post(format!("{origin}/api/project/trust"))
+            .header("origin", &origin)
+            .header("cookie", &cookie)
+            .json(&serde_json::json!({"api":deck2_shared::API,
+                "project":project.canonicalize().unwrap(),"trusted":true}))
+            .send().await.unwrap();
+        assert!(trusted.status().is_success());
+        for endpoint in ["/api/forge/status", "/api/push", "/api/dictation"] {
             let response = client
                 .get(format!("{origin}{endpoint}"))
                 .header("cookie", &cookie)
@@ -145,7 +180,16 @@ async fn serve_is_standalone_for_all_deck1_root_states() {
                 response.status().is_success(),
                 "{endpoint} failed with {legacy} Deck 1 state"
             );
-            if endpoint == "/api/dictation" {
+            if endpoint == "/api/forge/status" {
+                let summary: serde_json::Value = response.json().await.unwrap();
+                if development || installed {
+                    assert_eq!(summary["status"], "ok");
+                    assert_eq!(summary["page"]["items"][0]["id"], "w");
+                } else {
+                    assert_eq!(summary["status"], "unavailable");
+                    assert!(!forge.exists());
+                }
+            } else if endpoint == "/api/dictation" {
                 let summary: serde_json::Value =
                     serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
                 assert_eq!(summary["enabled"], false);
@@ -165,7 +209,7 @@ async fn serve_is_standalone_for_all_deck1_root_states() {
             thread::sleep(Duration::from_millis(20));
         }
         assert!(host.0.try_wait().unwrap().is_some_and(|s| s.success()));
-        if legacy == "malformed" {
+        if legacy == "malformed" || development || installed {
             let mut log = String::new();
             host.0
                 .stderr
@@ -173,7 +217,10 @@ async fn serve_is_standalone_for_all_deck1_root_states() {
                 .unwrap()
                 .read_to_string(&mut log)
                 .unwrap();
-            assert!(log.contains("explicit Deck 1 migration"));
+            assert!(!log.contains("forge-secret:"));
+            if legacy == "malformed" {
+                assert!(log.contains("explicit Deck 1 migration"));
+            }
         }
         if legacy == "absent" {
             assert!(!deck1.exists());

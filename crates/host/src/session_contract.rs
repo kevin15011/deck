@@ -154,7 +154,7 @@ use serde::Deserialize;
 pub(crate) async fn model_data(app: &App) -> Result<Value, String> {
     model_data_for(app, &["codex", "opencode", crate::claude::RUNNER, crate::agy::RUNNER]).await
 }
-async fn model_data_for(app: &App, runners: &[&str]) -> Result<Value, String> {
+pub(crate) async fn model_data_for(app: &App, runners: &[&str]) -> Result<Value, String> {
     {let store=app.store.lock().unwrap();crate::projects::validate(&store.project_by_id(&crate::projects::id(&app.project))?)?;}
     let codex=async {
         if !runners.contains(&"codex") { return Ok(json!({"runnerId":"codex","available":false,"models":[]})); }
@@ -207,7 +207,7 @@ pub async fn validate_available(
     let data = model_data_for(app, &runners).await?;
     validate_inventory(&data, members)
 }
-fn validate_inventory(data: &Value, members: &std::collections::BTreeMap<String, MemberAssignment>) -> Result<(), String> {
+pub(crate) fn validate_inventory(data: &Value, members: &std::collections::BTreeMap<String, MemberAssignment>) -> Result<(), String> {
     for (member, a) in members {
         if !MEMBERS.contains(&member.as_str()) || a.runner_id.is_empty() || a.runner_id.len()>64 { return Err("Unsupported member or runner assignment".into()); }
         let runner = data["runners"].as_array().and_then(|r| r.iter().find(|r| r["runnerId"] == a.runner_id)).ok_or("Assigned runner is unavailable")?;

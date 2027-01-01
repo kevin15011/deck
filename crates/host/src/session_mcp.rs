@@ -13,13 +13,21 @@ use std::sync::{Arc, Weak};
 
 mod coordination;
 mod inventory;
+mod forge;
 mod project_tools;
 mod inspection;
 mod relay;
 
 use coordination::{call_store_tool, guide_task, start_delegate, wait};
 use inventory::scoped_tools;
-pub(crate) use inventory::tools;
+// Native policy covers the exact operations the authenticated server may publish.
+pub(crate) fn tools(member: bool) -> Value {
+    let mut tools = inventory::tools(member);
+    if !member {
+        tools.as_array_mut().unwrap().extend(forge::inventory());
+    }
+    tools
+}
 use project_tools::{inspect_git, preview_call, share_image};
 pub(crate) use relay::action_view;
 use relay::{ClaudeRelay, approve, relay_approval};
@@ -85,6 +93,10 @@ impl Bridge {
             || !live(&self.scope, &store)
         {
             return false;
+        }
+        if forge::NAMES.contains(&name) {
+            drop(store);
+            return forge::offered(&self.scope);
         }
         if name != "deck_delegate" {
             return true;
@@ -275,6 +287,9 @@ impl Bridge {
 /// integration records report treatment only; it cannot merge or execute code.
 /// The relay only asks the user: approving its invocation grants no effect.
 pub(crate) fn coordination_tool(member: bool, name: &str) -> bool {
+    if !member && forge::NAMES.contains(&name) {
+        return true;
+    }
     matches!(
         name,
         "deck_session_history" | "deck_task_result" | "deck_approve"
@@ -485,6 +500,7 @@ async fn call_tool(
     }
     let args = &params["arguments"];
     let result = match name {
+        name if forge::NAMES.contains(&name) => forge::call(scope, name, args).await,
         "deck_task_wait" => wait(scope, app, args).await,
         "deck_share_image" => share_image(scope, app, args).await,
         "deck_git_inspect" => inspect_git(scope, app, args).await,

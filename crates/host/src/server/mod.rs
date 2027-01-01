@@ -65,3 +65,6 @@ mod project_settings_tests;
 mod review_panel_tests;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use tests::sidebar_call;
