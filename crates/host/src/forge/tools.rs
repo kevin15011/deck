@@ -306,7 +306,7 @@ fn context(c: &Value) -> bool {
                 .is_some_and(|paths| paths.iter().all(Value::is_string))
             && f["findings"].as_array().is_some_and(|findings| {
                 let mut seen = HashSet::new();
-                (1..=32).contains(&findings.len())
+                findings.len() <= 32
                     && findings
                         .iter()
                         .filter_map(|i| i["excerpt"].as_str())
