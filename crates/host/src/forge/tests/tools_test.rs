@@ -103,8 +103,17 @@ async fn issue_retry_survives_restart_and_rotates_only_after_refusal() {
         &state,
         json!({"state":"awaiting_approval","assignedToViewer":false,"title":"Repair parser","number":3,"url":"link"}),
     );
-    assert_eq!(submit(draft.clone()).await.unwrap()["number"], 3);
-    assert!(submit(draft).await.is_ok());
+    let created = submit(draft.clone()).await.unwrap();
+    assert_eq!(created["number"], 3);
+    assert_eq!(created["assignedToViewer"], false);
+    assert!(created["guidance"].as_str().unwrap().contains("#3"));
+    reply(
+        &state,
+        json!({"state":"awaiting_approval","assignedToViewer":true,"title":"Repair parser","number":3,"url":"link"}),
+    );
+    let assigned = submit(draft).await.unwrap();
+    assert_eq!(assigned["assignedToViewer"], true);
+    assert_ne!(assigned["guidance"], created["guidance"]);
     let log = calls(&state);
     assert_eq!(log.len(), 6);
     assert_eq!(log[1]["differentIssues"], json!([2]));
