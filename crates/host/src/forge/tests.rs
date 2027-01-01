@@ -58,6 +58,36 @@ fn fixture_with_store(persistent: bool) -> (tempfile::TempDir, App, PathBuf) {
 }
 
 #[tokio::test]
+async fn merge_environment_is_scoped_to_the_rpc_child() {
+    // Isolate host environment changes from parallel tests.
+    if std::env::var_os("DECK2_TEST_FORGE_ENV").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "forge::tests::merge_environment_is_scoped_to_the_rpc_child",
+            ])
+            .env_clear()
+            .env("DECK2_TEST_FORGE_ENV", "1")
+            .env("PATH", "/test/hooks:/usr/bin:/bin")
+            .env("DECK_FORGE_USER_PATH", "/ignored")
+            .env("SSH_AUTH_SOCK", "/test/agent")
+            .env("GNUPGHOME", "/test/signing")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed")
+        );
+        return;
+    }
+    let (_temp, app, state, _) = settings_fixture();
+    fs::write(state.join("mode"), "merge-env").unwrap();
+    assert_eq!(run(&app, None).await.unwrap()["health"], "ok");
+    github::lookup(app.forge.development.get().unwrap(), "team/demo")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn nested_profiles_and_refusals_are_read_only() {
     let (_temp, app, state) = fixture();
     fs::write(state.join("mode"), "normal").unwrap();

@@ -126,15 +126,22 @@ if mode == "settings":
             sys.exit()
     send(dict(v=2,id=req["id"],ok=True,result=reply))
     sys.exit()
+if mode == "merge-env":
+    assert os.environ["PATH"] == "/usr/bin:/bin"
+    assert os.environ["DECK_FORGE_USER_PATH"] == "/test/hooks:/usr/bin:/bin"
+    assert os.environ["SSH_AUTH_SOCK"] == "/test/agent"
+    assert os.environ["GNUPGHOME"] == "/test/signing"
+    mode = "status"
+merge_env = {"DECK_FORGE_USER_PATH", "SSH_AUTH_SOCK", "GNUPGHOME"}
 work = mode in ("lost", "recover")
 assert a["scope"] == dict(project=project, mode="work" if work else "read", revision=1)
 assert h["op"] == "hello" and h["v"] == a["min"] == a["max"] == 2
 assert len(cap) >= 32 and cap != a["nonce"]
 if work:
     assert os.environ["HOME"] == os.environ["PATH"] == state
-    assert set(os.environ) <= {"PATH","LC_CTYPE","HOME"}
+    assert set(os.environ) - merge_env <= {"PATH","LC_CTYPE","HOME"}
 else:
-    assert set(os.environ) <= {"PATH", "LC_CTYPE"}
+    assert set(os.environ) - merge_env <= {"PATH", "LC_CTYPE"}
 for secret in (cap, "admin-sentinel", "launcher.json"):
     assert secret not in repr([sys.argv, dict(os.environ)])
 if os.path.isdir("/proc/self/fd"):

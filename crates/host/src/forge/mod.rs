@@ -206,6 +206,16 @@ impl Launch {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        // Forge uses the user path for merge hooks, never for RPC executable lookup.
+        for (source, target) in [
+            ("PATH", "DECK_FORGE_USER_PATH"),
+            ("SSH_AUTH_SOCK", "SSH_AUTH_SOCK"),
+            ("GNUPGHOME", "GNUPGHOME"),
+        ] {
+            if let Some(value) = std::env::var_os(source) {
+                cmd.env(target, value);
+            }
+        }
         crate::platform::child::private_stdio(cmd.as_std_mut());
         Ok(cmd)
     }
