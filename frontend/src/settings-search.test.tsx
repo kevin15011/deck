@@ -754,7 +754,7 @@ async function profilePage(saved:object={}){
  await page.route('**/api/models*',route=>route.fulfill({json:{runners:[{runnerId:'codex',label:'Codex',available:true,models}]}}));
  await page.route('**/api/forge/settings*',route=>route.fulfill({json:{status:'ok',data:route.request().method()==='GET'
   ?{enabled:false,revision:0,repository:'team/demo',label:'approved',target:'main',leadLimit:3,...saved}
-  :{target:'main',labels:[{id:'1',name:'approved'}]}}}));
+  :{viewerLogin:'signed-in',target:'main',labels:[{id:'1',name:'approved'}]}}}));
  return page;
 }
 
@@ -764,6 +764,7 @@ test('Forge requires a saved profile and shares profiles both ways without a rel
   await page.goto(server.url+'?profiles');
   const forge=page.locator('.forge-settings');
   const toggle=forge.getByRole('switch');
+  await forge.getByText('@signed-in',{exact:false}).waitFor();
   await forge.getByLabel('Approval label').locator('option:not([disabled])').filter({hasText:'approved'}).waitFor({state:'attached'});
   expect(await toggle.isDisabled()).toBe(true);
   await forge.getByRole('button',{name:'New profile'}).click();
