@@ -38,6 +38,7 @@ const details:Record<string,string>={
  pr_outcome_unknown:'Check GitHub to see whether the pull request was created.',
  push_rejected:'GitHub rejected the push. Check branch access and recent commits.',
  secret_detected:'Review a possible secret in the changes before publishing.',
+ copied_file:'Remove the copied file from the commit before publishing.',
  protected_path:'Review changes to a protected file.',
  unsupported_content:'Review files Forge couldn’t safely publish.',
  checks_pending:'Waiting for checks to finish.',
@@ -79,7 +80,10 @@ const details:Record<string,string>={
  draft:'The pull request is a draft. Mark it ready on GitHub when it can be reviewed.',
  signature_required:'The branch requires signed commits. Check which commits need a verified signature.',
  deployment_required:'A deployment must succeed before merging. Check its status and any pending approvals on GitHub.',
- merge_conflict:'The branch conflicts with its target. Review the conflicting files in the original session.',
+ merge_conflict:'Forge is resolving conflicts with the target branch in the original session.',
+ correction_limit:'Forge used all 12 corrections for this pull request. The pull request and worktree are preserved. Review the changes and continue in the original session.',
+ base_update_limit:'The target kept changing. Forge updated the branch three times without stable checks. Review the target and checks before continuing.',
+ merge_failed:'Forge couldn’t finish the local merge. The worktree is preserved. Check Git hooks and commit signing in the original session.',
  resources:'The correction is waiting for enough CPU, memory or disk space.',
  ready:'GitHub validation has passed.',
  no_progress:'Forge stopped after two attempts at the same problem. The pull request and worktree are preserved. Review the changes and continue in the original session.',
@@ -131,6 +135,24 @@ function priority(item:Item){
 function explain(code?:string){
  return code&&(Object.hasOwn(details,code)?details[code]:'No further details available.');
 }
+function explainReason(reason:string,attention:boolean){
+ const text=reason.trim();
+ const code=text.split(/\s/,1)[0];
+ if(code==='no_progress'||code==='correction_limit')return explain(code);
+ // Forge can report several files, each as "rule revision path". Paths can contain spaces.
+ if(['secret_detected','protected_path','unsupported_content','copied_file'].includes(code)){
+  return text.split('\n').map((line,index)=>{
+   const [rule]=line.split(' ',1);
+   const path=line.slice(rule.length).trim().replace(/^(?:[a-f0-9]{40}|[a-f0-9]{64})(?:\s+|$)/i,'');
+   return <span key={index}>{index>0&&<br/>}{explain(rule)}{path&&<> <bdi>{path}</bdi></>}</span>;
+  });
+ }
+ if(attention&&/\s|\?$/.test(text)){
+  const question=text.replace(/\b[a-f0-9]{64}\b/gi,'[redacted]');
+  return question.length>1024?question.slice(0,1024)+'…':question;
+ }
+ return explain(text);
+}
 function Row({item}:{item:Item}){
  const {state,number,title,sessionId,pr,reason}=item;
  const url=pr?.url||item.prUrl;
@@ -144,7 +166,7 @@ function Row({item}:{item:Item}){
  const detail=item.unavailable||held&&reason&&reason!==state?reason:pr?.detail||reason;
  return <li>
   <div className="forge-line"><strong>{number&&<>#{number} </>}{title||(!number?'Manual task':'')}</strong><b>{label}</b></div>
-  {!approval&&detail&&detail!==state&&<p>{explain(detail)}</p>}
+  {!approval&&detail&&detail!==state&&<p>{detail===reason?explainReason(detail,state==='attention'):explain(detail)}</p>}
   {notified&&<p>Forge keeps checking this pull request and will continue automatically when the issue clears.</p>}
   {item.unavailable&&<p>{item.busy?'Forge is busy. Refresh to check this PR.':'PR details unavailable.'}{pr?' Showing the previous checks.':''}</p>}
   {pr&&<>

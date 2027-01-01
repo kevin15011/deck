@@ -112,13 +112,39 @@ test('protocol v2 feedback and validation details have explanations distinct fro
   'validation_pending','checks_pending','required_check_missing','ci_failure','external_action_required',
   'incomplete_evidence','permissions_incomplete','rule_unknown',
   'snapshot_incomplete','checks_incomplete','policy_unreadable','reviews_incomplete','snapshot_changed','mergeability_unknown',
-  'draft','signature_required','deployment_required','merge_conflict','updating_branch',
+  'draft','signature_required','deployment_required','merge_conflict','resolving_conflicts','updating_branch','base_update_limit','merge_failed',
   'capacity','resources',
   'ready','approval_required',
-  'no_progress',
+  'no_progress','correction_limit','copied_file',
  ];
  const render=(detail:string)=>show({state:'monitoring',pr:{...pr,detail}});
  const fallback=render('future_detail');
  expect(render('__proto__')).toBe(fallback);
  expect(codes.filter(code=>render(code)===fallback)).toEqual([]);
+});
+
+test('work reasons retain explanations and file paths without exposing finding or revision IDs',()=>{
+ const render=(reason:string)=>show({state:'attention',reason});
+ const digest='c'.repeat(64);
+ for(const code of ['no_progress','correction_limit']){
+  expect(render(code+' finding '+digest)).toBe(render(code));
+ }
+ const findings=['secret_detected','protected_path','unsupported_content','copied_file']
+  .map((code,i)=>code+' '+digest.slice(0,i%2?40:64)+' folder/file '+i+'.txt');
+ const output=render(findings.join('\n'));
+ for(let i=0;i<findings.length;i++)expect(output).toContain('folder/file '+i+'.txt');
+ expect(output).not.toContain(digest.slice(0,40));
+ expect(render('protected_path src/page.tsx')).toContain('src/page.tsx');
+});
+
+test('only attention questions are displayed as bounded plain text',()=>{
+ const question='Publish <b>now</b> or [wait](https://example.org)?';
+ const output=show({state:'attention',reason:question+' '+ 'a'.repeat(2000)+'end-of-question'});
+ expect(output).toContain('Publish &lt;b&gt;now&lt;/b&gt; or [wait](https://example.org)?');
+ expect(output).not.toMatch(/<a |<b>now|end-of-question/);
+ expect(show({state:'attention',reason:'Continue?'})).toContain('Continue?');
+ expect(show({state:'attention',reason:'Check finding '+'a'.repeat(64)})).not.toContain('a'.repeat(64));
+ expect(show({state:'attention',reason:'unknown_internal_code'})).toBe(show({state:'attention',reason:'other_unknown'}));
+ expect(show({state:'monitoring',reason:question})).not.toContain('Publish');
+ expect(show({state:'attention',pr:{...pr,detail:question}})).not.toContain('Publish');
 });
