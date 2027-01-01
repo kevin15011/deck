@@ -107,11 +107,7 @@ async fn page(launch: &Launch, query: &str) -> Result<Value> {
             return Err(Error::SignIn);
         }
         if reply["errors"][0]["type"] == "NOT_FOUND" {
-            return Err(if reply["errors"][0]["path"][0] == "repository" {
-                Error::Repository
-            } else {
-                Error::Person
-            });
+            return Err(Error::Repository);
         }
         return Err(Error::GithubUnavailable);
     }
@@ -121,34 +117,18 @@ async fn page(launch: &Launch, query: &str) -> Result<Value> {
     Ok(reply["data"].take())
 }
 
-pub(super) async fn lookup(launch: &Launch, repository: &str, people: &[String]) -> Result<Value> {
+pub(super) async fn lookup(launch: &Launch, repository: &str) -> Result<Value> {
     let (owner, repo) = repository
         .split_once('/')
         .filter(|(o, r)| name(o) && name(r))
         .ok_or(Error::Repository)?;
-    if people.len() > 32 || !people.iter().all(|s| name(s)) {
-        return Err(Error::Person);
-    }
-    let users = people
-        .iter()
-        .enumerate()
-        // Imported snapshots may have IDs only. Underscores cannot occur
-        // in GitHub usernames. Resolve IDs as User nodes, never as logins.
-        .map(|(i, login)| {
-            if login.starts_with("U_") {
-                format!("u{i}:node(id:{login:?}){{... on User{{id login}}}} ")
-            } else {
-                format!("u{i}:user(login:{login:?}){{id login}} ")
-            }
-        })
-        .collect::<String>();
     let mut after = Value::Null;
     let mut labels = Vec::new();
     let mut first = None;
     let mut cursors = HashSet::new();
     loop {
         let query = format!(
-            "query DeckForgeSettings {{repository(owner:{owner:?},name:{repo:?}){{id owner{{id __typename}} defaultBranchRef{{name}} labels(first:100,after:{after}){{nodes{{id name}} pageInfo{{hasNextPage endCursor}}}}}}{users}}}"
+            "query DeckForgeSettings {{viewer{{login}} repository(owner:{owner:?},name:{repo:?}){{id owner{{id __typename}} defaultBranchRef{{name}} labels(first:100,after:{after}){{nodes{{id name}} pageInfo{{hasNextPage endCursor}}}}}}}}"
         );
         let data = page(launch, &query).await?;
         let r = &data["repository"];
@@ -164,23 +144,13 @@ pub(super) async fn lookup(launch: &Launch, repository: &str, people: &[String])
         {
             return Err(Error::GithubUnavailable);
         }
-        let ids = (0..people.len())
-            .map(|i| data[format!("u{i}")]["id"].clone())
-            .collect::<Vec<_>>();
-        if !ids.iter().all(wire::id)
-            || ids
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<HashSet<_>>()
-                .len()
-                != people.len()
-        {
-            return Err(Error::Person);
+        if !wire::id(&data["viewer"]["login"]) {
+            return Err(Error::GithubUnavailable);
         }
         let mut info = json!({
             "owner":owner,"repository":repo,"repositoryId":r["id"],
             "ownerId":r["owner"]["id"],"ownerType":r["owner"]["__typename"],
-            "allowedUserIds":ids,"target":r["defaultBranchRef"]["name"]
+            "viewerLogin":data["viewer"]["login"],"target":r["defaultBranchRef"]["name"]
         });
         if first.get_or_insert_with(|| info.clone()) != &info {
             return Err(Error::Stale);

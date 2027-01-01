@@ -21,6 +21,7 @@ pub(super) struct Status {
     pub error: Option<Error>,
     pub pending: usize,
     pub attention: Option<String>,
+    pub scan: Option<(i64, Value)>,
 }
 
 impl Timer {
@@ -248,9 +249,59 @@ fn settle_interrupted(app: &App, project: &str) -> Result<Option<String>> {
     Ok(attention)
 }
 
+// Restore a previous observation only for the same Deck host and policy.
+// A fresh scan (even one that failed) supersedes the saved observation.
+pub(super) fn add_summary(
+    app: &App,
+    id: &str,
+    host: &str,
+    revision: i64,
+    page: &mut Value,
+) -> Result<()> {
+    use rusqlite::OptionalExtension;
+    let store = app.store.lock().unwrap();
+    let statuses = app.forge.timer.status.lock().unwrap();
+    if let Some(status) = statuses.get(id) {
+        page["attention"] = json!(status.attention);
+        page["scanFailed"] = json!(status.error.is_some());
+        if let Some((policy, scan)) = &status.scan
+            && *policy == revision
+        {
+            page["scan"] = scan.clone();
+        }
+    } else {
+        let saved: Option<String> = store
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key=?1",
+                [format!("forge-scan:{id}")],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(value) = saved.and_then(|v| serde_json::from_str::<Value>(&v).ok())
+            && value["host"] == host
+            && value["revision"] == revision
+        {
+            page["scan"] = value["scan"].clone();
+            page["previous"] = json!(true);
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn tick(app: &App, id: &str, scan: bool) -> Result<Option<u64>> {
     let (binding, host, revision) = coordinator::enabled(&app.store.lock().unwrap(), &app.project)?;
     projects::validate(&binding).map_err(|_| Error::Restricted)?;
+    if scan {
+        app.forge
+            .timer
+            .status
+            .lock()
+            .unwrap()
+            .entry(id.to_owned())
+            .or_default()
+            .scan = None;
+    }
     let interrupted = settle_interrupted(app, &binding.id)?;
     let call = |op: &'static str, args: Value| {
         rpc(
@@ -268,6 +319,8 @@ pub(super) async fn tick(app: &App, id: &str, scan: bool) -> Result<Option<u64>>
     };
     let mut next = None;
     let mut failure = None;
+    let mut summary = None;
+    let mut account_changed = false;
     for trigger in ["scheduled", "reconcile"] {
         if !scan && trigger == "scheduled" {
             continue;
@@ -285,6 +338,35 @@ pub(super) async fn tick(app: &App, id: &str, scan: bool) -> Result<Option<u64>>
             Err(e) if trigger == "scheduled" => failure = Some(e),
             Err(e) => return Err(e),
             Ok(v) => {
+                account_changed |= v["reason"] == "account_changed"
+                    || v["actions"].as_array().is_some_and(|actions| {
+                        actions
+                            .iter()
+                            .any(|action| action["reason"] == "account_changed")
+                    });
+                if trigger == "scheduled" && v.get("reason").is_none() && v["coalesced"] == false {
+                    let mut snapshot = json!({
+                        "viewerLogin":v["viewerLogin"], "approved":v["approved"],
+                        "assignedToViewer":v["assignedToViewer"], "partial":v["partial"]
+                    });
+                    let actions: Vec<_> = v["actions"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|a| {
+                            a.get("workId").is_none()
+                                && !matches!(
+                                    a["reason"].as_str(),
+                                    Some("not_assigned" | "eligible" | "existing_work" | "queued")
+                                )
+                        })
+                        .map(|a| json!({"number":a["number"],"reason":a["reason"]}))
+                        .collect();
+                    if !actions.is_empty() {
+                        snapshot["actions"] = json!(actions);
+                    }
+                    summary = Some((revision, snapshot));
+                }
                 if let Some(t) = v["nextWakeAt"].as_u64() {
                     next = Some(t.min(next.unwrap_or(t)))
                 }
@@ -318,11 +400,36 @@ pub(super) async fn tick(app: &App, id: &str, scan: bool) -> Result<Option<u64>>
             .ok_or(Error::Invalid)?;
     }
     let outcome = coordinator::wake(app, &items, &host, revision).await;
+    if scan {
+        let store = app.store.lock().unwrap();
+        let key = format!("forge-scan:{id}");
+        // Skip identical scans, and keep idle projects with no observations write-free.
+        let saved = if let Some((_, value)) = &summary
+            && (value["viewerLogin"].is_string() || value.get("actions").is_some())
+        {
+            let data = json!({"host":host,"revision":revision,"scan":value});
+            store.conn.execute(
+                "INSERT INTO meta(key,value) VALUES(?1,?2)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value<>excluded.value",
+                [key, data.to_string()],
+            )
+        } else {
+            store.conn.execute("DELETE FROM meta WHERE key=?1", [key])
+        };
+        if saved.is_err() {
+            eprintln!("Forge could not save the last scan for {id}");
+        }
+    }
     let mut status = app.forge.timer.status.lock().unwrap();
     let status = status.entry(id.to_owned()).or_default();
     status.last_run = Some(crate::now());
     status.pending = items.len();
-    let attention = interrupted.or(outcome?);
+    if scan {
+        status.scan = summary;
+    }
+    let attention = interrupted.or(outcome?).or_else(|| {
+        account_changed.then(|| "Paused because the GitHub account changed.".to_owned())
+    });
     if attention != status.attention
         && let Some(reason) = &attention
     {

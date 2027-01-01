@@ -2383,3 +2383,14 @@ select:focus-visible, .question-panel textarea:focus-visible {
 @container (max-width: 420px) {
  .forge-settings :is(.forge-pair,.assignment-fields) { grid-template-columns: minmax(0,1fr); }
 }
+
+.forge-activity { display: grid; gap: .5rem; min-width: 0; overflow-wrap: anywhere; padding-block: .75rem; border-block: 1px solid var(--border); }
+.forge-activity ul { display: grid; list-style: none; margin: 0; padding: 0; }
+.forge-activity li { display: grid; gap: .35rem; padding-block: .65rem; }
+.forge-activity li + li { border-top: 1px solid var(--border); }
+.forge-line, .forge-links { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; }
+.forge-line { justify-content: space-between; }
+.forge-links:empty { display: none; }
+.forge-activity a, .forge-activity b { color: var(--accent); }
+.forge-activity small { color: var(--muted); }
+.settings-panel .forge-counts { display: flex; flex-wrap: wrap; gap: .2rem 1rem; max-width: none; font-variant-numeric: tabular-nums; }

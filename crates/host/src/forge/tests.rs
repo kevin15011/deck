@@ -58,6 +58,36 @@ fn fixture_with_store(persistent: bool) -> (tempfile::TempDir, App, PathBuf) {
 }
 
 #[tokio::test]
+async fn merge_environment_is_scoped_to_the_rpc_child() {
+    // Isolate host environment changes from parallel tests.
+    if std::env::var_os("DECK2_TEST_FORGE_ENV").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "forge::tests::merge_environment_is_scoped_to_the_rpc_child",
+            ])
+            .env_clear()
+            .env("DECK2_TEST_FORGE_ENV", "1")
+            .env("PATH", "/test/hooks:/usr/bin:/bin")
+            .env("DECK_FORGE_USER_PATH", "/ignored")
+            .env("SSH_AUTH_SOCK", "/test/agent")
+            .env("GNUPGHOME", "/test/signing")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed")
+        );
+        return;
+    }
+    let (_temp, app, state, _) = settings_fixture();
+    fs::write(state.join("mode"), "merge-env").unwrap();
+    assert_eq!(run(&app, None).await.unwrap()["health"], "ok");
+    github::lookup(app.forge.development.get().unwrap(), "team/demo")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn nested_profiles_and_refusals_are_read_only() {
     let (_temp, app, state) = fixture();
     fs::write(state.join("mode"), "normal").unwrap();
@@ -88,17 +118,19 @@ async fn invalid_frames_close_without_reply() {
         "wrong",
         "repeat",
         "nonce",
+        "legacy",
         "version",
         "late",
         "error",
         "crash",
+        "hello-crash",
     ] {
         fs::write(state.join("mode"), mode).unwrap();
         let expected = match mode {
             "late" => Error::Timeout,
-            "version" => Error::Incompatible,
+            "legacy" | "version" => Error::Incompatible,
             "error" => Error::Unavailable,
-            "crash" => Error::Crashed,
+            "crash" | "hello-crash" => Error::Crashed,
             _ => Error::Invalid,
         };
         let response = status(ProjectState(app.clone()), Query(HashMap::new())).await;
@@ -198,17 +230,17 @@ async fn nested_requests_do_not_restart_the_status_deadline() {
     let peer = async {
         let h = wire::read(&mut rx).await.unwrap();
         let result =
-            json!({"protocol":1,"version":"1","nonce":h["args"]["nonce"],"features":["status"]});
+            json!({"protocol":2,"version":"1","nonce":h["args"]["nonce"],"features":["status"]});
         wire::send(
             &mut tx,
-            json!({"v":1,"id":h["id"],"ok":true,"result":result}),
+            json!({"v":2,"id":h["id"],"ok":true,"result":result}),
         )
         .await
         .unwrap();
         let s = wire::read(&mut rx).await.unwrap();
         sleep(Duration::from_secs(9)).await;
         let req =
-            json!({"v":1,"id":"f1","op":"session.get","args":{"sessionId":"s"},"cap":s["cap"]});
+            json!({"v":2,"id":"f1","op":"session.get","args":{"sessionId":"s"},"cap":s["cap"]});
         wire::send(&mut tx, req).await.unwrap();
         let reply = wire::read(&mut rx).await.unwrap();
         assert_eq!(reply["error"]["code"], "UNSUPPORTED");
@@ -698,7 +730,7 @@ async fn send_lost_reply() {
     let (temp, app, args, mut send, _rx) = bound().await;
     let s = scope(&app, &args);
     let first = s.dispatch(&app, "session.send", &send).await.unwrap();
-    // deck-forge protocol-v1.jsonl vectors 3 and 6, substituting durable identities and time.
+    // deck-forge protocol-v2.jsonl vectors 3 and 6, substituting durable identities and time.
     let query = json!({"key":"turn:w:initial","operation":"session.send"});
     let accepted = s.dispatch(&app, "operation.get", &query).await.unwrap();
     assert_eq!(
@@ -944,8 +976,12 @@ async fn send_browser_race() {
         assert_eq!(id, input.id);
         assert_eq!(browser().await.status(), 200);
         // Interactive work also owns this root through process drain.
-        app.change(&id, |r| r.phase = deck2_shared::Phase::Completed).unwrap();
-        let view = s.dispatch(&app, "session.get", &json!({"sessionId":input.session})).await.unwrap();
+        app.change(&id, |r| r.phase = deck2_shared::Phase::Completed)
+            .unwrap();
+        let view = s
+            .dispatch(&app, "session.get", &json!({"sessionId":input.session}))
+            .await
+            .unwrap();
         assert_eq!(view["activeAttempt"]["stopped"], false);
         assert_eq!(view["canSubmit"], false);
         done.send(()).unwrap();
@@ -1272,7 +1308,7 @@ fn settings_fixture() -> (tempfile::TempDir, App, PathBuf, Value) {
         &app,
         json!({"runners":[{"runnerId":"codex","available":true,"models":[{"modelId":"gpt-5","thinkingLevels":[]},{"modelId":"second","thinkingLevels":[]}]}]}),
     );
-    let body = json!({"action":"enable","expectedRevision":0,"repository":"team/demo","label":"approved","people":["alex"],"target":"main","members":{"lead":{"runnerId":"codex","modelId":"gpt-5"},"quality":{"runnerId":"codex","modelId":"second"}},"approvals":"yolo","instructions":"Check the queue"});
+    let body = json!({"action":"enable","expectedRevision":0,"repository":"team/demo","label":"approved","target":"main","members":{"lead":{"runnerId":"codex","modelId":"gpt-5"},"quality":{"runnerId":"codex","modelId":"second"}},"approvals":"yolo","instructions":"Check the queue"});
     (temp, app, state, body)
 }
 
@@ -1280,7 +1316,28 @@ fn settings_fixture() -> (tempfile::TempDir, App, PathBuf, Value) {
 async fn settings_roundtrip_offline_and_stale() {
     let (_temp, app, state, mut body) = settings_fixture();
     let saved = configure(&app, body.clone()).await.unwrap();
+    // Emulate the protocol 1 metadata and digest, including defaulted policy.
+    {
+        let mut old: Value =
+            serde_json::from_slice(&fs::read(state.join("config")).unwrap()).unwrap();
+        let c = &mut old["config"];
+        c["allowedUserIds"] = json!(["U_old"]);
+        c["reviewers"] = json!([]);
+        c["expectedChecks"] = json!([]);
+        c["allowNoChecks"] = json!(false);
+        c["reviewTimeoutMinutes"] = json!(60);
+        let store = app.store.lock().unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE forge_authorizations SET config_digest=?1",
+                [crate::tasks::digest(c.to_string().as_bytes())],
+            )
+            .unwrap();
+        store.conn.execute("UPDATE meta SET value=json_set(value,'$.people',json('[\"legacy\"]'),'$.ids',json('[\"U_old\"]')) WHERE key LIKE 'forge-settings:%'",[]).unwrap();
+    }
     let read = configure(&app, Value::Null).await.unwrap();
+    assert_eq!(read["enabled"], true);
     assert_eq!(read["members"], saved["members"]);
     let (session, _) = coordinator::prepare(&app, &[]).unwrap();
     assert_eq!(json!(session.contract.unwrap().members), saved["members"]);
@@ -1289,7 +1346,7 @@ async fn settings_roundtrip_offline_and_stale() {
     assert_eq!(saved["enabled"], true);
     assert_eq!(saved["approvals"], "yolo");
     assert_eq!(saved["instructions"], body["instructions"]);
-    assert_eq!(saved["people"], body["people"]);
+    assert!(saved.get("people").is_none());
     assert!(matches!(
         configure(&app, body.clone()).await,
         Err(Error::Stale)
@@ -1364,12 +1421,10 @@ async fn settings_gh_failures_do_not_write() {
         Err(Error::Repository)
     ));
     fs::remove_file(error).unwrap();
-    body["people"] = json!([]);
-    assert!(matches!(
-        configure(&app, body.clone()).await,
-        Err(Error::Organization)
-    ));
-    body["people"] = json!(["alex"]);
+    let choices = configure(&app, json!({"action":"lookup","repository":"team/demo"}))
+        .await
+        .unwrap();
+    assert_eq!(choices["viewerLogin"], "signed-in");
     body["label"] = json!("missing");
     assert!(matches!(
         configure(&app, body.clone()).await,
@@ -1494,8 +1549,8 @@ async fn settings_missing_binary_does_not_change_authorization() {
     let marker = storage::Marker::current(&store.conn).unwrap();
     assert_eq!(Scope::work_revision(&store, &parent, &marker.host), Ok(1));
 }
-mod tools_test;
 mod autonomy;
+mod tools_test;
 
 #[test]
 fn origin_suggests_the_repository_for_every_remote_forge_accepts() {
@@ -1507,7 +1562,11 @@ fn origin_suggests_the_repository_for_every_remote_forge_accepts() {
         "git@github-personal:owner/repo.git",
         "ssh://git@github-personal/owner/repo.git",
     ] {
-        assert_eq!(super::github::origin(url).as_deref(), Some("owner/repo"), "{url}");
+        assert_eq!(
+            super::github::origin(url).as_deref(),
+            Some("owner/repo"),
+            "{url}"
+        );
     }
     for url in [
         "git@gitlab.com:owner/repo.git",
@@ -1534,4 +1593,41 @@ fn installed_forge_rejects_conflicts_before_creating_state() {
     let nested = deck.join("forge");
     assert!(Launch::resolve(&deck, &deck, &nested, Path::new("/usr/bin/true"), true).is_err());
     assert!(!nested.exists());
+}
+
+#[test]
+fn protocol_two_shared_vectors() {
+    let mut requests = std::collections::HashMap::new();
+    for line in include_str!("../../tests/protocol-v2.jsonl").lines() {
+        let msg: Value = serde_json::from_str(line).unwrap();
+        let id = msg["id"].as_str().unwrap().to_string();
+        if msg.get("op").is_some() {
+            requests.insert(id, msg);
+            continue;
+        }
+        let req = requests.remove(&id).unwrap();
+        if msg["ok"] != true {
+            continue;
+        }
+        wire::response(&msg, &id).unwrap();
+        let result = &msg["result"];
+        match req["op"].as_str().unwrap() {
+            "hello" => wire::hello(result, req["args"]["nonce"].as_str().unwrap()).unwrap(),
+            "run" => {
+                assert!(wire::run(result));
+                let mut invalid = result.clone();
+                invalid["assignedToViewer"] = json!(-1);
+                assert!(!wire::run(&invalid));
+            }
+            op @ ("config.get" | "host.rebind") => {
+                assert!(settings::valid(op, result, &req["args"]))
+            }
+            "work.inspect" => assert!(wire::inspect(result, &req["args"]["workId"]), "{id}"),
+            op @ ("work.list" | "work.context" | "issue.create" | "work.decide") => {
+                assert!(tools::valid(op, result, &req["args"]), "{id}")
+            }
+            _ => {}
+        }
+    }
+    assert!(requests.is_empty());
 }

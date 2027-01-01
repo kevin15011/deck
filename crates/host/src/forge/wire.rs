@@ -1,4 +1,4 @@
-//! Closed v1 wire types for the read-only channel (deck-forge ce7fd25).
+//! Closed protocol 2 wire types.
 use super::{Error, Result};
 use serde::de::{self, DeserializeSeed, Visitor};
 use serde_json::{Map, Value};
@@ -112,7 +112,7 @@ fn uint(v: &Value) -> bool {
 }
 
 pub(super) fn response(msg: &Value, expected: &str) -> Result<()> {
-    if msg["v"] != 1 || msg["id"] != expected {
+    if msg["v"] != 2 || msg["id"] != expected {
         return Err(Error::Invalid);
     }
     if msg["ok"] == true
@@ -182,7 +182,7 @@ pub(super) fn hello(v: &Value, nonce: &str) -> Result<()> {
     if !features.iter().all(id) {
         return Err(Error::Invalid);
     }
-    if v["protocol"] != 1 || !features.iter().any(|x| x == "status") {
+    if v["protocol"] != 2 || !features.iter().any(|x| x == "status") {
         return Err(Error::Incompatible);
     }
     Ok(())
@@ -254,29 +254,216 @@ pub(super) fn run(v: &Value) -> bool {
             "coalesced",
             "partial",
             "examined",
+            "approved",
+            "assignedToViewer",
             "queued",
             "started",
             "blocked",
             "actions",
         ],
-        &["nextWakeAt", "reason"],
+        &["nextWakeAt", "reason", "viewerLogin"],
     ) && id(&v["runId"])
         && v["coalesced"].is_boolean()
         && v["partial"].is_boolean()
-        && ["examined", "queued", "started", "blocked"]
-            .iter()
-            .all(|k| uint(&v[*k]))
+        && [
+            "examined",
+            "approved",
+            "assignedToViewer",
+            "queued",
+            "started",
+            "blocked",
+        ]
+        .iter()
+        .all(|k| uint(&v[*k]))
         && v.get("nextWakeAt")
             .is_none_or(|t| t.as_i64().is_some_and(|n| n > 0))
+        && v.get("viewerLogin").is_none_or(id)
+        && v["assignedToViewer"].as_u64() <= v["approved"].as_u64()
         && v.get("reason").is_none_or(id)
         && v["actions"].as_array().is_some_and(|a| {
             a.iter().all(|x| {
                 object(x, &["issueId", "number", "reason"], &["workId", "detail"])
                     && (x["issueId"].is_null() || id(&x["issueId"]))
                     && (x["number"].is_null() || x["number"].as_i64().is_some_and(|n| n > 0))
-                    && id(&x["reason"])
+                    && matches!(
+                        x["reason"].as_str(),
+                        Some(
+                            "not_assigned"
+                                | "started_elsewhere"
+                                | "existing_branch"
+                                | "claim_pending"
+                                | "claim_outcome_unknown"
+                                | "assignment_changed"
+                                | "account_changed"
+                                | "claim_lost"
+                                | "claim_release_pending"
+                                | "eligible"
+                                | "repository_changed"
+                                | "owner_changed"
+                                | "label_changed"
+                                | "issue_changed"
+                                | "budget_exhausted"
+                                | "legacy_id"
+                                | "incomplete_evidence"
+                                | "not_open"
+                                | "label_missing"
+                                | "label_removed"
+                                | "missing_history"
+                                | "ambiguous_history"
+                                | "associated_pr"
+                                | "review_mention"
+                                | "existing_work"
+                                | "existing_worktree"
+                                | "attention"
+                                | "deferred"
+                                | "publishing"
+                                | "monitoring"
+                                | "ready"
+                                | "fix_queued"
+                                | "fixing"
+                                | "closed"
+                                | "merged"
+                                | "disabled"
+                                | "waiting"
+                                | "capacity"
+                                | "dependencies"
+                                | "initial"
+                                | "reserve"
+                                | "fetch_target"
+                                | "prepare_worktree"
+                                | "recover_worktree"
+                                | "session.create"
+                                | "session.send"
+                                | "operation.get"
+                                | "observe_session"
+                                | "refresh_binding"
+                                | "push"
+                                | "create_pr"
+                                | "observe_pr"
+                                | "feedback"
+                                | "check_correction"
+                                | "settle_git.fetch"
+                                | "settle_git.push"
+                                | "settle_github.pr.create"
+                                | "validation_pending"
+                        )
+                    )
                     && x.get("workId").is_none_or(id)
                     && x.get("detail").is_none_or(Value::is_string)
             })
+        })
+}
+
+fn positive(v: &Value) -> bool {
+    v.as_i64().is_some_and(|n| n > 0)
+}
+
+fn pull_status(p: &Value) -> bool {
+    object(
+        p,
+        &[
+            "id",
+            "number",
+            "url",
+            "state",
+            "headOid",
+            "target",
+            "targetOid",
+            "observedAt",
+            "evidenceState",
+            "pendingChecks",
+            "failedChecks",
+            "unresolvedThreads",
+            "actionableFindings",
+            "correctionCount",
+            "correctionLimit",
+        ],
+        &["settlingUntil", "notifiedAt", "detail"],
+    ) && id(&p["id"])
+        && matches!(p["state"].as_str(), Some("OPEN" | "CLOSED" | "MERGED"))
+        && matches!(
+            p["evidenceState"].as_str(),
+            Some("unknown" | "pending" | "failed" | "actionable" | "satisfied" | "incomplete")
+        )
+        && ["url", "headOid", "target", "targetOid"]
+            .iter()
+            .all(|k| p[*k].is_string())
+        && ["number", "observedAt", "correctionLimit"]
+            .iter()
+            .all(|k| positive(&p[*k]))
+        && [
+            "pendingChecks",
+            "failedChecks",
+            "unresolvedThreads",
+            "actionableFindings",
+            "correctionCount",
+        ]
+        .iter()
+        .all(|k| uint(&p[*k]))
+        && ["settlingUntil", "notifiedAt"]
+            .iter()
+            .all(|k| p.get(*k).is_none_or(positive))
+        && p.get("detail").is_none_or(Value::is_string)
+}
+
+pub(super) fn inspect(v: &Value, work: &Value) -> bool {
+    object(
+        v,
+        &["worktree", "overlaps"],
+        &[
+            "pr",
+            "reason",
+            "conventions",
+            "session",
+            "heldRequest",
+            "observedDigest",
+        ],
+    ) && worktree(&v["worktree"])
+        && v["worktree"]["id"] == *work
+        && v.get("pr").is_none_or(pull_status)
+        && v.get("reason").is_none_or(Value::is_string)
+        && v.get("observedDigest").is_none_or(|d| {
+            d.as_str().is_some_and(|s| {
+                s.len() == 64
+                    && s.bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            })
+        })
+        && v["overlaps"].as_array().is_some_and(|a| {
+            a.iter().all(|o| {
+                object(o, &["path", "ids"], &[])
+                    && o["path"].is_string()
+                    && o["ids"].as_array().is_some_and(|ids| ids.iter().all(id))
+            })
+        })
+        && v.get("conventions").is_none_or(|c| {
+            object(c, &["branch", "commit", "prTitle", "prBody"], &[])
+                && c.as_object().unwrap().values().all(Value::is_string)
+        })
+        && v.get("session").is_none_or(|s| {
+            object(
+                s,
+                &[
+                    "sessionId",
+                    "commandId",
+                    "contractRevision",
+                    "state",
+                    "stopped",
+                ],
+                &[],
+            ) && id(&s["sessionId"])
+                && (s["commandId"].is_null() || id(&s["commandId"]))
+                && positive(&s["contractRevision"])
+                && id(&s["state"])
+                && s["stopped"].is_boolean()
+        })
+        && v.get("heldRequest").is_none_or(|r| {
+            object(r, &["operationKey", "reason", "revision"], &[])
+                && id(&r["operationKey"])
+                && positive(&r["revision"])
+                && matches!(
+                    r["reason"].as_str(),
+                    Some("operation_unknown" | "deck_host_changed")
+                )
         })
 }

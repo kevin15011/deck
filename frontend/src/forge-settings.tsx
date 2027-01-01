@@ -1,29 +1,29 @@
+import {ForgeActivity} from './forge-activity';
 import React,{useEffect,useId,useState} from 'react';
 import {hostRequest,load,save as persist,type MemberAssignment} from './api';
 import {profilesKey,readProfiles,matchingProfile,addProfile} from './assignment-profiles';
 import {memberIds} from './last-assignments';
 import {AssignmentFields} from './workspace-dialogs';
-import {peopleList,saveAndRead,type Reply} from './forge-state';
+import {saveAndRead,viewerLogin,type Scan,type Reply} from './forge-state';
 
 type Settings={
- leadLimit:number;attention?:string|null;revision:number;enabled:boolean;disabled?:boolean;unmatched?:boolean;repository:string;target:string;label:string;
- ownerType?:string;people:string[];members?:Record<string,MemberAssignment>;approvals:'relay'|'yolo';instructions:string;
+ leadLimit:number;scan?:Scan|null;attention?:string|null;revision:number;enabled:boolean;disabled?:boolean;unmatched?:boolean;repository:string;target:string;label:string;
+ ownerType?:string;members?:Record<string,MemberAssignment>;approvals:'relay'|'yolo';instructions:string;
 };
 type Snapshot=Settings|{uncertain:true;host:string;changed?:boolean}|{reauthorized:true};
-type Choices={ownerType:string;target:string;labels:{name:string;id:string}[]};
+type Choices={viewerLogin:string;ownerType:string;target:string;labels:{name:string;id:string}[]};
 type Runners=React.ComponentProps<typeof AssignmentFields>['runners'];
 const messages:Record<string,string>={
  unavailable:'Forge isn’t available in this Deck installation.',
  restricted:'Forge needs a trusted project outside a Forge worktree.',
  not_git:'Open a Git repository to use Forge.',
- incompatible:'Use a compatible Forge development build.',
+ crashed:'Forge crashed. Refresh to try again.',
+ incompatible:'Update Forge to a build that supports protocol 2.',
  gh_missing:'Install GitHub CLI (gh) and sign in with gh auth login.',
  sign_in:'Sign in to GitHub with gh auth login.',
  github_unavailable:'Couldn’t reach GitHub. Check your connection and try again.',
  repository:'Repository not found. Check owner/name and your GitHub access.',
  label:'Choose a label that exists in this repository.',
- person:'Check the GitHub usernames. Use each person only once.',
- organization:'Add at least one person who can approve issues for this organization.',
  model:'Choose an available runner, model and reasoning level.',
  storage:'Deck couldn’t access Forge settings. Check the storage directory.',
  stale:'The settings or GitHub identities changed. Review the latest values before saving again.',
@@ -73,7 +73,7 @@ function completeTeam(team:Record<string,MemberAssignment>){
 function ForgeForm({saved,query,busy,save}:{saved:Settings;query:string;busy:boolean;save:(body:unknown)=>Promise<void>}){
  const hint=useId();
  const [repository,setRepository]=useState(saved.repository??''),[target,setTarget]=useState(saved.target??''),[label,setLabel]=useState(saved.label??'');
- const [people,setPeople]=useState(saved.people?.join(', ')??''),[instructions,setInstructions]=useState(saved.instructions??'');
+ const [instructions,setInstructions]=useState(saved.instructions??'');
  const [profiles,setProfiles]=useState(()=>readProfiles(load(profilesKey)));
  const teams=profiles.map(p=>({...p,members:completeTeam(p.members)}));
  const current=saved.members&&(matchingProfile(profiles,saved.members)??matchingProfile(teams,saved.members));
@@ -106,7 +106,7 @@ function ForgeForm({saved,query,busy,save}:{saved:Settings;query:string;busy:boo
     if(controller.signal.aborted)return;
     if(!result.data){setLookupError(result.status);return;}
     const data=result.data;
-    if(!Array.isArray(data.labels)||data.labels.some(l=>!l||typeof l.name!=='string'||typeof l.id!=='string')){
+    if(!viewerLogin(data.viewerLogin)||!Array.isArray(data.labels)||data.labels.some(l=>!l||typeof l.name!=='string'||typeof l.id!=='string')){
      setLookupError('github_unavailable');return;
     }
     setChoices(data);
@@ -116,10 +116,9 @@ function ForgeForm({saved,query,busy,save}:{saved:Settings;query:string;busy:boo
   },350);
   return ()=>{clearTimeout(timer);controller.abort();};
  },[query,repository,retry]);
- const org=(choices?.ownerType??saved.ownerType)==='Organization';
  const on=saved.enabled||saved.unmatched;
  const tooLong=new TextEncoder().encode(instructions).length>4096;
- const enable=()=>void save({action:'enable',expectedRevision:saved.revision,repository,target,label,people:peopleList(people),members,approvals,instructions});
+ const enable=()=>void save({action:'enable',expectedRevision:saved.revision,repository,target,label,members,approvals,instructions});
  const fallback=runners.find(r=>r.available&&r.models.length);
  function newProfile(){
   if(!fallback)return;
@@ -140,18 +139,19 @@ function ForgeForm({saved,query,busy,save}:{saved:Settings;query:string;busy:boo
   const model=runners.find(r=>r.available&&r.runnerId===a?.runnerId)?.models.find(m=>m.modelId===a?.modelId);
   return !model||!!a?.thinking&&!model.thinkingLevels.includes(a.thinking);
  });
- const ready=!!members&&!draft&&!tooLong&&!!(!unavailable.length&&choices?.labels.some(l=>l.name===label)&&target.trim()&&(!org||peopleList(people).length));
+ const ready=!!members&&!draft&&!tooLong&&!!(!unavailable.length&&choices?.labels.some(l=>l.name===label)&&target.trim());
  return <>
   <div className="settings-row">
-   <div><strong>Work on approved issues</strong>
-    <p id={hint}>Turning this on lets Forge create and update its own branches, open pull requests and send up to three correction turns per pull request with your chosen profile. Forge never merges pull requests automatically.</p>
+   <div><strong>Work on assigned, approved issues</strong>
+    <p id={hint}>Turning this on lets Forge create and update its own branches, open pull requests and request corrections with your chosen profile. Forge never merges pull requests automatically.</p>
    </div>
-   <button type="button" className="quiet settings-switch" role="switch" aria-label="Work on approved issues" aria-describedby={hint} aria-checked={!!on} disabled={busy||(!on&&!ready)} onClick={()=>on?void save({action:'disable',expectedRevision:saved.revision}):enable()}>{on?'On':'Off'}</button>
+   <button type="button" className="quiet settings-switch" role="switch" aria-label="Work on assigned, approved issues" aria-describedby={hint} aria-checked={!!on} disabled={busy||(!on&&!ready)} onClick={()=>on?void save({action:'disable',expectedRevision:saved.revision}):enable()}>{on?'On':'Off'}</button>
   </div>
   {saved.leadLimit===1?<p role="status">One place is kept for you. In Settings → Agents &amp; tools, set “Main sessions at once” to at least 2 so Forge can start work.</p>
    :saved.enabled&&saved.attention&&<p role="status">{saved.attention}</p>}
-  {!on&&!ready&&<p role="status">Choose a repository, label, target branch, required approvers and work profile to turn Forge on.</p>}
+  {!on&&!ready&&<p role="status">Choose a repository, label, target branch and work profile to turn Forge on.</p>}
   {saved.unmatched&&<p role="alert">Forge reports this project is on, but Deck has paused new work. Turn it off and review the settings before enabling again.</p>}
+  {saved.repository&&<ForgeActivity query={query} enabled={saved.enabled} login={repository===saved.repository?choices?.viewerLogin:undefined}/>}
   <fieldset disabled={busy}>
    <label>GitHub repository<input value={repository} placeholder="owner/repository" onChange={e=>{setRepository(e.target.value.trim());setChoices(undefined);setTarget('');setLabel('');}}/></label>
    {lookupError&&<div><p role="alert">{message(lookupError)}</p><button type="button" className="quiet" onClick={()=>setRetry(n=>n+1)}>Retry GitHub lookup</button></div>}
@@ -164,8 +164,8 @@ function ForgeForm({saved,query,busy,save}:{saved:Settings;query:string;busy:boo
     <label>Target branch<input value={target} onChange={e=>setTarget(e.target.value)}/></label>
    </div>
    {choices&&(!choices.labels.length||label&&!choices.labels.some(l=>l.name===label))&&<p role="alert">Choose an existing label or create one in GitHub. <button type="button" className="quiet" onClick={()=>setRetry(n=>n+1)}>Refresh labels</button></p>}
-   <label>Who can approve {org?'(required)':'(optional)'}<input value={people} placeholder="GitHub usernames, separated by commas" onChange={e=>setPeople(e.target.value)}/></label>
-   <p>{org?'Add at least one person who can approve issues for this organization.':'The repository owner can always approve. Leave this empty unless someone else should also be able to approve.'}</p>
+   <p>Forge only works on open issues assigned to your GitHub account that have the approval label.</p>
+   {choices&&<p>Signed in to GitHub as @{choices.viewerLogin}.</p>}
    {(draft||(!profiles.length&&!saved.members))&&<h4>Work profile</h4>}
    {!profiles.length&&!saved.members&&<p>You need a saved Deck profile to use Forge. Create one here to get started.</p>}
    {!draft&&<>

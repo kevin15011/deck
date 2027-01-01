@@ -51,7 +51,7 @@ Once continuity is uncertain, a missing record is answered as `unknown` and no n
 
 ## Profiles
 
-Browser profiles stay as they are. The user explicitly saves one to the host. The host resolves inherited defaults, validates every resolved assignment and stores an immutable revision. Editing a profile creates a revision and requires the revision being replaced. Existing work keeps its revision. An unavailable model is shown as unavailable and never substituted.
+Forge uses the profiles that the user saves for sessions, with a model per role. Both places offer the same list. When the user chooses one for Forge, the host resolves inherited defaults, validates every resolved assignment and stores an immutable revision. Editing a profile creates a revision and requires the revision being replaced. Existing work keeps its revision. An unavailable model is shown as unavailable and never substituted.
 
 Validity and availability are separate. Unknown roles and malformed assignments are rejected. A well-formed assignment whose model is unavailable today can be stored and is reported as unavailable. Coordinator availability follows ordinary runner and model discovery for the selected profile's Lead assignment. No separate provider qualification or inference interface is required.
 
@@ -148,13 +148,32 @@ sessions, history and outstanding-effect recovery.
 Issue creation is available for user-described needs. The model follows
 repository templates, checks existing issues, inspects relevant code and
 writes verifiable acceptance criteria. Forge creates the issue without
-approval. The user applies the configured management label on GitHub.
+approval. Someone applies the approval label on GitHub.
+
+### Assigned issues and pull request blockers
+
+Forge's `assigned-issues-and-blockers.md` defines protocol 2. A user's Forge
+works on approved issues assigned to that user's GitHub account. It claims
+each one on GitHub before it offers a planning decision, so a wake never
+spends a model call on work held by another computer. Forge owns claims,
+labels, replies and resolved conversations. Deck exposes none of them as
+session tools.
+
+Issue creation assigns the signed-in GitHub user. Feedback decisions carry
+one disposition per finding. Losing an assignment or approval adds no
+cancellation call: Forge follows the admitted command until it settles.
+
+The settings contain no approver, reviewer or expected check lists.
+The scheduler also reads the bounded status of each pull request, so
+corrections, waiting, readiness and exceptions are visible without a
+coordinator message.
 
 ## Host scheduling and lifecycle
 
 Forge turns count as automatic in Deck's Lead budget. They never take the
 slot reserved for the user. With a budget of one, no Forge turn runs, and
-the project settings explain why.
+the project settings explain why. The user changes the budget in Deck's
+settings, from one to six main sessions.
 
 Forge starts after managed startup is admitted and stops with every host
 shutdown path. Restart and activation keep the development options.

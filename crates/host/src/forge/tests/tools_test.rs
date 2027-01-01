@@ -101,10 +101,19 @@ async fn issue_retry_survives_restart_and_rotates_only_after_refusal() {
     reopen(&temp, &app);
     reply(
         &state,
-        json!({"state":"awaiting_approval","title":"Repair parser","number":3,"url":"link"}),
+        json!({"state":"awaiting_approval","assignedToViewer":false,"title":"Repair parser","number":3,"url":"link"}),
     );
-    assert_eq!(submit(draft.clone()).await.unwrap()["number"], 3);
-    assert!(submit(draft).await.is_ok());
+    let created = submit(draft.clone()).await.unwrap();
+    assert_eq!(created["number"], 3);
+    assert_eq!(created["assignedToViewer"], false);
+    assert!(created["guidance"].as_str().unwrap().contains("#3"));
+    reply(
+        &state,
+        json!({"state":"awaiting_approval","assignedToViewer":true,"title":"Repair parser","number":3,"url":"link"}),
+    );
+    let assigned = submit(draft).await.unwrap();
+    assert_eq!(assigned["assignedToViewer"], true);
+    assert_ne!(assigned["guidance"], created["guidance"]);
     let log = calls(&state);
     assert_eq!(log.len(), 6);
     assert_eq!(log[1]["differentIssues"], json!([2]));
@@ -150,6 +159,25 @@ async fn tools_validate_context_receipts_and_errors() {
             source
         );
     }
+    let mut feedback = include_str!("../../../tests/protocol-v2.jsonl")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|v| v["result"].get("untrustedFeedback").is_some())
+        .unwrap()["result"]
+        .take();
+    let work = json!({"workId":feedback["item"]["workId"]});
+    assert!(tools::valid("work.context", &feedback, &work));
+    feedback["untrustedFeedback"]["findings"][1]["excerpt"] = json!("ok");
+    feedback["untrustedFeedback"]["findings"][0]["excerpt"] = json!("é".repeat(8191));
+    assert!(tools::valid("work.context", &feedback, &work));
+    feedback["untrustedFeedback"]["findings"][0]["excerpt"] = json!("é".repeat(8192));
+    assert!(!tools::valid("work.context", &feedback, &work));
+    feedback["untrustedFeedback"]["findings"][0]["excerpt"] = json!("short");
+    let findings = feedback["untrustedFeedback"]["findings"]
+        .as_array_mut()
+        .unwrap();
+    findings.push(findings[0].clone());
+    assert!(!tools::valid("work.context", &feedback, &work));
     reply(&state, base);
     assert!(
         call("deck_forge_read", json!({"workId":"w"}))
@@ -157,19 +185,49 @@ async fn tools_validate_context_receipts_and_errors() {
             .is_err()
     );
     let plan = json!({"workId":"w","decisionId":"q","summary":"change","priority":1,"instructions":["repair"],"acceptance":["works"],"dependencies":[],"likelyPaths":[],"evidenceIds":["i"]});
+    let mut fix = plan.clone();
+    let id = "a".repeat(64);
+    fix["priority"] = json!(0);
+    fix["evidenceIds"] = json!([id]);
+    fix["dispositions"] = json!([
+        {"id":id,"action":"fix","reason":"reproduced"},
+        {"id":"b".repeat(64),"action":"false_positive","reason":"guarded"}
+    ]);
+    let before = calls(&state).len();
+    assert!(call("deck_forge_follow_up", plan.clone()).await.is_err());
+    let mut duplicate = fix.clone();
+    duplicate["dispositions"][1]["id"] = json!(id);
+    assert!(call("deck_forge_follow_up", duplicate).await.is_err());
+    assert_eq!(calls(&state).len(), before);
+    for ids in [json!([]), json!(["b".repeat(64)]), json!([id, id])] {
+        let mut bad = fix.clone();
+        bad["evidenceIds"] = ids;
+        let before = calls(&state).len();
+        assert!(call("deck_forge_follow_up", bad).await.is_err());
+        assert_eq!(calls(&state).len(), before);
+    }
     for action in ["start", "fix", "wait", "no_fix", "ask_user"] {
         let receipt = json!({"workId":"w","decisionId":"q","action":action});
         reply(&state, receipt.clone());
         let (name, a) = match action {
             "start" => ("deck_forge_start", plan.clone()),
-            "fix" => ("deck_forge_follow_up", plan.clone()),
+            "fix" => ("deck_forge_follow_up", fix.clone()),
             _ => {
                 let mut a = receipt;
                 a["reason"] = json!("reason");
+                if action == "no_fix" {
+                    a["dispositions"] = json!([fix["dispositions"][1]]);
+                }
                 ("deck_forge_resolve", a)
             }
         };
         assert_eq!(call(name, a).await.unwrap()["action"], action);
+        if action == "fix" {
+            assert_eq!(
+                calls(&state).last().unwrap()["dispositions"],
+                fix["dispositions"]
+            );
+        }
     }
     for code in [
         "STALE",
@@ -218,6 +276,26 @@ async fn lead_inventory_and_calls_follow_the_live_project() {
             .count()
     };
     assert_eq!(count(&lead), 6);
+    for tool in lead.inventory().as_array().unwrap() {
+        let name = tool["name"].as_str().unwrap();
+        if matches!(
+            name,
+            "deck_forge_start" | "deck_forge_follow_up" | "deck_forge_resolve"
+        ) {
+            let schema = &tool["inputSchema"];
+            assert_eq!(
+                schema["properties"].get("dispositions").is_some(),
+                name != "deck_forge_start"
+            );
+            assert_eq!(
+                schema["required"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("dispositions")),
+                name == "deck_forge_follow_up"
+            );
+        }
+    }
     let (task, attempt) = {
         let mut store = app.store.lock().unwrap();
         let task = crate::session_tasks::tool(

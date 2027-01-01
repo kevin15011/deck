@@ -73,7 +73,8 @@ impl App {
                 PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share")
             });
         let binary = data.join("deck-forge/deck-forge");
-        let usual = matches!((deck.canonicalize(), default.canonicalize()), (Ok(a), Ok(b)) if a == b);
+        let usual =
+            matches!((deck.canonicalize(), default.canonicalize()), (Ok(a), Ok(b)) if a == b);
         if !usual || !binary.is_file() {
             return;
         }
@@ -86,13 +87,20 @@ impl App {
 
     /// Called only by an explicit development launch, the only one that reads
     /// the override.
-    pub fn enable_forge_development(&self, deck: &Path, default: &Path, state: &Path)
-        -> std::result::Result<(), &'static str>
-    {
+    pub fn enable_forge_development(
+        &self,
+        deck: &Path,
+        default: &Path,
+        state: &Path,
+    ) -> std::result::Result<(), &'static str> {
         let binary = std::env::var_os("DECK_FORGE_BIN").ok_or("DECK_FORGE_BIN is not set.")?;
         let launch = Launch::resolve(deck, default, state, Path::new(&binary), false)?;
         self.install_development(launch);
-        self.forge.development.get().map(|_| ()).ok_or("Forge operation storage is unavailable.")
+        self.forge
+            .development
+            .get()
+            .map(|_| ())
+            .ok_or("Forge operation storage is unavailable.")
     }
 
     fn install_development(&self, launch: Launch) {
@@ -110,15 +118,25 @@ impl Launch {
         Self::resolve(deck, default, state, binary, false).ok()
     }
 
-    fn resolve(deck: &Path, default: &Path, state: &Path, binary: &Path, create: bool)
-        -> std::result::Result<Self, &'static str>
-    {
+    fn resolve(
+        deck: &Path,
+        default: &Path,
+        state: &Path,
+        binary: &Path,
+        create: bool,
+    ) -> std::result::Result<Self, &'static str> {
         if !binary.is_absolute() || !state.is_absolute() {
             return Err("Forge binary and state paths must be absolute.");
         }
-        let deck = deck.canonicalize().map_err(|_| "Cannot resolve Deck state.")?;
-        let default = default.canonicalize().unwrap_or_else(|_| default.to_owned());
-        let binary = binary.canonicalize().map_err(|_| "Cannot resolve the Forge binary.")?;
+        let deck = deck
+            .canonicalize()
+            .map_err(|_| "Cannot resolve Deck state.")?;
+        let default = default
+            .canonicalize()
+            .unwrap_or_else(|_| default.to_owned());
+        let binary = binary
+            .canonicalize()
+            .map_err(|_| "Cannot resolve the Forge binary.")?;
         if binary.starts_with(&deck) || binary.starts_with(&default) {
             return Err("The Forge binary is inside Deck state.");
         }
@@ -127,23 +145,33 @@ impl Launch {
         }
         let conflict = "Forge and Deck state directories cannot contain each other.";
         if create && !state.exists() {
-            let parent = state.parent().and_then(|p| p.canonicalize().ok())
+            let parent = state
+                .parent()
+                .and_then(|p| p.canonicalize().ok())
                 .ok_or("Cannot resolve the Forge state parent.")?;
             let candidate = parent.join(state.file_name().ok_or("Invalid Forge state path.")?);
             if overlaps(&deck, &candidate) || overlaps(&default, &candidate) {
                 return Err(conflict);
             }
-            std::fs::DirBuilder::new().mode(0o700).create(&candidate)
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&candidate)
                 .map_err(|_| "Cannot create the Forge state directory.")?;
         }
-        let state = state.canonicalize().map_err(|_| "Cannot resolve Forge state.")?;
+        let state = state
+            .canonicalize()
+            .map_err(|_| "Cannot resolve Forge state.")?;
         if overlaps(&deck, &state) || overlaps(&state, &default) {
             return Err(conflict);
         }
         if !state.is_dir() {
             return Err("Forge state must be a directory.");
         }
-        Ok(Self { deck, state, binary })
+        Ok(Self {
+            deck,
+            state,
+            binary,
+        })
     }
 
     fn command(&self, root: &Path, project: &str) -> Result<Command> {
@@ -178,6 +206,16 @@ impl Launch {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        // Forge uses the user path for merge hooks, never for RPC executable lookup.
+        for (source, target) in [
+            ("PATH", "DECK_FORGE_USER_PATH"),
+            ("SSH_AUTH_SOCK", "SSH_AUTH_SOCK"),
+            ("GNUPGHOME", "GNUPGHOME"),
+        ] {
+            if let Some(value) = std::env::var_os(source) {
+                cmd.env(target, value);
+            }
+        }
         crate::platform::child::private_stdio(cmd.as_std_mut());
         Ok(cmd)
     }
@@ -198,8 +236,6 @@ pub(super) enum Error {
     SignIn,
     Repository,
     Label,
-    Person,
-    Organization,
     Model,
     Storage,
     Restricted,
@@ -222,7 +258,12 @@ pub(crate) async fn status(
     if let Some(denied) = crate::web_identity::effect_denied() {
         return denied;
     }
-    let result = match run(&app, query.get("cursor")).await {
+    let page = if query.get("view").is_some_and(|v| v == "all") {
+        activity(&app, &query).await
+    } else {
+        run(&app, query.get("cursor")).await
+    };
+    let result = match page {
         Ok(page) => json!({"status":"ok","page":page}),
         Err(error) => {
             if matches!(
@@ -236,6 +277,57 @@ pub(crate) async fn status(
         }
     };
     Json(result).into_response()
+}
+
+// The worktree status sample misses queued issues and has no PR evidence.
+// Read the ledger without holding settings or scheduler reservations.
+async fn activity(app: &App, query: &HashMap<String, String>) -> Result<Value> {
+    let permit = app
+        .forge
+        .slot
+        .clone()
+        .try_lock_owned()
+        .map_err(|_| Error::Busy)?;
+    let (project, host, revision) = {
+        let store = app.store.lock().unwrap();
+        let project = settings::trusted(&store, &app.project)?;
+        let marker = storage::Marker::current(&store.conn).map_err(|_| Error::Storage)?;
+        if marker.uncertain {
+            return Err(Error::Restricted);
+        }
+        let revision = Scope::work_revision(&store, &project, &marker.host).ok();
+        (project.id, marker.host, revision)
+    };
+    let scope = Scope {
+        project: &project,
+        host: host.clone(),
+        revision: revision.unwrap_or(1),
+        work: false,
+    };
+    let mut args = json!({"projectId":project});
+    if let Some(id) = query.get("workId") {
+        args["workId"] = json!(id);
+        if !wire::id(&args["workId"]) {
+            return Err(Error::Invalid);
+        }
+        let page = rpc(app, scope, "work.inspect", args, Arc::new(permit)).await?;
+        return Ok(json!({"pr":page["pr"]}));
+    }
+    args["view"] = json!("all");
+    args["limit"] = json!(100);
+    if let Some(cursor) = query.get("cursor") {
+        if cursor.parse::<u64>().ok().is_none_or(|v| v > 10000) {
+            return Err(Error::Invalid);
+        }
+        args["cursor"] = json!(cursor);
+    }
+    let mut page = rpc(app, scope, "work.list", args, Arc::new(permit)).await?;
+    if let Some(revision) = revision
+        && !query.contains_key("cursor")
+    {
+        scheduler::add_summary(app, &project, &host, revision, &mut page)?;
+    }
+    Ok(page)
 }
 
 async fn run(app: &App, cursor: Option<&String>) -> Result<Value> {
@@ -368,13 +460,16 @@ async fn exchange(
     let settings = !matches!(op, "run" | "status");
     let handshake = async {
         let hello = json!({
-            "v":1, "id":"d1", "op":"hello", "args":{
-                "min":1, "max":1, "nonce":nonce, "cap":cap, "hostId":scope.host,
+            "v":2, "id":"d1", "op":"hello", "args":{
+                "min":2, "max":2, "nonce":nonce, "cap":cap, "hostId":scope.host,
                 "scope":{"project":project, "mode":mode, "revision":scope.revision}, "dryRun":false
             }
         });
         wire::send(writer, hello).await?;
         let msg = wire::read(reader).await?;
+        if msg["v"].is_number() && msg["v"] != 2 {
+            return Err(Error::Incompatible);
+        }
         wire::response(&msg, "d1")?;
         wire::hello(&msg["result"], &nonce)?;
         if (scope.work || settings)
@@ -401,7 +496,7 @@ async fn exchange(
             _ => 10,
         });
     let call = async {
-        let status = json!({"v":1,"id":"d2","op":op,"args":args,"cap":cap});
+        let status = json!({"v":2,"id":"d2","op":op,"args":args,"cap":cap});
         // Reject unsolicited frames already queued alongside hello.
         tokio::select! {
             biased;
@@ -423,6 +518,8 @@ async fn exchange(
                     "work.list" | "work.context" | "work.decide" | "issue.create"
                 ) {
                     tools::valid(op, &page, &status["args"])
+                } else if op == "work.inspect" {
+                    wire::inspect(&page, &status["args"]["workId"])
                 } else if settings {
                     settings::valid(op, &page, &status["args"])
                 } else if scope.work {
@@ -440,7 +537,7 @@ async fn exchange(
             }
             let id = msg["id"].as_str().ok_or(Error::Invalid)?;
             if !wire::object(&msg, &["id", "v", "op", "cap", "args"], &[])
-                || msg["v"] != 1
+                || msg["v"] != 2
                 || msg["cap"] != cap
                 || !wire::id(&msg["id"])
                 || !id.starts_with('f')
@@ -470,14 +567,14 @@ async fn exchange(
                 return Err(Error::Timeout);
             }
             let answer = match reply {
-                Ok(result) => json!({"v":1,"id":id,"ok":true,"result":result}),
+                Ok(result) => json!({"v":2,"id":id,"ok":true,"result":result}),
                 Err("BUSY") => {
-                    json!({"v":1,"id":id,"ok":false,"error":{"code":"BUSY","message":"BUSY","retryable":true,"outcome":"not_applied","retryAfterMs":100}})
+                    json!({"v":2,"id":id,"ok":false,"error":{"code":"BUSY","message":"BUSY","retryable":true,"outcome":"not_applied","retryAfterMs":100}})
                 }
                 Err("UNKNOWN_OUTCOME") => {
-                    json!({"v":1,"id":id,"ok":false,"error":{"code":"UNKNOWN_OUTCOME","message":"UNKNOWN_OUTCOME","retryable":false,"outcome":"unknown"}})
+                    json!({"v":2,"id":id,"ok":false,"error":{"code":"UNKNOWN_OUTCOME","message":"UNKNOWN_OUTCOME","retryable":false,"outcome":"unknown"}})
                 }
-                Err(code) => json!({"v":1,"id":id,"ok":false,"error":{
+                Err(code) => json!({"v":2,"id":id,"ok":false,"error":{
                     "code":code,"message":code,"retryable":false,"outcome":"not_applied"
                 }}),
             };

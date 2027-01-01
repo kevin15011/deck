@@ -754,7 +754,7 @@ async function profilePage(saved:object={}){
  await page.route('**/api/models*',route=>route.fulfill({json:{runners:[{runnerId:'codex',label:'Codex',available:true,models}]}}));
  await page.route('**/api/forge/settings*',route=>route.fulfill({json:{status:'ok',data:route.request().method()==='GET'
   ?{enabled:false,revision:0,repository:'team/demo',label:'approved',target:'main',leadLimit:3,...saved}
-  :{target:'main',labels:[{id:'1',name:'approved'}]}}}));
+  :{viewerLogin:'signed-in',target:'main',labels:[{id:'1',name:'approved'}]}}}));
  return page;
 }
 
@@ -764,6 +764,7 @@ test('Forge requires a saved profile and shares profiles both ways without a rel
   await page.goto(server.url+'?profiles');
   const forge=page.locator('.forge-settings');
   const toggle=forge.getByRole('switch');
+  await forge.getByText('@signed-in',{exact:false}).waitFor();
   await forge.getByLabel('Approval label').locator('option:not([disabled])').filter({hasText:'approved'}).waitFor({state:'attached'});
   expect(await toggle.isDisabled()).toBe(true);
   await forge.getByRole('button',{name:'New profile'}).click();
@@ -800,4 +801,68 @@ test('Forge preselects the only profile and preserves an unmatched host team', a
    if(existing)expect(await forge.getByText(/lead .*codex .*two/i).count()).toBe(1);
   }finally{await page.close();}
  }
+});
+
+test('Forge status refresh leaves the settings draft and previous session usable',async()=>{
+ const page=await profilePage({enabled:true});
+ const release=Promise.withResolvers<void>();
+ let reads=0;
+ await page.route('**/api/forge/status*',async route=>{
+  const request=route.request();
+  expect(request.method()).toBe('GET');
+  expect(new URL(request.url()).searchParams.get('projectId')).toBe('demo');
+  if(++reads===1){
+   await route.fulfill({json:{status:'ok',page:{items:[{workId:'w',state:'working',title:'Fix parser',sessionId:'s1'}]}}});
+  }else{
+   await release.promise;
+   await route.fulfill({json:{status:'crashed'}});
+  }
+ });
+ try{
+  await page.goto(server.url+'?profiles');
+  const panel=page.locator('.forge-settings');
+  const session=panel.getByRole('link',{name:/session/i});
+  await session.waitFor();
+  await panel.getByRole('button',{name:/refresh activity/i}).click();
+  const draft=panel.getByLabel('Coordinator instructions');
+  await draft.fill('Keep my changes');
+  expect(await session.getAttribute('href')).toBe('?session=s1');
+  release.resolve();
+  await panel.getByText(/out of date/i).waitFor();
+  expect(await session.isVisible()).toBe(true);
+  expect(await draft.inputValue()).toBe('Keep my changes');
+  expect(reads).toBe(2);
+ }finally{release.resolve();await page.close();}
+});
+
+test('Forge prioritizes decisions, keeps history keyboard accessible and recovers from busy reads',async()=>{
+ const page=await profilePage({enabled:true});
+ const states=['closed','queued','working','ready','waiting_user','merged','attention'];
+ const items=states.map(state=>({workId:state,state,title:'Item '+state}));
+ let reads=0;
+ await page.route('**/api/forge/status*',route=>{
+  const work=new URL(route.request().url()).searchParams.get('workId');
+  const json=work?{status:'ok',page:{}}:++reads===2?{status:'ok',page:{items}}:{status:'busy'};
+  return route.fulfill({json});
+ });
+ try{
+  await page.goto(server.url+'?profiles');
+  const panel=page.getByRole('region',{name:'Forge activity'});
+  await panel.getByText('Item attention').waitFor();
+  expect(await panel.locator('li strong').allTextContents()).toEqual([
+   'Item waiting_user','Item attention','Item ready','Item working','Item queued',
+  ]);
+  const history=panel.locator('summary');
+  expect(await history.textContent()).toContain('2');
+  await history.press('Enter');
+  await panel.getByText('Item merged').waitFor();
+  await history.press('Space');
+  await panel.getByText('Item merged').waitFor({state:'hidden'});
+  expect(reads).toBe(2);
+  await panel.getByRole('button',{name:/refresh/i}).click();
+  await panel.getByText(/busy/i).waitFor();
+  expect(reads).toBeGreaterThan(3);
+  expect(reads).toBeLessThanOrEqual(5);
+  expect(await panel.getByText('Item attention').isVisible()).toBe(true);
+ }finally{await page.close();}
 });
