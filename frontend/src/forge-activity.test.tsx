@@ -83,3 +83,42 @@ test('hundreds of finished PRs only cost list pages, with inspections reserved f
  expect(inspections.length).toBe(1);
  expect(inspections[0]).toBe(issue.workId);
 });
+
+test('a monitoring notice takes priority over ready work until a fresh inspection clears it',async()=>{
+ const items=[{...issue,workId:'review',title:'Review now',state:'ready'},
+  {...issue,title:'Watch deployment',state:'monitoring',prUrl:pr.url}];
+ async function read(notifiedAt?:number){
+  const snapshot=await loadActivity(async suffix=>{
+   if(!suffix)return {items:items.map(item=>({...item}))};
+   return suffix==='&workId='+issue.workId?{pr:{...pr,detail:'deployment_required',notifiedAt}}:{};
+  });
+  return show({},snapshot).replace(/<[^>]+>/g,' ');
+ }
+ const notified=await read(1700000000000);
+ expect(notified).toMatch(/Watch deployment\s+Needs you.*Review now/i);
+ const cleared=await read();
+ expect(cleared).toMatch(/Review now.*Watch deployment\s+Waiting on GitHub/i);
+ expect(cleared).not.toMatch(/Needs you/i);
+});
+
+test('protocol v2 feedback and validation details have explanations distinct from unknown values',()=>{
+ // Forge protocol-v2.md, Feedback and validation details. Keep the test independent of a sibling checkout.
+ const codes=[
+  'addressing_feedback','automated_review','feedback_wait','verify_evidence','evidence_changed',
+  'resolving_threads','awaiting_rereview','retrying_check','mutation_pending',
+  'reply_rejected','resolve_rejected','rereview_rejected','rerun_rejected',
+  'reply_outcome_unknown','resolve_outcome_unknown','rereview_outcome_unknown','rerun_outcome_unknown',
+  'renewed_objection','reply_changed','reply_unavailable','resolve_unavailable',
+  'validation_pending','checks_pending','required_check_missing','ci_failure','external_action_required',
+  'incomplete_evidence','permissions_incomplete','rule_unknown',
+  'snapshot_incomplete','checks_incomplete','policy_unreadable','reviews_incomplete','snapshot_changed','mergeability_unknown',
+  'draft','signature_required','deployment_required','merge_conflict','updating_branch',
+  'capacity','resources',
+  'ready','approval_required',
+  'no_progress',
+ ];
+ const render=(detail:string)=>show({state:'monitoring',pr:{...pr,detail}});
+ const fallback=render('future_detail');
+ expect(render('__proto__')).toBe(fallback);
+ expect(codes.filter(code=>render(code)===fallback)).toEqual([]);
+});

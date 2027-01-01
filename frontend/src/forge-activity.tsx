@@ -2,7 +2,7 @@ import React,{useEffect,useState} from 'react';
 import {hostRequest} from './api';
 import {assignmentNotice,type Scan} from './forge-state';
 
-type Pull={url:string;detail?:string;pendingChecks:number;failedChecks:number;unresolvedThreads:number;correctionCount:number;correctionLimit:number;settlingUntil?:number;observedAt?:number};
+type Pull={url:string;detail?:string;pendingChecks:number;failedChecks:number;unresolvedThreads:number;correctionCount:number;correctionLimit:number;settlingUntil?:number;notifiedAt?:number;observedAt?:number};
 type Action={number?:number|null;reason:string};
 export type Item={workId:string;state:string;number?:number|null;title:string;reason?:string;sessionId?:string;prUrl?:string;pr?:Pull;unavailable?:boolean;busy?:boolean};
 export type Snapshot={items:Item[];scan?:Scan&{actions?:Action[]};previous?:boolean;scanFailed?:boolean;attention?:string};
@@ -51,8 +51,38 @@ const details:Record<string,string>={
  resolving_conflicts:'Resolving merge conflicts in the original session.',
  incomplete_evidence:'GitHub hasn’t returned enough information to confirm the result.',
  rule_unknown:'Check the merge requirements on GitHub.',
- reply_outcome_unknown:'Check the conversation on GitHub before replying again.',
- no_progress:'Review the remaining blockers. Repeated corrections haven’t resolved them.',
+ automated_review:'Forge is evaluating feedback from an automated review.',
+ feedback_wait:'Waiting for a decision on the review feedback.',
+ verify_evidence:'Checking the latest changes against the reported problem.',
+ evidence_changed:'The evidence changed. Forge is checking the latest version.',
+ mutation_pending:'Waiting for GitHub to confirm the last update.',
+ reply_rejected:'GitHub refused the reply. Check the conversation and respond on GitHub if needed.',
+ resolve_rejected:'GitHub refused to resolve the conversation. Review the thread and resolve it if addressed.',
+ rereview_rejected:'GitHub refused the review request. Ask the reviewer to check the changes.',
+ rerun_rejected:'GitHub refused to rerun the check. Review the failed run and retry it if appropriate.',
+ reply_outcome_unknown:'Forge couldn’t confirm the reply. Check the conversation on GitHub before replying again.',
+ resolve_outcome_unknown:'Forge couldn’t confirm the resolution. Check the thread on GitHub before resolving it.',
+ rereview_outcome_unknown:'Forge couldn’t confirm the review request. Check GitHub before requesting another review.',
+ rerun_outcome_unknown:'Forge couldn’t confirm the retry. Check the run history on GitHub before retrying.',
+ renewed_objection:'A reviewer raised the issue again. Read the latest conversation and respond.',
+ reply_changed:'A previous reply was edited or removed. Review the conversation on GitHub.',
+ reply_unavailable:'GitHub won’t allow a reply. Check the conversation and your access.',
+ resolve_unavailable:'GitHub won’t allow Forge to resolve the thread. Ask someone with access to review it.',
+ ci_failure:'A check failed. Open the failed run on GitHub to inspect the error.',
+ permissions_incomplete:'Forge couldn’t verify access. Check the signed-in account’s repository permissions.',
+ snapshot_incomplete:'GitHub returned only part of the pull request data. Check the PR for missing information.',
+ checks_incomplete:'Forge couldn’t read all the checks. Review the checks on GitHub.',
+ policy_unreadable:'Forge couldn’t read the merge rules. Check the target branch rules and repository access.',
+ reviews_incomplete:'Forge couldn’t read all the reviews. Check the conversations on GitHub.',
+ snapshot_changed:'The pull request changed during validation. Forge is checking it again.',
+ mergeability_unknown:'GitHub hasn’t confirmed whether the branch can merge. Check the PR for conflicts.',
+ draft:'The pull request is a draft. Mark it ready on GitHub when it can be reviewed.',
+ signature_required:'The branch requires signed commits. Check which commits need a verified signature.',
+ deployment_required:'A deployment must succeed before merging. Check its status and any pending approvals on GitHub.',
+ merge_conflict:'The branch conflicts with its target. Review the conflicting files in the original session.',
+ resources:'The correction is waiting for enough CPU, memory or disk space.',
+ ready:'GitHub validation has passed.',
+ no_progress:'Forge stopped after two attempts at the same problem. The pull request and worktree are preserved. Review the changes and continue in the original session.',
  approval_required:'GitHub requires approval.',
  initial:'Planning the work.',
  reserve:'Reserving a session.',
@@ -89,8 +119,12 @@ const states:Record<string,string>={
  cleaned:'Finished',finished:'Finished',completed:'Finished',
 };
 const finishedStates=new Set(['merged','closed','cleaned','finished','completed']);
-function priority({state,reason}:Item){
- if(state==='attention'||state==='waiting_user'||reason==='account_changed')return 0;
+function hasNotice(item:Item){
+ return item.state==='monitoring'&&!!item.pr?.notifiedAt;
+}
+function priority(item:Item){
+ const {state,reason}=item;
+ if(hasNotice(item)||state==='attention'||state==='waiting_user'||reason==='account_changed')return 0;
  if(state==='ready')return 1;
  return state==='queued'?3:2;
 }
@@ -101,11 +135,17 @@ function Row({item}:{item:Item}){
  const {state,number,title,sessionId,pr,reason}=item;
  const url=pr?.url||item.prUrl;
  const approval=state==='ready'&&!item.unavailable&&(pr?.detail||reason)==='approval_required';
- const label=reason==='account_changed'?'Paused':approval?'Ready for review · Only approval is missing':Object.hasOwn(states,state)?states[state]:'Status unavailable';
- const detail=item.unavailable?reason:state==='attention'||state==='paused'||state==='detached'?reason||pr?.detail:pr?.detail||reason;
+ const notified=hasNotice(item);
+ const label=notified?states.attention
+  :reason==='account_changed'?'Paused'
+  :approval?'Ready for review · Only approval is missing'
+  :Object.hasOwn(states,state)?states[state]:'Status unavailable';
+ const held=state==='attention'||state==='paused'||state==='detached';
+ const detail=item.unavailable||held&&reason&&reason!==state?reason:pr?.detail||reason;
  return <li>
   <div className="forge-line"><strong>{number&&<>#{number} </>}{title||(!number?'Manual task':'')}</strong><b>{label}</b></div>
   {!approval&&detail&&detail!==state&&<p>{explain(detail)}</p>}
+  {notified&&<p>Forge keeps checking this pull request and will continue automatically when the issue clears.</p>}
   {item.unavailable&&<p>{item.busy?'Forge is busy. Refresh to check this PR.':'PR details unavailable.'}{pr?' Showing the previous checks.':''}</p>}
   {pr&&<>
    <p className="forge-counts">
