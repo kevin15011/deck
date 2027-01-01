@@ -3,12 +3,17 @@
 ## ADDED Requirements
 
 ### Requirement: Host profile revisions (FI-01)
-Deck SHALL store the profiles used by Forge on the host as immutable revisions.
+Deck SHALL store the profiles used by Forge on the host as immutable revisions. Forge and ordinary sessions SHALL offer the same saved profiles, with one model per role.
 
-#### Scenario: Save a browser profile
-- **WHEN** a user saves an existing browser profile to the host
+#### Scenario: Choose a saved profile
+- **WHEN** a user selects one of their saved profiles for Forge
 - **THEN** the host stores every assignment with inherited defaults resolved
-- **AND** the browser profile is unchanged
+- **AND** the saved profile is unchanged
+
+#### Scenario: No saved profile
+- **WHEN** the user has no saved profile
+- **THEN** the Forge settings say that one is needed and let the user create it
+- **AND** the new profile is also available in sessions
 
 #### Scenario: Edit a profile
 - **GIVEN** work pinned to revision 1
@@ -109,6 +114,10 @@ A user message or decision SHALL take precedence over automatic work.
 - **WHEN** Forge has work to run
 - **THEN** no Forge turn starts and the project settings explain the limit
 
+#### Scenario: Change the limit
+- **WHEN** the user changes the number of main sessions in Deck's settings
+- **THEN** the new limit applies without a restart
+
 #### Scenario: Settings are opened during automatic work
 - **GIVEN** Forge has prepared a turn from the current session revision
 - **WHEN** the user opens the project settings without changing them
@@ -138,10 +147,13 @@ Forge work SHALL run in ordinary Deck sessions, with the runner, account and app
 
 Deck SHALL use an ordinary visible coordinator session to review pending
 Forge decisions and launch eligible work through project-scoped tools.
-Approved work SHALL proceed without a further user request.
+Approved work SHALL proceed without a further user request. Forge SHALL
+establish assignment, approval and an exclusive claim before it offers
+initial planning. Deck SHALL follow commands already admitted until they
+settle when that authority is lost.
 
 #### Scenario: Automatic pickup
-- **GIVEN** an enabled project and an eligible issue approved by the user
+- **GIVEN** an enabled project and an approved issue assigned to the signed-in GitHub user
 - **WHEN** a scheduled scan discovers the issue
 - **THEN** Deck wakes the coordinator with the pending decision
 - **AND** the coordinator can read the issue and start a visible work session with its instructions
@@ -159,14 +171,18 @@ Approved work SHALL proceed without a further user request.
 #### Scenario: Issue creation
 - **WHEN** the user asks an ordinary session to create an issue
 - **THEN** the model can inspect the project and submit a repository-appropriate description
-- **AND** the result identifies an issue awaiting approval
-- **AND** no Forge tool applies the management label
+- **AND** the result identifies an issue awaiting approval and says whether it is assigned to the user
+- **AND** no Forge tool applies the approval label
 
 #### Scenario: Corrective follow-up
-- **GIVEN** current CI or configured review evidence requiring judgment
+- **GIVEN** a failed check, review finding or conflict that requires judgment
 - **WHEN** the coordinator requests a validated correction
 - **THEN** Forge can admit one follow-up to the original work session
 - **AND** existing correction limits and user precedence apply
+
+#### Scenario: Assignment lost during work
+- **WHEN** the issue is reassigned or its approval is removed while a command runs
+- **THEN** Deck lets that command finish, and says that Forge will stop after it and publish nothing
 
 #### Scenario: Repeated wake or lost reply
 - **GIVEN** an admitted wake or an accepted Forge decision
@@ -185,7 +201,12 @@ Approved work SHALL proceed without a further user request.
 - **AND** an uncertain or interrupted turn is never automatically resent
 
 ### Requirement: Explicit activation (FI-08)
-Forge SHALL be experimental, off after installation and enabled separately per project.
+Forge SHALL be experimental, off after installation and enabled separately per project. One enablement SHALL authorize the whole automatic workflow, from claiming an assigned and approved issue to correcting its pull request. Deck SHALL NOT ask for a list of approvers or reviewers.
+
+#### Scenario: Nothing assigned
+- **GIVEN** a complete scan that found approved issues
+- **WHEN** none is assigned to the signed-in GitHub user
+- **THEN** the project settings say so and name that account
 
 #### Scenario: Browser closed
 - **GIVEN** an enabled project
