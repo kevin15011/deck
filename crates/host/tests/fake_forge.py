@@ -145,6 +145,8 @@ print("forge-secret:" + cap, file=sys.stderr, flush=True)  # Must go to /dev/nul
 hello["id"] = h["id"]
 hello["result"]["nonce"] = a["nonce"]
 hello["result"]["features"].append("future.operation")  # Newer releases may add features.
+if mode == "hello-crash":
+    sys.exit(1)
 if mode == "late":
     time.sleep(5)
 if mode == "version":

@@ -93,13 +93,14 @@ async fn invalid_frames_close_without_reply() {
         "late",
         "error",
         "crash",
+        "hello-crash",
     ] {
         fs::write(state.join("mode"), mode).unwrap();
         let expected = match mode {
             "late" => Error::Timeout,
             "legacy" | "version" => Error::Incompatible,
             "error" => Error::Unavailable,
-            "crash" => Error::Crashed,
+            "crash" | "hello-crash" => Error::Crashed,
             _ => Error::Invalid,
         };
         let response = status(ProjectState(app.clone()), Query(HashMap::new())).await;

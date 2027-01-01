@@ -400,10 +400,7 @@ async fn exchange(
             }
         });
         wire::send(writer, hello).await?;
-        let msg = wire::read(reader).await.map_err(|error| match error {
-            Error::Crashed => Error::Incompatible,
-            other => other,
-        })?;
+        let msg = wire::read(reader).await?;
         if msg["v"].is_number() && msg["v"] != 2 {
             return Err(Error::Incompatible);
         }
