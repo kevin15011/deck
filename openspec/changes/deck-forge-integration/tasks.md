@@ -13,7 +13,7 @@ Each item is one reviewable pull request. The numbers match `deck-forge-v0-1`.
 - [x] 12B.1. Autonomous timer, durable coalesced coordinator wake, session reuse and continuation, and idle inference avoidance (FI-07, FI-08). Turning Forge off must stop new work at once, even while a run of up to 300 seconds holds the bridge. Reauthorization must call Forge `host.rebind` so an already configured project can be enabled again. Depends on 11 and 12A.1
 - [x] 12B.3. One list of saved profiles for sessions and Forge, and the main session limit in Deck's settings (FI-01, FI-05)
 - [x] 12C.1. Protocol 2: remove approver, reviewer and expected check settings, accept the new status and evidence fields, and show the signed-in account (FI-08). Pairs with Forge 9F.1, 9F.2, 9F.4 and 9F.7
-- [ ] 12C.2. Pull request status: corrections, waiting, ready and what needs the user (FI-07, FI-08). Pairs with Forge 9F.12
+- [x] 12C.2. Pull request status: corrections, waiting, ready and what needs the user (FI-07, FI-08). Pairs with Forge 9F.12
 - [x] 12B.2. Queue, attention and PR status in the project's Forge section (FI-08). Load `work.list` and `work.inspect` in the background, because `status` samples CPU for five seconds and omits queued issues. Depends on 12B.1
 - [ ] 13. End-to-end acceptance from issue creation and human approval through unattended launch, publication, correction and readiness. Include restart, lost replies, disabled state and unchanged-work checks. Use separate development state and a controlled repository. Publishing to a real repository needs the user's explicit authorization. Depends on 12B.2
 
