@@ -307,6 +307,12 @@ fn context(c: &Value) -> bool {
             && f["findings"].as_array().is_some_and(|findings| {
                 let mut seen = HashSet::new();
                 findings.len() <= 32
+                    && findings
+                        .iter()
+                        .filter_map(|i| i["excerpt"].as_str())
+                        .map(str::len)
+                        .sum::<usize>()
+                        <= 16_384
                     && findings.iter().all(|i| {
                         object(
                             i,
@@ -339,7 +345,6 @@ fn context(c: &Value) -> bool {
                                 }
                                 _ => false,
                             }
-                            && i["excerpt"].as_str().is_some_and(|s| s.len() <= 1024)
                             && i["truncated"].is_boolean()
                             && ["id", "fullDigest", "failure"]
                                 .iter()

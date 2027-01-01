@@ -167,6 +167,12 @@ async fn tools_validate_context_receipts_and_errors() {
         .take();
     let work = json!({"workId":feedback["item"]["workId"]});
     assert!(tools::valid("work.context", &feedback, &work));
+    feedback["untrustedFeedback"]["findings"][1]["excerpt"] = json!("ok");
+    feedback["untrustedFeedback"]["findings"][0]["excerpt"] = json!("é".repeat(8191));
+    assert!(tools::valid("work.context", &feedback, &work));
+    feedback["untrustedFeedback"]["findings"][0]["excerpt"] = json!("é".repeat(8192));
+    assert!(!tools::valid("work.context", &feedback, &work));
+    feedback["untrustedFeedback"]["findings"][0]["excerpt"] = json!("short");
     let findings = feedback["untrustedFeedback"]["findings"]
         .as_array_mut()
         .unwrap();
