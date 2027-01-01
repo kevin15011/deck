@@ -101,7 +101,7 @@ async fn issue_retry_survives_restart_and_rotates_only_after_refusal() {
     reopen(&temp, &app);
     reply(
         &state,
-        json!({"state":"awaiting_approval","title":"Repair parser","number":3,"url":"link"}),
+        json!({"state":"awaiting_approval","assignedToViewer":false,"title":"Repair parser","number":3,"url":"link"}),
     );
     assert_eq!(submit(draft.clone()).await.unwrap()["number"], 3);
     assert!(submit(draft).await.is_ok());

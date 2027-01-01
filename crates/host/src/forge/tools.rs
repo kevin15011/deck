@@ -13,6 +13,35 @@ pub(crate) fn enabled(app: &App) -> bool {
         && coordinator::enabled(&app.store.lock().unwrap(), &app.project).is_ok()
 }
 
+fn dispositions(a: &Value) -> bool {
+    let Some(items) = a.get("dispositions") else {
+        return true;
+    };
+    let mut seen = HashSet::new();
+    items.as_array().is_some_and(|items| {
+        items.len() <= 32
+            && items.iter().all(|i| {
+                object(i, &["id", "action", "reason"], &[])
+                    && hex(&i["id"], false)
+                    && seen.insert(i["id"].clone())
+                    && matches!(
+                        i["action"].as_str(),
+                        Some(
+                            "fix"
+                                | "already_fixed"
+                                | "false_positive"
+                                | "irrelevant"
+                                | "wait"
+                                | "ask_user"
+                        )
+                    )
+                    && i["reason"].as_str().is_some_and(|r| {
+                        !r.trim().is_empty() && !r.contains('\0') && r.len() <= 4096
+                    })
+            })
+    })
+}
+
 fn request(name: &str, input: &Value) -> Result<(&'static str, Value)> {
     let mut a = input.clone();
     let op = match name {
@@ -43,8 +72,9 @@ fn request(name: &str, input: &Value) -> Result<(&'static str, Value)> {
                     "likelyPaths",
                     "evidenceIds",
                 ],
-                &[],
-            ) =>
+                &["dispositions"],
+            ) && (name != "deck_forge_start" || a.get("dispositions").is_none())
+                && dispositions(&a) =>
         {
             a["action"] = json!(if name == "deck_forge_start" {
                 "start"
@@ -54,7 +84,11 @@ fn request(name: &str, input: &Value) -> Result<(&'static str, Value)> {
             "work.decide"
         }
         "deck_forge_resolve"
-            if object(&a, &["workId", "decisionId", "action", "reason"], &[])
+            if object(
+                &a,
+                &["workId", "decisionId", "action", "reason"],
+                &["dispositions"],
+            ) && dispositions(&a)
                 && matches!(a["action"].as_str(), Some("wait" | "ask_user" | "no_fix")) =>
         {
             "work.decide"
@@ -245,32 +279,58 @@ fn context(c: &Value) -> bool {
                 .as_array()
                 .is_some_and(|paths| paths.iter().all(Value::is_string))
             && f["findings"].as_array().is_some_and(|findings| {
-                findings.iter().all(|i| {
-                    object(
-                        i,
-                        &[
-                            "id",
-                            "category",
-                            "source",
-                            "path",
-                            "excerpt",
-                            "truncated",
-                            "fullDigest",
-                            "failure",
-                        ],
-                        &[],
-                    ) && i["truncated"].is_boolean()
-                        && matches!(
-                            i["category"].as_str(),
-                            Some("check" | "status" | "review" | "thread")
-                        )
-                        && ["id", "fullDigest", "failure"]
-                            .iter()
-                            .all(|k| hex(&i[*k], false))
-                        && ["source", "path", "excerpt"]
-                            .iter()
-                            .all(|k| i[*k].is_string())
-                })
+                findings.len() <= 32
+                    && findings.iter().all(|i| {
+                        object(
+                            i,
+                            &[
+                                "id",
+                                "category",
+                                "nativeId",
+                                "objectType",
+                                "sourceRevision",
+                                "source",
+                                "path",
+                                "excerpt",
+                                "truncated",
+                                "fullDigest",
+                                "failure",
+                            ],
+                            &["threadId"],
+                        ) && id(&i["nativeId"])
+                            && id(&i["sourceRevision"])
+                            && i.get("threadId").is_none_or(id)
+                            && matches!(
+                                i["objectType"].as_str(),
+                                Some(
+                                    "CheckRun"
+                                        | "StatusContext"
+                                        | "PullRequestReview"
+                                        | "PullRequestReviewComment"
+                                        | "IssueComment"
+                                        | "CheckRunAnnotation"
+                                )
+                            )
+                            && i["excerpt"].as_str().is_some_and(|s| s.len() <= 1024)
+                            && i["truncated"].is_boolean()
+                            && matches!(
+                                i["category"].as_str(),
+                                Some(
+                                    "check"
+                                        | "status"
+                                        | "review"
+                                        | "thread"
+                                        | "comment"
+                                        | "annotation"
+                                )
+                            )
+                            && ["id", "fullDigest", "failure"]
+                                .iter()
+                                .all(|k| hex(&i[*k], false))
+                            && ["source", "path", "excerpt"]
+                                .iter()
+                                .all(|k| i[*k].is_string())
+                    })
             });
     }
     let (s, key) = if let Some(i) = c.get("untrustedIssue") {
@@ -304,7 +364,11 @@ pub(super) fn valid(op: &str, p: &Value, a: &Value) -> bool {
         "issue.create" => match p["state"].as_str() {
             Some("unknown") => object(p, &["state"], &[]),
             Some("awaiting_approval") => {
-                object(p, &["state", "number", "url", "title"], &[])
+                object(
+                    p,
+                    &["state", "number", "url", "title", "assignedToViewer"],
+                    &[],
+                ) && p["assignedToViewer"].is_boolean()
                     && positive(&p["number"])
                     && p["url"].is_string()
                     && p["title"] == a["title"]

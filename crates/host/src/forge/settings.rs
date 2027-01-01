@@ -21,7 +21,6 @@ pub(crate) enum Action {
         expected_revision: i64,
         repository: String,
         label: String,
-        people: Vec<String>,
         target: String,
         members: std::collections::BTreeMap<String, MemberAssignment>,
         approvals: String,
@@ -72,10 +71,15 @@ fn config(c: &Value) -> bool {
         .all(|k| wire::id(&c[k]))
         && matches!(c["ownerType"].as_str(), Some("User" | "Organization"))
         && c["profileRevision"].as_i64().is_some_and(|r| r > 0)
-        && c.get("allowedUserIds").is_none_or(|ids| {
-            ids.as_array()
-                .is_some_and(|v| v.len() <= 32 && v.iter().all(wire::id))
-        })
+        && ![
+            "allowedUserIds",
+            "reviewers",
+            "expectedChecks",
+            "allowNoChecks",
+            "reviewTimeoutMinutes",
+        ]
+        .iter()
+        .any(|key| c.get(*key).is_some())
 }
 pub(super) fn valid(op: &str, page: &Value, args: &Value) -> bool {
     let Some(r) = page["revision"].as_i64() else {
@@ -234,7 +238,7 @@ impl Project<'_> {
         format!("forge-settings:{}", self.binding.id)
     }
 
-    fn stage(&self, saved: &Value, people: &[String], instructions: &str) -> Result<()> {
+    fn stage(&self, saved: &Value, instructions: &str) -> Result<()> {
         let store = self.app.store.lock().unwrap();
         self.check(&store)?;
         let tx = store.conn.unchecked_transaction()?;
@@ -270,8 +274,7 @@ impl Project<'_> {
             ],
         )?;
         let meta = json!({
-            "revision":expected,"people":people,
-            "ids":c["allowedUserIds"],"instructions":instructions
+            "revision":expected,"instructions":instructions
         });
         tx.execute(
             "INSERT OR REPLACE INTO meta(key,value) VALUES(?1,?2)",
@@ -295,6 +298,26 @@ impl Project<'_> {
             .optional()?
             .and_then(|v| serde_json::from_str(&v).ok())
             .unwrap_or_default();
+        // Protocol 1 stored handles alongside the immutable authorization digest.
+        // Rebind only when reconstructing the exact old settings proves equality.
+        if meta.get("people").is_some() || meta.get("ids").is_some() {
+            let tx = store.conn.unchecked_transaction()?;
+            if c.is_object() && table(&store, "forge_authorizations")? {
+                let mut old = c.clone();
+                old["allowedUserIds"] = meta["ids"].clone();
+                old["reviewers"] = json!([]);
+                old["expectedChecks"] = json!([]);
+                old["allowNoChecks"] = json!(false);
+                old["reviewTimeoutMinutes"] = json!(60);
+                tx.execute("UPDATE forge_authorizations SET config_digest=?1 WHERE project=?2 AND config_digest=?3",
+                    params![digest(c.to_string().as_bytes()),self.binding.id,digest(old.to_string().as_bytes())])?;
+            }
+            tx.execute(
+                "UPDATE meta SET value=json_remove(value,'$.people','$.ids','$.reviewers','$.expectedChecks','$.allowNoChecks','$.allowedUserIds','$.reviewTimeoutMinutes') WHERE key=?1",
+                [self.meta_key()],
+            )?;
+            tx.commit()?;
+        }
         let mut enabled = false;
         if table(&store, "forge_authorizations")? {
             let matches = snapshot["enabled"] == true && meta["revision"] == snapshot["revision"];
@@ -349,11 +372,6 @@ impl Project<'_> {
                 c["repository"].as_str().unwrap()
             )
         };
-        let people = if meta["ids"] == c["allowedUserIds"] {
-            &meta["people"]
-        } else {
-            &c["allowedUserIds"]
-        };
         Ok(json!({
             "revision":snapshot["revision"], "enabled":enabled,
             "leadLimit":store.lead_limit().map_err(|_| Error::Storage)?,
@@ -361,20 +379,17 @@ impl Project<'_> {
                 .and_then(|s| s.attention.clone()),
             "unmatched":snapshot["enabled"]==true&&!enabled, "repository":repository,
             "label":c["label"], "target":c["target"], "ownerType":c["ownerType"],
-            "people":people, "instructions":meta["instructions"],
+            "instructions":meta["instructions"],
             "members":profile.as_ref().map(|p| &p.members),
             "approvals":profile.as_ref().map(|p|&p.approvals)
         }))
     }
 }
 
-async fn lookup(launch: &Launch, repository: &str, people: &[String]) -> Result<Value> {
-    tokio::time::timeout(
-        Duration::from_secs(15),
-        github::lookup(launch, repository, people),
-    )
-    .await
-    .map_err(|_| Error::GithubUnavailable)?
+async fn lookup(launch: &Launch, repository: &str) -> Result<Value> {
+    tokio::time::timeout(Duration::from_secs(15), github::lookup(launch, repository))
+        .await
+        .map_err(|_| Error::GithubUnavailable)?
 }
 
 pub(super) async fn handle(app: &App, action: Option<Action>) -> Result<Value> {
@@ -472,7 +487,7 @@ pub(super) async fn handle(app: &App, action: Option<Action>) -> Result<Value> {
         (binding, marker.host, policy.unwrap_or(0), rotated)
     };
     if let Some(Action::Lookup { repository }) = action {
-        return lookup(launch, &repository, &[]).await;
+        return lookup(launch, &repository).await;
     }
     if matches!(action, Some(Action::Disable { .. })) {
         if !matches!(revoked, Some((true, _))) {
@@ -587,7 +602,6 @@ pub(super) async fn handle(app: &App, action: Option<Action>) -> Result<Value> {
             expected_revision,
             repository,
             label,
-            people,
             target,
             mut members,
             approvals,
@@ -603,10 +617,8 @@ pub(super) async fn handle(app: &App, action: Option<Action>) -> Result<Value> {
             {
                 return Err(Error::Invalid);
             }
-            let mut fields = lookup(launch, &repository, &people).await?;
-            if fields["ownerType"] == "Organization" && people.is_empty() {
-                return Err(Error::Organization);
-            }
+            let mut fields = lookup(launch, &repository).await?;
+            fields.as_object_mut().unwrap().remove("viewerLogin");
             let id = fields["labels"]
                 .as_array()
                 .unwrap()
@@ -617,7 +629,9 @@ pub(super) async fn handle(app: &App, action: Option<Action>) -> Result<Value> {
             fields.as_object_mut().unwrap().remove("labels");
             let lead = members.get("lead").cloned().ok_or(Error::Model)?;
             for role in session_contract::MEMBERS {
-                members.entry(role.to_string()).or_insert_with(|| lead.clone());
+                members
+                    .entry(role.to_string())
+                    .or_insert_with(|| lead.clone());
             }
             if !session_contract::valid_members(&members)
                 || !matches!(approvals.as_str(), "relay" | "yolo")
@@ -638,7 +652,7 @@ pub(super) async fn handle(app: &App, action: Option<Action>) -> Result<Value> {
             };
             let mut config = snapshot["config"].clone();
             if config.is_null() {
-                config = json!({"reviewers":[]});
+                config = json!({});
             }
             config
                 .as_object_mut()
@@ -656,7 +670,7 @@ pub(super) async fn handle(app: &App, action: Option<Action>) -> Result<Value> {
                     json!({"expectedRevision":expected_revision,"config":config}),
                 )
                 .await?;
-            project.stage(&saved, &people, &instructions)?;
+            project.stage(&saved, &instructions)?;
             let change = project
                 .call(
                     "enabled.set",

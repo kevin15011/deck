@@ -73,7 +73,8 @@ impl App {
                 PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share")
             });
         let binary = data.join("deck-forge/deck-forge");
-        let usual = matches!((deck.canonicalize(), default.canonicalize()), (Ok(a), Ok(b)) if a == b);
+        let usual =
+            matches!((deck.canonicalize(), default.canonicalize()), (Ok(a), Ok(b)) if a == b);
         if !usual || !binary.is_file() {
             return;
         }
@@ -86,13 +87,20 @@ impl App {
 
     /// Called only by an explicit development launch, the only one that reads
     /// the override.
-    pub fn enable_forge_development(&self, deck: &Path, default: &Path, state: &Path)
-        -> std::result::Result<(), &'static str>
-    {
+    pub fn enable_forge_development(
+        &self,
+        deck: &Path,
+        default: &Path,
+        state: &Path,
+    ) -> std::result::Result<(), &'static str> {
         let binary = std::env::var_os("DECK_FORGE_BIN").ok_or("DECK_FORGE_BIN is not set.")?;
         let launch = Launch::resolve(deck, default, state, Path::new(&binary), false)?;
         self.install_development(launch);
-        self.forge.development.get().map(|_| ()).ok_or("Forge operation storage is unavailable.")
+        self.forge
+            .development
+            .get()
+            .map(|_| ())
+            .ok_or("Forge operation storage is unavailable.")
     }
 
     fn install_development(&self, launch: Launch) {
@@ -110,15 +118,25 @@ impl Launch {
         Self::resolve(deck, default, state, binary, false).ok()
     }
 
-    fn resolve(deck: &Path, default: &Path, state: &Path, binary: &Path, create: bool)
-        -> std::result::Result<Self, &'static str>
-    {
+    fn resolve(
+        deck: &Path,
+        default: &Path,
+        state: &Path,
+        binary: &Path,
+        create: bool,
+    ) -> std::result::Result<Self, &'static str> {
         if !binary.is_absolute() || !state.is_absolute() {
             return Err("Forge binary and state paths must be absolute.");
         }
-        let deck = deck.canonicalize().map_err(|_| "Cannot resolve Deck state.")?;
-        let default = default.canonicalize().unwrap_or_else(|_| default.to_owned());
-        let binary = binary.canonicalize().map_err(|_| "Cannot resolve the Forge binary.")?;
+        let deck = deck
+            .canonicalize()
+            .map_err(|_| "Cannot resolve Deck state.")?;
+        let default = default
+            .canonicalize()
+            .unwrap_or_else(|_| default.to_owned());
+        let binary = binary
+            .canonicalize()
+            .map_err(|_| "Cannot resolve the Forge binary.")?;
         if binary.starts_with(&deck) || binary.starts_with(&default) {
             return Err("The Forge binary is inside Deck state.");
         }
@@ -127,23 +145,33 @@ impl Launch {
         }
         let conflict = "Forge and Deck state directories cannot contain each other.";
         if create && !state.exists() {
-            let parent = state.parent().and_then(|p| p.canonicalize().ok())
+            let parent = state
+                .parent()
+                .and_then(|p| p.canonicalize().ok())
                 .ok_or("Cannot resolve the Forge state parent.")?;
             let candidate = parent.join(state.file_name().ok_or("Invalid Forge state path.")?);
             if overlaps(&deck, &candidate) || overlaps(&default, &candidate) {
                 return Err(conflict);
             }
-            std::fs::DirBuilder::new().mode(0o700).create(&candidate)
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&candidate)
                 .map_err(|_| "Cannot create the Forge state directory.")?;
         }
-        let state = state.canonicalize().map_err(|_| "Cannot resolve Forge state.")?;
+        let state = state
+            .canonicalize()
+            .map_err(|_| "Cannot resolve Forge state.")?;
         if overlaps(&deck, &state) || overlaps(&state, &default) {
             return Err(conflict);
         }
         if !state.is_dir() {
             return Err("Forge state must be a directory.");
         }
-        Ok(Self { deck, state, binary })
+        Ok(Self {
+            deck,
+            state,
+            binary,
+        })
     }
 
     fn command(&self, root: &Path, project: &str) -> Result<Command> {
@@ -198,8 +226,6 @@ pub(super) enum Error {
     SignIn,
     Repository,
     Label,
-    Person,
-    Organization,
     Model,
     Storage,
     Restricted,
@@ -368,13 +394,19 @@ async fn exchange(
     let settings = !matches!(op, "run" | "status");
     let handshake = async {
         let hello = json!({
-            "v":1, "id":"d1", "op":"hello", "args":{
-                "min":1, "max":1, "nonce":nonce, "cap":cap, "hostId":scope.host,
+            "v":2, "id":"d1", "op":"hello", "args":{
+                "min":2, "max":2, "nonce":nonce, "cap":cap, "hostId":scope.host,
                 "scope":{"project":project, "mode":mode, "revision":scope.revision}, "dryRun":false
             }
         });
         wire::send(writer, hello).await?;
-        let msg = wire::read(reader).await?;
+        let msg = wire::read(reader).await.map_err(|error| match error {
+            Error::Crashed => Error::Incompatible,
+            other => other,
+        })?;
+        if msg["v"].is_number() && msg["v"] != 2 {
+            return Err(Error::Incompatible);
+        }
         wire::response(&msg, "d1")?;
         wire::hello(&msg["result"], &nonce)?;
         if (scope.work || settings)
@@ -401,7 +433,7 @@ async fn exchange(
             _ => 10,
         });
     let call = async {
-        let status = json!({"v":1,"id":"d2","op":op,"args":args,"cap":cap});
+        let status = json!({"v":2,"id":"d2","op":op,"args":args,"cap":cap});
         // Reject unsolicited frames already queued alongside hello.
         tokio::select! {
             biased;
@@ -423,6 +455,8 @@ async fn exchange(
                     "work.list" | "work.context" | "work.decide" | "issue.create"
                 ) {
                     tools::valid(op, &page, &status["args"])
+                } else if op == "work.inspect" {
+                    wire::inspect(&page, &status["args"]["workId"])
                 } else if settings {
                     settings::valid(op, &page, &status["args"])
                 } else if scope.work {
@@ -440,7 +474,7 @@ async fn exchange(
             }
             let id = msg["id"].as_str().ok_or(Error::Invalid)?;
             if !wire::object(&msg, &["id", "v", "op", "cap", "args"], &[])
-                || msg["v"] != 1
+                || msg["v"] != 2
                 || msg["cap"] != cap
                 || !wire::id(&msg["id"])
                 || !id.starts_with('f')
@@ -470,14 +504,14 @@ async fn exchange(
                 return Err(Error::Timeout);
             }
             let answer = match reply {
-                Ok(result) => json!({"v":1,"id":id,"ok":true,"result":result}),
+                Ok(result) => json!({"v":2,"id":id,"ok":true,"result":result}),
                 Err("BUSY") => {
-                    json!({"v":1,"id":id,"ok":false,"error":{"code":"BUSY","message":"BUSY","retryable":true,"outcome":"not_applied","retryAfterMs":100}})
+                    json!({"v":2,"id":id,"ok":false,"error":{"code":"BUSY","message":"BUSY","retryable":true,"outcome":"not_applied","retryAfterMs":100}})
                 }
                 Err("UNKNOWN_OUTCOME") => {
-                    json!({"v":1,"id":id,"ok":false,"error":{"code":"UNKNOWN_OUTCOME","message":"UNKNOWN_OUTCOME","retryable":false,"outcome":"unknown"}})
+                    json!({"v":2,"id":id,"ok":false,"error":{"code":"UNKNOWN_OUTCOME","message":"UNKNOWN_OUTCOME","retryable":false,"outcome":"unknown"}})
                 }
-                Err(code) => json!({"v":1,"id":id,"ok":false,"error":{
+                Err(code) => json!({"v":2,"id":id,"ok":false,"error":{
                     "code":code,"message":code,"retryable":false,"outcome":"not_applied"
                 }}),
             };

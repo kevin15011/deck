@@ -1,5 +1,4 @@
 export type Reply<T>={status:string;data?:T};
-export const peopleList=(input:string)=>input.split(/[,\s]+/).filter(Boolean).map(login=>login.replace(/^@/,''));
 
 // A failed write may have committed on either side. Never return the old
 // editable form or repeat the action if the read also fails.
@@ -12,4 +11,8 @@ export async function saveAndRead<T>(call:(body?:unknown)=>Promise<Reply<T>>,bod
  if(!body||!error)return {data:first.data,error};
  const current=await attempt();
  return {data:current.data,error};
+}
+
+export function viewerLogin(value:unknown){
+ return typeof value==='string'&&value.length<=128&&value.trim()&&!value.includes('\0')?value:undefined;
 }

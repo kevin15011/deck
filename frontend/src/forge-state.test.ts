@@ -1,5 +1,5 @@
 import {expect,test} from 'bun:test';
-import {saveAndRead,peopleList} from './forge-state';
+import {saveAndRead,viewerLogin} from './forge-state';
 
 test('stale edits and lost replies refresh before another action without repeating the write',async()=>{
  for(const status of ['stale','lost']){
@@ -19,6 +19,7 @@ test('an unavailable refresh leaves no editable snapshot',async()=>{
  const result=await saveAndRead(async body=>body?{status:'timeout'}:{status:'busy'},{action:'disable'});
  expect(result.data).toBeUndefined();
 });
-test('GitHub handles accept spaces, commas and optional @',()=>{
- expect(peopleList(' @alex,  sam\n@joy ')).toEqual(['alex','sam','joy']);
+test('GitHub identity comes from a single verified login',()=>{
+ expect(viewerLogin('viewer')).toBe('viewer');
+ for(const value of [undefined,[],['old'],'',' ','a'.repeat(129)])expect(viewerLogin(value)).toBeUndefined();
 });

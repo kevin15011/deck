@@ -9,4 +9,4 @@ if mode.exists():
 repo = dict(id="R_demo", owner=dict(id="O_team", __typename="Organization"),
             defaultBranchRef=dict(name="main"), labels=dict(nodes=[dict(name="approved",id="LA_ok")],
             pageInfo=dict(hasNextPage=False,endCursor=None)))
-print(json.dumps(dict(data=dict(repository=repo,u0=dict(id="U_alex",login="alex")))))
+print(json.dumps(dict(data=dict(repository=repo,viewer=dict(login="signed-in")))))
