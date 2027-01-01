@@ -66,3 +66,20 @@ test('pagination restarts when pending work changes',async()=>{
  expect(pages).toBe(3);
  expect(snapshot.items).toHaveLength(0);
 });
+test('hundreds of finished PRs only cost list pages, with inspections reserved for active work',async()=>{
+ const states=['merged','closed','cleaned','finished','completed'];
+ const inspections:string[]=[];
+ const snapshot=await loadActivity(async suffix=>{
+  const query=new URLSearchParams(suffix);
+  if(query.has('workId')){
+   inspections.push(query.get('workId')!);
+   return {pr};
+  }
+  const offset=Number(query.get('cursor'));
+  if(offset===300)return {items:[{...issue,state:'monitoring',prUrl:pr.url}]};
+  return {items:Array.from({length:100},(_,i)=>({...issue,workId:String(offset+i),state:states[i%5],prUrl:pr.url})),nextCursor:String(offset+100)};
+ });
+ expect(snapshot.items).toHaveLength(301);
+ expect(inspections.length).toBe(1);
+ expect(inspections[0]).toBe(issue.workId);
+});

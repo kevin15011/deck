@@ -834,3 +834,35 @@ test('Forge status refresh leaves the settings draft and previous session usable
   expect(reads).toBe(2);
  }finally{release.resolve();await page.close();}
 });
+
+test('Forge prioritizes decisions, keeps history keyboard accessible and recovers from busy reads',async()=>{
+ const page=await profilePage({enabled:true});
+ const states=['closed','queued','working','ready','waiting_user','merged','attention'];
+ const items=states.map(state=>({workId:state,state,title:'Item '+state}));
+ let reads=0;
+ await page.route('**/api/forge/status*',route=>{
+  const work=new URL(route.request().url()).searchParams.get('workId');
+  const json=work?{status:'ok',page:{}}:++reads===2?{status:'ok',page:{items}}:{status:'busy'};
+  return route.fulfill({json});
+ });
+ try{
+  await page.goto(server.url+'?profiles');
+  const panel=page.getByRole('region',{name:'Forge activity'});
+  await panel.getByText('Item attention').waitFor();
+  expect(await panel.locator('li strong').allTextContents()).toEqual([
+   'Item waiting_user','Item attention','Item ready','Item working','Item queued',
+  ]);
+  const history=panel.locator('summary');
+  expect(await history.textContent()).toContain('2');
+  await history.press('Enter');
+  await panel.getByText('Item merged').waitFor();
+  await history.press('Space');
+  await panel.getByText('Item merged').waitFor({state:'hidden'});
+  expect(reads).toBe(2);
+  await panel.getByRole('button',{name:/refresh/i}).click();
+  await panel.getByText(/busy/i).waitFor();
+  expect(reads).toBeGreaterThan(3);
+  expect(reads).toBeLessThanOrEqual(5);
+  expect(await panel.getByText('Item attention').isVisible()).toBe(true);
+ }finally{await page.close();}
+});

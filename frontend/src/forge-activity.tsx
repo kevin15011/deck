@@ -4,7 +4,7 @@ import {assignmentNotice,type Scan} from './forge-state';
 
 type Pull={url:string;detail?:string;pendingChecks:number;failedChecks:number;unresolvedThreads:number;correctionCount:number;correctionLimit:number;settlingUntil?:number;observedAt?:number};
 type Action={number?:number|null;reason:string};
-export type Item={workId:string;state:string;number?:number|null;title:string;reason?:string;sessionId?:string;prUrl?:string;pr?:Pull;unavailable?:boolean};
+export type Item={workId:string;state:string;number?:number|null;title:string;reason?:string;sessionId?:string;prUrl?:string;pr?:Pull;unavailable?:boolean;busy?:boolean};
 export type Snapshot={items:Item[];scan?:Scan&{actions?:Action[]};previous?:boolean;scanFailed?:boolean;attention?:string};
 type Page=Partial<Snapshot>&{nextCursor?:string;fingerprint?:string;pr?:Pull};
 
@@ -88,6 +88,12 @@ const states:Record<string,string>={
  detached:'Paused · No longer managed',deferred:'Deferred',waiting:'Waiting',closed:'Finished · Closed',merged:'Finished · Merged',
  cleaned:'Finished',finished:'Finished',completed:'Finished',
 };
+const finishedStates=new Set(['merged','closed','cleaned','finished','completed']);
+function priority({state,reason}:Item){
+ if(state==='attention'||state==='waiting_user'||reason==='account_changed')return 0;
+ if(state==='ready')return 1;
+ return state==='queued'?3:2;
+}
 function explain(code?:string){
  return code&&(Object.hasOwn(details,code)?details[code]:'No further details available.');
 }
@@ -100,7 +106,7 @@ function Row({item}:{item:Item}){
  return <li>
   <div className="forge-line"><strong>{number&&<>#{number} </>}{title||(!number?'Manual task':'')}</strong><b>{label}</b></div>
   {!approval&&detail&&detail!==state&&<p>{explain(detail)}</p>}
-  {item.unavailable&&<p>PR details unavailable.{pr?' Showing the previous checks.':''}</p>}
+  {item.unavailable&&<p>{item.busy?'Forge is busy. Refresh to check this PR.':'PR details unavailable.'}{pr?' Showing the previous checks.':''}</p>}
   {pr&&<>
    <p className="forge-counts">
     <span>Corrections {pr.correctionCount} of {pr.correctionLimit}</span>
@@ -120,20 +126,27 @@ function Row({item}:{item:Item}){
 
 export function Activity({data,enabled,login,failed}:{data:Snapshot;enabled:boolean;login?:string;failed:boolean}){
  const {items,scan}=data;
+ const [expanded,setExpanded]=useState(false);
+ const active=items.filter(item=>!finishedStates.has(item.state)).sort((a,b)=>priority(a)-priority(b));
+ const finished=items.filter(item=>finishedStates.has(item.state));
  const current=enabled&&!failed&&!data.previous&&!data.scanFailed;
  const assigned=current&&assignmentNotice(scan,login);
  const empty=current&&scan?.partial===false&&scan.approved===0&&login&&scan.viewerLogin===login;
  return <>
-  {failed&&<p role="alert">Refresh failed. These results are out of date.</p>}
+  {failed&&<p role="alert">These results are out of date.</p>}
   {!enabled?<p>Paused · Forge won’t start new work. Existing sessions stay available.</p>:<>
    {data.scanFailed&&<p role="alert">Forge couldn’t refresh the project. GitHub data may be stale.</p>}
    {data.previous&&<p>Previous scan · Waiting for an update after restart.</p>}
    {scan?.partial&&<p>The last scan was incomplete. Some issues may be missing.</p>}
    {assigned&&<p>{assigned}</p>}
-   {!!scan?.actions?.length&&<ul>{scan.actions.map((a,i)=><li key={i}><span>{a.number&&<strong>#{a.number} </strong>}{explain(a.reason)}</span></li>)}</ul>}
   </>}
   {!items.length&&enabled&&!assigned&&!scan?.actions?.length&&<p>{empty?'No open issues with the approval label were found.':'No local work yet. Forge picks up open issues assigned to you with the approval label.'}</p>}
-  {!!items.length&&<ul>{items.map(item=><Row key={item.workId} item={item}/>)}</ul>}
+  {!!active.length&&<ul>{active.map(item=><Row key={item.workId} item={item}/>)}</ul>}
+  {enabled&&!!scan?.actions?.length&&<ul>{scan.actions.map((a,i)=><li key={i}><span>{a.number&&<strong>#{a.number} </strong>}{explain(a.reason)}</span></li>)}</ul>}
+  {!!finished.length&&<details onToggle={event=>setExpanded(event.currentTarget.open)}>
+   <summary>Finished ({finished.length})</summary>
+   {expanded&&<ul>{finished.map(item=><Row key={item.workId} item={item}/>)}</ul>}
+  </details>}
  </>;
 }
 
@@ -152,6 +165,7 @@ export async function loadActivity(read:(suffix:string)=>Promise<Page>,previous?
   cursor=page.nextCursor;
  }
  for(const item of items){
+  if(finishedStates.has(item.state))continue;
   if(!item.prUrl&&!['monitoring','validation_pending','fix_queued','fixing','ready'].includes(item.state))continue;
   try{
    item.pr=(await read('&workId='+encodeURIComponent(item.workId))).pr;
@@ -159,6 +173,7 @@ export async function loadActivity(read:(suffix:string)=>Promise<Page>,previous?
   }catch(error){
    if(error instanceof Error&&error.name==='AbortError')throw error;
    item.unavailable=true;
+   item.busy=error instanceof Error&&error.message==='busy';
    item.pr=previous?.items.find(old=>old.workId===item.workId&&old.prUrl===item.prUrl)?.pr;
   }
  }
@@ -173,14 +188,21 @@ export function ForgeActivity({query,enabled,login}:{query:string;enabled:boolea
   const controller=new AbortController();
   setLoading(true);
   loadActivity(async suffix=>{
-   const reply=await hostRequest('GET','/api/forge/status'+query+'&view=all'+suffix,undefined,controller.signal) as {status:string;page?:Page};
-   if(!reply.page||reply.status!=='ok')throw Error(reply.status);
-   return reply.page;
+   for(let attempt=0;;attempt++){
+    controller.signal.throwIfAborted();
+    const reply=await hostRequest('GET','/api/forge/status'+query+'&view=all'+suffix,undefined,controller.signal) as {status:string;page?:Page};
+    if(reply.status==='busy'&&attempt<2){
+     await new Promise(resolve=>setTimeout(resolve,100*(attempt+1)));
+     continue;
+    }
+    if(!reply.page||reply.status!=='ok')throw Error(reply.status);
+    return reply.page;
+   }
   },data).then(next=>{
    if(controller.signal.aborted)return;
    setData(next);setFailure('');setUpdated(Date.now());setStale(false);
   }).catch(e=>{
-   if(!controller.signal.aborted)setFailure(e.message==='crashed'?'Forge crashed.':'Couldn’t load Forge activity.');
+   if(!controller.signal.aborted)setFailure(e.message==='busy'?'Forge is busy. Try refreshing again shortly.':e.message==='crashed'?'Forge crashed.':'Couldn’t load Forge activity.');
   }).finally(()=>{if(!controller.signal.aborted)setLoading(false);});
   return ()=>controller.abort();
  },[query,refresh,enabled]);
