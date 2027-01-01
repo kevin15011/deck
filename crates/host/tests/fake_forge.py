@@ -36,7 +36,7 @@ if mode == "tools":
     req = receive()
     op, args = req["op"], req["args"]
     assert req["cap"] == cap and args["projectId"] == project == a["scope"]["project"]
-    assert a["scope"]["mode"] == ("read" if op in ("work.list","work.context") else "work")
+    assert a["scope"]["mode"] == ("read" if op in ("work.list","work.context","work.inspect") else "work")
     with open("calls", "a") as log:
         print(json.dumps(args), file=log)
     reply = json.loads(pathlib.Path("reply").read_text())

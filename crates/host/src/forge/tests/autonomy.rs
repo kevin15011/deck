@@ -676,3 +676,53 @@ async fn assignment_counts_survive_reconciliation_until_the_next_scan() {
     assert!(scheduler::tick(&app, &project, true).await.is_err());
     assert!(configure(&app, Value::Null).await.unwrap()["scan"].is_null());
 }
+
+#[tokio::test]
+async fn activity_reads_the_ledger_and_previous_scan_without_waking_work() {
+    let (temp, app, state, body) = settings_fixture();
+    configure(&app, body).await.unwrap();
+    let project = projects::id(&app.project);
+    fs::write(state.join("pending"), "").unwrap();
+    fs::write(state.join("scan"), r#"{"viewerLogin":"alex","approved":1,"assignedToViewer":1,"actions":[{"issueId":"I_7","number":7,"reason":"started_elsewhere"}]}"#).unwrap();
+    scheduler::tick(&app, &project, true).await.unwrap();
+    reopen(&temp, &app);
+    app.forge.timer.status.lock().unwrap().clear();
+
+    let app = &app;
+    let read = |work: bool| async move {
+        let mut query = HashMap::from([("view".to_owned(), "all".to_owned())]);
+        if work {
+            query.insert("workId".into(), "w1".into());
+        }
+        let response = status(ProjectState(app.clone()), Query(query)).await;
+        let bytes = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        let data: Value = serde_json::from_slice(&bytes).unwrap();
+        data["page"].clone()
+    };
+    fs::write(state.join("mode"), "tools").unwrap();
+    let sample = |id: &str| {
+        include_str!("../../../tests/protocol-v2.jsonl")
+            .lines()
+            .map(|s| serde_json::from_str::<Value>(s).unwrap())
+            .find(|v| v["id"] == id && v["ok"] == true)
+            .unwrap()["result"]
+            .clone()
+    };
+    let mut ledger = sample("d900");
+    ledger["items"][0]["state"] = json!("monitoring");
+    ledger["items"][0]["prUrl"] = sample("d952")["pr"]["url"].clone();
+    fs::write(state.join("reply"), ledger.to_string()).unwrap();
+    let page = read(false).await;
+    assert_eq!(page["items"][0]["state"], "monitoring");
+    assert_eq!(page["scan"]["actions"][0]["reason"], "started_elsewhere");
+    assert_eq!(page["previous"], true);
+    fs::write(state.join("reply"), sample("d952").to_string()).unwrap();
+    let detail = read(true).await;
+    assert_eq!(detail["pr"]["pendingChecks"], 1);
+    assert!(detail.get("worktree").is_none());
+    let calls = fs::read_to_string(state.join("calls")).unwrap();
+    assert!(calls.contains(r#""view": "all""#));
+    assert_eq!(calls.lines().count(), 2);
+}

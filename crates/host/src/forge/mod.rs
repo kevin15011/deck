@@ -248,7 +248,12 @@ pub(crate) async fn status(
     if let Some(denied) = crate::web_identity::effect_denied() {
         return denied;
     }
-    let result = match run(&app, query.get("cursor")).await {
+    let page = if query.get("view").is_some_and(|v| v == "all") {
+        activity(&app, &query).await
+    } else {
+        run(&app, query.get("cursor")).await
+    };
+    let result = match page {
         Ok(page) => json!({"status":"ok","page":page}),
         Err(error) => {
             if matches!(
@@ -262,6 +267,57 @@ pub(crate) async fn status(
         }
     };
     Json(result).into_response()
+}
+
+// The worktree status sample misses queued issues and has no PR evidence.
+// Read the ledger without holding settings or scheduler reservations.
+async fn activity(app: &App, query: &HashMap<String, String>) -> Result<Value> {
+    let permit = app
+        .forge
+        .slot
+        .clone()
+        .try_lock_owned()
+        .map_err(|_| Error::Busy)?;
+    let (project, host, revision) = {
+        let store = app.store.lock().unwrap();
+        let project = settings::trusted(&store, &app.project)?;
+        let marker = storage::Marker::current(&store.conn).map_err(|_| Error::Storage)?;
+        if marker.uncertain {
+            return Err(Error::Restricted);
+        }
+        let revision = Scope::work_revision(&store, &project, &marker.host).ok();
+        (project.id, marker.host, revision)
+    };
+    let scope = Scope {
+        project: &project,
+        host: host.clone(),
+        revision: revision.unwrap_or(1),
+        work: false,
+    };
+    let mut args = json!({"projectId":project});
+    if let Some(id) = query.get("workId") {
+        args["workId"] = json!(id);
+        if !wire::id(&args["workId"]) {
+            return Err(Error::Invalid);
+        }
+        let page = rpc(app, scope, "work.inspect", args, Arc::new(permit)).await?;
+        return Ok(json!({"pr":page["pr"]}));
+    }
+    args["view"] = json!("all");
+    args["limit"] = json!(100);
+    if let Some(cursor) = query.get("cursor") {
+        if cursor.parse::<u64>().ok().is_none_or(|v| v > 10000) {
+            return Err(Error::Invalid);
+        }
+        args["cursor"] = json!(cursor);
+    }
+    let mut page = rpc(app, scope, "work.list", args, Arc::new(permit)).await?;
+    if let Some(revision) = revision
+        && !query.contains_key("cursor")
+    {
+        scheduler::add_summary(app, &project, &host, revision, &mut page)?;
+    }
+    Ok(page)
 }
 
 async fn run(app: &App, cursor: Option<&String>) -> Result<Value> {
