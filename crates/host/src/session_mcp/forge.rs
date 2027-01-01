@@ -22,7 +22,7 @@ pub(super) fn inventory() -> Vec<Value> {
         "type":"object","additionalProperties":false,"required":["id","action","reason"],
         "properties":{"id":{"type":"string","pattern":"^[0-9a-f]{64}$"},
             "action":{"type":"string","enum":["fix","already_fixed","false_positive","irrelevant","wait","ask_user"]},
-            "reason":{"type":"string","minLength":1,"maxLength":4096}}}});
+            "reason":{"type":"string","minLength":1,"maxLength":4096,"description":"Forge posts substantive explanations publicly. Independently verify the current head and cite concrete code or test evidence. Exclude secrets, mentions and quoted feedback. Respect requests for discussion with ask_user. For a required thread without text, inspect the diff independently and use already_fixed only when verified."}}}});
     let mut correction = plan.clone();
     correction["dispositions"] = dispositions.clone();
     correction["priority"] = json!({"type":"integer","enum":[0]});
