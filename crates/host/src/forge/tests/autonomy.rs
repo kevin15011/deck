@@ -656,3 +656,23 @@ async fn forge_send_honors_reservation_and_restart_fence() {
     app.active.lock().unwrap().remove(&key);
     s.dispatch(&app, "session.send", &send).await.unwrap();
 }
+
+#[tokio::test]
+async fn assignment_counts_survive_reconciliation_until_the_next_scan() {
+    let (_temp, app, state, body) = settings_fixture();
+    configure(&app, body).await.unwrap();
+    let project = projects::id(&app.project);
+    fs::write(state.join("pending"), "").unwrap();
+    let scan = state.join("scan");
+    fs::write(&scan, r#"{"viewerLogin":"alex","examined":1,"approved":1,"blocked":1,"actions":[{"issueId":"I_1","number":1,"reason":"not_assigned"}]}"#).unwrap();
+    scheduler::tick(&app, &project, true).await.unwrap();
+    scheduler::tick(&app, &project, false).await.unwrap();
+    let settings = configure(&app, Value::Null).await.unwrap();
+    assert_eq!(
+        settings["scan"],
+        json!({"viewerLogin":"alex","partial":false,"approved":1,"assignedToViewer":0})
+    );
+    fs::write(&scan, r#"{"partial":true,"reason":"incomplete_evidence"}"#).unwrap();
+    assert!(scheduler::tick(&app, &project, true).await.is_err());
+    assert!(configure(&app, Value::Null).await.unwrap()["scan"].is_null());
+}

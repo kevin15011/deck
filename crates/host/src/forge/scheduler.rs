@@ -21,6 +21,7 @@ pub(super) struct Status {
     pub error: Option<Error>,
     pub pending: usize,
     pub attention: Option<String>,
+    pub scan: Option<(i64, Value)>,
 }
 
 impl Timer {
@@ -251,6 +252,16 @@ fn settle_interrupted(app: &App, project: &str) -> Result<Option<String>> {
 pub(super) async fn tick(app: &App, id: &str, scan: bool) -> Result<Option<u64>> {
     let (binding, host, revision) = coordinator::enabled(&app.store.lock().unwrap(), &app.project)?;
     projects::validate(&binding).map_err(|_| Error::Restricted)?;
+    if scan {
+        app.forge
+            .timer
+            .status
+            .lock()
+            .unwrap()
+            .entry(id.to_owned())
+            .or_default()
+            .scan = None;
+    }
     let interrupted = settle_interrupted(app, &binding.id)?;
     let call = |op: &'static str, args: Value| {
         rpc(
@@ -268,6 +279,8 @@ pub(super) async fn tick(app: &App, id: &str, scan: bool) -> Result<Option<u64>>
     };
     let mut next = None;
     let mut failure = None;
+    let mut summary = None;
+    let mut account_changed = false;
     for trigger in ["scheduled", "reconcile"] {
         if !scan && trigger == "scheduled" {
             continue;
@@ -285,6 +298,21 @@ pub(super) async fn tick(app: &App, id: &str, scan: bool) -> Result<Option<u64>>
             Err(e) if trigger == "scheduled" => failure = Some(e),
             Err(e) => return Err(e),
             Ok(v) => {
+                account_changed |= v["reason"] == "account_changed"
+                    || v["actions"].as_array().is_some_and(|actions| {
+                        actions
+                            .iter()
+                            .any(|action| action["reason"] == "account_changed")
+                    });
+                if trigger == "scheduled" && v.get("reason").is_none() && v["coalesced"] == false {
+                    summary = Some((
+                        revision,
+                        json!({
+                            "viewerLogin":v["viewerLogin"], "approved":v["approved"],
+                            "assignedToViewer":v["assignedToViewer"], "partial":v["partial"]
+                        }),
+                    ));
+                }
                 if let Some(t) = v["nextWakeAt"].as_u64() {
                     next = Some(t.min(next.unwrap_or(t)))
                 }
@@ -322,7 +350,12 @@ pub(super) async fn tick(app: &App, id: &str, scan: bool) -> Result<Option<u64>>
     let status = status.entry(id.to_owned()).or_default();
     status.last_run = Some(crate::now());
     status.pending = items.len();
-    let attention = interrupted.or(outcome?);
+    if scan {
+        status.scan = summary;
+    }
+    let attention = interrupted.or(outcome?).or_else(|| {
+        account_changed.then(|| "Paused because the GitHub account changed.".to_owned())
+    });
     if attention != status.attention
         && let Some(reason) = &attention
     {

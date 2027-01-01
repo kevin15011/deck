@@ -294,6 +294,7 @@ pub(super) fn run(v: &Value) -> bool {
                                 | "claim_pending"
                                 | "claim_outcome_unknown"
                                 | "assignment_changed"
+                                | "account_changed"
                                 | "claim_lost"
                                 | "claim_release_pending"
                                 | "eligible"

@@ -16,3 +16,11 @@ export async function saveAndRead<T>(call:(body?:unknown)=>Promise<Reply<T>>,bod
 export function viewerLogin(value:unknown){
  return typeof value==='string'&&value.length<=128&&value.trim()&&!value.includes('\0')?value:undefined;
 }
+
+export type Scan={viewerLogin?:string;approved:number;assignedToViewer:number;partial:boolean};
+
+export function assignmentNotice(scan:Scan|null|undefined,login:string|undefined){
+ if(login&&scan?.viewerLogin===login&&scan.partial===false&&scan.approved>0&&scan.assignedToViewer===0){
+  return `There are approved issues, but none are assigned to @${login}. Assign an issue to yourself to start work.`;
+ }
+}

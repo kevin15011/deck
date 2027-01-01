@@ -1,5 +1,5 @@
 import {expect,test} from 'bun:test';
-import {saveAndRead,viewerLogin} from './forge-state';
+import {saveAndRead,viewerLogin,assignmentNotice} from './forge-state';
 
 test('stale edits and lost replies refresh before another action without repeating the write',async()=>{
  for(const status of ['stale','lost']){
@@ -22,4 +22,12 @@ test('an unavailable refresh leaves no editable snapshot',async()=>{
 test('GitHub identity comes from a single verified login',()=>{
  expect(viewerLogin('viewer')).toBe('viewer');
  for(const value of [undefined,[],['old'],'',' ','a'.repeat(129)])expect(viewerLogin(value)).toBeUndefined();
+});
+test('assignment notice requires a complete scan for the current account',()=>{
+ const scan={viewerLogin:'alex',approved:2,assignedToViewer:0,partial:false};
+ expect(assignmentNotice(scan,'alex')).toContain('@alex');
+ for(const change of [{approved:0},{assignedToViewer:1},{viewerLogin:'old'},{partial:true}]){
+  expect(assignmentNotice({...scan,...change},'alex')).toBeUndefined();
+ }
+ expect(assignmentNotice(scan,undefined)).toBeUndefined();
 });

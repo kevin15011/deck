@@ -3,10 +3,10 @@ import {hostRequest,load,save as persist,type MemberAssignment} from './api';
 import {profilesKey,readProfiles,matchingProfile,addProfile} from './assignment-profiles';
 import {memberIds} from './last-assignments';
 import {AssignmentFields} from './workspace-dialogs';
-import {saveAndRead,viewerLogin,type Reply} from './forge-state';
+import {saveAndRead,viewerLogin,assignmentNotice,type Scan,type Reply} from './forge-state';
 
 type Settings={
- leadLimit:number;attention?:string|null;revision:number;enabled:boolean;disabled?:boolean;unmatched?:boolean;repository:string;target:string;label:string;
+ leadLimit:number;scan?:Scan|null;attention?:string|null;revision:number;enabled:boolean;disabled?:boolean;unmatched?:boolean;repository:string;target:string;label:string;
  ownerType?:string;members?:Record<string,MemberAssignment>;approvals:'relay'|'yolo';instructions:string;
 };
 type Snapshot=Settings|{uncertain:true;host:string;changed?:boolean}|{reauthorized:true};
@@ -114,6 +114,7 @@ function ForgeForm({saved,query,busy,save}:{saved:Settings;query:string;busy:boo
   },350);
   return ()=>{clearTimeout(timer);controller.abort();};
  },[query,repository,retry]);
+ const notice=saved.enabled&&repository===saved.repository&&label===saved.label&&assignmentNotice(saved.scan,choices?.viewerLogin);
  const on=saved.enabled||saved.unmatched;
  const tooLong=new TextEncoder().encode(instructions).length>4096;
  const enable=()=>void save({action:'enable',expectedRevision:saved.revision,repository,target,label,members,approvals,instructions});
@@ -161,7 +162,9 @@ function ForgeForm({saved,query,busy,save}:{saved:Settings;query:string;busy:boo
     <label>Target branch<input value={target} onChange={e=>setTarget(e.target.value)}/></label>
    </div>
    {choices&&(!choices.labels.length||label&&!choices.labels.some(l=>l.name===label))&&<p role="alert">Choose an existing label or create one in GitHub. <button type="button" className="quiet" onClick={()=>setRetry(n=>n+1)}>Refresh labels</button></p>}
-   {choices&&<p>Signed in to GitHub as @{choices.viewerLogin}. Assign approved issues to this account.</p>}
+   <p>Forge only works on open issues assigned to your GitHub account that have the approval label.</p>
+   {choices&&<p>Signed in to GitHub as @{choices.viewerLogin}.</p>}
+   {notice&&<p role="status">{notice}</p>}
    {(draft||(!profiles.length&&!saved.members))&&<h4>Work profile</h4>}
    {!profiles.length&&!saved.members&&<p>You need a saved Deck profile to use Forge. Create one here to get started.</p>}
    {!draft&&<>

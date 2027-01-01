@@ -372,11 +372,14 @@ impl Project<'_> {
                 c["repository"].as_str().unwrap()
             )
         };
+        let statuses = self.app.forge.timer.status.lock().unwrap();
+        let status = statuses.get(&self.binding.id);
         Ok(json!({
             "revision":snapshot["revision"], "enabled":enabled,
             "leadLimit":store.lead_limit().map_err(|_| Error::Storage)?,
-            "attention":self.app.forge.timer.status.lock().unwrap().get(&self.binding.id)
-                .and_then(|s| s.attention.clone()),
+            "attention":status.and_then(|s| s.attention.as_ref()),
+            "scan":status.filter(|s| enabled && s.error.is_none()).and_then(|s| s.scan.as_ref())
+                .filter(|(policy, _)| *policy == self.policy).map(|(_, scan)| scan),
             "unmatched":snapshot["enabled"]==true&&!enabled, "repository":repository,
             "label":c["label"], "target":c["target"], "ownerType":c["ownerType"],
             "instructions":meta["instructions"],

@@ -83,6 +83,8 @@ if mode == "settings":
             receive()
             sys.exit()
         reply = dict(runId="r",coalesced=False,partial=False,approved=0,assignedToViewer=0,examined=0,queued=0,started=0,blocked=0,actions=[])
+        if args["trigger"] == "scheduled" and pathlib.Path("scan").exists():
+            reply.update(json.loads(pathlib.Path("scan").read_text()))
     elif op == "work.decide":
         assert args["action"] == "wait" and a["scope"]["mode"] == "work"
         pathlib.Path("pending").write_text("")
