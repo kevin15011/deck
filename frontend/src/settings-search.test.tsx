@@ -802,3 +802,35 @@ test('Forge preselects the only profile and preserves an unmatched host team', a
   }finally{await page.close();}
  }
 });
+
+test('Forge status refresh leaves the settings draft and previous session usable',async()=>{
+ const page=await profilePage({enabled:true});
+ const release=Promise.withResolvers<void>();
+ let reads=0;
+ await page.route('**/api/forge/status*',async route=>{
+  const request=route.request();
+  expect(request.method()).toBe('GET');
+  expect(new URL(request.url()).searchParams.get('projectId')).toBe('demo');
+  if(++reads===1){
+   await route.fulfill({json:{status:'ok',page:{items:[{workId:'w',state:'working',title:'Fix parser',sessionId:'s1'}]}}});
+  }else{
+   await release.promise;
+   await route.fulfill({json:{status:'crashed'}});
+  }
+ });
+ try{
+  await page.goto(server.url+'?profiles');
+  const panel=page.locator('.forge-settings');
+  const session=panel.getByRole('link',{name:/session/i});
+  await session.waitFor();
+  await panel.getByRole('button',{name:/refresh activity/i}).click();
+  const draft=panel.getByLabel('Coordinator instructions');
+  await draft.fill('Keep my changes');
+  expect(await session.getAttribute('href')).toBe('?session=s1');
+  release.resolve();
+  await panel.getByText(/out of date/i).waitFor();
+  expect(await session.isVisible()).toBe(true);
+  expect(await draft.inputValue()).toBe('Keep my changes');
+  expect(reads).toBe(2);
+ }finally{release.resolve();await page.close();}
+});

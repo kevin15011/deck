@@ -1,9 +1,10 @@
+import {ForgeActivity} from './forge-activity';
 import React,{useEffect,useId,useState} from 'react';
 import {hostRequest,load,save as persist,type MemberAssignment} from './api';
 import {profilesKey,readProfiles,matchingProfile,addProfile} from './assignment-profiles';
 import {memberIds} from './last-assignments';
 import {AssignmentFields} from './workspace-dialogs';
-import {saveAndRead,viewerLogin,assignmentNotice,type Scan,type Reply} from './forge-state';
+import {saveAndRead,viewerLogin,type Scan,type Reply} from './forge-state';
 
 type Settings={
  leadLimit:number;scan?:Scan|null;attention?:string|null;revision:number;enabled:boolean;disabled?:boolean;unmatched?:boolean;repository:string;target:string;label:string;
@@ -16,6 +17,7 @@ const messages:Record<string,string>={
  unavailable:'Forge isn’t available in this Deck installation.',
  restricted:'Forge needs a trusted project outside a Forge worktree.',
  not_git:'Open a Git repository to use Forge.',
+ crashed:'Forge crashed. Refresh to try again.',
  incompatible:'Update Forge to a build that supports protocol 2.',
  gh_missing:'Install GitHub CLI (gh) and sign in with gh auth login.',
  sign_in:'Sign in to GitHub with gh auth login.',
@@ -114,7 +116,6 @@ function ForgeForm({saved,query,busy,save}:{saved:Settings;query:string;busy:boo
   },350);
   return ()=>{clearTimeout(timer);controller.abort();};
  },[query,repository,retry]);
- const notice=saved.enabled&&repository===saved.repository&&label===saved.label&&assignmentNotice(saved.scan,choices?.viewerLogin);
  const on=saved.enabled||saved.unmatched;
  const tooLong=new TextEncoder().encode(instructions).length>4096;
  const enable=()=>void save({action:'enable',expectedRevision:saved.revision,repository,target,label,members,approvals,instructions});
@@ -150,6 +151,7 @@ function ForgeForm({saved,query,busy,save}:{saved:Settings;query:string;busy:boo
    :saved.enabled&&saved.attention&&<p role="status">{saved.attention}</p>}
   {!on&&!ready&&<p role="status">Choose a repository, label, target branch and work profile to turn Forge on.</p>}
   {saved.unmatched&&<p role="alert">Forge reports this project is on, but Deck has paused new work. Turn it off and review the settings before enabling again.</p>}
+  {saved.repository&&<ForgeActivity query={query} enabled={saved.enabled} login={repository===saved.repository?choices?.viewerLogin:undefined}/>}
   <fieldset disabled={busy}>
    <label>GitHub repository<input value={repository} placeholder="owner/repository" onChange={e=>{setRepository(e.target.value.trim());setChoices(undefined);setTarget('');setLabel('');}}/></label>
    {lookupError&&<div><p role="alert">{message(lookupError)}</p><button type="button" className="quiet" onClick={()=>setRetry(n=>n+1)}>Retry GitHub lookup</button></div>}
@@ -164,7 +166,6 @@ function ForgeForm({saved,query,busy,save}:{saved:Settings;query:string;busy:boo
    {choices&&(!choices.labels.length||label&&!choices.labels.some(l=>l.name===label))&&<p role="alert">Choose an existing label or create one in GitHub. <button type="button" className="quiet" onClick={()=>setRetry(n=>n+1)}>Refresh labels</button></p>}
    <p>Forge only works on open issues assigned to your GitHub account that have the approval label.</p>
    {choices&&<p>Signed in to GitHub as @{choices.viewerLogin}.</p>}
-   {notice&&<p role="status">{notice}</p>}
    {(draft||(!profiles.length&&!saved.members))&&<h4>Work profile</h4>}
    {!profiles.length&&!saved.members&&<p>You need a saved Deck profile to use Forge. Create one here to get started.</p>}
    {!draft&&<>

@@ -1,0 +1,68 @@
+import React from 'react';
+import {expect,test} from 'bun:test';
+import {renderToStaticMarkup} from 'react-dom/server';
+import {Activity,loadActivity,type Item,type Snapshot} from './forge-activity';
+
+const issue:Item={workId:'w',state:'queued',number:42,title:'Repair parser'};
+const pr={url:'https://github.com/team/demo/pull/17',pendingChecks:2,failedChecks:1,unresolvedThreads:3,correctionCount:4,correctionLimit:12};
+function show(item:Partial<Item>,snapshot:Partial<Snapshot>={},failed=false){
+ return renderToStaticMarkup(<Activity data={{items:[{...issue,...item}],...snapshot}} enabled login="alex" failed={failed}/>);
+}
+test('readiness comes only from the ledger, even while settling or missing approval',()=>{
+ for(const state of ['monitoring','validation_pending','fixing','attention','paused']){
+  const output=show({state,pr:{...pr,detail:'approval_required'}});
+  expect(output).not.toMatch(/ready for review/i);
+ }
+ expect(show({state:'ready'})).toMatch(/ready for review/i);
+ expect(show({state:'ready',pr:{...pr,detail:'approval_required'}})).toMatch(/approval/i);
+ expect(show({state:'fixing',pr,sessionId:'abc'})).toMatch(/correcting/i);
+ expect(show({state:'paused'})).toMatch(/paused/i);
+ expect(show({state:'attention'})).toMatch(/needs you/i);
+});
+test('unknown reasons and unsafe URLs never become instructions or links',()=>{
+ const output=show({state:'monitoring',reason:'__proto__',pr:{...pr,detail:'new_private_detail',url:'javascript:alert(1)'},sessionId:'abc'});
+ expect(output).not.toMatch(/__proto__|new_private_detail|javascript:/);
+ expect(output).toContain('?session=abc');
+ expect(show({pr})).toContain(pr.url);
+});
+test('empty results distinguish incomplete scans, no assignment and foreign work',()=>{
+ const scan={viewerLogin:'alex',partial:false,assignedToViewer:0,approved:1};
+ expect(show({},{items:[],scan})).toContain('@alex');
+ expect(show({},{items:[],scan:{...scan,partial:true}})).not.toMatch(/none are assigned/i);
+ expect(show({},{items:[],scan:{...scan,actions:[{number:11,reason:'started_elsewhere'}]}})).toMatch(/another/i);
+});
+test('failed refresh keeps the previous issue visible and marks it stale',()=>{
+ const output=show({},{},true);
+ expect(output).toContain(issue.title);
+ expect(output).toMatch(/stale|out of date/i);
+});
+test('read all pages and inspect PRs without starting work',async()=>{
+ const requests:string[]=[];
+ const result=await loadActivity(async suffix=>{
+  requests.push(suffix);
+  if(suffix.includes('workId='))return {pr};
+  if(suffix.includes('cursor='))return {items:[{...issue,workId:'second',prUrl:pr.url}],fingerprint:'a'};
+  return {items:[issue],nextCursor:'1',fingerprint:'a'};
+ });
+ expect(result.items.map(item=>item.pr?.failedChecks)).toEqual([undefined,1]);
+ expect(requests).toHaveLength(3);
+});
+test('an inspection failure preserves earlier evidence only for the same PR',async()=>{
+ const previous={items:[{...issue,prUrl:pr.url,pr}]};
+ const refreshed=await loadActivity(async suffix=>{
+  if(suffix)throw Error('busy');
+  return {items:[{...issue,prUrl:pr.url},{...issue,workId:'other',prUrl:pr.url}]};
+ },previous);
+ expect(refreshed.items.map(item=>item.unavailable)).toEqual([true,true]);
+ expect(refreshed.items.map(item=>item.pr)).toEqual([pr,undefined]);
+});
+test('pagination restarts when pending work changes',async()=>{
+ let pages=0;
+ const snapshot=await loadActivity(async()=>{
+  pages++;
+  if(pages===1)return {items:[issue],fingerprint:'a',nextCursor:'1'};
+  return {items:[],fingerprint:'b'};
+ });
+ expect(pages).toBe(3);
+ expect(snapshot.items).toHaveLength(0);
+});
